@@ -382,10 +382,7 @@ theorem raw_read_refines_spec {α : Type} (global extra : List ℕ) (global_elem
   apply rawRead_refines_spec global extra byte_offset.val b.end.val order type_code.val width.val
     decodeLE file (by omega) (fun hc => Nat.dvd_of_mod_eq_zero (by omega))
   · rw [← hg, ← he]
-    revert hv2
-    cases rawPayloadBounds global_elements.val extra_elements.val width.val byte_offset.val with
-    | ok e => intro hv2; simp only [resultVal, core.result.Result.Ok.injEq, Prod.mk.injEq] at hv2; rw [hv2.2]
-    | error l => intro hv2; simp [resultVal] at hv2
+    split at hv2 <;> simp_all [resultVal]
   · exact hs
 
 end PencilSpec.Impl.Io.RawMpiRefinement

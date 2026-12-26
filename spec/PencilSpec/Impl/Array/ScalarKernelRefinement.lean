@@ -50,20 +50,17 @@ private lemma div_le_self_of_le (length parts pos : ℕ) (hparts : 0 < parts) (h
 
 /-! ## `partition_range_bounds` refinement -/
 
-private lemma u128_mul_div_usize_spec {β : Type} (length pos parts : Std.Usize)
+private lemma u128_mul_div_usize_spec {β : Type} {length pos parts : Std.Usize} {a b : Std.U128}
+    (ha : a.val = length.val) (hb : b.val = pos.val)
     (hparts : 0 < parts.val) (hpos : pos.val ≤ parts.val)
     (k : Std.Usize → Result β) (P : β → Prop)
     (hk : ∀ out : Std.Usize, out.val = length.val * pos.val / parts.val → k out ⦃ P ⦄) :
     (do
-      let a ← lift (UScalar.cast .U128 length)
-      let b ← lift (UScalar.cast .U128 pos)
       let ab ← a * b
       let p ← lift (UScalar.cast .U128 parts)
       let q ← ab / p
       let out ← lift (UScalar.cast .Usize q)
       k out) ⦃ P ⦄ := by
-  wp_bind (UScalar.cast_inBounds_spec .U128 length (usize_val_le_u128_max length)) => a ha
-  wp_bind (UScalar.cast_inBounds_spec .U128 pos (usize_val_le_u128_max pos)) => b hb
   have hmul : a.val * b.val ≤ U128.max := by
     rw [ha, hb]; exact usize_mul_le_u128_max _ _ (usize_val_le_u64_max length) (usize_val_le_u64_max pos)
   wp_bind (U128.mul_spec (x := a) (y := b) hmul) => ab hab
@@ -110,23 +107,14 @@ theorem partition_range_bounds_spec
     unfold partition_range_bounds
     simp only [hp, hlt, ↓reduceIte]
     have hmax := usize_val_le_max parts
-    apply u128_mul_div_usize_spec length coordinate parts hparts hcoord.le
-    intro start hs
-    wp_bind (UScalar.cast_inBounds_spec .U128 length (usize_val_le_u128_max length)) => i5 hi5
-    wp_add_one coordinate as i6 hi6
-    wp_bind (UScalar.cast_inBounds_spec .U128 i6 (usize_val_le_u128_max i6)) => i7 hi7
-    have hmul2 : i5.val * i7.val ≤ U128.max := by
-      rw [hi5, hi7]; exact usize_mul_le_u128_max _ _ (usize_val_le_u64_max length) (usize_val_le_u64_max i6)
-    wp_bind (U128.mul_spec (x := i5) (y := i7) hmul2) => i8 hi8
-    wp_bind (UScalar.cast_inBounds_spec .U128 parts (usize_val_le_u128_max parts)) => i9 hi9
-    wp_bind (U128.div_spec i8 (y := i9) (by omega)) => i10 hi10
-    have hi10_eq : i10.val = partEnd length.val parts.val coordinate.val := by
-      unfold partEnd; rw [hi10, hi8, hi5, hi7, hi6, hi9]
-    have hi10_le : i10.val ≤ UScalar.max .Usize := by
-      rw [UScalar.max_USize_eq, hi10_eq]
-      exact le_trans (div_le_self_of_le _ _ _ hparts hcoord) (usize_val_le_max length)
-    wp_bind (UScalar.cast_inBounds_spec .Usize i10 hi10_le) => «end» hend
-    wp_ok ⟨start, «end», rfl, hs, hend.trans hi10_eq⟩
+    wp_bind (UScalar.cast_inBounds_spec .U128 length (usize_val_le_u128_max length)) => a ha
+    wp_bind (UScalar.cast_inBounds_spec .U128 coordinate (usize_val_le_u128_max coordinate)) => b hb
+    refine u128_mul_div_usize_spec ha hb hparts hcoord.le _ _ fun start hs => ?_
+    wp_bind (UScalar.cast_inBounds_spec .U128 length (usize_val_le_u128_max length)) => a ha
+    wp_add_one coordinate as next hnext
+    wp_bind (UScalar.cast_inBounds_spec .U128 next (usize_val_le_u128_max next)) => b hb
+    refine u128_mul_div_usize_spec ha hb hparts (by omega) _ _ fun «end» he => ?_
+    wp_ok ⟨start, «end», rfl, hs, by rw [he, hnext]; rfl⟩
   obtain ⟨res, hres, start, «end», rfl, hs, he⟩ := wp_spec_to_exists hspec
   exact ⟨start, «end», hres, hs, he⟩
 

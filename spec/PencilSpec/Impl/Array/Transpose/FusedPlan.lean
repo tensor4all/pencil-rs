@@ -82,48 +82,44 @@ private lemma pf_wls_total (mem_shape perm out : Slice Std.Usize)
       out'.length = perm.length ∧
       (res = .Ok () → ∀ j < perm.length, (vals perm)[j]! < perm.length) ∧
       ∀ e, res = .Err e → e = .PreparationFailed ⦄ := by
-  wp_loop write_logical_strides write_logical_strides_loop
+  wp_slice_loop' write_logical_strides write_logical_strides_loop
+    body write_logical_strides_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => perm.length - st.2.2.val)
     inv (fun st => st.1.length = perm.length ∧ st.2.2.val ≤ perm.length ∧
       ∀ j < st.2.2.val, (vals perm)[j]! < perm.length)
-  · rintro ⟨o, stride, pos⟩ ⟨hol, hpos, hprev⟩
-    dsimp only at hol hpos hprev
-    unfold write_logical_strides_loop.body
-    by_cases hlt : pos.val < perm.length
-    · simp only [show pos < Slice.len perm by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec perm pos hlt) as ax rfl
-      by_cases hge : perm.val[pos.val] >= Slice.len perm
-      · simp only [hge, ↓reduceIte]
-        exact (WP.spec_ok _).2 ⟨hol, (fun h => by cases h), fun _ h => by cases h; rfl⟩
-      · have haxp : (perm.val[pos.val]).val < perm.length := by
-          have h1 : ¬ (Slice.len perm).val ≤ (perm.val[pos.val]).val := hge
-          rw [Slice.len_val] at h1; omega
-        have hax : (perm.val[pos.val]).val < o.length := by omega
-        simp only [hge, ↓reduceIte]
-        wp_bind (Slice.index_mut_usize_spec o (perm.val[pos.val]) hax) as ⟨_, back⟩ ⟨-, rfl⟩
-        have := slice_len_le_max perm
-        wp_bind (Usize.add_spec (x := pos) (y := 1#usize) (by simp; omega)) => p1 hp1
-        have hp1' : p1.val = pos.val + 1 := by simpa using hp1
-        have hsetLen : (o.set (perm.val[pos.val]) stride).length = perm.length := by
-          simpa using hol
-        have hprev' : ∀ j < p1.val, (vals perm)[j]! < perm.length := fun j hj => by
-          rw [hp1'] at hj
-          rcases Nat.lt_succ_iff_lt_or_eq.1 hj with hj | rfl
-          · exact hprev j hj
-          · rw [vals_get perm pos.val hlt]; exact haxp
-        wp_if_lt hnx _hlt | _hge
-        · wp_bind (Slice.index_usize_spec mem_shape pos (by omega)) => d _
-          wp_bind (lift_spec _) as c rfl
-          cases Usize.checked_mul stride d with
-          | none =>
-            exact (WP.spec_ok _).2 ⟨hsetLen, (fun h => by cases h), fun _ h => by cases h; rfl⟩
-          | some next =>
-            apply (WP.spec_ok _).2; dsimp only
-            exact ⟨⟨hsetLen, by omega, hprev'⟩, by omega⟩
-        · apply (WP.spec_ok _).2; dsimp only
+    as ⟨o, stride, pos⟩ ⟨hol, hpos, hprev⟩ if hlt | hlt
+  · wp_idx perm pos as ax rfl
+    by_cases hge : perm.val[pos.val] >= Slice.len perm
+    · simp only [hge, ↓reduceIte]
+      exact (WP.spec_ok _).2 ⟨hol, (fun h => by cases h), fun _ h => by cases h; rfl⟩
+    · have haxp : (perm.val[pos.val]).val < perm.length := by
+        have h1 : ¬ (Slice.len perm).val ≤ (perm.val[pos.val]).val := hge
+        rw [Slice.len_val] at h1; omega
+      have hax : (perm.val[pos.val]).val < o.length := by omega
+      simp only [hge, ↓reduceIte]
+      wp_idx_mut o (perm.val[pos.val]) as ⟨_, back⟩ ⟨-, rfl⟩
+      have := slice_len_le_max perm
+      wp_bind (Usize.add_spec (x := pos) (y := 1#usize) (by simp; omega)) => p1 hp1
+      have hp1' : p1.val = pos.val + 1 := by simpa using hp1
+      have hsetLen : (o.set (perm.val[pos.val]) stride).length = perm.length := by
+        simpa using hol
+      have hprev' : ∀ j < p1.val, (vals perm)[j]! < perm.length := fun j hj => by
+        rw [hp1'] at hj
+        rcases Nat.lt_succ_iff_lt_or_eq.1 hj with hj | rfl
+        · exact hprev j hj
+        · rw [vals_get perm pos.val hlt]; exact haxp
+      wp_if_lt hnx _hlt | _hge
+      · wp_idx mem_shape pos as d _
+        wp_bind (lift_spec _) as c rfl
+        cases Usize.checked_mul stride d with
+        | none =>
+          exact (WP.spec_ok _).2 ⟨hsetLen, (fun h => by cases h), fun _ h => by cases h; rfl⟩
+        | some next =>
+          apply (WP.spec_ok _).2; dsimp only
           exact ⟨⟨hsetLen, by omega, hprev'⟩, by omega⟩
-    · simp only [show ¬ pos < Slice.len perm by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      exact (WP.spec_ok _).2 ⟨hol, fun _ j hj => hprev j (by omega), fun _ h => by cases h⟩
+      · apply (WP.spec_ok _).2; dsimp only
+        exact ⟨⟨hsetLen, by omega, hprev'⟩, by omega⟩
+  · exact (WP.spec_ok _).2 ⟨hol, fun _ j hj => hprev j (by omega), fun _ h => by cases h⟩
   · exact ⟨ho, by simp, fun _ h => absurd h (Nat.not_lt_zero _)⟩
 
 /-- Exact refinement of `write_logical_strides` against `Layout.stride`. -/
@@ -139,61 +135,58 @@ private lemma pf_wls_exact {N : ℕ} (L : Layout N) (mem_shape perm out : Slice 
   have hml : mem_shape.length = N := by rw [← vals_length, hshape]; simp
   have hpv : ∀ p : Fin N, (vals perm)[p.val]! = (L.perm p).val := fun p => by
     rw [hperm, permVals, list_ofFn_get! _ _ p.isLt]
-  wp_loop write_logical_strides write_logical_strides_loop
+  wp_slice_loop' write_logical_strides write_logical_strides_loop
+    body write_logical_strides_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => N - st.2.2.val)
     inv (fun st => st.1.length = N ∧ st.2.2.val ≤ N ∧
       (st.2.2.val < N → st.2.1.val = ((vals mem_shape).take st.2.2.val).prod) ∧
       ∀ a : Fin N, (L.perm.symm a).val < st.2.2.val → (vals st.1)[a.val]! = L.stride a)
-  · rintro ⟨o, stride, pos⟩ ⟨hol, hposLe, hstr, hent⟩
-    dsimp only at hol hposLe hstr hent
-    unfold write_logical_strides_loop.body
-    by_cases hlt : pos.val < N
-    · have hlt' : pos.val < perm.length := by omega
-      simp only [show pos < Slice.len perm by rw [lt_slice_len_iff]; exact hlt', ↓reduceIte]
-      wp_bind (Slice.index_usize_spec perm pos hlt') as ax rfl
-      have hax : (perm.val[pos.val]).val = (L.perm ⟨pos.val, hlt⟩).val := by
-        rw [← vals_get perm pos.val hlt']
-        exact hpv ⟨pos.val, hlt⟩
-      have haxl : (perm.val[pos.val]).val < o.length := by
-        rw [hax, hol]; exact (L.perm _).isLt
-      have hnotge : ¬ (perm.val[pos.val] >= Slice.len perm) := by
-        intro hge
-        have h1 : (Slice.len perm).val ≤ (perm.val[pos.val]).val := hge
-        rw [Slice.len_val] at h1
-        omega
-      simp only [hnotge, ↓reduceIte]
-      wp_bind (Slice.index_mut_usize_spec o (perm.val[pos.val]) haxl) as ⟨_, back⟩ ⟨-, rfl⟩
-      have hent' : ∀ a : Fin N, (L.perm.symm a).val < pos.val + 1 →
-          (vals (o.set (perm.val[pos.val]) stride))[a.val]! = L.stride a := by
-        intro a ha
-        rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact haxl), hax]
-        by_cases heq : a = L.perm ⟨pos.val, hlt⟩
-        · subst heq
-          simp only [↓reduceIte, hstr hlt]
-          exact pf_take_prod_eq_stride L mem_shape hshape ⟨pos.val, hlt⟩
-        · have hne : a.val ≠ (L.perm ⟨pos.val, hlt⟩).val := fun h => heq (Fin.ext h)
-          have hne' : (L.perm.symm a).val ≠ pos.val := fun h =>
-            heq (by rw [← L.perm.apply_symm_apply a]; exact congrArg L.perm (Fin.ext h))
-          rw [ite_eq_right hne]
-          exact hent a (by omega)
-      have := slice_len_le_max perm
-      wp_add_one pos as p1 hp1'
-      wp_if_lt hnx _hlt | _hge
-      · have hnx' : pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
-        have hps : pos.val < mem_shape.length := by omega
-        wp_bind (Slice.index_usize_spec mem_shape pos hps) as d rfl
-        have htake : ((vals mem_shape).take (pos.val + 1)).prod =
-            stride.val * (mem_shape.val[pos.val]).val := by
-          rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hstr hlt, vals_getElem]
-        have hfit := Nat.le_trans (pf_take_prod_le_localLen L hpos mem_shape hshape pos.val hnx') hmax
-        wp_checked_mul hck | next hnext
-        · omega
-        · wp_ok ⟨⟨by simpa using hol, by omega, fun _ => by rw [hp1', htake, hnext], hp1' ▸ hent'⟩,
-            by omega⟩
-      · have hnx' : ¬ pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
-        wp_ok ⟨⟨by simpa using hol, by omega, fun h => absurd h (by omega), hp1' ▸ hent'⟩, by omega⟩
-    · simp only [show ¬ pos < Slice.len perm by rw [lt_slice_len_iff]; omega, ↓reduceIte]
-      refine (WP.spec_ok _).2 ⟨rfl, hol, fun a => hent a (by have := (L.perm.symm a).isLt; omega)⟩
+    as ⟨o, stride, pos⟩ ⟨hol, hposLe, hstr, hent⟩ if hlt' | hlt
+  · have hlt : pos.val < N := by omega
+    have hlt' : pos.val < perm.length := by omega
+    wp_idx perm pos as ax rfl
+    have hax : (perm.val[pos.val]).val = (L.perm ⟨pos.val, hlt⟩).val := by
+      rw [← vals_get perm pos.val hlt']
+      exact hpv ⟨pos.val, hlt⟩
+    have haxl : (perm.val[pos.val]).val < o.length := by
+      rw [hax, hol]; exact (L.perm _).isLt
+    have hnotge : ¬ (perm.val[pos.val] >= Slice.len perm) := by
+      intro hge
+      have h1 : (Slice.len perm).val ≤ (perm.val[pos.val]).val := hge
+      rw [Slice.len_val] at h1
+      omega
+    simp only [hnotge, ↓reduceIte]
+    wp_idx_mut o (perm.val[pos.val]) as ⟨_, back⟩ ⟨-, rfl⟩
+    have hent' : ∀ a : Fin N, (L.perm.symm a).val < pos.val + 1 →
+        (vals (o.set (perm.val[pos.val]) stride))[a.val]! = L.stride a := by
+      intro a ha
+      rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact haxl), hax]
+      by_cases heq : a = L.perm ⟨pos.val, hlt⟩
+      · subst heq
+        simp only [↓reduceIte, hstr hlt]
+        exact pf_take_prod_eq_stride L mem_shape hshape ⟨pos.val, hlt⟩
+      · have hne : (L.perm ⟨pos.val, hlt⟩).val ≠ a.val := fun h => heq (Fin.ext h.symm)
+        have hne' : (L.perm.symm a).val ≠ pos.val := fun h =>
+          heq (by rw [← L.perm.apply_symm_apply a]; exact congrArg L.perm (Fin.ext h))
+        rw [ite_eq_right hne]
+        exact hent a (by omega)
+    have := slice_len_le_max perm
+    wp_add_one pos as p1 hp1'
+    wp_if_lt hnx _hlt | _hge
+    · have hnx' : pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
+      have hps : pos.val < mem_shape.length := by omega
+      wp_idx mem_shape pos as d rfl
+      have htake : ((vals mem_shape).take (pos.val + 1)).prod =
+          stride.val * (mem_shape.val[pos.val]).val := by
+        rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hstr hlt, vals_getElem]
+      have hfit := Nat.le_trans (pf_take_prod_le_localLen L hpos mem_shape hshape pos.val hnx') hmax
+      wp_checked_mul hck | next hnext
+      · omega
+      · wp_ok ⟨⟨by simpa using hol, by omega, fun _ => by rw [hp1', htake, hnext], hp1' ▸ hent'⟩,
+          by omega⟩
+    · have hnx' : ¬ pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
+      wp_ok ⟨⟨by simpa using hol, by omega, fun h => absurd h (by omega), hp1' ▸ hent'⟩, by omega⟩
+  · refine (WP.spec_ok _).2 ⟨rfl, hol, fun a => hent a (by have := (L.perm.symm a).isLt; omega)⟩
   · exact ⟨hout, by simp, fun _ => by simp, fun _ h => absurd h (Nat.not_lt_zero _)⟩
 
 private abbrev pf_FuseSt :=
@@ -216,9 +209,9 @@ private lemma pf_push_wp
       ok (ControlFlow.cont (s, s1, s2, rank1, pos1) : ControlFlow pf_FuseSt pf_FuseOut)) ⦃ cf =>
       ∃ r1 p1 : Std.Usize, r1.val = rank.val + 1 ∧ p1.val = pos.val + 1 ∧
         cf = .cont (ext.set rank extv, ss.set rank ssv, ds.set rank dsv, r1, p1) ⦄ := by
-  wp_bind (Slice.update_spec ext rank extv hr) as _ rfl
-  wp_bind (Slice.update_spec ss rank ssv hs) as _ rfl
-  wp_bind (Slice.update_spec ds rank dsv hd) as _ rfl
+  wp_upd ext rank extv as _ rfl
+  wp_upd ss rank ssv as _ rfl
+  wp_upd ds rank dsv as _ rfl
   wp_add_one rank as r1 hr1
   wp_add_one pos as p1 hp1
   exact (WP.spec_ok _).2 ⟨r1, p1, hr1, hp1, rfl⟩
@@ -235,78 +228,73 @@ private lemma pf_fuse_total (logical_shape dst_perm src_ls dst_ls extents src_st
         dst'.length = dst_perm.length ∧
         (∀ r, res = .Ok r → r.val ≤ dst_perm.length) ∧
         (∀ e, res = .Err e → e = .PreparationFailed) ⦄ := by
-  wp_loop fuse_transpose_axes fuse_transpose_axes_loop
+  wp_slice_loop' fuse_transpose_axes fuse_transpose_axes_loop body fuse_transpose_axes_loop.body
     measure (fun st : Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Std.Usize × Std.Usize =>
       dst_perm.length - st.2.2.2.2.val)
     inv (fun st =>
       st.1.length = dst_perm.length ∧ st.2.1.length = dst_perm.length ∧
       st.2.2.1.length = dst_perm.length ∧ st.2.2.2.1.val ≤ st.2.2.2.2.val ∧
       st.2.2.2.2.val ≤ dst_perm.length)
-  · rintro ⟨ext, ss, ds, rank, pos⟩ ⟨he, hs, hd, hrp, hpn⟩
-    dsimp only at he hs hd hrp hpn
-    unfold fuse_transpose_axes_loop.body
-    by_cases hlt : pos.val < dst_perm.length
-    · simp only [show pos < Slice.len dst_perm by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec dst_perm pos hlt) as ax rfl
-      have hax : (dst_perm.val[pos.val]).val < dst_perm.length := by
-        rw [← vals_get dst_perm pos.val hlt]; exact hdp pos.val hlt
-      wp_bind (Slice.index_usize_spec logical_shape (dst_perm.val[pos.val]) (by omega)) => extv _
-      by_cases h0 : extv = 0#usize
-      · simp only [h0, ↓reduceIte]
-        exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
-      · rw [ite_eq_right h0]
-        have := slice_len_le_max dst_perm
-        by_cases hgt1 : extv > 1#usize
-        · simp only [hgt1, ↓reduceIte]
-          wp_bind (Slice.index_usize_spec src_ls (dst_perm.val[pos.val]) (by omega)) => ssv _
-          wp_bind (Slice.index_usize_spec dst_ls (dst_perm.val[pos.val]) (by omega)) => dsv _
-          have push_step := WP.spec_mono
-            (pf_push_wp ext ss ds rank pos extv ssv dsv
-              (by omega) (by omega) (by omega) (by omega) (by omega))
-            (P₁ := fun cf : ControlFlow pf_FuseSt pf_FuseOut => match cf with
-              | .cont st' =>
-                (st'.1.length = dst_perm.length ∧ st'.2.1.length = dst_perm.length ∧
-                 st'.2.2.1.length = dst_perm.length ∧ st'.2.2.2.1.val ≤ st'.2.2.2.2.val ∧
-                 st'.2.2.2.2.val ≤ dst_perm.length) ∧
-                dst_perm.length - st'.2.2.2.2.val < dst_perm.length - pos.val
-              | .done _ => False)
-            fun _ ⟨_, _, hr1', hp1', hcf⟩ => by
-              subst hcf; dsimp only
-              exact ⟨⟨by simpa using he, by simpa using hs, by simpa using hd,
-                by omega, by omega⟩, by omega⟩
-          by_cases hrpos : rank > 0#usize
-          · simp only [hrpos, ↓reduceIte]
-            have hrgt0 : 0 < rank.val := by simpa using hrpos
-            wp_bind (Usize.sub_spec (x := rank) (y := 1#usize) (by simp; omega)) => prev hprev
-            have hprev' : prev.val = rank.val - 1 := by simpa using hprev.1
-            wp_bind (Slice.index_usize_spec ext prev (by omega)) => pext _
-            wp_bind (Slice.index_usize_spec ss prev (by omega)) => pss _
-            wp_checked_mul _h1 | v _hv
+    as ⟨ext, ss, ds, rank, pos⟩ ⟨he, hs, hd, hrp, hpn⟩ if hlt | hlt
+  · wp_idx dst_perm pos as ax rfl
+    have hax : (dst_perm.val[pos.val]).val < dst_perm.length := by
+      rw [← vals_get dst_perm pos.val hlt]; exact hdp pos.val hlt
+    wp_idx logical_shape (dst_perm.val[pos.val]) as extv _
+    by_cases h0 : extv = 0#usize
+    · simp only [h0, ↓reduceIte]
+      exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
+    · rw [ite_eq_right h0]
+      have := slice_len_le_max dst_perm
+      by_cases hgt1 : extv > 1#usize
+      · simp only [hgt1, ↓reduceIte]
+        wp_bind (Slice.index_usize_spec src_ls (dst_perm.val[pos.val]) (by omega)) => ssv _
+        wp_bind (Slice.index_usize_spec dst_ls (dst_perm.val[pos.val]) (by omega)) => dsv _
+        have push_step := WP.spec_mono
+          (pf_push_wp ext ss ds rank pos extv ssv dsv
+            (by omega) (by omega) (by omega) (by omega) (by omega))
+          (P₁ := fun cf : ControlFlow pf_FuseSt pf_FuseOut => match cf with
+            | .cont st' =>
+              (st'.1.length = dst_perm.length ∧ st'.2.1.length = dst_perm.length ∧
+               st'.2.2.1.length = dst_perm.length ∧ st'.2.2.2.1.val ≤ st'.2.2.2.2.val ∧
+               st'.2.2.2.2.val ≤ dst_perm.length) ∧
+              dst_perm.length - st'.2.2.2.2.val < dst_perm.length - pos.val
+            | .done _ => False)
+          fun _ ⟨_, _, hr1', hp1', hcf⟩ => by
+            subst hcf; dsimp only
+            exact ⟨⟨by simpa using he, by simpa using hs, by simpa using hd,
+              by omega, by omega⟩, by omega⟩
+        by_cases hrpos : rank > 0#usize
+        · simp only [hrpos, ↓reduceIte]
+          have hrgt0 : 0 < rank.val := by simpa using hrpos
+          wp_bind (Usize.sub_spec (x := rank) (y := 1#usize) (by simp; omega)) => prev hprev
+          have hprev' : prev.val = rank.val - 1 := by simpa using hprev.1
+          wp_bind (Slice.index_usize_spec ext prev (by omega)) => pext _
+          wp_bind (Slice.index_usize_spec ss prev (by omega)) => pss _
+          wp_checked_mul _h1 | v _hv
+          · exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
+          · wp_bind (Slice.index_usize_spec ds prev (by omega)) => pds _
+            wp_checked_mul _h2 | v1 _hv1
             · exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
-            · wp_bind (Slice.index_usize_spec ds prev (by omega)) => pds _
-              wp_checked_mul _h2 | v1 _hv1
-              · exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
-              · dsimp only
-                by_cases hsm : ssv = v
-                · rw [ite_eq_left hsm]
-                  by_cases hdm : dsv = v1
-                  · rw [ite_eq_left hdm]
-                    wp_checked_mul _h3 | v2 _hv2
-                    · exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
-                    · wp_bind (Slice.update_spec ext prev v2 (by omega)) as s1 rfl
-                      wp_add_one pos as p1 hp1'
-                      wp_ok ⟨⟨by simpa using he, hs, hd, by omega, by omega⟩, by omega⟩
-                  · rw [ite_eq_right hdm]
-                    exact WP.spec_mono push_step (by rintro (_ | _) h; exact h; exact h.elim)
-                · rw [ite_eq_right hsm]
+            · dsimp only
+              by_cases hsm : ssv = v
+              · rw [ite_eq_left hsm]
+                by_cases hdm : dsv = v1
+                · rw [ite_eq_left hdm]
+                  wp_checked_mul _h3 | v2 _hv2
+                  · exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun _ h => by cases h), (fun _ h => by cases h; rfl)⟩
+                  · wp_bind (Slice.update_spec ext prev v2 (by omega)) as s1 rfl
+                    wp_add_one pos as p1 hp1'
+                    wp_ok ⟨⟨by simpa using he, hs, hd, by omega, by omega⟩, by omega⟩
+                · rw [ite_eq_right hdm]
                   exact WP.spec_mono push_step (by rintro (_ | _) h; exact h; exact h.elim)
-          · simp only [hrpos, ↓reduceIte]
-            exact WP.spec_mono push_step (by rintro (_ | _) h; exact h; exact h.elim)
-        · simp only [hgt1, ↓reduceIte]
-          wp_add_one pos as p1 hp1'
-          wp_ok ⟨⟨he, hs, hd, by omega, by omega⟩, by omega⟩
-    · simp only [show ¬ pos < Slice.len dst_perm by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun r h => by cases h; omega), (fun _ h => by cases h)⟩
+              · rw [ite_eq_right hsm]
+                exact WP.spec_mono push_step (by rintro (_ | _) h; exact h; exact h.elim)
+        · simp only [hrpos, ↓reduceIte]
+          exact WP.spec_mono push_step (by rintro (_ | _) h; exact h; exact h.elim)
+      · simp only [hgt1, ↓reduceIte]
+        wp_add_one pos as p1 hp1'
+        wp_ok ⟨⟨he, hs, hd, by omega, by omega⟩, by omega⟩
+  · exact (WP.spec_ok _).2 ⟨he, hs, hd, (fun r h => by cases h; omega), (fun _ h => by cases h)⟩
   · exact ⟨h4, h5, h6, by simp, by simp⟩
 
 /-- Exact refinement of `fuse_transpose_axes` against `Algorithm.Array.Transpose.FusedPlan.fuseAxes`. -/
@@ -393,7 +381,7 @@ private lemma pf_fuse_exact {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
       intro hk
       rw [haccStep k (by omega)]
       exact Nat.le_trans (fuseStep_length_le _ _ _ _) (Nat.add_le_add_right (ih (by omega)) 1)
-  wp_loop fuse_transpose_axes fuse_transpose_axes_loop
+  wp_slice_loop' fuse_transpose_axes fuse_transpose_axes_loop body fuse_transpose_axes_loop.body
     measure (fun st : Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Std.Usize × Std.Usize =>
       N - st.2.2.2.2.val)
     inv (fun st =>
@@ -404,207 +392,203 @@ private lemma pf_fuse_exact {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
         (vals st.1)[k]! = (accAt st.2.2.2.2.val)[k]!.ext ∧
         (vals st.2.1)[k]! = (accAt st.2.2.2.2.val)[k]!.srcStride ∧
         (vals st.2.2.1)[k]! = (accAt st.2.2.2.2.val)[k]!.dstStride)
-  · rintro ⟨ext, ss, ds, rank, pos⟩ ⟨he, hs, hd, hpn, hrank, hent⟩
-    dsimp only at he hs hd hpn hrank hent
-    unfold fuse_transpose_axes_loop.body
-    by_cases hlt : pos.val < N
-    · have hlt' : pos.val < dst_perm.length := by omega
-      simp only [show pos < Slice.len dst_perm by rw [lt_slice_len_iff]; exact hlt', ↓reduceIte]
-      wp_bind (Slice.index_usize_spec dst_perm pos hlt') as ax rfl
-      let axFin : Fin N := Ld.perm ⟨pos.val, hlt⟩
-      have haxVal : (dst_perm.val[pos.val]).val = axFin.val := by
-        rw [← vals_get dst_perm pos.val hlt', hdp, permVals, list_ofFn_get! _ _ hlt]
-      have haxSh : (dst_perm.val[pos.val]).val < logical_shape.length := by
-        rw [haxVal, hshLen]; exact axFin.isLt
-      wp_bind (Slice.index_usize_spec logical_shape (dst_perm.val[pos.val]) haxSh) => extv hextv
-      have hextVal : extv.val = Ls.ext axFin := by
-        rw [hextv, ← vals_get logical_shape _ haxSh, haxVal, hshape, list_ofFn_get! _ _ axFin.isLt]
-      have hnot0 : extv ≠ 0#usize := by
-        intro h0
-        have h1 := congrArg UScalar.val h0
-        have h2 := hextPos axFin
-        simp at h1
-        omega
-      rw [ite_eq_right hnot0]
-      have haccNext : accAt (pos.val + 1) =
-          fuseStep (accAt pos.val) (Ls.ext axFin) (Ls.stride axFin) (Ld.stride axFin) :=
-        haccStep pos.val hlt
-      have hrankLe : rank.val ≤ pos.val := by rw [hrank]; exact haccLen pos.val (by omega)
-      have := slice_len_le_max dst_perm
-      by_cases hgt1 : 1 < Ls.ext axFin
-      · have hgt1' : extv > 1#usize := by
-          change 1 < extv.val; omega
-        rw [ite_eq_left hgt1']
-        have haxS : (dst_perm.val[pos.val]).val < src_ls.length := by
-          rw [haxVal, hsls_len]; exact axFin.isLt
-        have haxD : (dst_perm.val[pos.val]).val < dst_ls.length := by
-          rw [haxVal, hdls_len]; exact axFin.isLt
-        wp_bind (Slice.index_usize_spec src_ls (dst_perm.val[pos.val]) haxS) => ssv hssv
-        wp_bind (Slice.index_usize_spec dst_ls (dst_perm.val[pos.val]) haxD) => dsv hdsv
-        have hssVal : ssv.val = Ls.stride axFin := by
-          rw [hssv, ← vals_get src_ls _ haxS, haxVal]; exact hsls axFin
-        have hdsVal : dsv.val = Ld.stride axFin := by
-          rw [hdsv, ← vals_get dst_ls _ haxD, haxVal]; exact hdls axFin
-        have hr1 : rank.val < ext.length := by omega
-        have hr2 : rank.val < ss.length := by omega
-        have hr3 : rank.val < ds.length := by omega
-        have hr4 : rank.val < Usize.max := by omega
-        have hr5 : pos.val < Usize.max := by omega
-        have push_ok (hpush : accAt (pos.val + 1) =
-            accAt pos.val ++ [⟨Ls.ext axFin, Ls.stride axFin, Ld.stride axFin⟩]) :=
-          WP.spec_mono
-            (pf_push_wp ext ss ds rank pos extv ssv dsv hr1 hr2 hr3 hr4 hr5)
-            (P₁ := fun cf : ControlFlow pf_FuseSt pf_FuseOut => match cf with
-              | .cont st' =>
-                (st'.1.length = N ∧ st'.2.1.length = N ∧ st'.2.2.1.length = N ∧
-                 st'.2.2.2.2.val ≤ N ∧ st'.2.2.2.1.val = (accAt st'.2.2.2.2.val).length ∧
-                 ∀ k < (accAt st'.2.2.2.2.val).length,
-                   (vals st'.1)[k]! = (accAt st'.2.2.2.2.val)[k]!.ext ∧
-                   (vals st'.2.1)[k]! = (accAt st'.2.2.2.2.val)[k]!.srcStride ∧
-                   (vals st'.2.2.1)[k]! = (accAt st'.2.2.2.2.val)[k]!.dstStride) ∧
-                N - st'.2.2.2.2.val < N - pos.val
-              | .done _ => False)
-            fun _ ⟨_, _, hr1', hp1', hcf⟩ => by
-              subst hcf; dsimp only
-              refine ⟨⟨by simpa using he, by simpa using hs, by simpa using hd, by omega, ?_, ?_⟩,
-                by omega⟩
-              · rw [hr1', hp1', hpush, List.length_append, List.length_singleton, hrank]
-              · intro k hk
-                rw [hp1', hpush] at hk ⊢
-                rw [vals_set, vals_set, vals_set,
-                  pc_set_get _ _ _ _ (by rw [vals_length]; omega),
-                  pc_set_get _ _ _ _ (by rw [vals_length]; omega),
-                  pc_set_get _ _ _ _ (by rw [vals_length]; omega)]
-                by_cases hkr : k = rank.val
-                · subst hkr
-                  rw [getElem!_pos (accAt pos.val ++ _) rank.val hk,
-                    List.getElem_append_right (by omega)]
-                  simp [hrank, hextVal, hssVal, hdsVal]
-                · have hklt : k < (accAt pos.val).length := by
-                    simp only [List.length_append, List.length_singleton] at hk; omega
-                  rw [ite_eq_right hkr, ite_eq_right hkr, ite_eq_right hkr,
-                    getElem!_pos (accAt pos.val ++ _) k hk, List.getElem_append_left hklt,
-                    ← getElem!_pos (accAt pos.val) k hklt]
-                  exact hent k hklt
-        by_cases hrpos : 0 < rank.val
-        · have hrpos' : rank > 0#usize := by simpa using hrpos
-          simp only [hrpos', ↓reduceIte]
-          wp_bind (Usize.sub_spec (x := rank) (y := 1#usize) (by simp; omega)) => prev hprev
-          have hprev' : prev.val = rank.val - 1 := by simpa using hprev.1
-          have hprevLt : prev.val < (accAt pos.val).length := by omega
-          wp_bind (Slice.index_usize_spec ext prev (by omega)) => pext hpext
-          wp_bind (Slice.index_usize_spec ss prev (by omega)) => pss hpss
-          have haccNe : accAt pos.val ≠ [] := by intro hn; rw [hn] at hrank; simp at hrank; omega
-          cases hrev : (accAt pos.val).reverse with
-          | nil => exact absurd (List.reverse_eq_nil_iff.mp hrev) haccNe
-          | cons last revInit =>
-            have haccEq : accAt pos.val = revInit.reverse ++ [last] := by
-              have := congrArg List.reverse hrev; simpa [List.reverse_cons] using this
-            have hrevLen : revInit.length = prev.val := by
-              have := congrArg List.length haccEq
-              simp only [List.length_append, List.length_reverse, List.length_singleton] at this
-              omega
-            have hlastAt : (accAt pos.val)[prev.val]! = last := by
-              rw [getElem!_pos (accAt pos.val) prev.val hprevLt]
-              simp only [haccEq]
-              rw [List.getElem_append_right (by simp; omega)]
-              simp [hrevLen]
-            have hprevEnt := hent prev.val hprevLt
-            rw [hlastAt] at hprevEnt
-            have hpextVal : pext.val = last.ext := by
-              rw [hpext, ← vals_get ext prev.val (by omega)]; exact hprevEnt.1
-            have hpssVal : pss.val = last.srcStride := by
-              rw [hpss, ← vals_get ss prev.val (by omega)]; exact hprevEnt.2.1
-            have hlastB := haccBound pos.val (by omega) last (by rw [haccEq]; simp)
-            wp_checked_mul hck1 | v hv
-            · rw [hpssVal, hpextVal] at hck1; omega
-            · have hvVal : v.val = last.srcStride * last.ext := by rw [hv, hpssVal, hpextVal]
-              wp_bind (Slice.index_usize_spec ds prev (by omega)) => pds hpds
-              have hpdsVal : pds.val = last.dstStride := by
-                rw [hpds, ← vals_get ds prev.val (by omega)]; exact hprevEnt.2.2
-              wp_checked_mul hck2 | v1 hv1
-              · rw [hpdsVal, hpextVal] at hck2; omega
-              · have hv1Val : v1.val = last.dstStride * last.ext := by rw [hv1, hpdsVal, hpextVal]
-                dsimp only
-                by_cases hsm : Ls.stride axFin = last.srcStride * last.ext
-                · rw [ite_eq_left (UScalar.eq_of_val_eq (by omega) : ssv = v)]
-                  by_cases hdm : Ld.stride axFin = last.dstStride * last.ext
-                  · rw [ite_eq_left (UScalar.eq_of_val_eq (by omega) : dsv = v1)]
-                    have hmulLe : last.ext * Ls.ext axFin ≤ Usize.max := by
-                      have h1' : last.srcStride * (last.ext * Ls.ext axFin) ≤ Ls.localLen := by
-                        rw [← Nat.mul_assoc, ← hsm]; exact hSbound axFin
-                      have h2' := Nat.le_mul_of_pos_left (last.ext * Ls.ext axFin) hlastB.1
-                      omega
-                    wp_checked_mul hck3 | v2 hv2
-                    · rw [hpextVal, hextVal] at hck3; omega
-                    · have hv2Val : v2.val = last.ext * Ls.ext axFin := by
-                        rw [hv2, hpextVal, hextVal]
-                      wp_bind (Slice.update_spec ext prev v2 (by omega)) as s1 rfl
-                      wp_add_one pos as p1 hp1'
-                      have hcoalEq : accAt (pos.val + 1) =
-                          revInit.reverse ++ [{ last with ext := last.ext * Ls.ext axFin }] := by
-                        rw [haccNext]; unfold fuseStep
-                        simp only [show ¬ Ls.ext axFin ≤ 1 by omega, ↓reduceIte, hrev, hsm, hdm,
-                          and_self]
-                      wp_ok
-                      refine ⟨⟨by simpa using he, hs, hd, by omega, ?_, ?_⟩, by omega⟩
-                      · rw [hp1', hcoalEq, List.length_append, List.length_reverse,
-                          List.length_singleton]; omega
-                      · intro k hk
-                        rw [hp1', hcoalEq] at hk ⊢
-                        rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; omega)]
-                        by_cases hkp : k = prev.val
-                        · subst hkp
-                          rw [ite_eq_left rfl, getElem!_pos (revInit.reverse ++ _) prev.val hk,
-                            List.getElem_append_right (by simp; omega)]
-                          simp only [List.length_reverse, hrevLen, Nat.sub_self,
-                            List.getElem_singleton, hv2Val]
-                          exact ⟨trivial, hprevEnt.2.1, hprevEnt.2.2⟩
-                        · have hlenAcc : (accAt pos.val).length = revInit.length + 1 := by
-                            rw [haccEq, List.length_append, List.length_reverse, List.length_singleton]
-                          have hklt : k < revInit.reverse.length := by
-                            rw [List.length_reverse]
-                            simp only [List.length_append, List.length_reverse,
-                              List.length_singleton] at hk; omega
-                          have hkAcc : k < (accAt pos.val).length := by
-                            rw [List.length_reverse] at hklt; omega
-                          have hkeq : (accAt pos.val)[k]! = (revInit.reverse ++
-                              [{ last with ext := last.ext * Ls.ext axFin }])[k]! := by
-                            rw [getElem!_pos (accAt pos.val) k hkAcc,
-                              getElem!_pos (revInit.reverse ++ _) k hk]
-                            simp only [haccEq]
-                            rw [List.getElem_append_left hklt, List.getElem_append_left hklt]
-                          rw [ite_eq_right hkp, ← hkeq]; exact hent k hkAcc
-                  · rw [ite_eq_right fun eq => hdm (by have := congrArg UScalar.val eq; omega)]
-                    exact WP.spec_mono (push_ok (by
+    as ⟨ext, ss, ds, rank, pos⟩ ⟨he, hs, hd, hpn, hrank, hent⟩ if hlt' | hlt
+  · have hlt : pos.val < N := by omega
+    have hlt' : pos.val < dst_perm.length := by omega
+    wp_idx dst_perm pos as ax rfl
+    let axFin : Fin N := Ld.perm ⟨pos.val, hlt⟩
+    have haxVal : (dst_perm.val[pos.val]).val = axFin.val := by
+      rw [← vals_get dst_perm pos.val hlt', hdp, permVals, list_ofFn_get! _ _ hlt]
+    have haxSh : (dst_perm.val[pos.val]).val < logical_shape.length := by
+      rw [haxVal, hshLen]; exact axFin.isLt
+    wp_idx logical_shape (dst_perm.val[pos.val]) as extv hextv
+    have hextVal : extv.val = Ls.ext axFin := by
+      rw [hextv, ← vals_get logical_shape _ haxSh, haxVal, hshape, list_ofFn_get! _ _ axFin.isLt]
+    have hnot0 : extv ≠ 0#usize := by
+      intro h0
+      have h1 := congrArg UScalar.val h0
+      have h2 := hextPos axFin
+      simp at h1
+      omega
+    rw [ite_eq_right hnot0]
+    have haccNext : accAt (pos.val + 1) =
+        fuseStep (accAt pos.val) (Ls.ext axFin) (Ls.stride axFin) (Ld.stride axFin) :=
+      haccStep pos.val hlt
+    have hrankLe : rank.val ≤ pos.val := by rw [hrank]; exact haccLen pos.val (by omega)
+    have := slice_len_le_max dst_perm
+    by_cases hgt1 : 1 < Ls.ext axFin
+    · have hgt1' : extv > 1#usize := by
+        change 1 < extv.val; omega
+      rw [ite_eq_left hgt1']
+      have haxS : (dst_perm.val[pos.val]).val < src_ls.length := by
+        rw [haxVal, hsls_len]; exact axFin.isLt
+      have haxD : (dst_perm.val[pos.val]).val < dst_ls.length := by
+        rw [haxVal, hdls_len]; exact axFin.isLt
+      wp_idx src_ls (dst_perm.val[pos.val]) as ssv hssv
+      wp_idx dst_ls (dst_perm.val[pos.val]) as dsv hdsv
+      have hssVal : ssv.val = Ls.stride axFin := by
+        rw [hssv, ← vals_get src_ls _ haxS, haxVal]; exact hsls axFin
+      have hdsVal : dsv.val = Ld.stride axFin := by
+        rw [hdsv, ← vals_get dst_ls _ haxD, haxVal]; exact hdls axFin
+      have hr1 : rank.val < ext.length := by omega
+      have hr2 : rank.val < ss.length := by omega
+      have hr3 : rank.val < ds.length := by omega
+      have hr4 : rank.val < Usize.max := by omega
+      have hr5 : pos.val < Usize.max := by omega
+      have push_ok (hpush : accAt (pos.val + 1) =
+          accAt pos.val ++ [⟨Ls.ext axFin, Ls.stride axFin, Ld.stride axFin⟩]) :=
+        WP.spec_mono
+          (pf_push_wp ext ss ds rank pos extv ssv dsv hr1 hr2 hr3 hr4 hr5)
+          (P₁ := fun cf : ControlFlow pf_FuseSt pf_FuseOut => match cf with
+            | .cont st' =>
+              (st'.1.length = N ∧ st'.2.1.length = N ∧ st'.2.2.1.length = N ∧
+               st'.2.2.2.2.val ≤ N ∧ st'.2.2.2.1.val = (accAt st'.2.2.2.2.val).length ∧
+               ∀ k < (accAt st'.2.2.2.2.val).length,
+                 (vals st'.1)[k]! = (accAt st'.2.2.2.2.val)[k]!.ext ∧
+                 (vals st'.2.1)[k]! = (accAt st'.2.2.2.2.val)[k]!.srcStride ∧
+                 (vals st'.2.2.1)[k]! = (accAt st'.2.2.2.2.val)[k]!.dstStride) ∧
+              N - st'.2.2.2.2.val < N - pos.val
+            | .done _ => False)
+          fun _ ⟨_, _, hr1', hp1', hcf⟩ => by
+            subst hcf; dsimp only
+            refine ⟨⟨by simpa using he, by simpa using hs, by simpa using hd, by omega, ?_, ?_⟩,
+              by omega⟩
+            · rw [hr1', hp1', hpush, List.length_append, List.length_singleton, hrank]
+            · intro k hk
+              rw [hp1', hpush] at hk ⊢
+              rw [vals_set, vals_set, vals_set,
+                getElem!_set_eq _ _ _ _ (by rw [vals_length]; omega),
+                getElem!_set_eq _ _ _ _ (by rw [vals_length]; omega),
+                getElem!_set_eq _ _ _ _ (by rw [vals_length]; omega)]
+              by_cases hkr : k = rank.val
+              · subst hkr
+                rw [getElem!_pos (accAt pos.val ++ _) rank.val hk,
+                  List.getElem_append_right (by omega)]
+                simp [hrank, hextVal, hssVal, hdsVal]
+              · have hklt : k < (accAt pos.val).length := by
+                  simp only [List.length_append, List.length_singleton] at hk; omega
+                rw [ite_eq_right (Ne.symm hkr), ite_eq_right (Ne.symm hkr), ite_eq_right (Ne.symm hkr),
+                  getElem!_pos (accAt pos.val ++ _) k hk, List.getElem_append_left hklt,
+                  ← getElem!_pos (accAt pos.val) k hklt]
+                exact hent k hklt
+      by_cases hrpos : 0 < rank.val
+      · have hrpos' : rank > 0#usize := by simpa using hrpos
+        simp only [hrpos', ↓reduceIte]
+        wp_bind (Usize.sub_spec (x := rank) (y := 1#usize) (by simp; omega)) => prev hprev
+        have hprev' : prev.val = rank.val - 1 := by simpa using hprev.1
+        have hprevLt : prev.val < (accAt pos.val).length := by omega
+        wp_idx ext prev as pext hpext
+        wp_idx ss prev as pss hpss
+        have haccNe : accAt pos.val ≠ [] := by intro hn; rw [hn] at hrank; simp at hrank; omega
+        cases hrev : (accAt pos.val).reverse with
+        | nil => exact absurd (List.reverse_eq_nil_iff.mp hrev) haccNe
+        | cons last revInit =>
+          have haccEq : accAt pos.val = revInit.reverse ++ [last] := by
+            have := congrArg List.reverse hrev; simpa [List.reverse_cons] using this
+          have hrevLen : revInit.length = prev.val := by
+            have := congrArg List.length haccEq
+            simp only [List.length_append, List.length_reverse, List.length_singleton] at this
+            omega
+          have hlastAt : (accAt pos.val)[prev.val]! = last := by
+            rw [getElem!_pos (accAt pos.val) prev.val hprevLt]
+            simp only [haccEq]
+            rw [List.getElem_append_right (by simp; omega)]
+            simp [hrevLen]
+          have hprevEnt := hent prev.val hprevLt
+          rw [hlastAt] at hprevEnt
+          have hpextVal : pext.val = last.ext := by
+            rw [hpext, ← vals_get ext prev.val (by omega)]; exact hprevEnt.1
+          have hpssVal : pss.val = last.srcStride := by
+            rw [hpss, ← vals_get ss prev.val (by omega)]; exact hprevEnt.2.1
+          have hlastB := haccBound pos.val (by omega) last (by rw [haccEq]; simp)
+          wp_checked_mul hck1 | v hv
+          · rw [hpssVal, hpextVal] at hck1; omega
+          · have hvVal : v.val = last.srcStride * last.ext := by rw [hv, hpssVal, hpextVal]
+            wp_idx ds prev as pds hpds
+            have hpdsVal : pds.val = last.dstStride := by
+              rw [hpds, ← vals_get ds prev.val (by omega)]; exact hprevEnt.2.2
+            wp_checked_mul hck2 | v1 hv1
+            · rw [hpdsVal, hpextVal] at hck2; omega
+            · have hv1Val : v1.val = last.dstStride * last.ext := by rw [hv1, hpdsVal, hpextVal]
+              dsimp only
+              by_cases hsm : Ls.stride axFin = last.srcStride * last.ext
+              · rw [ite_eq_left (UScalar.eq_of_val_eq (by omega) : ssv = v)]
+                by_cases hdm : Ld.stride axFin = last.dstStride * last.ext
+                · rw [ite_eq_left (UScalar.eq_of_val_eq (by omega) : dsv = v1)]
+                  have hmulLe : last.ext * Ls.ext axFin ≤ Usize.max := by
+                    have h1' : last.srcStride * (last.ext * Ls.ext axFin) ≤ Ls.localLen := by
+                      rw [← Nat.mul_assoc, ← hsm]; exact hSbound axFin
+                    have h2' := Nat.le_mul_of_pos_left (last.ext * Ls.ext axFin) hlastB.1
+                    omega
+                  wp_checked_mul hck3 | v2 hv2
+                  · rw [hpextVal, hextVal] at hck3; omega
+                  · have hv2Val : v2.val = last.ext * Ls.ext axFin := by
+                      rw [hv2, hpextVal, hextVal]
+                    wp_bind (Slice.update_spec ext prev v2 (by omega)) as s1 rfl
+                    wp_add_one pos as p1 hp1'
+                    have hcoalEq : accAt (pos.val + 1) =
+                        revInit.reverse ++ [{ last with ext := last.ext * Ls.ext axFin }] := by
                       rw [haccNext]; unfold fuseStep
-                      simp only [show ¬ Ls.ext axFin ≤ 1 by omega, ↓reduceIte, hrev, hdm, and_false]))
-                      (by rintro (_ | _) h; exact h; exact h.elim)
-                · rw [ite_eq_right fun eq => hsm (by have := congrArg UScalar.val eq; omega)]
+                      simp only [show ¬ Ls.ext axFin ≤ 1 by omega, ↓reduceIte, hrev, hsm, hdm,
+                        and_self]
+                    wp_ok
+                    refine ⟨⟨by simpa using he, hs, hd, by omega, ?_, ?_⟩, by omega⟩
+                    · rw [hp1', hcoalEq, List.length_append, List.length_reverse,
+                        List.length_singleton]; omega
+                    · intro k hk
+                      rw [hp1', hcoalEq] at hk ⊢
+                      rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; omega)]
+                      by_cases hkp : k = prev.val
+                      · subst hkp
+                        rw [ite_eq_left rfl, getElem!_pos (revInit.reverse ++ _) prev.val hk,
+                          List.getElem_append_right (by simp; omega)]
+                        simp only [List.length_reverse, hrevLen, Nat.sub_self,
+                          List.getElem_singleton, hv2Val]
+                        exact ⟨trivial, hprevEnt.2.1, hprevEnt.2.2⟩
+                      · have hlenAcc : (accAt pos.val).length = revInit.length + 1 := by
+                          rw [haccEq, List.length_append, List.length_reverse, List.length_singleton]
+                        have hklt : k < revInit.reverse.length := by
+                          rw [List.length_reverse]
+                          simp only [List.length_append, List.length_reverse,
+                            List.length_singleton] at hk; omega
+                        have hkAcc : k < (accAt pos.val).length := by
+                          rw [List.length_reverse] at hklt; omega
+                        have hkeq : (accAt pos.val)[k]! = (revInit.reverse ++
+                            [{ last with ext := last.ext * Ls.ext axFin }])[k]! := by
+                          rw [getElem!_pos (accAt pos.val) k hkAcc,
+                            getElem!_pos (revInit.reverse ++ _) k hk]
+                          simp only [haccEq]
+                          rw [List.getElem_append_left hklt, List.getElem_append_left hklt]
+                        rw [ite_eq_right (Ne.symm hkp), ← hkeq]; exact hent k hkAcc
+                · rw [ite_eq_right fun eq => hdm (by have := congrArg UScalar.val eq; omega)]
                   exact WP.spec_mono (push_ok (by
                     rw [haccNext]; unfold fuseStep
-                    simp only [show ¬ Ls.ext axFin ≤ 1 by omega, ↓reduceIte, hrev, hsm, false_and]))
+                    simp only [show ¬ Ls.ext axFin ≤ 1 by omega, ↓reduceIte, hrev, hdm, and_false]))
                     (by rintro (_ | _) h; exact h; exact h.elim)
-        · have hrpos' : ¬ (rank > 0#usize) := by intro h; simp at h; omega
-          simp only [hrpos', ↓reduceIte]
-          have haccNil : accAt pos.val = [] := List.eq_nil_of_length_eq_zero (by omega)
-          exact WP.spec_mono (push_ok (by
-            rw [haccNext, haccNil]; unfold fuseStep; simp [show ¬ Ls.ext axFin ≤ 1 by omega]))
-            (by rintro (_ | _) h; exact h; exact h.elim)
-      · have hgt1' : ¬ (extv > 1#usize) := fun h => by change 1 < extv.val at h; omega
-        simp only [hgt1', ↓reduceIte]
-        wp_add_one pos as p1 hp1'
-        have hstay : accAt (pos.val + 1) = accAt pos.val := by
-          rw [haccNext]; unfold fuseStep; rw [ite_eq_left (by omega)]
-        wp_ok ⟨⟨he, hs, hd, by omega, by rw [hp1', hstay, hrank],
-          by rw [hp1', hstay]; exact hent⟩, by omega⟩
-    · simp only [show ¬ pos < Slice.len dst_perm by rw [lt_slice_len_iff]; omega, ↓reduceIte]
-      have hposN : pos.val = N := by omega
-      have haccFull : accAt pos.val = fuseAxes Ls Ld := by
-        simp only [accAt, fuseAxes, hposN]
-        rw [List.take_of_length_le (by simp [rawAxisTriples])]
-      rw [haccFull] at hrank hent
-      exact (WP.spec_ok _).2 ⟨rank, rfl, hrank, he, hs, hd, hent⟩
+              · rw [ite_eq_right fun eq => hsm (by have := congrArg UScalar.val eq; omega)]
+                exact WP.spec_mono (push_ok (by
+                  rw [haccNext]; unfold fuseStep
+                  simp only [show ¬ Ls.ext axFin ≤ 1 by omega, ↓reduceIte, hrev, hsm, false_and]))
+                  (by rintro (_ | _) h; exact h; exact h.elim)
+      · have hrpos' : ¬ (rank > 0#usize) := by intro h; simp at h; omega
+        simp only [hrpos', ↓reduceIte]
+        have haccNil : accAt pos.val = [] := List.eq_nil_of_length_eq_zero (by omega)
+        exact WP.spec_mono (push_ok (by
+          rw [haccNext, haccNil]; unfold fuseStep; simp [show ¬ Ls.ext axFin ≤ 1 by omega]))
+          (by rintro (_ | _) h; exact h; exact h.elim)
+    · have hgt1' : ¬ (extv > 1#usize) := fun h => by change 1 < extv.val at h; omega
+      simp only [hgt1', ↓reduceIte]
+      wp_add_one pos as p1 hp1'
+      have hstay : accAt (pos.val + 1) = accAt pos.val := by
+        rw [haccNext]; unfold fuseStep; rw [ite_eq_left (by omega)]
+      wp_ok ⟨⟨he, hs, hd, by omega, by rw [hp1', hstay, hrank],
+        by rw [hp1', hstay]; exact hent⟩, by omega⟩
+  · have hposN : pos.val = N := by omega
+    have haccFull : accAt pos.val = fuseAxes Ls Ld := by
+      simp only [accAt, fuseAxes, hposN]
+      rw [List.take_of_length_le (by simp [rawAxisTriples])]
+    rw [haccFull] at hrank hent
+    exact (WP.spec_ok _).2 ⟨rank, rfl, hrank, he, hs, hd, hent⟩
   · exact ⟨hext_len, hss_len, hds_len, Nat.zero_le N, by simp [accAt],
       fun k hk => by simp [accAt] at hk⟩
 
@@ -624,7 +608,7 @@ private lemma pf_find_unit_spec (strides : Slice Std.Usize) (rank : Std.Usize) :
     · have hkr : k < rank := by change k.val < rank.val; omega
       have hks : k < Slice.len strides := by rw [lt_slice_len_iff]; omega
       simp only [hkr, hks, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec strides k (by omega)) => v hv
+      wp_idx strides k as v hv
       by_cases h1 : v = 1#usize
       · simp only [h1, ↓reduceIte]
         wp_ok

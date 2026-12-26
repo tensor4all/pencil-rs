@@ -182,12 +182,6 @@ private lemma all_positive_spec (values : Slice Std.U64) :
     wp_ok (decide_eq_true fun _ h => by
       obtain ⟨y, hy, rfl⟩ := List.mem_map.1 h; exact Nat.pos_of_ne_zero (hpre y hy)).symm
 
-private lemma checkedPrefixProduct_pos {g : List ℕ} (hz : 0 ∉ g) :
-    checkedPrefixProduct U64.max 1 g = if g.prod ≤ U64.max then some g.prod else none := by
-  have h := elementCountImpl_refines_spec u64_max_pos g
-  unfold ZeroFirstCheckedProductSpec elementCountImpl at h
-  simpa [hz] using h
-
 private lemma check_writer_grid_spec (grid : Slice Std.U64) (spatial_rank : Std.Usize) :
     check_writer_grid grid spatial_rank ⦃ res =>
       res = if (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome then
@@ -219,7 +213,7 @@ private lemma check_writer_grid_spec (grid : Slice Std.U64) (spatial_rank : Std.
         simp [hgt, hr]
 
 /-- The writer-grid check refines both backends. MPI v1 (`mpi_io.rs`) reports `Overflow`
-exactly when the left-to-right checked `u64` product (`Algorithm.Io.IoFormat.checkedPrefixProduct`,
+exactly when the left-to-right checked `u64` product (`Spec.Io.IoPersistence.checkedPrefixProduct`,
 which also overflows before a later zero) fails, and `Invalid` exactly when that product
 fits but the grid is empty, longer than the spatial rank, or has a zero extent. HDF5
 (`hdf5_schema.rs`) accepts exactly the non-empty, rank-bounded, positive grids whose
@@ -244,7 +238,7 @@ theorem check_writer_grid_refines_both_backends (grid : Slice Std.U64)
         (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome) := by
     intro hpos
     have hz : 0 ∉ grid.val.map (·.val) := fun h => Nat.lt_irrefl 0 (hpos 0 h)
-    rw [checkedPrefixProduct_pos hz]
+    rw [checkedPrefix_eq (Nat.succ_le_of_lt u64_max_pos) hz, Nat.succ_eq_add_one, zero_add, one_mul]
     unfold ZeroFirstCheckedProductSpec
     by_cases h : (grid.val.map (·.val)).prod ≤ U64.max <;> simp [hz, h]
   cases hf : (checkedPrefixProduct U64.max 1 (grid.val.map (·.val))).isSome

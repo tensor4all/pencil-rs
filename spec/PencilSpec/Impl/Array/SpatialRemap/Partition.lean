@@ -55,77 +55,71 @@ private lemma pc_write_prefix_spec (counts disps : Slice Std.I32)
           (∀ p < k, PrefixPeerOk (ivals counts) p) ∧ res.1 = .Err .MpiCountOverflow ∧
           ivals res.2 = (List.range k).map (prefixSum (ivals counts)) ++
             (ivals disps).drop k)) ⦄ := by
-  wp_loop write_prefix write_prefix_loop
+  wp_slice_loop' write_prefix write_prefix_loop body write_prefix_loop.body
     measure (fun st : Slice Std.I32 × Std.Usize × Std.Usize => counts.length - st.2.2.val)
     inv (fun st => st.2.2.val ≤ counts.length ∧ st.1.length = disps.length ∧
       (st.2.1.val : ℤ) = prefixSum (ivals counts) st.2.2.val ∧
       (∀ p < st.2.2.val, PrefixPeerOk (ivals counts) p) ∧
       ivals st.1 = (List.range st.2.2.val).map (prefixSum (ivals counts)) ++
         (ivals disps).drop st.2.2.val)
-  · rintro ⟨s, total, i⟩ ⟨hi, hsl, htot, hok, hs⟩
-    dsimp only at hi hsl htot hok hs ⊢
-    unfold write_prefix_loop.body
-    by_cases hlt : i.val < counts.length
-    · have hlt' : i < Slice.len counts := by simpa using hlt
-      simp only [hlt', ↓reduceIte]
-      wp_bind (Slice.index_usize_spec counts i hlt) => x hx
-      have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact ivals_get counts i.val hlt
-      have hxb : x.val ≤ I32.max := by scalar_tac
-      by_cases hneg : x.val < 0
-      · have h0 : x < 0#i32 := by simpa using hneg
-        simp only [h0, ↓reduceIte, WP.spec_ok]
-        exact ⟨hsl, Or.inr ⟨i.val, hlt, fun hp => by have := hp.1; omega, hok, trivial, hs⟩⟩
-      have h0 : ¬ x < 0#i32 := by simpa using hneg
-      simp only [h0, ↓reduceIte, lift, bind_ok]
-      have hmax := hcast_i32_max_int
-      by_cases hbig : I32.max < (total.val : ℤ)
-      · have h1 : total > IScalar.hcast .Usize core.num.I32.MAX := by
-          rw [gt_iff_lt, UScalar.lt_equiv]; omega
-        simp only [h1, ↓reduceIte, WP.spec_ok]
-        exact ⟨hsl, Or.inr ⟨i.val, hlt, fun hp => by have := hp.2; omega, hok, trivial, hs⟩⟩
-      have h1 : ¬ total > IScalar.hcast .Usize core.num.I32.MAX := by
+    as ⟨s, total, i⟩ ⟨hi, hsl, htot, hok, hs⟩ if hlt | hlt
+  · wp_idx counts i as x hx
+    have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact ivals_get counts i.val hlt
+    have hxb : x.val ≤ I32.max := by scalar_tac
+    by_cases hneg : x.val < 0
+    · have h0 : x < 0#i32 := by simpa using hneg
+      simp only [h0, ↓reduceIte, WP.spec_ok]
+      exact ⟨hsl, Or.inr ⟨i.val, hlt, fun hp => by have := hp.1; omega, hok, trivial, hs⟩⟩
+    have h0 : ¬ x < 0#i32 := by simpa using hneg
+    simp only [h0, ↓reduceIte, lift, bind_ok]
+    have hmax := hcast_i32_max_int
+    by_cases hbig : I32.max < (total.val : ℤ)
+    · have h1 : total > IScalar.hcast .Usize core.num.I32.MAX := by
         rw [gt_iff_lt, UScalar.lt_equiv]; omega
-      simp only [h1, ↓reduceIte]
-      wp_bind
-        (Slice.index_mut_usize_spec s i (by
-        have h1 : s.val.length = disps.val.length := hsl
-        have h2 : counts.val.length = disps.val.length := h
-        have h3 : i.val < counts.val.length := hlt
-        show i.val < s.val.length; omega))
-        as ⟨_, back⟩ ⟨_, rfl⟩
-      have hcnt := hcast_i32_usize_int x (by omega)
-      have hw := hcast_usize_i32_int total (by omega)
-      have hc2 := Usize.checked_add_bv_spec total (IScalar.hcast .Usize x)
-      cases hm : Usize.checked_add total (IScalar.hcast .Usize x) with
-      | none =>
-        rw [hm] at hc2
-        have := usize_max_ge
-        have := I32.max_eq
-        omega
-      | some v =>
-        rw [hm] at hc2
-        obtain ⟨_, hv, _⟩ := hc2
-        simp only
-        wp_add_one_slice counts i hlt as i1 hi1'
-        simp only [WP.spec_ok]
-        refine ⟨⟨by omega, by simpa using hsl, ?_, ?_, ?_⟩, by omega⟩
-        · rw [hi1', pc_prefixSum_succ, hc, ← htot]; push_cast [hv]; omega
-        · intro p hp
-          rcases Nat.lt_succ_iff_lt_or_eq.1 (hi1' ▸ hp) with hp | rfl
-          · exact hok p hp
-          · exact ⟨by rw [hc]; omega, by omega⟩
-        · rw [hi1', List.range_succ, List.map_append, List.append_assoc]
-          have hdl : i.val < (ivals disps).length := by rw [ivals_length]; omega
-          rw [ivals_set, hs, pc_set_append_drop _ _ _ _ (by simp) hdl, hw, htot]
-          rfl
-    · have hge : ¬ i < Slice.len counts := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hi' : i.val = counts.length := by omega
-      have hn : (ivals counts).take counts.length = ivals counts := by
-        rw [List.take_of_length_le (by rw [ivals_length])]
-      refine ⟨hsl, Or.inl ⟨fun p hp => hok p (by omega), total, rfl, ?_, ?_⟩⟩
-      · rw [htot, hi', prefixSum, hn]
-      · rw [hs, hi', List.drop_of_length_le (by rw [ivals_length]; omega), List.append_nil]
+      simp only [h1, ↓reduceIte, WP.spec_ok]
+      exact ⟨hsl, Or.inr ⟨i.val, hlt, fun hp => by have := hp.2; omega, hok, trivial, hs⟩⟩
+    have h1 : ¬ total > IScalar.hcast .Usize core.num.I32.MAX := by
+      rw [gt_iff_lt, UScalar.lt_equiv]; omega
+    simp only [h1, ↓reduceIte]
+    wp_bind
+      (Slice.index_mut_usize_spec s i (by
+      have h1 : s.val.length = disps.val.length := hsl
+      have h2 : counts.val.length = disps.val.length := h
+      have h3 : i.val < counts.val.length := hlt
+      show i.val < s.val.length; omega))
+      as ⟨_, back⟩ ⟨_, rfl⟩
+    have hcnt := hcast_i32_usize_int x (by omega)
+    have hw := hcast_usize_i32_int total (by omega)
+    have hc2 := Usize.checked_add_bv_spec total (IScalar.hcast .Usize x)
+    cases hm : Usize.checked_add total (IScalar.hcast .Usize x) with
+    | none =>
+      rw [hm] at hc2
+      have := usize_max_ge
+      have := I32.max_eq
+      omega
+    | some v =>
+      rw [hm] at hc2
+      obtain ⟨_, hv, _⟩ := hc2
+      simp only
+      wp_add_one_slice counts i hlt as i1 hi1'
+      simp only [WP.spec_ok]
+      refine ⟨⟨by omega, by simpa using hsl, ?_, ?_, ?_⟩, by omega⟩
+      · rw [hi1', pc_prefixSum_succ, hc, ← htot]; push_cast [hv]; omega
+      · intro p hp
+        rcases Nat.lt_succ_iff_lt_or_eq.1 (hi1' ▸ hp) with hp | rfl
+        · exact hok p hp
+        · exact ⟨by rw [hc]; omega, by omega⟩
+      · rw [hi1', List.range_succ, List.map_append, List.append_assoc]
+        have hdl : i.val < (ivals disps).length := by rw [ivals_length]; omega
+        rw [ivals_set, hs, pc_set_append_drop _ _ _ _ (by simp) hdl, hw, htot]
+        rfl
+  · simp only [WP.spec_ok]
+    have hi' : i.val = counts.length := by omega
+    have hn : (ivals counts).take counts.length = ivals counts := by
+      rw [List.take_of_length_le (by rw [ivals_length])]
+    refine ⟨hsl, Or.inl ⟨fun p hp => hok p (by omega), total, rfl, ?_, ?_⟩⟩
+    · rw [htot, hi', prefixSum, hn]
+    · rw [hs, hi', List.drop_of_length_le (by rw [ivals_length]; omega), List.append_nil]
   · exact ⟨by simp, rfl, by simp [prefixSum], by simp, by simp⟩
 
 private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Usize)
@@ -137,81 +131,75 @@ private lemma pc_partition_end_spec (counts disps : Slice Std.I32) (len : Std.Us
         ¬ SegmentOk (ivals counts) (ivals disps) len.val k ∧
         (((ivals counts)[k]! < 0 ∨ (ivals disps)[k]! < 0) ∧ r = .Err .MpiCountOverflow ∨
           0 ≤ (ivals counts)[k]! ∧ 0 ≤ (ivals disps)[k]! ∧ r = .Err .StructuralInconsistency)) ⦄ := by
-  wp_loop partition_end partition_end_loop
+  wp_slice_loop' partition_end partition_end_loop body partition_end_loop.body
     measure (fun st : Std.Usize × Std.Usize => counts.length - st.2.val)
     inv (fun st => st.2.val ≤ counts.length ∧
       (st.1.val : ℤ) = prefixSum (ivals counts) st.2.val ∧
       (∀ q < st.2.val, SegmentOk (ivals counts) (ivals disps) len.val q))
-  · rintro ⟨next, i⟩ ⟨hi, hnext, hok⟩
-    dsimp only at hi hnext hok ⊢
-    unfold partition_end_loop.body
-    by_cases hlt : i.val < counts.length
-    · have hlt' : i < Slice.len counts := by simpa using hlt
-      have hlt2 : i.val < disps.val.length := by
-        have h2 : counts.val.length = disps.val.length := h
-        have h3 : i.val < counts.val.length := hlt
+    as ⟨next, i⟩ ⟨hi, hnext, hok⟩ if hlt | hlt
+  · have hlt2 : i.val < disps.val.length := by
+      have h2 : counts.val.length = disps.val.length := h
+      have h3 : i.val < counts.val.length := hlt
+      omega
+    wp_idx counts i as x hx
+    wp_idx disps i as y hy
+    have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact ivals_get counts i.val hlt
+    have hd : (ivals disps)[i.val]! = y.val := by rw [hy]; exact ivals_get disps i.val hlt2
+    have hxb : x.val ≤ I32.max := by scalar_tac
+    have hyb : y.val ≤ I32.max := by scalar_tac
+    by_cases hneg : x.val < 0
+    · have h0 : x < 0#i32 := by simpa using hneg
+      simp only [h0, ↓reduceIte, WP.spec_ok]
+      exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.1; omega,
+        Or.inl ⟨Or.inl (by omega), trivial⟩⟩
+    have h0 : ¬ x < 0#i32 := by simpa using hneg
+    simp only [h0, ↓reduceIte]
+    by_cases hneg' : y.val < 0
+    · have h1 : y < 0#i32 := by simpa using hneg'
+      simp only [h1, ↓reduceIte, WP.spec_ok]
+      exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.2.1; omega,
+        Or.inl ⟨Or.inr (by omega), trivial⟩⟩
+    have h1 : ¬ y < 0#i32 := by simpa using hneg'
+    simp only [h1, ↓reduceIte, lift, bind_ok]
+    have hyc := hcast_i32_usize_int y (by omega)
+    have hxc := hcast_i32_usize_int x (by omega)
+    by_cases hne : y.val = (next.val : ℤ)
+    · have h2 : IScalar.hcast .Usize y = next := UScalar.eq_of_val_eq (by omega)
+      simp only [h2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      have hc2 := Usize.checked_add_bv_spec next (IScalar.hcast .Usize x)
+      cases hm : Usize.checked_add next (IScalar.hcast .Usize x) with
+      | none =>
+        rw [hm] at hc2
+        have := usize_max_ge
+        have := I32.max_eq
         omega
-      simp only [hlt', ↓reduceIte]
-      wp_bind (Slice.index_usize_spec counts i hlt) => x hx
-      wp_bind (Slice.index_usize_spec disps i hlt2) => y hy
-      have hc : (ivals counts)[i.val]! = x.val := by rw [hx]; exact ivals_get counts i.val hlt
-      have hd : (ivals disps)[i.val]! = y.val := by rw [hy]; exact ivals_get disps i.val hlt2
-      have hxb : x.val ≤ I32.max := by scalar_tac
-      have hyb : y.val ≤ I32.max := by scalar_tac
-      by_cases hneg : x.val < 0
-      · have h0 : x < 0#i32 := by simpa using hneg
-        simp only [h0, ↓reduceIte, WP.spec_ok]
-        exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.1; omega,
-          Or.inl ⟨Or.inl (by omega), trivial⟩⟩
-      have h0 : ¬ x < 0#i32 := by simpa using hneg
-      simp only [h0, ↓reduceIte]
-      by_cases hneg' : y.val < 0
-      · have h1 : y < 0#i32 := by simpa using hneg'
-        simp only [h1, ↓reduceIte, WP.spec_ok]
-        exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.2.1; omega,
-          Or.inl ⟨Or.inr (by omega), trivial⟩⟩
-      have h1 : ¬ y < 0#i32 := by simpa using hneg'
-      simp only [h1, ↓reduceIte, lift, bind_ok]
-      have hyc := hcast_i32_usize_int y (by omega)
-      have hxc := hcast_i32_usize_int x (by omega)
-      by_cases hne : y.val = (next.val : ℤ)
-      · have h2 : IScalar.hcast .Usize y = next := UScalar.eq_of_val_eq (by omega)
-        simp only [h2, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-        have hc2 := Usize.checked_add_bv_spec next (IScalar.hcast .Usize x)
-        cases hm : Usize.checked_add next (IScalar.hcast .Usize x) with
-        | none =>
-          rw [hm] at hc2
-          have := usize_max_ge
-          have := I32.max_eq
-          omega
-        | some v =>
-          rw [hm] at hc2
-          obtain ⟨_, hv, _⟩ := hc2
-          have hsucc : prefixSum (ivals counts) (i.val + 1) = v.val := by
-            rw [pc_prefixSum_succ, hc, ← hnext]; push_cast [hv]; omega
-          simp only
-          by_cases hbig : len.val < v.val
-          · have h3 : v > len := by rw [gt_iff_lt, UScalar.lt_equiv]; exact hbig
-            simp only [h3, ↓reduceIte, WP.spec_ok]
-            exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.2.2.2; omega,
-              Or.inr ⟨by omega, by omega, trivial⟩⟩
-          · have h3 : ¬ v > len := by rw [gt_iff_lt, UScalar.lt_equiv]; exact hbig
-            simp only [h3, ↓reduceIte]
-            wp_add_one_slice counts i hlt as i1 hi1'
-            simp only [WP.spec_ok]
-            refine ⟨⟨by omega, by rw [hi1', hsucc], ?_⟩, by omega⟩
-            intro q hq
-            rcases Nat.lt_succ_iff_lt_or_eq.1 (hi1' ▸ hq) with hq | rfl
-            · exact hok q hq
-            · exact ⟨by omega, by omega, by omega, by omega⟩
-      · have h2 : IScalar.hcast .Usize y ≠ next := fun e => hne (by rw [← hyc, e])
-        simp only [bne_iff_ne, ne_eq, h2, not_false_eq_true, ↓reduceIte, WP.spec_ok]
-        exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.2.2.1; omega,
-          Or.inr ⟨by omega, by omega, trivial⟩⟩
-    · have hge : ¬ i < Slice.len counts := by simpa using hlt
-      simp only [hge, ↓reduceIte, WP.spec_ok]
-      have hi' : i.val = counts.length := by omega
-      exact Or.inl ⟨fun q hq => hok q (by omega), next, rfl, by rw [hnext, hi']⟩
+      | some v =>
+        rw [hm] at hc2
+        obtain ⟨_, hv, _⟩ := hc2
+        have hsucc : prefixSum (ivals counts) (i.val + 1) = v.val := by
+          rw [pc_prefixSum_succ, hc, ← hnext]; push_cast [hv]; omega
+        simp only
+        by_cases hbig : len.val < v.val
+        · have h3 : v > len := by rw [gt_iff_lt, UScalar.lt_equiv]; exact hbig
+          simp only [h3, ↓reduceIte, WP.spec_ok]
+          exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.2.2.2; omega,
+            Or.inr ⟨by omega, by omega, trivial⟩⟩
+        · have h3 : ¬ v > len := by rw [gt_iff_lt, UScalar.lt_equiv]; exact hbig
+          simp only [h3, ↓reduceIte]
+          wp_add_one_slice counts i hlt as i1 hi1'
+          simp only [WP.spec_ok]
+          refine ⟨⟨by omega, by rw [hi1', hsucc], ?_⟩, by omega⟩
+          intro q hq
+          rcases Nat.lt_succ_iff_lt_or_eq.1 (hi1' ▸ hq) with hq | rfl
+          · exact hok q hq
+          · exact ⟨by omega, by omega, by omega, by omega⟩
+    · have h2 : IScalar.hcast .Usize y ≠ next := fun e => hne (by rw [← hyc, e])
+      simp only [bne_iff_ne, ne_eq, h2, not_false_eq_true, ↓reduceIte, WP.spec_ok]
+      exact Or.inr ⟨i.val, hlt, hok, fun hs => by have := hs.2.2.1; omega,
+        Or.inr ⟨by omega, by omega, trivial⟩⟩
+  · simp only [WP.spec_ok]
+    have hi' : i.val = counts.length := by omega
+    exact Or.inl ⟨fun q hq => hok q (by omega), next, rfl, by rw [hnext, hi']⟩
   · exact ⟨by simp, by simp [prefixSum], by simp⟩
 
 private lemma pc_first_unique {P : ℕ → Prop} {k k' : ℕ} (hk : ¬ P k) (hpk : ∀ p < k, P p)
@@ -221,7 +209,7 @@ private lemma pc_first_unique {P : ℕ → Prop} {k k' : ℕ} (hk : ¬ P k) (hpk
   · exact heq
   · exact absurd (hpk k' hgt) hk'
 
-private lemma pc_first_fail {P : ℕ → Prop} {n : ℕ} (h : ¬ ∀ p < n, P p) :
+lemma pc_first_fail {P : ℕ → Prop} {n : ℕ} (h : ¬ ∀ p < n, P p) :
     ∃ k < n, ¬ P k ∧ ∀ p < k, P p := by
   classical
   push Not at h

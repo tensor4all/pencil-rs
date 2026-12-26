@@ -30,10 +30,6 @@ open Transpose.Shared
 
 /-! ### Part C helpers -/
 
-lemma pc_set_get (l : List ℕ) (k i x : ℕ) (hk : k < l.length) :
-    (l.set k x)[i]! = if i = k then x else l[i]! := by
-  simp only [getElem!_set_eq l k i x hk, eq_comm]
-
 /-! ### `build_region_walk` loops -/
 
 private lemma pc_slice_len0 (a b : Slice Std.Usize) (ha : a.length = 0) (hb : b.length = 0) :
@@ -49,58 +45,53 @@ private lemma pc_rni_spec (local_ranges region : Slice AxisRange)
       (r = .Err .PreparationFailed ∧ ∃ a < region.length, ¬((starts local_ranges)[a]! ≤
         (starts region)[a]! ∧ (starts region)[a]! < (ends region)[a]! ∧
         (ends region)[a]! ≤ (ends local_ranges)[a]!)) ⦄ := by
-  wp_loop region_nonempty_inside region_nonempty_inside_loop
+  wp_slice_loop region_nonempty_inside region_nonempty_inside_loop
+    body region_nonempty_inside_loop.body
     measure (fun a : Std.Usize => region.length - a.val)
     inv (fun a : Std.Usize => ∀ b < a.val, (starts local_ranges)[b]! ≤ (starts region)[b]! ∧
         (starts region)[b]! < (ends region)[b]! ∧ (ends region)[b]! ≤ (ends local_ranges)[b]!)
-  · intro a ha
-    unfold region_nonempty_inside_loop.body
-    by_cases hlt : a.val < region.length
-    · have hll : a.val < local_ranges.length := by omega
-      simp only [show a < Slice.len region by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec local_ranges a hll) as lo rfl
-      wp_bind (Slice.index_usize_spec region a hlt) as rq rfl
-      have hLS := starts_get local_ranges a.val hll
-      have hLE := ends_get local_ranges a.val hll
-      have hRS := starts_get region a.val hlt
-      have hRE := ends_get region a.val hlt
+    as a ha if hlt | hlt
+  · have hll : a.val < local_ranges.length := by omega
+    wp_idx local_ranges a as lo rfl
+    wp_idx region a as rq rfl
+    have hLS := starts_get local_ranges a.val hll
+    have hLE := ends_get local_ranges a.val hll
+    have hRS := starts_get region a.val hlt
+    have hRE := ends_get region a.val hlt
+    split
+    · rename_i h1
+      have h1' : (region.val[a.val]).start.val < (local_ranges.val[a.val]).start.val := by
+        simpa using h1
+      exact (WP.spec_ok _).2 (Or.inr ⟨rfl, a.val, hlt, fun h => by omega⟩)
+    · rename_i h1
+      have h1' : (local_ranges.val[a.val]).start.val ≤ (region.val[a.val]).start.val := by
+        simpa using h1
       split
-      · rename_i h1
-        have h1' : (region.val[a.val]).start.val < (local_ranges.val[a.val]).start.val := by
-          simpa using h1
+      · rename_i h2
+        have h2' : (region.val[a.val]).«end».val ≤ (region.val[a.val]).start.val := by
+          simpa using h2
         exact (WP.spec_ok _).2 (Or.inr ⟨rfl, a.val, hlt, fun h => by omega⟩)
-      · rename_i h1
-        have h1' : (local_ranges.val[a.val]).start.val ≤ (region.val[a.val]).start.val := by
-          simpa using h1
+      · rename_i h2
+        have h2' : (region.val[a.val]).start.val < (region.val[a.val]).«end».val := by
+          simpa using h2
         split
-        · rename_i h2
-          have h2' : (region.val[a.val]).«end».val ≤ (region.val[a.val]).start.val := by
-            simpa using h2
+        · rename_i h3
+          have h3' : (local_ranges.val[a.val]).«end».val < (region.val[a.val]).«end».val := by
+            simpa using h3
           exact (WP.spec_ok _).2 (Or.inr ⟨rfl, a.val, hlt, fun h => by omega⟩)
-        · rename_i h2
-          have h2' : (region.val[a.val]).start.val < (region.val[a.val]).«end».val := by
-            simpa using h2
-          split
-          · rename_i h3
-            have h3' : (local_ranges.val[a.val]).«end».val < (region.val[a.val]).«end».val := by
-              simpa using h3
-            exact (WP.spec_ok _).2 (Or.inr ⟨rfl, a.val, hlt, fun h => by omega⟩)
-          · rename_i h3
-            have h3' : (region.val[a.val]).«end».val ≤ (local_ranges.val[a.val]).«end».val := by
-              simpa using h3
-            have := slice_len_le_max region
-            wp_bind (Usize.add_spec (x := a) (y := 1#usize) (by simp; omega)) => a1 ha1
-            wp_ok
-            have ha1' : a1.val = a.val + 1 := by simpa using ha1
-            refine ⟨fun b hb => ?_, by omega⟩
-            rcases Nat.lt_or_ge b a.val with hb' | hb'
-            · exact ha b hb'
-            · obtain rfl : b = a.val := by omega
-              omega
-    · simp only [show ¬ a < Slice.len region by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      exact (WP.spec_ok _).2 (Or.inl ⟨rfl, fun b hb => ha b (by omega)⟩)
-  · intro b hb
-    simp at hb
+        · rename_i h3
+          have h3' : (region.val[a.val]).«end».val ≤ (local_ranges.val[a.val]).«end».val := by
+            simpa using h3
+          have := slice_len_le_max region
+          wp_bind (Usize.add_spec (x := a) (y := 1#usize) (by simp; omega)) => a1 ha1
+          wp_ok
+          have ha1' : a1.val = a.val + 1 := by simpa using ha1
+          refine ⟨fun b hb => ?_, by omega⟩
+          rcases Nat.lt_or_ge b a.val with hb' | hb'
+          · exact ha b hb'
+          · obtain rfl : b = a.val := by omega
+            omega
+  · exact (WP.spec_ok _).2 (Or.inl ⟨rfl, fun b hb => ha b (by omega)⟩)
 
 /-- `axes_below`: `Ok` iff every entry is below `bound`. -/
 private lemma pc_ab_spec (axes : Slice Std.Usize) (bound : Std.Usize) :
@@ -123,33 +114,25 @@ private lemma pc_wws_total (shape perm s : Slice Std.Usize) (h : perm.length = s
     (hab : ∀ i < perm.length, (vals perm)[i]! < s.length) :
     write_walk_strides shape perm s ⦃ r s' => s'.length = s.length ∧
       (r = .Ok () ∨ r = .Err .PreparationFailed) ⦄ := by
-  wp_loop write_walk_strides write_walk_strides_loop
+  wp_slice_loop write_walk_strides write_walk_strides_loop body write_walk_strides_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => perm.length - st.2.2.val)
     inv (fun st => st.1.length = s.length)
-  · rintro ⟨o, run, pos⟩ hol
-    dsimp only at hol
-    unfold write_walk_strides_loop.body
-    by_cases hlt : pos.val < perm.length
+    as ⟨o, run, pos⟩ hol if hlt | hlt
+  · wp_idx perm pos as ax rfl
+    have haxl : (perm.val[pos.val]).val < o.length := by
+      rw [hol, ← vals_get perm pos.val hlt]; exact hab pos.val hlt
+    wp_idx_mut o _ as ⟨_, back⟩ ⟨-, rfl⟩
+    have ho1 : (o.set perm.val[pos.val] run).length = s.length := by simpa using hol
+    wp_step_i perm pos as p1 hp1
+    dsimp only
+    split
     · have hps : pos.val < shape.length := by omega
-      simp only [show pos < Slice.len perm by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec perm pos hlt) as ax rfl
-      have haxl : (perm.val[pos.val]).val < o.length := by
-        rw [hol, ← vals_get perm pos.val hlt]; exact hab pos.val hlt
-      wp_bind (Slice.index_mut_usize_spec o _ haxl) as ⟨_, back⟩ ⟨-, rfl⟩
-      have ho1 : (o.set perm.val[pos.val] run).length = s.length := by simpa using hol
-      have := slice_len_le_max perm
-      wp_bind (Usize.add_spec (x := pos) (y := 1#usize) (by simp; omega)) => p1 hp1
-      have hp1' : p1.val = pos.val + 1 := by simpa using hp1
-      split
-      · wp_bind (Slice.index_usize_spec shape pos hps) as d rfl
-        wp_bind (lift_spec _) as c rfl
-        cases Usize.checked_mul run shape.val[pos.val] with
-        | none => exact (WP.spec_ok _).2 ⟨ho1, Or.inr rfl⟩
-        | some v => exact (WP.spec_ok _).2 ⟨ho1, by dsimp only; omega⟩
-      · exact (WP.spec_ok _).2 ⟨ho1, by dsimp only; omega⟩
-    · simp only [show ¬ pos < Slice.len perm by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      exact (WP.spec_ok _).2 ⟨hol, Or.inl rfl⟩
-  · rfl
+      wp_idx shape pos as d rfl
+      wp_checked_mul hov | v hv
+      · wp_ok ⟨ho1, Or.inr rfl⟩
+      · wp_ok ⟨ho1, by omega⟩
+    · wp_ok ⟨ho1, by omega⟩
+  · wp_ok ⟨hol, Or.inl rfl⟩
 
 /-- `write_walk_strides` on a zeroed output and a permutation: the stride of axis `a` is the
 product of the memory extents before its memory position. -/
@@ -162,72 +145,59 @@ private lemma pc_wws_exact {N : ℕ} (shape perm s : Slice Std.Usize) (P : Equiv
   have hpl : perm.length = N := by rw [← vals_length, hperm]; simp [permVals]
   have hpv : ∀ p : Fin N, (vals perm)[p.val]! = (P p).val := fun p => by
     rw [hperm, permVals, list_ofFn_get! _ _ p.isLt]
-  wp_loop write_walk_strides write_walk_strides_loop
+  wp_slice_loop' write_walk_strides write_walk_strides_loop body write_walk_strides_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => N - st.2.2.val)
     inv (fun st => st.1.length = N ∧ st.2.2.val ≤ N ∧
       (st.2.2.val < N → st.2.1.val = ((vals shape).take st.2.2.val).prod) ∧
       ∀ a : Fin N, (vals st.1)[a.val]! =
         if (P.symm a).val < st.2.2.val then ((vals shape).take (P.symm a).val).prod else 0)
-  · rintro ⟨o, run, pos⟩ ⟨hol, hpos, hrun, hent⟩
-    dsimp only at hol hpos hrun hent
-    unfold write_walk_strides_loop.body
-    by_cases hlt : pos.val < N
-    · have hlt' : pos.val < perm.length := by omega
-      simp only [show pos < Slice.len perm by rw [lt_slice_len_iff]; omega, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec perm pos hlt') as ax rfl
-      have hax : (perm.val[pos.val]).val = (P ⟨pos.val, hlt⟩).val := by
-        rw [← vals_get perm pos.val hlt']
-        exact hpv ⟨pos.val, hlt⟩
-      have haxl : (perm.val[pos.val]).val < o.length := by rw [hax, hol]; exact (P _).isLt
-      wp_bind (Slice.index_mut_usize_spec o _ haxl) as ⟨_, back⟩ ⟨-, rfl⟩
-      have hent' : ∀ a : Fin N, (vals (o.set perm.val[pos.val] run))[a.val]! =
-          if (P.symm a).val < pos.val + 1 then ((vals shape).take (P.symm a).val).prod
-          else 0 := by
-        intro a
-        rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact haxl), hax]
-        by_cases ha : a = P ⟨pos.val, hlt⟩
-        · subst ha
-          simp [hrun hlt]
-        · have hne : a.val ≠ (P ⟨pos.val, hlt⟩).val := fun h => ha (Fin.ext h)
-          have hne' : (P.symm a).val ≠ pos.val := fun h =>
-            ha (by rw [← P.apply_symm_apply a]; exact congrArg P (Fin.ext h))
-          rw [ite_eq_right hne, hent a]
-          split_ifs <;> first | rfl | omega
-      have := slice_len_le_max perm
-      wp_bind (Usize.add_spec (x := pos) (y := 1#usize) (by simp; omega)) => p1 hp1
-      have hp1' : p1.val = pos.val + 1 := by simpa using hp1
-      split
-      · rename_i hnx
-        have hnx' : pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
-        have hps : pos.val < shape.length := by omega
-        wp_bind (Slice.index_usize_spec shape pos hps) as d rfl
-        wp_bind (lift_spec _) as c rfl
-        have htake : ((vals shape).take (pos.val + 1)).prod =
-            run.val * (shape.val[pos.val]).val := by
-          rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hrun hlt, vals_getElem]
-        have hck := Usize.checked_mul_bv_spec run shape.val[pos.val]
-        cases h : Usize.checked_mul run shape.val[pos.val] with
-        | none =>
-          rw [h] at hck
-          exact absurd (hfit pos.val hnx') (by omega)
-        | some v =>
-          rw [h] at hck
-          wp_ok
-          refine ⟨⟨by simpa using hol, by omega, fun _ => ?_, ?_⟩, by omega⟩
-          · rw [hp1', htake]
-            exact hck.2.1
-          · rw [hp1']
-            exact hent'
-      · rename_i hnx
-        have hnx' : ¬ pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
-        wp_ok
-        refine ⟨⟨by simpa using hol, by omega, fun h => absurd h (by omega), ?_⟩, by omega⟩
-        rw [hp1']
-        exact hent'
-    · have hge : ¬ pos < Slice.len perm := by rw [lt_slice_len_iff]; omega
-      simp only [hge, ↓reduceIte]
-      refine (WP.spec_ok _).2 ⟨rfl, hol, fun a => ?_⟩
-      rw [hent a, ite_eq_left (by have := (P.symm a).isLt; omega)]
+    as ⟨o, run, pos⟩ ⟨hol, hpos, hrun, hent⟩ if hlt' | hge
+  · have hlt : pos.val < N := by omega
+    wp_idx perm pos as ax rfl
+    have hax : (perm.val[pos.val]).val = (P ⟨pos.val, hlt⟩).val := by
+      rw [← vals_get perm pos.val hlt']
+      exact hpv ⟨pos.val, hlt⟩
+    have haxl : (perm.val[pos.val]).val < o.length := by rw [hax, hol]; exact (P _).isLt
+    wp_idx_mut o _ as ⟨_, back⟩ ⟨-, rfl⟩
+    have hent' : ∀ a : Fin N, (vals (o.set perm.val[pos.val] run))[a.val]! =
+        if (P.symm a).val < pos.val + 1 then ((vals shape).take (P.symm a).val).prod
+        else 0 := by
+      intro a
+      rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact haxl), hax]
+      by_cases ha : a = P ⟨pos.val, hlt⟩
+      · subst ha
+        simp [hrun hlt]
+      · have hne : (P ⟨pos.val, hlt⟩).val ≠ a.val := fun h => ha (Fin.ext h.symm)
+        have hne' : (P.symm a).val ≠ pos.val := fun h =>
+          ha (by rw [← P.apply_symm_apply a]; exact congrArg P (Fin.ext h))
+        rw [ite_eq_right hne, hent a]
+        split_ifs <;> first | rfl | omega
+    wp_step_i perm pos as p1 hp1'
+    dsimp only
+    split
+    · rename_i hnx
+      have hnx' : pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
+      have hps : pos.val < shape.length := by omega
+      wp_idx shape pos as d rfl
+      have htake : ((vals shape).take (pos.val + 1)).prod =
+          run.val * (shape.val[pos.val]).val := by
+        rw [List.prod_take_succ _ _ (by rw [vals_length]; exact hps), hrun hlt, vals_getElem]
+      wp_checked_mul hov | v hv
+      · exact absurd (hfit pos.val hnx') (by omega)
+      · wp_ok
+        refine ⟨⟨by simpa using hol, by omega, fun _ => ?_, ?_⟩, by omega⟩
+        · rw [hp1', htake]
+          exact hv
+        · rw [hp1']
+          exact hent'
+    · rename_i hnx
+      have hnx' : ¬ pos.val + 1 < N := by rw [lt_slice_len_iff] at hnx; omega
+      wp_ok
+      refine ⟨⟨by simpa using hol, by omega, fun h => absurd h (by omega), ?_⟩, by omega⟩
+      rw [hp1']
+      exact hent'
+  · refine (WP.spec_ok _).2 ⟨rfl, hol, fun a => ?_⟩
+    rw [hent a, ite_eq_left (by have := (P.symm a).isLt; omega)]
   · refine ⟨hs, by simp, fun _ => by simp, fun a => ?_⟩
     rw [hz a.val a.isLt]
     simp
@@ -289,113 +259,107 @@ private lemma pc_ws_spec (local_ranges region : Slice AxisRange)
       (starts local_ranges)[b]! ≤ (starts region)[b]! ∧ (starts region)[b]! < (ends region)[b]!) :
     walk_summary local_ranges region stride extent_out ⦃
       pc_ws_post local_ranges region stride extent_out ⦄ := by
-  wp_loop walk_summary walk_summary_loop
+  wp_slice_loop walk_summary walk_summary_loop body walk_summary_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize × Std.Usize × Std.Usize ×
       Std.Usize × Std.Usize => region.length - st.2.2.2.2.2.2.val)
     inv (pc_ws_inv local_ranges region stride extent_out)
-  · rintro ⟨e1, st, sp, ou, rl, rs, ax⟩ ⟨he1, hax, hst, hsp, hou, hr0, hr1, hent⟩
-    unfold walk_summary_loop.body
-    by_cases hlt : ax.val < region.length
-    · have hll : ax.val < local_ranges.length := by omega
-      have hsl : ax.val < stride.length := by omega
-      have hel : ax.val < e1.length := by omega
-      simp only [show ax < Slice.len region by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec region ax hlt) as rq rfl
-      have hRS := starts_get region ax.val hlt
-      have hRE := ends_get region ax.val hlt
-      have hLS := starts_get local_ranges ax.val hll
-      have hSV := vals_get stride ax.val hsl
-      have hrb := hrni ax.val hlt
-      have hok_le : pc_ws_ok local_ranges region stride →
-          st.val + pc_first local_ranges region ax.val * (vals stride)[ax.val]! +
-            (sp.val + (pc_ext region ax.val - 1) * (vals stride)[ax.val]!) ≤ Usize.max := by
-        intro hok
-        have hsub := Finset.range_mono (show ax.val + 1 ≤ region.length by omega)
-        have h1 := Finset.sum_le_sum_of_subset
-          (f := fun b => pc_first local_ranges region b * (vals stride)[b]!) hsub
-        have h2 := Finset.sum_le_sum_of_subset
-          (f := fun b => (pc_ext region b - 1) * (vals stride)[b]!) hsub
-        simp only [Finset.sum_range_succ] at h1 h2
-        have := hok.2.1
-        omega
-      wp_bind (Usize.sub_spec (show (region.val[ax.val]).start.val ≤ (region.val[ax.val]).«end».val by omega)) => len hc1
-      have hX : pc_ext region ax.val = len.val := by have := hc1.1; unfold pc_ext; omega
-      wp_bind (Slice.index_usize_spec local_ranges ax hll) as lr rfl
-      wp_bind (Usize.sub_spec (show (local_ranges.val[ax.val]).start.val ≤ (region.val[ax.val]).start.val by omega)) => fst hc2
-      have hF : pc_first local_ranges region ax.val = fst.val := by have := hc2.1; unfold pc_first; omega
-      wp_bind (Usize.sub_spec (x := len) (y := 1#usize) (by simp; omega)) => lst hc3
-      have hlst : lst.val = len.val - 1 := by simpa using hc3.1
-      rw [hF, hX, hSV, ← hlst] at hok_le
-      wp_bind (Slice.index_mut_usize_spec e1 ax hel) as ⟨x, back⟩ ⟨-, rfl⟩
-      wp_bind (Slice.index_usize_spec stride ax hsl) as sv rfl
-      have hlenS : (e1.set ax len).length = extent_out.length := by simpa using he1
-      wp_checked_mul hc4 | t1 hc4b
+    as ⟨e1, st, sp, ou, rl, rs, ax⟩ ⟨he1, hax, hst, hsp, hou, hr0, hr1, hent⟩ if hlt | hlt
+  · have hll : ax.val < local_ranges.length := by omega
+    have hsl : ax.val < stride.length := by omega
+    have hel : ax.val < e1.length := by omega
+    wp_idx region ax as rq rfl
+    have hRS := starts_get region ax.val hlt
+    have hRE := ends_get region ax.val hlt
+    have hLS := starts_get local_ranges ax.val hll
+    have hSV := vals_get stride ax.val hsl
+    have hrb := hrni ax.val hlt
+    have hok_le : pc_ws_ok local_ranges region stride →
+        st.val + pc_first local_ranges region ax.val * (vals stride)[ax.val]! +
+          (sp.val + (pc_ext region ax.val - 1) * (vals stride)[ax.val]!) ≤ Usize.max := by
+      intro hok
+      have hsub := Finset.range_mono (show ax.val + 1 ≤ region.length by omega)
+      have h1 := Finset.sum_le_sum_of_subset
+        (f := fun b => pc_first local_ranges region b * (vals stride)[b]!) hsub
+      have h2 := Finset.sum_le_sum_of_subset
+        (f := fun b => (pc_ext region b - 1) * (vals stride)[b]!) hsub
+      simp only [Finset.sum_range_succ] at h1 h2
+      have := hok.2.1
+      omega
+    wp_bind (Usize.sub_spec (show (region.val[ax.val]).start.val ≤ (region.val[ax.val]).«end».val by omega)) => len hc1
+    have hX : pc_ext region ax.val = len.val := by have := hc1.1; unfold pc_ext; omega
+    wp_idx local_ranges ax as lr rfl
+    wp_bind (Usize.sub_spec (show (local_ranges.val[ax.val]).start.val ≤ (region.val[ax.val]).start.val by omega)) => fst hc2
+    have hF : pc_first local_ranges region ax.val = fst.val := by have := hc2.1; unfold pc_first; omega
+    wp_bind (Usize.sub_spec (x := len) (y := 1#usize) (by simp; omega)) => lst hc3
+    have hlst : lst.val = len.val - 1 := by simpa using hc3.1
+    rw [hF, hX, hSV, ← hlst] at hok_le
+    wp_idx_mut e1 ax as ⟨x, back⟩ ⟨-, rfl⟩
+    wp_idx stride ax as sv rfl
+    have hlenS : (e1.set ax len).length = extent_out.length := by simpa using he1
+    wp_checked_mul hc4 | t1 hc4b
+    · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by have := hok_le hok; omega⟩
+    · wp_checked_add hc5 | st' hc5b
       · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by have := hok_le hok; omega⟩
-      · wp_checked_add hc5 | st' hc5b
+      · wp_checked_mul hc6 | t2 hc6b
         · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by have := hok_le hok; omega⟩
-        · wp_checked_mul hc6 | t2 hc6b
+        · wp_checked_add hc7 | sp' hc7b
           · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by have := hok_le hok; omega⟩
-          · wp_checked_add hc7 | sp' hc7b
-            · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by have := hok_le hok; omega⟩
-            · have hst' : st'.val = ∑ b ∈ Finset.range (ax.val + 1),
-                  pc_first local_ranges region b * (vals stride)[b]! := by
-                rw [Finset.sum_range_succ, ← hst, hF, hSV]; omega
-              have hsp' : sp'.val = ∑ b ∈ Finset.range (ax.val + 1),
-                  (pc_ext region b - 1) * (vals stride)[b]! := by
-                rw [Finset.sum_range_succ, ← hsp, hX, hSV, ← hlst]; omega
-              have hent' : ∀ b < ax.val + 1,
-                  (vals (e1.set ax len))[b]! = pc_ext region b := by
-                intro b hb
-                rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact hel)]
-                split_ifs with hb'
-                · rw [hb', hX]
-                · exact hent b (by omega)
-              dsimp only
-              split
-              · rename_i hax0
-                have hax0' : ax.val = 0 := by rw [hax0]; rfl
-                wp_add_one_slice region ax hlt as a1 ha1'
+          · have hst' : st'.val = ∑ b ∈ Finset.range (ax.val + 1),
+                pc_first local_ranges region b * (vals stride)[b]! := by
+              rw [Finset.sum_range_succ, ← hst, hF, hSV]; omega
+            have hsp' : sp'.val = ∑ b ∈ Finset.range (ax.val + 1),
+                (pc_ext region b - 1) * (vals stride)[b]! := by
+              rw [Finset.sum_range_succ, ← hsp, hX, hSV, ← hlst]; omega
+            have hent' : ∀ b < ax.val + 1,
+                (vals (e1.set ax len))[b]! = pc_ext region b := by
+              intro b hb
+              rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact hel)]
+              split_ifs with hb'
+              · rw [← hb', hX]
+              · exact hent b (by omega)
+            dsimp only
+            split
+            · rename_i hax0
+              have hax0' : ax.val = 0 := by rw [hax0]; rfl
+              wp_add_one_slice region ax hlt as a1 ha1'
+              wp_ok
+              refine ⟨⟨hlenS, by omega, ha1' ▸ hst', ha1' ▸ hsp', ?_, fun h => by omega,
+                fun _ => ⟨hax0' ▸ hX.symm, hax0' ▸ hSV.symm⟩, ha1' ▸ hent'⟩, by omega⟩
+              rw [hou, ha1', hax0']; simp
+            · rename_i hax0
+              have hax0' : ax.val ≠ 0 := fun h =>
+                hax0 (UScalar.eq_of_val_eq (by simpa using h))
+              have hprod : pc_ws_ok local_ranges region stride →
+                  ou.val * len.val ≤ Usize.max := by
+                intro hok
+                rw [hou, ← hX, ← Finset.prod_Ico_succ_top (by omega)]
+                refine le_trans (Nat.le_of_dvd (Finset.prod_pos fun b hb => ?_)
+                  (Finset.prod_dvd_prod_of_subset _ _ _ fun b hb => ?_)) hok.2.2
+                · have := hok.1 b (Finset.mem_range.1 hb); unfold pc_ext; omega
+                · simp only [Finset.mem_Ico, Finset.mem_range] at hb ⊢; omega
+              wp_checked_mul hc8 | ou' hc8b
+              · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by
+                  have := hprod hok; omega⟩
+              · wp_add_one_slice region ax hlt as a1 ha1'
                 wp_ok
                 refine ⟨⟨hlenS, by omega, ha1' ▸ hst', ha1' ▸ hsp', ?_, fun h => by omega,
-                  fun _ => ⟨hax0' ▸ hX.symm, hax0' ▸ hSV.symm⟩, ha1' ▸ hent'⟩, by omega⟩
-                rw [hou, ha1', hax0']; simp
-              · rename_i hax0
-                have hax0' : ax.val ≠ 0 := fun h =>
-                  hax0 (UScalar.eq_of_val_eq (by simpa using h))
-                have hprod : pc_ws_ok local_ranges region stride →
-                    ou.val * len.val ≤ Usize.max := by
-                  intro hok
-                  rw [hou, ← hX, ← Finset.prod_Ico_succ_top (by omega)]
-                  refine le_trans (Nat.le_of_dvd (Finset.prod_pos fun b hb => ?_)
-                    (Finset.prod_dvd_prod_of_subset _ _ _ fun b hb => ?_)) hok.2.2
-                  · have := hok.1 b (Finset.mem_range.1 hb); unfold pc_ext; omega
-                  · simp only [Finset.mem_Ico, Finset.mem_range] at hb ⊢; omega
-                wp_checked_mul hc8 | ou' hc8b
-                · exact (WP.spec_ok _).2 ⟨hlenS, rfl, fun hok => by
-                    have := hprod hok; omega⟩
-                · wp_add_one_slice region ax hlt as a1 ha1'
-                  wp_ok
-                  refine ⟨⟨hlenS, by omega, ha1' ▸ hst', ha1' ▸ hsp', ?_, fun h => by omega,
-                    fun _ => hr1 (by omega), ha1' ▸ hent'⟩, by omega⟩
-                  rw [ha1', hc8b, hou, ← hX, Finset.prod_Ico_succ_top (by omega)]
-    · have hax' : ax.val = region.length := by omega
-      simp only [show ¬ ax < Slice.len region by rw [lt_slice_len_iff]; exact hlt, ↓reduceIte]
-      rw [hax'] at hst hsp hou hent
-      wp_checked_add hc | mo hmo
-      · exact (WP.spec_ok _).2 ⟨he1, rfl, fun hok => by have := hok.2.1; omega⟩
-      · wp_ok
-        refine ⟨he1, hst, by rw [hmo, hsp, hst], hou, ?_, ?_, hent⟩
-        · rcases Nat.eq_zero_or_pos region.length with h0 | h0
-          · rw [(hr0 (by omega)).1]
-            unfold pc_ext
-            rw [pc_get_oob _ _ (by rw [ends_length]; omega),
-              pc_get_oob _ _ (by rw [starts_length]; omega)]
-          · exact (hr1 (by omega)).1
-        · rcases Nat.eq_zero_or_pos region.length with h0 | h0
-          · rw [(hr0 (by omega)).2, pc_get_oob _ _ (by rw [vals_length]; omega)]
-          · exact (hr1 (by omega)).2
-  · refine ⟨rfl, by simp, by simp, by simp, by simp, fun _ => by simp, fun h => by simp at h,
-      fun b hb => by simp at hb⟩
+                  fun _ => hr1 (by omega), ha1' ▸ hent'⟩, by omega⟩
+                rw [ha1', hc8b, hou, ← hX, Finset.prod_Ico_succ_top (by omega)]
+  · have hax' : ax.val = region.length := by omega
+    rw [hax'] at hst hsp hou hent
+    wp_checked_add hc | mo hmo
+    · exact (WP.spec_ok _).2 ⟨he1, rfl, fun hok => by have := hok.2.1; omega⟩
+    · wp_ok
+      refine ⟨he1, hst, by rw [hmo, hsp, hst], hou, ?_, ?_, hent⟩
+      · rcases Nat.eq_zero_or_pos region.length with h0 | h0
+        · rw [(hr0 (by omega)).1]
+          unfold pc_ext
+          rw [pc_get_oob _ _ (by rw [ends_length]; omega),
+            pc_get_oob _ _ (by rw [starts_length]; omega)]
+        · exact (hr1 (by omega)).1
+      · rcases Nat.eq_zero_or_pos region.length with h0 | h0
+        · rw [(hr0 (by omega)).2, pc_get_oob _ _ (by rw [vals_length]; omega)]
+        · exact (hr1 (by omega)).2
 
 theorem build_region_walk_length_mismatch (local_ranges : Slice AxisRange)
     (shape_memory perm_axes : Slice Std.Usize) (region : Slice AxisRange)
@@ -759,7 +723,7 @@ private lemma pc_carry_spec (extent stride : Slice Std.Usize)
     apply loop_step
     unfold carry_outer_loop.body
     simp only [show axis < Slice.len extent by rw [lt_slice_len_iff]; omega, ↓reduceIte]
-    wp_bind (Slice.index_usize_spec counter axis hkc) as c rfl
+    wp_idx counter axis as c rfl
     wp_bind (lift_spec _) as o rfl
     apply WP.spec_bind (Pₘ := fun next : Std.Usize =>
       next.val = (counter.val[axis.val]).val + 1 ∨
@@ -776,7 +740,7 @@ private lemma pc_carry_spec (extent stride : Slice Std.Usize)
         rw [h] at hck
         exact (WP.spec_ok _).2 (Or.inl (by simpa using hck.2.1))
     rintro next hnext
-    wp_bind (Slice.index_usize_spec extent axis hke) as e1 rfl
+    wp_idx extent axis as e1 rfl
     have hemax := usize_val_le_max (extent.val[axis.val])
     have hiff : next < extent.val[axis.val] ↔
         (counter.val[axis.val]).val + 1 < (extent.val[axis.val]).val := by
@@ -794,24 +758,18 @@ private lemma pc_carry_spec (extent stride : Slice Std.Usize)
       rw [hA] at hmax ⊢
       have hnv : next.val = (counter.val[axis.val]).val + 1 := by omega
       simp only [hiff.2 hstep, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec stride axis hks) as s1 rfl
-      wp_bind (lift_spec _) as o1 rfl
-      have hck := Usize.checked_add_bv_spec offset stride.val[axis.val]
-      cases h : Usize.checked_add offset stride.val[axis.val] with
-      | none =>
-        rw [h] at hck
-        exact absurd hmax (by simpa using hck)
-      | some v =>
-        rw [h] at hck
-        wp_bind (Slice.update_spec counter axis next hkc) as c1 rfl
+      wp_idx stride axis as s1 rfl
+      wp_checked_add hov | v hv
+      · exact absurd hmax (by simpa using hov)
+      · wp_upd counter axis next as c1 rfl
         wp_ok
-        refine ⟨v, rfl, by simp, hck.2.1, fun j => ?_, fun i hi => ?_⟩
-        · rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact hkc)]
+        refine ⟨v, rfl, by simp, hv, fun j => ?_, fun i hi => ?_⟩
+        · rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact hkc)]
           refine Fin.cases ?_ (fun j => ?_) j
           · simp [hnv]
           · simp only [Fin.val_succ, Fin.cons_succ, hidx]
             rw [ite_eq_right (by omega)]
-        · rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact hkc),
+        · rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact hkc),
             ite_eq_right (by omega)]
     · have hA : advanceOuter (m + 1) (fun j => (vals extent)[j.val + axis.val]!)
           (fun j => (vals stride)[j.val + axis.val]!)
@@ -831,33 +789,20 @@ private lemma pc_carry_spec (extent stride : Slice Std.Usize)
       rw [hA] at hmax ⊢
       simp only [show ¬ next < extent.val[axis.val] from fun h => hstep (hiff.1 h),
         ↓reduceIte]
-      wp_bind (Slice.index_usize_spec stride axis hks) as s1 rfl
-      wp_bind (lift_spec _) as o1 rfl
+      wp_idx stride axis as s1 rfl
       have hoff := usize_val_le_max offset
-      have hck := Usize.checked_mul_bv_spec counter.val[axis.val] stride.val[axis.val]
-      cases h : Usize.checked_mul counter.val[axis.val] stride.val[axis.val] with
-      | none =>
-        rw [h] at hck
-        exact absurd hck (by omega)
-      | some d =>
-        rw [h] at hck
-        wp_bind (lift_spec _) as o2 rfl
-        have hck2 := Usize.checked_sub_bv_spec offset d
-        cases h2 : Usize.checked_sub offset d with
-        | none =>
-          rw [h2] at hck2
-          exact absurd hck2 (by omega)
-        | some v1 =>
-          rw [h2] at hck2
-          have hv1 : v1.val = offset.val -
-              (counter.val[axis.val]).val * (stride.val[axis.val]).val := by omega
-          wp_bind (Slice.update_spec counter axis 0#usize hkc) as s' rfl
+      wp_checked_mul hov | d hd
+      · exact absurd hov (by omega)
+      · wp_checked_sub hlt | v1 hv1 hle1
+        · exact absurd hlt (by omega)
+        · rw [hd] at hv1
+          wp_upd counter axis 0#usize as s' rfl
           have hlen := slice_len_le_max extent
           wp_bind (Usize.add_spec (x := axis) (y := 1#usize) (by simp; omega)) => axis1 hax1
           wp_ok
           have hpt : ∀ i : ℕ, (vals (counter.set axis 0#usize))[i + (axis.val + 1)]! =
               (vals counter)[i + (axis.val + 1)]! := fun i => by
-            rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact hkc),
+            rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact hkc),
               ite_eq_right (by omega)]
           have hih := ih (axis.val + 1) (counter.set axis 0#usize) v1 axis1 (by simpa using hax1)
             (by omega) (by simpa using hcl) (by simp only [hpt]; omega)
@@ -868,13 +813,13 @@ private lemma pc_carry_spec (extent stride : Slice Std.Usize)
           refine ⟨v, hres, by simpa using hlen', hv, fun j => ?_, fun i hi => ?_⟩
           · refine Fin.cases ?_ (fun j => ?_) j
             · have h0 := hpre axis.val (by omega)
-              rw [vals_set, pc_set_get _ _ _ _ (by rw [vals_length]; exact hkc),
+              rw [vals_set, getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact hkc),
                 ite_eq_left rfl] at h0
               simpa using h0
             · simp only [Fin.val_succ, Fin.cons_succ, hidx]
               exact hcnt j
           · rw [hpre i (by omega), vals_set,
-              pc_set_get _ _ _ _ (by rw [vals_length]; exact hkc), ite_eq_right (by omega)]
+              getElem!_set_eq _ _ _ _ (by rw [vals_length]; exact hkc), ite_eq_right (by omega)]
 
 private lemma pc_aro_eq (extent stride counter : Slice Std.Usize) (offset : Std.Usize)
     (hs : stride.length = extent.length) (hc : counter.length = extent.length) :
@@ -886,49 +831,43 @@ private lemma pc_aro_eq (extent stride counter : Slice Std.Usize) (offset : Std.
 private lemma pc_carry_total (extent stride counter : Slice Std.Usize) (offset axis : Std.Usize)
     (hs : stride.length = extent.length) (hc : counter.length = extent.length) :
     carry_outer_loop extent stride counter offset axis ⦃ _ c' => c'.length = counter.length ⦄ := by
-  wp_loop carry_outer_loop
+  wp_slice_loop carry_outer_loop body carry_outer_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize =>
       extent.length - st.2.2.val)
     inv (fun st => st.1.length = counter.length)
-  · rintro ⟨c, o, a⟩ hcl
-    dsimp only at hcl
-    unfold carry_outer_loop.body
-    by_cases ha : a.val < extent.length
-    · have hac : a.val < c.length := by omega
-      have has : a.val < stride.length := by omega
-      simp only [show a < Slice.len extent by rw [lt_slice_len_iff]; exact ha, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec c a hac) as x rfl
-      wp_bind (lift_spec _) as o' rfl
-      apply WP.spec_bind (Pₘ := fun _ => True)
-      · cases Usize.checked_add c.val[a.val] 1#usize with
-        | none => exact WP.spec_mono (Slice.index_usize_spec extent a ha) (fun _ _ => trivial)
-        | some v => exact (WP.spec_ok _).2 trivial
-      rintro next -
-      wp_bind (Slice.index_usize_spec extent a ha) as e rfl
-      split
-      · wp_bind (Slice.index_usize_spec stride a has) as y rfl
-        wp_bind (lift_spec _) as o1 rfl
-        cases Usize.checked_add o stride.val[a.val] with
+    as ⟨c, o, a⟩ hcl if ha | ha
+  · have hac : a.val < c.length := by omega
+    have has : a.val < stride.length := by omega
+    wp_idx c a as x rfl
+    wp_bind (lift_spec _) as o' rfl
+    apply WP.spec_bind (Pₘ := fun _ => True)
+    · cases Usize.checked_add c.val[a.val] 1#usize with
+      | none => exact WP.spec_mono (Slice.index_usize_spec extent a ha) (fun _ _ => trivial)
+      | some v => exact (WP.spec_ok _).2 trivial
+    rintro next -
+    wp_idx extent a as e rfl
+    split
+    · wp_idx stride a as y rfl
+      wp_bind (lift_spec _) as o1 rfl
+      cases Usize.checked_add o stride.val[a.val] with
+      | none => exact (WP.spec_ok _).2 hcl
+      | some w =>
+        wp_upd c a next as c1 rfl
+        exact (WP.spec_ok _).2 (by simpa using hcl)
+    · wp_idx stride a as y rfl
+      wp_bind (lift_spec _) as o1 rfl
+      cases Usize.checked_mul c.val[a.val] stride.val[a.val] with
+      | none => exact (WP.spec_ok _).2 hcl
+      | some d =>
+        wp_bind (lift_spec _) as o2 rfl
+        cases Usize.checked_sub o d with
         | none => exact (WP.spec_ok _).2 hcl
         | some w =>
-          wp_bind (Slice.update_spec c a next hac) as c1 rfl
-          exact (WP.spec_ok _).2 (by simpa using hcl)
-      · wp_bind (Slice.index_usize_spec stride a has) as y rfl
-        wp_bind (lift_spec _) as o1 rfl
-        cases Usize.checked_mul c.val[a.val] stride.val[a.val] with
-        | none => exact (WP.spec_ok _).2 hcl
-        | some d =>
-          wp_bind (lift_spec _) as o2 rfl
-          cases Usize.checked_sub o d with
-          | none => exact (WP.spec_ok _).2 hcl
-          | some w =>
-            wp_bind (Slice.update_spec c a 0#usize hac) as c1 rfl
-            have hlen := slice_len_le_max extent
-            wp_add_one a as a1 ha1'
-            wp_ok ⟨by simpa using hcl, by omega⟩
-    · simp only [show ¬ a < Slice.len extent by rw [lt_slice_len_iff]; exact ha, ↓reduceIte]
-      exact (WP.spec_ok _).2 hcl
-  · rfl
+          wp_upd c a 0#usize as c1 rfl
+          have hlen := slice_len_le_max extent
+          wp_add_one a as a1 ha1'
+          wp_ok ⟨by simpa using hcl, by omega⟩
+  · exact (WP.spec_ok _).2 hcl
 
 /-- Every outer counter at its last value: all of them wrap and give back their offsets. -/
 private lemma pc_all_wrap (n : ℕ) (ext stride c : Fin n → ℕ) (off : ℕ)
@@ -974,6 +913,33 @@ theorem advance_region_outer_total (extent stride counter : Slice Std.Usize)
     · exact ⟨_, _, advance_region_outer_length_mismatch _ _ _ _ (Or.inr h2), rfl⟩
   · exact ⟨_, _, advance_region_outer_length_mismatch _ _ _ _ (Or.inl h1), rfl⟩
 
+/-- `advance_region_outer` runs `advanceOuter` whenever the counters' offset is part of `offset`
+and the advanced offset fits. -/
+private lemma pc_aro_spec {n : ℕ} (extent stride counter : Slice Std.Usize) (offset : Std.Usize)
+    (he : extent.length = n + 1) (hs : stride.length = n + 1) (hcl : counter.length = n + 1)
+    (hle : ∑ j : Fin n, (vals counter)[j.val + 1]! * (vals stride)[j.val + 1]! ≤ offset.val)
+    (hmax : (advanceOuter n (fun j => (vals extent)[j.val + 1]!)
+      (fun j => (vals stride)[j.val + 1]!)
+      { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val }).offset ≤
+      Usize.max) :
+    ∃ next counter', advance_region_outer extent stride counter offset =
+        ok (.Ok next, counter') ∧
+      counter'.length = n + 1 ∧
+      next.val = (advanceOuter n (fun j => (vals extent)[j.val + 1]!)
+        (fun j => (vals stride)[j.val + 1]!)
+        { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val }).offset ∧
+      (∀ j : Fin n, (vals counter')[j.val + 1]! =
+        (advanceOuter n (fun j => (vals extent)[j.val + 1]!)
+        (fun j => (vals stride)[j.val + 1]!)
+        { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val }).counter j) ∧
+      (vals counter')[0]! = (vals counter)[0]! := by
+  have hs' : stride.length = extent.length := by omega
+  have hc' : counter.length = extent.length := by omega
+  rw [pc_aro_eq _ _ _ _ hs' hc']
+  obtain ⟨⟨res, c'⟩, hr, v, rfl, hlen, hv, hcnt, hpre⟩ := wp_spec_to_exists
+    (pc_carry_spec extent stride hs' n 1 counter offset 1#usize (by simp) (by omega) hc' hle hmax)
+  exact ⟨v, c', hr, by omega, hv, hcnt, hpre 0 (by omega)⟩
+
 /-- **One advance.** With in-range outer counters, a next run, the offset invariant
 `offset = base + Σ counter * stride`, and the walk's largest offset inside `usize`,
 `advance_region_outer` is `Algorithm.Array.RegionWalk.Core.advanceOuter` over axes `1 ..< n + 1` and leaves
@@ -998,26 +964,13 @@ theorem advance_region_outer_refines_advanceOuter {n : ℕ} (extent stride count
         (fun j => (vals stride)[j.val + 1]!)
         { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val }).counter j) ∧
       (vals counter')[0]! = (vals counter)[0]! := by
-  have hs' : stride.length = extent.length := by omega
-  have hc' : counter.length = extent.length := by omega
-  rw [pc_aro_eq _ _ _ _ hs' hc']
   obtain ⟨hb, -, hsum⟩ := advanceOuter_spec n (fun j => (vals extent)[j.val + 1]!)
     (fun j => (vals stride)[j.val + 1]!)
     { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val } base hc hnext ho
-  have hle : ∑ j : Fin n, (vals counter)[j.val + 1]! * (vals stride)[j.val + 1]! ≤ offset.val := by
-    rw [ho]
-    exact Nat.le_add_left _ _
-  have hmax : (advanceOuter n (fun j => (vals extent)[j.val + 1]!)
-      (fun j => (vals stride)[j.val + 1]!)
-      { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val }).offset ≤
-      Usize.max := by
-    rw [hsum]
-    refine le_trans (Nat.add_le_add_left (Finset.sum_le_sum fun j _ => ?_) base) hbound
-    exact Nat.mul_le_mul_right _ (by have := hb j; omega)
-  obtain ⟨⟨res, c'⟩, hr, v, hres, hlen, hv, hcnt, hpre⟩ := wp_spec_to_exists
-    (pc_carry_spec extent stride hs' n 1 counter offset 1#usize (by simp) (by omega) hc' hle hmax)
-  subst hres
-  exact ⟨v, c', hr, by omega, hv, hcnt, hpre 0 (by omega)⟩
+  refine pc_aro_spec extent stride counter offset he hs hcl (by omega) ?_
+  rw [hsum]
+  refine le_trans (Nat.add_le_add_left (Finset.sum_le_sum fun j _ => ?_) base) hbound
+  exact Nat.mul_le_mul_right _ (by have := hb j; omega)
 
 /-- When every outer counter sits at its last value (or there is no outer axis), all of them
 wrap: the counters return to `0` and the offset to `base`. -/
@@ -1031,25 +984,12 @@ theorem advance_region_outer_all_wrap {n : ℕ} (extent stride counter : Slice S
       next.val = base ∧ counter'.length = n + 1 ∧
       (∀ j : Fin n, (vals counter')[j.val + 1]! = 0) ∧
       (vals counter')[0]! = (vals counter)[0]! := by
-  have hs' : stride.length = extent.length := by omega
-  have hc' : counter.length = extent.length := by omega
-  rw [pc_aro_eq _ _ _ _ hs' hc']
   have hle : ∑ j : Fin n, (vals counter)[j.val + 1]! * (vals stride)[j.val + 1]! ≤ offset.val := by
-    rw [ho]
-    exact Nat.le_add_left _ _
-  have hw := pc_all_wrap n _ (fun j => (vals stride)[j.val + 1]!) _ offset.val hlast hle
-  have hmax : (advanceOuter n (fun j => (vals extent)[j.val + 1]!)
-      (fun j => (vals stride)[j.val + 1]!)
-      { counter := fun j => (vals counter)[j.val + 1]!, offset := offset.val }).offset ≤
-      Usize.max := by
-    rw [hw]
-    have := usize_val_le_max offset
-    dsimp only
     omega
-  obtain ⟨⟨res, c'⟩, hr, v, hres, hlen, hv, hcnt, hpre⟩ := wp_spec_to_exists
-    (pc_carry_spec extent stride hs' n 1 counter offset 1#usize (by simp) (by omega) hc' hle hmax)
-  subst hres
-  refine ⟨v, c', hr, ?_, by omega, fun j => by rw [hcnt j, hw], hpre 0 (by omega)⟩
+  have hw := pc_all_wrap n _ (fun j => (vals stride)[j.val + 1]!) _ offset.val hlast hle
+  obtain ⟨v, c', hr, hlen, hv, hcnt, h0⟩ := pc_aro_spec extent stride counter offset he hs hcl hle
+    (by rw [hw]; exact (Nat.sub_le _ _).trans (usize_val_le_max offset))
+  refine ⟨v, c', hr, ?_, hlen, fun j => by rw [hcnt j, hw], h0⟩
   rw [hv, hw]
   dsimp only
   omega

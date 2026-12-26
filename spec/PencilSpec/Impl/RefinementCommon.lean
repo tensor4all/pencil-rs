@@ -561,11 +561,14 @@ scoped macro "wp_if_lt" hlt:ident "|" hge:ident : tactic =>
 scoped macro "wp_if_ult" hlt:ident "|" hge:ident : tactic =>
   `(tactic| refine wp_if_usize_lt (fun _ $hlt => ?_) (fun _ $hge => ?_))
 
-scoped macro "wp_idx" s:term:max i:term:max "as" x:ident hx:ident : tactic =>
-  `(tactic| wp_bind (Slice.index_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) => $x $hx)
+scoped macro "wp_idx" s:term:max i:term:max "as" x:rintroPat hx:rintroPat : tactic =>
+  `(tactic| wp_bind (Slice.index_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) as $x $hx)
 
-scoped macro "wp_upd" s:term:max i:term:max v:term:max "as" y:ident hy:ident : tactic =>
-  `(tactic| wp_bind (Slice.update_spec $s $i $v (by first | assumption | (simp only [Slice.length] at *; omega))) => $y $hy)
+scoped macro "wp_idx_mut" s:term:max i:term:max "as" x:rintroPat hx:rintroPat : tactic =>
+  `(tactic| wp_bind (Slice.index_mut_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) as $x $hx)
+
+scoped macro "wp_upd" s:term:max i:term:max v:term:max "as" y:rintroPat hy:rintroPat : tactic =>
+  `(tactic| wp_bind (Slice.update_spec $s $i $v (by first | assumption | (simp only [Slice.length] at *; omega))) as $y $hy)
 
 scoped macro "wp_step_i" s:term:max i:term:max "as" j:ident hj:ident : tactic =>
   `(tactic| wp_bind (add_one_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) => $j $hj)
@@ -575,6 +578,12 @@ scoped macro "wp_slice_loop'" ids:ident+ "body" bodyId:ident
   `(tactic| (
     wp_loop $ids* measure $m inv $iv
     on_goal 1 => (rintro $p*; (try dsimp only at *); unfold $bodyId; wp_if_lt $hlt | $hge)))
+
+scoped macro "wp_usize_loop" ids:ident+ "body" bodyId:ident
+    "measure" m:term:max "inv" iv:term:max "as" p:rintroPat+ "if" hlt:ident "|" hge:ident : tactic =>
+  `(tactic| (
+    wp_loop $ids* measure $m inv $iv
+    on_goal 1 => (rintro $p*; (try dsimp only at *); unfold $bodyId; wp_if_ult $hlt | $hge)))
 
 scoped macro "wp_slice_loop" ids:ident+ "body" bodyId:ident
     "measure" m:term:max "inv" iv:term:max "as" p:rintroPat+ "if" hlt:ident "|" hge:ident : tactic =>

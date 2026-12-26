@@ -199,27 +199,9 @@ private theorem checked_product_spec (start : Std.Usize) (values : Slice Std.Usi
       r.map (·.val) = checkedPrefixProduct Usize.max start.val (values.val.map (·.val)) ⦄ := by
   simpa [checked_product] using checked_product_loop_spec values start
 
-private theorem checkedPrefixProduct_pos (cap : ℕ) {acc : ℕ} (fits : acc ≤ cap) (ds : List ℕ)
-    (nz : 0 ∉ ds) :
-    checkedPrefixProduct cap acc ds = if acc * ds.prod ≤ cap then some (acc * ds.prod) else none := by
-  induction ds generalizing acc with
-  | nil => simp [checkedPrefixProduct, fits]
-  | cons d ds ih =>
-    have hd : 0 < d := Nat.pos_of_ne_zero fun h => nz (h ▸ List.mem_cons_self)
-    have hds : 0 ∉ ds := fun h => nz (List.mem_cons_of_mem _ h)
-    simp only [checkedPrefixProduct, List.prod_cons]
-    by_cases h : acc * d ≤ cap
-    · rw [ite_eq_left h, ih h hds, Nat.mul_assoc]
-      by_cases h2 : acc * (d * ds.prod) ≤ cap <;> simp [h2]
-    · rw [ite_eq_right h]
-      have hp : 0 < ds.prod := Nat.pos_of_ne_zero (by simpa [List.prod_eq_zero_iff] using hds)
-      have : ¬ acc * (d * ds.prod) ≤ cap := fun h' => h (le_trans (by
-        rw [← Nat.mul_assoc]; exact Nat.le_mul_of_pos_right _ hp) h')
-      simp [this]
-
 private theorem checkedPrefixProduct_one (l : List ℕ) (h : 0 ∉ l) :
     checkedPrefixProduct Usize.max 1 l = if l.prod ≤ Usize.max then some l.prod else none := by
-  rw [checkedPrefixProduct_pos _ (by have := usize_max_ge; omega) l h, one_mul]
+  rw [checkedPrefix_eq (by have := usize_max_ge; omega) h, one_mul]
 
 private theorem elementCount_eq (l : List ℕ) :
     elementCountImpl Usize.max l =

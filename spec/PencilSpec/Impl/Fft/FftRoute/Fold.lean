@@ -48,25 +48,22 @@ private lemma checked_product_loop_spec (values : Slice Std.Usize) (e product in
     checked_product_loop values e product index ⦃ r =>
       checkedProd product.val (((vals values).take e.val).drop index.val) = r.map (·.val) ⦄ := by
   have hmax := Slice.length_ineq values
-  wp_loop checked_product_loop
+  wp_usize_loop checked_product_loop body checked_product_loop.body
     measure (fun st : Std.Usize × Std.Usize => e.val - st.2.val)
     inv (fun st => checkedProd product.val (((vals values).take e.val).drop index.val) =
       checkedProd st.1.val (((vals values).take e.val).drop st.2.val))
-  · rintro ⟨p, i⟩ hinv
-    dsimp only at hinv ⊢
-    unfold checked_product_loop.body
-    wp_if_ult hlt | hge
-    · have hil : i.val < values.length := by omega
-      wp_idx values i as x hx
-      have hdrop : ((vals values).take e.val).drop i.val =
-          x.val :: ((vals values).take e.val).drop (i.val + 1) := by
-        rw [List.drop_eq_getElem_cons (by rw [List.length_take, vals_length]; omega)]
-        simp [hx, vals_getElem]
-      wp_checked_mul' hchk | next hnext hle
-      · wp_ok (by rw [hinv, hdrop]; simp [checkedProd, not_le.2 hchk])
-      · wp_step_i values i as i1 hi1
-        wp_ok ⟨by rw [hinv, hdrop]; simp [checkedProd, hle, hnext, hi1], by omega⟩
-    · wp_ok (by rw [hinv, List.drop_of_length_le (by simp; omega), checkedProd]; rfl)
+    as ⟨p, i⟩ hinv if hlt | hge
+  · have hil : i.val < values.length := by omega
+    wp_idx values i as x hx
+    have hdrop : ((vals values).take e.val).drop i.val =
+        x.val :: ((vals values).take e.val).drop (i.val + 1) := by
+      rw [List.drop_eq_getElem_cons (by rw [List.length_take, vals_length]; omega)]
+      simp [hx, vals_getElem]
+    wp_checked_mul' hchk | next hnext hle
+    · wp_ok (by rw [hinv, hdrop]; simp [checkedProd, not_le.2 hchk])
+    · wp_step_i values i as i1 hi1
+      wp_ok ⟨by rw [hinv, hdrop]; simp [checkedProd, hle, hnext, hi1], by omega⟩
+  · wp_ok (by rw [hinv, List.drop_of_length_le (by simp; omega), checkedProd]; rfl)
   · rfl
 
 theorem fold_dims_spec (ms : Slice Std.Usize) (position extra : Std.Usize) :

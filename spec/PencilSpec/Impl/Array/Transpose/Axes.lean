@@ -102,94 +102,87 @@ private def pa_va_post (dims : Std.Usize) (axes : Slice Std.Usize) :
 
 private lemma pa_clear_flags_spec (seen : Slice Bool) :
     clear_flags seen ⦃ s => s.length = seen.length ∧ ∀ x < seen.length, s.val[x]! = false ⦄ := by
-  wp_loop clear_flags clear_flags_loop
+  wp_slice_loop clear_flags clear_flags_loop body clear_flags_loop.body
     measure (fun st : Slice Bool × Std.Usize => seen.length - st.2.val)
     inv (fun st : Slice Bool × Std.Usize => st.1.length = seen.length ∧
       st.2.val ≤ seen.length ∧ ∀ x < st.2.val, st.1.val[x]! = false)
-  · rintro ⟨s, j⟩ ⟨hl, hj, hv⟩
-    dsimp only at hl hj hv
-    unfold clear_flags_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.update_spec s j false hlt') as s2 rfl
-      wp_bind (add_one_spec s j hlt') => j1 hj1
-      simp only [WP.spec_ok]
-      refine ⟨⟨by simp [hl], by omega, ?_⟩, by omega⟩
-      intro x hx
-      by_cases hxj : x = j.val
-      · subst hxj
-        simp [hlt']
-      · have := hv x (by omega)
-        simp only [List.getElem!_eq_getElem?_getD, Slice.set_val_eq] at this ⊢
-        rw [List.getElem?_set_ne (Ne.symm hxj), this]
-    · simp only [WP.spec_ok]
-      exact ⟨hl, fun x hx => hv x (by omega)⟩
-  · exact ⟨rfl, by simp, by simp⟩
+    as ⟨s, j⟩ ⟨hl, hj, hv⟩ if hlt' | hge
+  · wp_upd s j false as s2 rfl
+    wp_step_i s j as j1 hj1
+    simp only [WP.spec_ok]
+    refine ⟨⟨by simp [hl], by omega, ?_⟩, by omega⟩
+    intro x hx
+    by_cases hxj : x = j.val
+    · subst hxj
+      simp [hlt']
+    · have := hv x (by omega)
+      simp only [List.getElem!_eq_getElem?_getD, Slice.set_val_eq] at this ⊢
+      rw [List.getElem?_set_ne (Ne.symm hxj), this]
+  · simp only [WP.spec_ok]
+    exact ⟨hl, fun x hx => hv x (by omega)⟩
 
 private lemma pa_mark_axes_spec (dims : Std.Usize) (axes : Slice Std.Usize) (seen : Slice Bool)
     (hl : seen.length = dims.val) (hf : ∀ x < dims.val, seen.val[x]! = false) :
     mark_axes axes seen ⦃ pa_va_post dims axes ⦄ := by
-  wp_loop mark_axes mark_axes_loop
+  wp_slice_loop' mark_axes mark_axes_loop body mark_axes_loop.body
     measure (fun st : Slice Bool × Std.Usize => axes.length - st.2.val)
     inv (fun st : Slice Bool × Std.Usize => st.1.length = dims.val ∧
       st.2.val ≤ axes.length ∧ (∀ t < st.2.val, ¬ pa_bad dims.val (vals axes) t) ∧
       ∀ x < dims.val, st.1.val[x]! = decide (x ∈ (vals axes).take st.2.val))
-  · rintro ⟨s, j⟩ ⟨hs, hj, hg, hv⟩
-    dsimp only at hs hj hg hv
-    unfold mark_axes_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec axes j hlt') as axis rfl
-      have hax : (vals axes)[j.val]! = (axes.val[j.val]).val := vals_get axes j.val hlt'
-      have hsome : axes.val[j.val]? = some axes.val[j.val] := List.getElem?_eq_getElem _
-      by_cases hge : axes.val[j.val] >= Slice.len s
-      · have hge' : dims.val ≤ (axes.val[j.val]).val := by
-          have := hge; simp only [ge_iff_le, UScalar.le_equiv, Slice.len_val] at this; omega
-        simp only [hge, ↓reduceIte, WP.spec_ok, pa_va_post]
-        rw [pa_fba_some _ _ j.val (by simpa using hlt') (Or.inl (by omega)) hg]
-        exact ⟨hs, ⟨_, hsome, by simp [hge']⟩, hv⟩
-      · have hlt2 : (axes.val[j.val]).val < dims.val := by
-          have := hge; simp only [ge_iff_le, UScalar.le_equiv, Slice.len_val, not_le] at this
-          omega
-        have hlt3 : (axes.val[j.val]).val < s.val.length := by
-          have := hs; simp only [Slice.length] at this; omega
-        simp only [hge, ↓reduceIte]
-        wp_bind (Slice.index_usize_spec s _ hlt3) as b rfl
-        have hb : s.val[(axes.val[j.val]).val] =
-            decide ((axes.val[j.val]).val ∈ (vals axes).take j.val) := by
-          rw [← hv _ hlt2, getElem!_pos]
-        by_cases hdup : (axes.val[j.val]).val ∈ (vals axes).take j.val
-        · simp only [hb, hdup, decide_true, ↓reduceIte, WP.spec_ok, pa_va_post]
-          rw [pa_fba_some _ _ j.val (by simpa using hlt') (Or.inr (by rw [hax]; exact hdup)) hg]
-          exact ⟨hs, ⟨_, hsome, by simp [Nat.not_le.2 hlt2]⟩, hv⟩
-        · simp only [hb, hdup, decide_false, Bool.false_eq_true, ↓reduceIte]
-          wp_bind (Slice.update_spec s _ true (by omega)) as s2 rfl
-          wp_bind (add_one_spec axes j hlt') => j1 hj1
-          simp only [WP.spec_ok]
-          have htake : (vals axes).take (j.val + 1) =
-              (vals axes).take j.val ++ [(axes.val[j.val]).val] := by
-            rw [List.take_add_one, List.getElem?_eq_getElem (by simpa using hlt')]
-            simp [vals]
-          refine ⟨⟨by simp [hs], by omega, ?_, ?_⟩, by omega⟩
-          · intro t ht
-            rw [hj1] at ht
-            rcases Nat.lt_succ_iff_lt_or_eq.1 ht with ht | rfl
-            · exact hg t ht
-            · rintro (h | h)
-              · rw [hax] at h; omega
-              · rw [hax] at h; exact hdup h
-          · intro x hx
-            rw [hj1, htake]
-            by_cases hxa : x = (axes.val[j.val]).val
-            · subst hxa
-              simp [hs, hlt2]
-            · have := hv x hx
-              simp only [List.getElem!_eq_getElem?_getD, Slice.set_val_eq] at this ⊢
-              rw [List.getElem?_set_ne (Ne.symm hxa), this]
-              simp [hxa]
-    · simp only [WP.spec_ok, pa_va_post]
-      have hj' : j.val = axes.length := by omega
-      rw [pa_fba_none _ _ (by simpa [hj'] using hg)]
-      refine ⟨hs, trivial, fun x hx => ?_⟩
-      rw [hv x hx, hj', ← vals_length, List.take_length]
+    as ⟨s, j⟩ ⟨hs, hj, hg, hv⟩ if hlt' | hge
+  · wp_idx axes j as axis rfl
+    have hax : (vals axes)[j.val]! = (axes.val[j.val]).val := vals_get axes j.val hlt'
+    have hsome : axes.val[j.val]? = some axes.val[j.val] := List.getElem?_eq_getElem _
+    by_cases hge : axes.val[j.val] >= Slice.len s
+    · have hge' : dims.val ≤ (axes.val[j.val]).val := by
+        have := hge; simp only [ge_iff_le, UScalar.le_equiv, Slice.len_val] at this; omega
+      simp only [hge, ↓reduceIte, WP.spec_ok, pa_va_post]
+      rw [pa_fba_some _ _ j.val (by simpa using hlt') (Or.inl (by omega)) hg]
+      exact ⟨hs, ⟨_, hsome, by simp [hge']⟩, hv⟩
+    · have hlt2 : (axes.val[j.val]).val < dims.val := by
+        have := hge; simp only [ge_iff_le, UScalar.le_equiv, Slice.len_val, not_le] at this
+        omega
+      have hlt3 : (axes.val[j.val]).val < s.val.length := by
+        have := hs; simp only [Slice.length] at this; omega
+      simp only [hge, ↓reduceIte]
+      wp_bind (Slice.index_usize_spec s _ hlt3) as b rfl
+      have hb : s.val[(axes.val[j.val]).val] =
+          decide ((axes.val[j.val]).val ∈ (vals axes).take j.val) := by
+        rw [← hv _ hlt2, getElem!_pos]
+      by_cases hdup : (axes.val[j.val]).val ∈ (vals axes).take j.val
+      · simp only [hb, hdup, decide_true, ↓reduceIte, WP.spec_ok, pa_va_post]
+        rw [pa_fba_some _ _ j.val (by simpa using hlt') (Or.inr (by rw [hax]; exact hdup)) hg]
+        exact ⟨hs, ⟨_, hsome, by simp [Nat.not_le.2 hlt2]⟩, hv⟩
+      · simp only [hb, hdup, decide_false, Bool.false_eq_true, ↓reduceIte]
+        wp_bind (Slice.update_spec s _ true (by omega)) as s2 rfl
+        wp_step_i axes j as j1 hj1
+        simp only [WP.spec_ok]
+        have htake : (vals axes).take (j.val + 1) =
+            (vals axes).take j.val ++ [(axes.val[j.val]).val] := by
+          rw [List.take_add_one, List.getElem?_eq_getElem (by simpa using hlt')]
+          simp [vals]
+        refine ⟨⟨by simp [hs], by omega, ?_, ?_⟩, by omega⟩
+        · intro t ht
+          rw [hj1] at ht
+          rcases Nat.lt_succ_iff_lt_or_eq.1 ht with ht | rfl
+          · exact hg t ht
+          · rintro (h | h)
+            · rw [hax] at h; omega
+            · rw [hax] at h; exact hdup h
+        · intro x hx
+          rw [hj1, htake]
+          by_cases hxa : x = (axes.val[j.val]).val
+          · subst hxa
+            simp [hs, hlt2]
+          · have := hv x hx
+            simp only [List.getElem!_eq_getElem?_getD, Slice.set_val_eq] at this ⊢
+            rw [List.getElem?_set_ne (Ne.symm hxa), this]
+            simp [hxa]
+  · simp only [WP.spec_ok, pa_va_post]
+    have hj' : j.val = axes.length := by omega
+    rw [pa_fba_none _ _ (by simpa [hj'] using hg)]
+    refine ⟨hs, trivial, fun x hx => ?_⟩
+    rw [hv x hx, hj', ← vals_length, List.take_length]
   · exact ⟨hl, by simp, fun t ht => absurd ht (by simp), fun x hx => by simp [hf x hx]⟩
 
 private lemma pa_validate_axes_spec (dims : Std.Usize) (axes : Slice Std.Usize)
@@ -221,42 +214,38 @@ private lemma pa_write_inverse_spec (axes inverse : Slice Std.Usize)
     (hb : ∀ a ∈ vals axes, a < inverse.length) (hnd : (vals axes).Nodup) :
     write_inverse axes inverse ⦃ inv' => inv'.length = inverse.length ∧
       ∀ p < axes.length, (vals inv')[(vals axes)[p]!]! = p ⦄ := by
-  wp_loop write_inverse write_inverse_loop
+  wp_slice_loop write_inverse write_inverse_loop body write_inverse_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize => axes.length - st.2.val)
     inv (fun st : Slice Std.Usize × Std.Usize => st.1.length = inverse.length ∧
       st.2.val ≤ axes.length ∧ ∀ p < st.2.val, (vals st.1)[(vals axes)[p]!]! = p)
-  · rintro ⟨v, j⟩ ⟨hl, hj, hv⟩
-    dsimp only at hl hj hv
-    unfold write_inverse_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec axes j hlt') as axis rfl
-      have hax : (vals axes)[j.val]! = (axes.val[j.val]).val := vals_get axes j.val hlt'
-      have hin : (axes.val[j.val]).val < v.length := by
-        rw [hl, ← hax]
-        apply hb
-        rw [getElem!_pos (vals axes) j.val (by simpa using hlt')]
-        exact List.getElem_mem _
-      wp_bind (Slice.update_spec v _ j hin) as v2 rfl
-      wp_bind (add_one_spec axes j hlt') => j1 hj1
-      simp only [WP.spec_ok]
-      refine ⟨⟨by simp [hl], by omega, ?_⟩, by omega⟩
-      intro p hp
-      rw [hj1] at hp
-      rw [vals_set, List.getElem!_eq_getElem?_getD]
-      rcases Nat.lt_succ_iff_lt_or_eq.1 hp with hp | rfl
-      · have hne : (vals axes)[p]! ≠ (axes.val[j.val]).val := by
-          rw [← hax, getElem!_pos (vals axes) p (by rw [vals_length]; omega),
-            getElem!_pos (vals axes) j.val (by simpa using hlt')]
-          intro he
-          have := (List.Nodup.getElem_inj_iff hnd).1 he
-          omega
-        rw [List.getElem?_set_ne (Ne.symm hne), ← List.getElem!_eq_getElem?_getD]
-        exact hv p hp
-      · rw [hax, List.getElem?_set_self (by simpa using hin)]
-        rfl
-    · simp only [WP.spec_ok]
-      exact ⟨hl, fun p hp => hv p (by omega)⟩
-  · exact ⟨rfl, by simp, fun p hp => absurd hp (by simp)⟩
+    as ⟨v, j⟩ ⟨hl, hj, hv⟩ if hlt' | hge
+  · wp_idx axes j as axis rfl
+    have hax : (vals axes)[j.val]! = (axes.val[j.val]).val := vals_get axes j.val hlt'
+    have hin : (axes.val[j.val]).val < v.length := by
+      rw [hl, ← hax]
+      apply hb
+      rw [getElem!_pos (vals axes) j.val (by simpa using hlt')]
+      exact List.getElem_mem _
+    wp_bind (Slice.update_spec v _ j hin) as v2 rfl
+    wp_step_i axes j as j1 hj1
+    simp only [WP.spec_ok]
+    refine ⟨⟨by simp [hl], by omega, ?_⟩, by omega⟩
+    intro p hp
+    rw [hj1] at hp
+    rw [vals_set, List.getElem!_eq_getElem?_getD]
+    rcases Nat.lt_succ_iff_lt_or_eq.1 hp with hp | rfl
+    · have hne : (vals axes)[p]! ≠ (axes.val[j.val]).val := by
+        rw [← hax, getElem!_pos (vals axes) p (by rw [vals_length]; omega),
+          getElem!_pos (vals axes) j.val (by simpa using hlt')]
+        intro he
+        have := (List.Nodup.getElem_inj_iff hnd).1 he
+        omega
+      rw [List.getElem?_set_ne (Ne.symm hne), ← List.getElem!_eq_getElem?_getD]
+      exact hv p hp
+    · rw [hax, List.getElem?_set_self (by simpa using hin)]
+      rfl
+  · simp only [WP.spec_ok]
+    exact ⟨hl, fun p hp => hv p (by omega)⟩
 
 private lemma pa_mem_of_nodup (l : List ℕ) (hb : ∀ a ∈ l, a < l.length) (hnd : l.Nodup) (a : ℕ)
     (ha : a < l.length) : a ∈ l := by
@@ -468,41 +457,34 @@ private lemma pa_scatter_spec (axes values o0 : Slice Std.Usize)
     (h : axes.length = values.length) (hb : ∀ a ∈ vals axes, a < o0.length) :
     scatter axes values o0 ⦃ o => vals o = ((vals axes).zip (vals values)).foldl
       (fun acc p => acc.set p.1 p.2) (vals o0) ⦄ := by
-  wp_loop scatter scatter_loop
+  wp_slice_loop scatter scatter_loop body scatter_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize => axes.length - st.2.val)
     inv (fun st : Slice Std.Usize × Std.Usize => st.1.length = o0.length ∧
       st.2.val ≤ axes.length ∧ vals st.1 =
         (((vals axes).zip (vals values)).take st.2.val).foldl
           (fun acc p => acc.set p.1 p.2) (vals o0))
-  · rintro ⟨o, j⟩ ⟨hl, hj, hv⟩
-    dsimp only at hl hj hv
-    unfold scatter_loop.body
-    by_cases hlt : j < Slice.len axes
-    · have hlt' : j.val < axes.length := by simpa using hlt
-      have hltv' : j.val < values.length := by omega
-      simp only [hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec values j hltv') as x rfl
-      wp_bind (Slice.index_usize_spec axes j hlt') as axis rfl
-      have hax : (vals axes)[j.val]! = (axes.val[j.val]).val := vals_get axes j.val hlt'
-      have hin : (axes.val[j.val]).val < o.length := by
-        rw [hl, ← hax]
-        apply hb
-        rw [getElem!_pos (vals axes) j.val (by simpa using hlt')]
-        exact List.getElem_mem _
-      wp_bind (Slice.update_spec o _ _ hin) as o2 rfl
-      wp_bind (add_one_spec axes j hlt') => j1 hj1
-      simp only [WP.spec_ok]
-      refine ⟨⟨by simp [hl], by omega, ?_⟩, by omega⟩
-      rw [vals_set, hv, hj1, List.take_add_one, List.foldl_append]
-      have hz : ((vals axes).zip (vals values))[j.val]? =
-          some ((axes.val[j.val]).val, (values.val[j.val]).val) := by
-        simp [vals, hlt', hltv']
-      rw [hz]
-      rfl
-    · have hge : axes.length ≤ j.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      rw [hv, List.take_of_length_le (by simp only [List.length_zip, vals_length]; omega)]
-  · exact ⟨rfl, by simp, by simp⟩
+    as ⟨o, j⟩ ⟨hl, hj, hv⟩ if hlt | hlt
+  · have hltv' : j.val < values.length := by omega
+    wp_idx values j as x rfl
+    wp_idx axes j as axis rfl
+    have hax : (vals axes)[j.val]! = (axes.val[j.val]).val := vals_get axes j.val hlt
+    have hin : (axes.val[j.val]).val < o.length := by
+      rw [hl, ← hax]
+      apply hb
+      rw [getElem!_pos (vals axes) j.val (by simpa using hlt)]
+      exact List.getElem_mem _
+    wp_bind (Slice.update_spec o _ _ hin) as o2 rfl
+    wp_step_i axes j as j1 hj1
+    simp only [WP.spec_ok]
+    refine ⟨⟨by simp [hl], by omega, ?_⟩, by omega⟩
+    rw [vals_set, hv, hj1, List.take_add_one, List.foldl_append]
+    have hz : ((vals axes).zip (vals values))[j.val]? =
+        some ((axes.val[j.val]).val, (values.val[j.val]).val) := by
+      simp [vals, hlt, hltv']
+    rw [hz]
+    rfl
+  · simp only [WP.spec_ok]
+    rw [hv, List.take_of_length_le (by simp only [List.length_zip, vals_length]; omega)]
 
 private lemma pa_foldl_set_length (ps : List (ℕ × ℕ)) (init : List ℕ) :
     (ps.foldl (fun acc p => acc.set p.1 p.2) init).length = init.length := by
@@ -667,66 +649,62 @@ private lemma pa_fsc_spec (src dst : Slice Std.Usize) (h : src.length = dst.leng
     find_single_change src dst ⦃ o => ∀ k, (∃ u : Std.Usize, o = some u ∧ u.val = k) ↔
         (k < src.length ∧ (vals src)[k]! ≠ (vals dst)[k]! ∧
           ∀ j < src.length, (vals src)[j]! ≠ (vals dst)[j]! → j = k) ⦄ := by
-  wp_loop find_single_change find_single_change_loop
+  wp_slice_loop find_single_change find_single_change_loop body find_single_change_loop.body
     measure (fun st : Option Std.Usize × Std.Usize => src.length - st.2.val)
     inv (fun st : Option Std.Usize × Std.Usize => st.2.val ≤ src.length ∧
       (∀ j < st.2.val, (vals src)[j]! ≠ (vals dst)[j]! → ∃ u, st.1 = some u ∧ u.val = j) ∧
       (∀ u, st.1 = some u → u.val < st.2.val ∧ (vals src)[u.val]! ≠ (vals dst)[u.val]!))
-  · rintro ⟨c, j⟩ ⟨hj, hall, hc⟩
-    dsimp only at hj hall hc
-    unfold find_single_change_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hltd : j.val < dst.length := by omega
-      wp_bind (Slice.index_usize_spec src j hlt') as x rfl
-      wp_bind (Slice.index_usize_spec dst j hltd) as y rfl
-      have hs := vals_get src j.val hlt'
-      have hd := vals_get dst j.val hltd
-      by_cases hne : (src.val[j.val]).val = (dst.val[j.val]).val
-      · simp only [usize_bne_false hne, Bool.false_eq_true, ↓reduceIte]
-        wp_bind (add_one_spec src j hlt') => j1 hj1
+    as ⟨c, j⟩ ⟨hj, hall, hc⟩ if hlt' | hge
+  · have hltd : j.val < dst.length := by omega
+    wp_idx src j as x rfl
+    wp_idx dst j as y rfl
+    have hs := vals_get src j.val hlt'
+    have hd := vals_get dst j.val hltd
+    by_cases hne : (src.val[j.val]).val = (dst.val[j.val]).val
+    · simp only [usize_bne_false hne, Bool.false_eq_true, ↓reduceIte]
+      wp_step_i src j as j1 hj1
+      simp only [WP.spec_ok]
+      refine ⟨⟨by omega, fun t ht hdiff => ?_, fun u hu => ?_⟩, by omega⟩
+      · rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1 ▸ ht) with ht | rfl
+        · exact hall t ht hdiff
+        · exact absurd (by rw [hs, hd, hne]) hdiff
+      · obtain ⟨h1, h2⟩ := hc u hu
+        exact ⟨by omega, h2⟩
+    · have hdiff : (vals src)[j.val]! ≠ (vals dst)[j.val]! := by rw [hs, hd]; exact hne
+      simp only [usize_bne_true hne, ↓reduceIte]
+      cases c with
+      | some u =>
+        simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte, WP.spec_ok]
+        intro k
+        simp only [reduceCtorEq, false_and, exists_false, false_iff]
+        rintro ⟨-, -, huniq⟩
+        obtain ⟨hu1, hu2⟩ := hc u rfl
+        have e1 := huniq j.val hlt' hdiff
+        have e2 := huniq u.val (by omega) hu2
+        omega
+      | none =>
+        simp only [core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true,
+          ↓reduceIte]
+        wp_step_i src j as j1 hj1
         simp only [WP.spec_ok]
-        refine ⟨⟨by omega, fun t ht hdiff => ?_, fun u hu => ?_⟩, by omega⟩
+        refine ⟨⟨by omega, fun t ht hd' => ?_, fun u hu => ?_⟩, by omega⟩
         · rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1 ▸ ht) with ht | rfl
-          · exact hall t ht hdiff
-          · exact absurd (by rw [hs, hd, hne]) hdiff
-        · obtain ⟨h1, h2⟩ := hc u hu
-          exact ⟨by omega, h2⟩
-      · have hdiff : (vals src)[j.val]! ≠ (vals dst)[j.val]! := by rw [hs, hd]; exact hne
-        simp only [usize_bne_true hne, ↓reduceIte]
-        cases c with
-        | some u =>
-          simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte, WP.spec_ok]
-          intro k
-          simp only [reduceCtorEq, false_and, exists_false, false_iff]
-          rintro ⟨-, -, huniq⟩
-          obtain ⟨hu1, hu2⟩ := hc u rfl
-          have e1 := huniq j.val hlt' hdiff
-          have e2 := huniq u.val (by omega) hu2
-          omega
-        | none =>
-          simp only [core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true,
-            ↓reduceIte]
-          wp_bind (add_one_spec src j hlt') => j1 hj1
-          simp only [WP.spec_ok]
-          refine ⟨⟨by omega, fun t ht hd' => ?_, fun u hu => ?_⟩, by omega⟩
-          · rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1 ▸ ht) with ht | rfl
-            · obtain ⟨u, hu, -⟩ := hall t ht hd'
-              cases hu
-            · exact ⟨j, rfl, rfl⟩
-          · cases hu
-            exact ⟨by omega, hdiff⟩
-    · simp only [WP.spec_ok]
-      intro k
-      constructor
-      · rintro ⟨u, rfl, rfl⟩
-        obtain ⟨h1, h2⟩ := hc u rfl
-        refine ⟨by omega, h2, fun t ht hd' => ?_⟩
-        obtain ⟨u', hu', rfl⟩ := hall t (by omega) hd'
-        cases hu'
-        rfl
-      · rintro ⟨hk, hdk, -⟩
-        exact hall k (by omega) hdk
-  · exact ⟨by simp, fun t ht => absurd ht (by simp), fun u hu => by cases hu⟩
+          · obtain ⟨u, hu, -⟩ := hall t ht hd'
+            cases hu
+          · exact ⟨j, rfl, rfl⟩
+        · cases hu
+          exact ⟨by omega, hdiff⟩
+  · simp only [WP.spec_ok]
+    intro k
+    constructor
+    · rintro ⟨u, rfl, rfl⟩
+      obtain ⟨h1, h2⟩ := hc u rfl
+      refine ⟨by omega, h2, fun t ht hd' => ?_⟩
+      obtain ⟨u', hu', rfl⟩ := hall t (by omega) hd'
+      cases hu'
+      rfl
+    · rintro ⟨hk, hdk, -⟩
+      exact hall k (by omega) hdk
 
 theorem single_changed_axis_length_mismatch (src dst : Slice Std.Usize)
     (h : src.length ≠ dst.length) : single_changed_axis src dst = ok (.Err .LengthMismatch) := by

@@ -27,23 +27,20 @@ open PencilSpec.Impl.RefinementCommon
 
 private lemma contains_zero_loop_spec (values : Slice Std.Usize) (i : Std.Usize) :
     contains_zero_loop values i ⦃ b => b = decide (0 ∈ (vals values).drop i.val) ⦄ := by
-  wp_loop contains_zero_loop
+  wp_slice_loop contains_zero_loop body contains_zero_loop.body
     measure (fun j : Std.Usize => values.length - j.val)
     inv (fun j : Std.Usize =>
       decide (0 ∈ (vals values).drop j.val) = decide (0 ∈ (vals values).drop i.val))
-  · intro j hj
-    unfold contains_zero_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec values j hlt') as x rfl
-      rw [vals_drop values j.val hlt'] at hj
-      by_cases hz : values.val[j.val] = 0#usize
-      · simp only [hz, ↓reduceIte, WP.spec_ok]; rw [← hj, hz]; simp
-      · simp only [hz, ↓reduceIte]
-        have hz' : (values.val[j.val]).val ≠ 0 := by rwa [ne_eq, ← usize_eq_zero_iff]
-        wp_add_one_slice values j hlt' as j1 hj1'
-        wp_ok ⟨by rw [← hj, hj1']; simp [Ne.symm hz'], by omega⟩
-    · simp only [WP.spec_ok]; rw [← hj, List.drop_of_length_le (by simpa using hge)]; simp
-  · rfl
+    as j hj if hlt' | hge
+  · wp_idx values j as x rfl
+    rw [vals_drop values j.val hlt'] at hj
+    by_cases hz : values.val[j.val] = 0#usize
+    · simp only [hz, ↓reduceIte, WP.spec_ok]; rw [← hj, hz]; simp
+    · simp only [hz, ↓reduceIte]
+      have hz' : (values.val[j.val]).val ≠ 0 := by rwa [ne_eq, ← usize_eq_zero_iff]
+      wp_add_one_slice values j hlt' as j1 hj1'
+      wp_ok ⟨by rw [← hj, hj1']; simp [Ne.symm hz'], by omega⟩
+  · simp only [WP.spec_ok]; rw [← hj, List.drop_of_length_le (by simpa using hge)]; simp
 
 private lemma checked_product_loop_spec (values : Slice Std.Usize) (product i : Std.Usize)
     (hnz : 0 ∉ vals values) (hp : product.val = ((vals values).take i.val).prod) :
@@ -51,23 +48,20 @@ private lemma checked_product_loop_spec (values : Slice Std.Usize) (product i : 
       match r with
       | .Ok p => (vals values).prod ≤ Usize.max ∧ p.val = (vals values).prod
       | .Err e => Usize.max < (vals values).prod ∧ e = .SizeOverflow ⦄ := by
-  wp_loop checked_product_loop
+  wp_slice_loop' checked_product_loop body checked_product_loop.body
     measure (fun st : Std.Usize × Std.Usize => values.length - st.2.val)
     inv (fun st : Std.Usize × Std.Usize => st.1.val = ((vals values).take st.2.val).prod)
-  · rintro ⟨q, j⟩ hq
-    dsimp only at hq
-    unfold checked_product_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec values j hlt') as x rfl
-      have htake : ((vals values).take (j.val + 1)).prod = q.val * (values.val[j.val]).val := by
-        rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_getElem, hq]
-      wp_checked_mul hchk | z hz
-      · have := prod_take_le_of_no_zero (vals values) hnz (j.val + 1)
-        wp_ok ⟨by omega, rfl⟩
-      · wp_add_one_slice values j hlt' as j1 hj1'
-        wp_ok ⟨by rw [hj1', htake, hz], by omega⟩
-    · rw [List.take_of_length_le (by simpa using hge)] at hq
-      wp_ok ⟨hq ▸ usize_val_le_max q, hq⟩
+    as ⟨q, j⟩ hq if hlt' | hge
+  · wp_idx values j as x rfl
+    have htake : ((vals values).take (j.val + 1)).prod = q.val * (values.val[j.val]).val := by
+      rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_getElem, hq]
+    wp_checked_mul hchk | z hz
+    · have := prod_take_le_of_no_zero (vals values) hnz (j.val + 1)
+      wp_ok ⟨by omega, rfl⟩
+    · wp_add_one_slice values j hlt' as j1 hj1'
+      wp_ok ⟨by rw [hj1', htake, hz], by omega⟩
+  · rw [List.take_of_length_le (by simpa using hge)] at hq
+    wp_ok ⟨hq ▸ usize_val_le_max q, hq⟩
   · exact hp
 
 /-- `checked_product` is total and computes the exact product of its input; any zero entry
@@ -161,70 +155,67 @@ private def cmo_Inv (shape indices : Slice Std.Usize) (st : Std.Usize × Std.Usi
 private lemma cmo_loop_spec (shape indices : Slice Std.Usize)
     (hlen : shape.length = indices.length) :
     column_major_offset_loop shape indices 0#usize 1#usize 0#usize ⦃ cmo_Post shape indices ⦄ := by
-  wp_loop column_major_offset_loop
+  wp_slice_loop' column_major_offset_loop body column_major_offset_loop.body
     measure (fun st : Std.Usize × Std.Usize × Std.Usize => shape.length - st.2.2.val)
     inv (cmo_Inv shape indices)
-  · rintro ⟨o, s, j⟩ ⟨hle, hprev, ho, hs⟩
-    dsimp only at hle hprev ho hs ⊢
-    unfold column_major_offset_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hlti : j.val < indices.length := hlen ▸ hlt'
-      have hs' := hs hlt'
-      wp_bind (Slice.index_usize_spec shape j hlt') as e rfl
-      wp_bind (Slice.index_usize_spec indices j hlti) as x rfl
-      have hgs := vals_getD shape j.val hlt'
-      have hgi := vals_getD indices j.val hlti
-      by_cases hge : indices.val[j.val] ≥ shape.val[j.val]
-      · simp only [hge, ↓reduceIte]
-        wp_ok ⟨j.val, hlt', hprev, by rw [hgs, hgi]; simpa using hge, rfl, hgi.symm, hgs.symm⟩
-      · have hin : (vals indices).getD j.val 0 < (vals shape).getD j.val 0 := by
-          rw [hgs, hgi]; simpa using hge
-        simp only [hge, ↓reduceIte]
-        have hin' : (indices.val[j.val]).val < (shape.val[j.val]).val := by rwa [hgs, hgi] at hin
-        have hts := cmo_take_succ shape j.val hlt'
-        have hti := cmo_take_succ indices j.val hlti
-        have hprodS : ((vals shape).take (j.val + 1)).prod =
-            ((vals shape).take j.val).prod * (shape.val[j.val]).val := by
-          rw [hts, List.prod_append, List.prod_singleton]
-        have hoffS : colMajorOffset ((vals shape).take (j.val + 1))
-            ((vals indices).take (j.val + 1)) =
-            o.val + (indices.val[j.val]).val * ((vals shape).take j.val).prod := by
-          rw [hts, hti, colMajorOffset_append _ _ _ _ (by simp [hlen]), ho]
-        have hstep : CmoStepOk (vals shape) (vals indices) j.val ↔
-            ((indices.val[j.val]).val * s.val ≤ Usize.max ∧
-              o.val + (indices.val[j.val]).val * s.val ≤ Usize.max ∧
-              (j.val + 1 < shape.length → s.val * (shape.val[j.val]).val ≤ Usize.max)) := by
-          unfold CmoStepOk; rw [hgs, hgi, hprodS, hoffS, ← hs', vals_length]
-          exact and_iff_right hin'
-        have herr (hf : ¬ CmoStepOk (vals shape) (vals indices) j.val) :
-            cmo_Post shape indices (.Err .SizeOverflow) := ⟨j.val, hlt', hprev, hin, hf⟩
-        wp_checked_mul' hc1 | v hv hle1
-        · wp_ok (herr fun h => by have := (hstep.1 h).1; omega)
-        · wp_checked_add' hc2 | w hw hle2
-          · wp_ok (herr fun h => by have := (hstep.1 h).2.1; omega)
-          · wp_add_one_slice shape j hlt' as j1 hj1'
-            have hoffW : w.val = colMajorOffset ((vals shape).take j1.val)
-                ((vals indices).take j1.val) := by rw [hj1', hoffS, hw, hv, hs']
-            have hprevW (hok : CmoStepOk (vals shape) (vals indices) j.val) :
-                ∀ b < j1.val, CmoStepOk (vals shape) (vals indices) b := fun b hb => by
-              rcases Nat.lt_or_ge b j.val with h | h
-              · exact hprev b h
-              · exact (show b = j.val by omega) ▸ hok
-            wp_if_lt hlt2 hlt2_raw | hge2_raw
-            · wp_checked_mul' hc3 | z hz hle3
-              · wp_ok (herr fun h => by have := (hstep.1 h).2.2 (hj1' ▸ hlt2_raw); omega)
-              · simp only [WP.spec_ok, cmo_Inv]
-                have hok := hstep.2 ⟨hle1, hv ▸ hle2, fun _ => hle3⟩
-                exact ⟨⟨by omega, hprevW hok, hoffW, fun _ => by rw [hj1', hprodS, hz, hs']⟩,
-                  by omega⟩
+    as ⟨o, s, j⟩ ⟨hle, hprev, ho, hs⟩ if hlt' | hge
+  · have hlti : j.val < indices.length := hlen ▸ hlt'
+    have hs' := hs hlt'
+    wp_idx shape j as e rfl
+    wp_idx indices j as x rfl
+    have hgs := vals_getD shape j.val hlt'
+    have hgi := vals_getD indices j.val hlti
+    by_cases hge : indices.val[j.val] ≥ shape.val[j.val]
+    · simp only [hge, ↓reduceIte]
+      wp_ok ⟨j.val, hlt', hprev, by rw [hgs, hgi]; simpa using hge, rfl, hgi.symm, hgs.symm⟩
+    · have hin : (vals indices).getD j.val 0 < (vals shape).getD j.val 0 := by
+        rw [hgs, hgi]; simpa using hge
+      simp only [hge, ↓reduceIte]
+      have hin' : (indices.val[j.val]).val < (shape.val[j.val]).val := by rwa [hgs, hgi] at hin
+      have hts := cmo_take_succ shape j.val hlt'
+      have hti := cmo_take_succ indices j.val hlti
+      have hprodS : ((vals shape).take (j.val + 1)).prod =
+          ((vals shape).take j.val).prod * (shape.val[j.val]).val := by
+        rw [hts, List.prod_append, List.prod_singleton]
+      have hoffS : colMajorOffset ((vals shape).take (j.val + 1))
+          ((vals indices).take (j.val + 1)) =
+          o.val + (indices.val[j.val]).val * ((vals shape).take j.val).prod := by
+        rw [hts, hti, colMajorOffset_append _ _ _ _ (by simp [hlen]), ho]
+      have hstep : CmoStepOk (vals shape) (vals indices) j.val ↔
+          ((indices.val[j.val]).val * s.val ≤ Usize.max ∧
+            o.val + (indices.val[j.val]).val * s.val ≤ Usize.max ∧
+            (j.val + 1 < shape.length → s.val * (shape.val[j.val]).val ≤ Usize.max)) := by
+        unfold CmoStepOk; rw [hgs, hgi, hprodS, hoffS, ← hs', vals_length]
+        exact and_iff_right hin'
+      have herr (hf : ¬ CmoStepOk (vals shape) (vals indices) j.val) :
+          cmo_Post shape indices (.Err .SizeOverflow) := ⟨j.val, hlt', hprev, hin, hf⟩
+      wp_checked_mul' hc1 | v hv hle1
+      · wp_ok (herr fun h => by have := (hstep.1 h).1; omega)
+      · wp_checked_add' hc2 | w hw hle2
+        · wp_ok (herr fun h => by have := (hstep.1 h).2.1; omega)
+        · wp_add_one_slice shape j hlt' as j1 hj1'
+          have hoffW : w.val = colMajorOffset ((vals shape).take j1.val)
+              ((vals indices).take j1.val) := by rw [hj1', hoffS, hw, hv, hs']
+          have hprevW (hok : CmoStepOk (vals shape) (vals indices) j.val) :
+              ∀ b < j1.val, CmoStepOk (vals shape) (vals indices) b := fun b hb => by
+            rcases Nat.lt_or_ge b j.val with h | h
+            · exact hprev b h
+            · exact (show b = j.val by omega) ▸ hok
+          wp_if_lt hlt2 hlt2_raw | hge2_raw
+          · wp_checked_mul' hc3 | z hz hle3
+            · wp_ok (herr fun h => by have := (hstep.1 h).2.2 (hj1' ▸ hlt2_raw); omega)
             · simp only [WP.spec_ok, cmo_Inv]
-              have hok := hstep.2 ⟨hle1, hv ▸ hle2, fun h => by omega⟩
-              exact ⟨⟨by omega, hprevW hok, hoffW, fun h => by omega⟩, by omega⟩
-    · simp only [WP.spec_ok, cmo_Post]
-      have hj : j.val = shape.length := by omega
-      refine ⟨hj ▸ hprev, ?_⟩
-      rw [ho, List.take_of_length_le (by rw [vals_length]; omega),
-        List.take_of_length_le (by rw [vals_length]; omega)]
+              have hok := hstep.2 ⟨hle1, hv ▸ hle2, fun _ => hle3⟩
+              exact ⟨⟨by omega, hprevW hok, hoffW, fun _ => by rw [hj1', hprodS, hz, hs']⟩,
+                by omega⟩
+          · simp only [WP.spec_ok, cmo_Inv]
+            have hok := hstep.2 ⟨hle1, hv ▸ hle2, fun h => by omega⟩
+            exact ⟨⟨by omega, hprevW hok, hoffW, fun h => by omega⟩, by omega⟩
+  · simp only [WP.spec_ok, cmo_Post]
+    have hj : j.val = shape.length := by omega
+    refine ⟨hj ▸ hprev, ?_⟩
+    rw [ho, List.take_of_length_le (by rw [vals_length]; omega),
+      List.take_of_length_le (by rw [vals_length]; omega)]
   · refine ⟨by simp, by simp, by simp [colMajorOffset], fun _ => by simp⟩
 
 private lemma cmo_exists (shape indices : Slice Std.Usize)
@@ -442,7 +433,7 @@ private def ws_post (dims out : Slice Std.Usize) :
 
 private lemma ws_loop_spec (dims out : Slice Std.Usize) (hlen : dims.length = out.length) :
     write_strides_loop dims out 1#usize 0#usize ⦃ ws_post dims out ⦄ := by
-  wp_loop write_strides_loop
+  wp_slice_loop' write_strides_loop body write_strides_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => dims.length - st.2.2.val)
     inv (fun st : Slice Std.Usize × Std.Usize × Std.Usize =>
       st.1.length = out.length ∧ st.2.2.val ≤ dims.length ∧
@@ -450,34 +441,31 @@ private lemma ws_loop_spec (dims out : Slice Std.Usize) (hlen : dims.length = ou
         (vals out).drop st.2.2.val ∧
       st.2.1.val = ((vals dims).take st.2.2.val).prod ∧
       ∀ i ≤ st.2.2.val, ((vals dims).take i).prod ≤ Usize.max)
-  · rintro ⟨o, s, j⟩ ⟨hol, hj, ho, hs, hfit⟩
-    dsimp only at hol hj ho hs hfit
-    unfold write_strides_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_mut_usize_spec o j (by omega)) as ⟨x, back⟩ ⟨_, rfl⟩
-      wp_bind (Slice.index_usize_spec dims j hlt') as d rfl
-      have hE : (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims))[j.val]'(by simpa) =
-          s.val := by rw [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_get _ _ (by simpa), hs]
-      have hset : vals (o.set j s) =
-          (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (j.val + 1) ++
-            (vals out).drop (j.val + 1) := by
-        rw [vals_set, ho]
-        exact list_set_step _ _ _ _ (by simpa) (by rw [vals_length]; omega) hE.symm
-      have htake : ((vals dims).take (j.val + 1)).prod = s.val * (dims.val[j.val]).val := by
-        rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_getElem, hs]
-      wp_checked_mul' hchk | z hz hz1
-      · wp_ok ⟨rfl, j.val, hlt', hfit, by omega, hset⟩
-      · wp_add_one_slice dims j hlt' as j1 hj1'
-        wp_ok
-        refine ⟨⟨by simp [hol], by omega, by rw [hj1']; exact hset, by rw [hj1', htake, hz],
-          fun i hi => ?_⟩, by omega⟩
-        rcases Nat.lt_or_ge i (j.val + 1) with h | h
-        · exact hfit i (by omega)
-        · rw [show i = j.val + 1 by omega, htake]; exact hz1
-    · have hje : j.val = dims.length := by omega
-      wp_ok ⟨hje ▸ hfit, by
-        rw [ho, hje, List.take_of_length_le (by simp),
-          List.drop_of_length_le (by rw [vals_length]; omega), List.append_nil]⟩
+    as ⟨o, s, j⟩ ⟨hol, hj, ho, hs, hfit⟩ if hlt' | hge
+  · wp_idx_mut o j as ⟨x, back⟩ ⟨_, rfl⟩
+    wp_idx dims j as d rfl
+    have hE : (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims))[j.val]'(by simpa) =
+        s.val := by rw [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_get _ _ (by simpa), hs]
+    have hset : vals (o.set j s) =
+        (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)).take (j.val + 1) ++
+          (vals out).drop (j.val + 1) := by
+      rw [vals_set, ho]
+      exact list_set_step _ _ _ _ (by simpa) (by rw [vals_length]; omega) hE.symm
+    have htake : ((vals dims).take (j.val + 1)).prod = s.val * (dims.val[j.val]).val := by
+      rw [List.prod_take_succ _ _ (by simpa using hlt'), vals_getElem, hs]
+    wp_checked_mul' hchk | z hz hz1
+    · wp_ok ⟨rfl, j.val, hlt', hfit, by omega, hset⟩
+    · wp_add_one_slice dims j hlt' as j1 hj1'
+      wp_ok
+      refine ⟨⟨by simp [hol], by omega, by rw [hj1']; exact hset, by rw [hj1', htake, hz],
+        fun i hi => ?_⟩, by omega⟩
+      rcases Nat.lt_or_ge i (j.val + 1) with h | h
+      · exact hfit i (by omega)
+      · rw [show i = j.val + 1 by omega, htake]; exact hz1
+  · have hje : j.val = dims.length := by omega
+    wp_ok ⟨hje ▸ hfit, by
+      rw [ho, hje, List.take_of_length_le (by simp),
+        List.drop_of_length_le (by rw [vals_length]; omega), List.append_nil]⟩
   · refine ⟨rfl, by simp, by simp, by simp, fun i hi => ?_⟩
     obtain rfl : i = 0 := by simpa using hi
     simpa using usize_val_le_max 1#usize

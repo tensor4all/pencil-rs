@@ -41,64 +41,58 @@ private def ami_carry_post (shape idx : Slice Std.Usize) :
 
 private lemma ami_carry_spec (shape idx : Slice Std.Usize) (hlen : shape.length = idx.length) :
     carry_position shape idx ⦃ ami_carry_post shape idx ⦄ := by
-  wp_loop carry_position carry_position_loop
+  wp_slice_loop carry_position carry_position_loop body carry_position_loop.body
     measure (fun j : Std.Usize => shape.length - j.val)
     inv (fun j : Std.Usize => j.val ≤ shape.length ∧ ∀ b < j.val, ami_good shape idx b)
-  · rintro j ⟨hj, hgood⟩
-    unfold carry_position_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec shape j hlt') as x rfl
-      wp_bind (Slice.index_usize_spec idx j (by omega)) as y rfl
-      have hS := vals_getD shape j.val hlt'
-      have hI := vals_getD idx j.val (by omega)
-      by_cases hz : shape.val[j.val] = 0#usize
-      · simp only [hz, ↓reduceIte]
-        wp_ok ⟨j.val, hlt', hgood, Or.inl ⟨by rw [hS, hz]; rfl, rfl⟩⟩
-      · have hz' : 0 < (shape.val[j.val]).val :=
-          Nat.pos_of_ne_zero (by rwa [ne_eq, ← usize_eq_zero_iff])
-        simp only [hz, ↓reduceIte]
-        by_cases hge : idx.val[j.val] ≥ shape.val[j.val]
-        · have hge' : (shape.val[j.val]).val ≤ (idx.val[j.val]).val := by simpa using hge
-          simp only [hge, ↓reduceIte]
-          wp_ok ⟨j.val, hlt', hgood, Or.inr ⟨by omega, by omega, _, _, _, rfl, hI.symm, hS.symm,
-            rfl⟩⟩
-        · have hlt2 : (idx.val[j.val]).val < (shape.val[j.val]).val := by simpa using hge
-          simp only [hge, ↓reduceIte]
-          wp_bind (Usize.sub_spec (y := 1#usize) (by simp; omega)) => m hm
-          have hm' : m.val = (shape.val[j.val]).val - 1 := by simp at hm; exact hm.1
-          by_cases hl : idx.val[j.val] < m
-          · have hl' : (idx.val[j.val]).val < m.val := by simpa using hl
-            simp only [hl, ↓reduceIte]; wp_ok ⟨by omega, hgood, fun _ => ⟨by omega, by omega⟩⟩
-          · have hl' : m.val ≤ (idx.val[j.val]).val := by simpa using hl
-            simp only [hl, ↓reduceIte]
-            wp_add_one_slice shape j hlt' as j1 hj1'
-            wp_ok
-            refine ⟨⟨by omega, fun b hb => ?_⟩, by omega⟩
-            rcases Nat.lt_or_ge b j.val with h | h
-            · exact hgood b h
-            · exact (show b = j.val by omega) ▸ ⟨by omega, by omega⟩
-    · wp_ok ⟨hj, hgood, fun h => absurd h (by omega)⟩
-  · exact ⟨by simp, fun b hb => absurd hb (by simp)⟩
+    as j ⟨hj, hgood⟩ if hlt' | hge
+  · wp_idx shape j as x rfl
+    wp_idx idx j as y rfl
+    have hS := vals_getD shape j.val hlt'
+    have hI := vals_getD idx j.val (by omega)
+    by_cases hz : shape.val[j.val] = 0#usize
+    · simp only [hz, ↓reduceIte]
+      wp_ok ⟨j.val, hlt', hgood, Or.inl ⟨by rw [hS, hz]; rfl, rfl⟩⟩
+    · have hz' : 0 < (shape.val[j.val]).val :=
+        Nat.pos_of_ne_zero (by rwa [ne_eq, ← usize_eq_zero_iff])
+      simp only [hz, ↓reduceIte]
+      by_cases hge : idx.val[j.val] ≥ shape.val[j.val]
+      · have hge' : (shape.val[j.val]).val ≤ (idx.val[j.val]).val := by simpa using hge
+        simp only [hge, ↓reduceIte]
+        wp_ok ⟨j.val, hlt', hgood, Or.inr ⟨by omega, by omega, _, _, _, rfl, hI.symm, hS.symm,
+          rfl⟩⟩
+      · have hlt2 : (idx.val[j.val]).val < (shape.val[j.val]).val := by simpa using hge
+        simp only [hge, ↓reduceIte]
+        wp_bind (Usize.sub_spec (y := 1#usize) (by simp; omega)) => m hm
+        have hm' : m.val = (shape.val[j.val]).val - 1 := by simp at hm; exact hm.1
+        by_cases hl : idx.val[j.val] < m
+        · have hl' : (idx.val[j.val]).val < m.val := by simpa using hl
+          simp only [hl, ↓reduceIte]; wp_ok ⟨by omega, hgood, fun _ => ⟨by omega, by omega⟩⟩
+        · have hl' : m.val ≤ (idx.val[j.val]).val := by simpa using hl
+          simp only [hl, ↓reduceIte]
+          wp_add_one_slice shape j hlt' as j1 hj1'
+          wp_ok
+          refine ⟨⟨by omega, fun b hb => ?_⟩, by omega⟩
+          rcases Nat.lt_or_ge b j.val with h | h
+          · exact hgood b h
+          · exact (show b = j.val by omega) ▸ ⟨by omega, by omega⟩
+  · wp_ok ⟨hj, hgood, fun h => absurd h (by omega)⟩
 
 private lemma ami_zero_prefix_spec (m : Slice Std.Usize) (e : Std.Usize) (he : e.val ≤ m.length) :
     zero_prefix m e ⦃ m' => m'.length = m.length ∧
       vals m' = (List.replicate m.length 0).take e.val ++ (vals m).drop e.val ⦄ := by
-  wp_loop zero_prefix zero_prefix_loop
+  wp_usize_loop zero_prefix zero_prefix_loop body zero_prefix_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize => e.val - st.2.val)
     inv (fun st : Slice Std.Usize × Std.Usize => st.1.length = m.length ∧ st.2.val ≤ e.val ∧
       vals st.1 = (List.replicate m.length 0).take st.2.val ++ (vals m).drop st.2.val)
-  · rintro ⟨m1, j⟩ ⟨hl, hj, hv⟩
-    dsimp only at hl hj hv
-    unfold zero_prefix_loop.body
-    wp_if_ult hlt hlt' | hge
-    · wp_bind (Slice.update_spec m1 j 0#usize (by omega)) as m2 rfl
-      have := usize_val_le_max e
-      wp_add_one j as j1 hj1'
-      have hjm : j.val < m.length := by omega
-      wp_ok ⟨⟨by simp [hl], by omega, by
-        rw [vals_set, hv, hj1']
-        exact list_set_step _ _ _ _ (by simpa using hjm) (by simpa using hjm) (by simp)⟩, by omega⟩
-    · rw [show j.val = e.val by omega] at hv; wp_ok ⟨hl, hv⟩
+    as ⟨m1, j⟩ ⟨hl, hj, hv⟩ if hlt' | hge
+  · wp_upd m1 j 0#usize as m2 rfl
+    have := usize_val_le_max e
+    wp_add_one j as j1 hj1'
+    have hjm : j.val < m.length := by omega
+    wp_ok ⟨⟨by simp [hl], by omega, by
+      rw [vals_set, hv, hj1']
+      exact list_set_step _ _ _ _ (by simpa using hjm) (by simpa using hjm) (by simp)⟩, by omega⟩
+  · rw [show j.val = e.val by omega] at hv; wp_ok ⟨hl, hv⟩
   · exact ⟨rfl, by simp, by simp⟩
 
 /-- List-level odometer step: bump the first coordinate that is not last, zero the ones before. -/
@@ -174,12 +168,12 @@ private lemma ami_step_spec (shape idx : Slice Std.Usize) (h : shape.length = id
   have h0i : 0 < idx.length := h ▸ h0s
   have hS := vals_getD shape 0 h0s
   have hI := vals_getD idx 0 h0i
-  wp_bind (Slice.index_usize_spec shape 0#usize (by simpa using h0s)) as e rfl
+  wp_idx shape 0#usize as e rfl
   by_cases hz : shape.val[(0#usize : Std.Usize).val] = 0#usize
   · simp only [hz, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]; wp_ok (Or.inr ⟨rfl, rfl⟩)
   have hz_val : (shape.val[0]'h0s).val ≠ 0 := fun h0 => hz ((usize_eq_zero_iff _).2 h0)
   simp only [bne_iff_ne, ne_eq, hz, not_false_eq_true, ↓reduceIte]
-  wp_bind (Slice.index_usize_spec idx 0#usize (by simpa using h0i)) as x rfl
+  wp_idx idx 0#usize as x rfl
   wp_bind (Usize.sub_spec (x := shape.val[(0#usize : Std.Usize).val]) (y := 1#usize)
     (by simp; omega)) => e1 he1
   have he1' : e1.val = (shape.val[0]'h0s).val - 1 := by simpa using he1.1
@@ -190,7 +184,7 @@ private lemma ami_step_spec (shape idx : Slice Std.Usize) (h : shape.length = id
     simp only [hl, ↓reduceIte]
     have := usize_val_le_max (shape.val[0]'h0s)
     wp_bind (Usize.add_spec (y := 1#usize) (by simp; omega)) => i2 hi2
-    wp_bind (Slice.update_spec idx 0#usize i2 (by simpa using h0i)) as m rfl
+    wp_upd idx 0#usize i2 as m rfl
     wp_ok (Or.inl ⟨rfl, h0s, by omega, by omega, by simp, by rw [vals_set, hI]; simp [hi2]⟩)
   · simp only [hl, ↓reduceIte]; wp_ok (Or.inr ⟨rfl, rfl⟩)
 
@@ -216,7 +210,7 @@ private lemma ami_spec (shape idx : Slice Std.Usize) :
           (vals idx).set p.val ((vals idx).getD p.val 0 + 1) else vals idx)
       · wp_if_lt hpl hps | hge
         · have hpl' : p.val < idx.length := h ▸ hps
-          wp_bind (Slice.index_usize_spec idx p hpl') as x rfl
+          wp_idx idx p as x rfl
           obtain ⟨_, hlt⟩ := hstop hps
           have hI := vals_getD idx p.val hpl'
           have := usize_val_le_max (shape.val[p.val]'hps)
@@ -329,55 +323,52 @@ private lemma ve_loop_spec (input output : Slice Std.Usize) (hlen : input.length
     (j : Std.Usize) :
     validate_extents_loop input output j
       ⦃ ve_post (ve_rest (vals input) (vals output) j.val) ⦄ := by
-  wp_loop validate_extents_loop
+  wp_slice_loop validate_extents_loop body validate_extents_loop.body
     measure (fun k : Std.Usize => input.length - k.val)
     inv (fun k : Std.Usize =>
       ve_rest (vals input) (vals output) k.val = ve_rest (vals input) (vals output) j.val)
-  · intro k hk
-    unfold validate_extents_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hlo : k.val < output.length := hlen ▸ hlt'
-      wp_bind (Slice.index_usize_spec input k hlt') as x rfl
-      wp_bind (Slice.index_usize_spec output k hlo) as y rfl
-      have hcons : ve_rest (vals input) (vals output) k.val =
-          (ve_step ((input.val[k.val].val, output.val[k.val].val), k.val)).or
-            (ve_rest (vals input) (vals output) (k.val + 1)) := by
-        rw [ve_rest, vals_drop input k.val hlt', vals_drop output k.val hlo, List.zip_cons_cons,
-          List.zipIdx_cons, List.findSome?_cons]
-        cases ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) <;> rfl
-      have hmax : k.val + (1#usize : Std.Usize).val ≤ Usize.max := by
-        have := slice_len_le_max input; simp; omega
-      have hnext (hn : ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) = none) :
-          (k + 1#usize) ⦃ k1 => ve_rest (vals input) (vals output) k1.val =
-          ve_rest (vals input) (vals output) j.val ∧ input.length - k1.val < input.length - k.val ⦄
-          := by
-        apply WP.spec_mono (Usize.add_spec hmax)
-        intro k1 hk1
-        have hk1' : k1.val = k.val + 1 := by simpa using hk1
-        refine ⟨?_, by omega⟩
-        rw [← hk, hcons, hn, hk1', Option.none_or]
-      by_cases heq : input.val[k.val] = output.val[k.val]
+    as k hk if hlt' | hge
+  · have hlo : k.val < output.length := hlen ▸ hlt'
+    wp_idx input k as x rfl
+    wp_idx output k as y rfl
+    have hcons : ve_rest (vals input) (vals output) k.val =
+        (ve_step ((input.val[k.val].val, output.val[k.val].val), k.val)).or
+          (ve_rest (vals input) (vals output) (k.val + 1)) := by
+      rw [ve_rest, vals_drop input k.val hlt', vals_drop output k.val hlo, List.zip_cons_cons,
+        List.zipIdx_cons, List.findSome?_cons]
+      cases ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) <;> rfl
+    have hmax : k.val + (1#usize : Std.Usize).val ≤ Usize.max := by
+      have := slice_len_le_max input; simp; omega
+    have hnext (hn : ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) = none) :
+        (k + 1#usize) ⦃ k1 => ve_rest (vals input) (vals output) k1.val =
+        ve_rest (vals input) (vals output) j.val ∧ input.length - k1.val < input.length - k.val ⦄
+        := by
+      apply WP.spec_mono (Usize.add_spec hmax)
+      intro k1 hk1
+      have hk1' : k1.val = k.val + 1 := by simpa using hk1
+      refine ⟨?_, by omega⟩
+      rw [← hk, hcons, hn, hk1', Option.none_or]
+    by_cases heq : input.val[k.val] = output.val[k.val]
+    · have hn : ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) = none := by
+        simp [ve_step, heq]
+      simp only [heq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+      exact WP.spec_bind (hnext hn) (fun k1 h => by simpa using h)
+    · simp only [bne_iff_ne, ne_eq, heq, not_false_eq_true, ↓reduceIte]
+      by_cases h1 : input.val[k.val] = 1#usize
       · have hn : ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) = none := by
-          simp [ve_step, heq]
-        simp only [heq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+          simp [ve_step, h1]
+        simp only [h1, not_true_eq_false, ↓reduceIte]
         exact WP.spec_bind (hnext hn) (fun k1 h => by simpa using h)
-      · simp only [bne_iff_ne, ne_eq, heq, not_false_eq_true, ↓reduceIte]
-        by_cases h1 : input.val[k.val] = 1#usize
-        · have hn : ve_step ((input.val[k.val].val, output.val[k.val].val), k.val) = none := by
-            simp [ve_step, h1]
-          simp only [h1, not_true_eq_false, ↓reduceIte]
-          exact WP.spec_bind (hnext hn) (fun k1 h => by simpa using h)
-        · simp only [h1, not_false_eq_true, ↓reduceIte, WP.spec_ok]
-          have hv : input.val[k.val].val ≠ output.val[k.val].val :=
-            fun h => heq (UScalar.eq_of_val_eq h)
-          have hv1 : input.val[k.val].val ≠ 1 :=
-            fun h => h1 (UScalar.eq_of_val_eq (by simpa using h))
-          rw [← hk, hcons]
-          simp [ve_post, ve_step, hv, hv1]
-    · simp only [WP.spec_ok]
-      rw [← hk, ve_rest, List.drop_of_length_le (by simpa using hge)]
-      simp [ve_post]
-  · rfl
+      · simp only [h1, not_false_eq_true, ↓reduceIte, WP.spec_ok]
+        have hv : input.val[k.val].val ≠ output.val[k.val].val :=
+          fun h => heq (UScalar.eq_of_val_eq h)
+        have hv1 : input.val[k.val].val ≠ 1 :=
+          fun h => h1 (UScalar.eq_of_val_eq (by simpa using h))
+        rw [← hk, hcons]
+        simp [ve_post, ve_step, hv, hv1]
+  · simp only [WP.spec_ok]
+    rw [← hk, ve_rest, List.drop_of_length_le (by simpa using hge)]
+    simp [ve_post]
 
 private lemma ve_rest_zero (input output : List ℕ) (h : input.length = output.length) :
     PencilSpec.Spec.Array.ArrayOps.extentError none input output = ve_rest input output 0 := by
@@ -468,8 +459,8 @@ private lemma bl_body_spec (out : Std.Usize)
     have hko : k.val < output_strides.length := ho ▸ hlt'
     have hkd : k.val < dims.length := hd ▸ hlt'
     have hks : k.val < strides.length := hs ▸ hlt'
-    wp_bind (Slice.index_usize_spec output_dims k hlt') as e rfl
-    wp_bind (Slice.index_usize_spec output_strides k hko) as os rfl
+    wp_idx output_dims k as e rfl
+    wp_idx output_strides k as os rfl
     by_cases he0 : output_dims.val[k.val] = 0#usize
     · simp only [he0, ↓reduceIte]; wp_ok (Or.inl (by rw [vals_getD _ _ hlt', he0]; rfl))
     by_cases ho0 : output_strides.val[k.val] = 0#usize
@@ -479,9 +470,9 @@ private lemma bl_body_spec (out : Std.Usize)
     have ho0' : output_strides.val[k.val].val ≠ 0 := by rwa [ne_eq, ← usize_eq_zero_iff]
     wp_bind (Usize.div_spec out ho0') as q hq
     wp_bind (Usize.rem_spec q he0') as idx hidx
-    wp_bind (Slice.index_usize_spec dims k hkd) as dk rfl
+    wp_idx dims k as dk rfl
     wp_bind (bl_coord_spec dims.val[k.val] idx) as c hc
-    wp_bind (Slice.index_usize_spec strides k hks) as sk rfl
+    wp_idx strides k as sk rfl
     have hterm : bl_term out.val (vals output_dims) (vals dims) (vals strides)
         (vals output_strides) k.val = c.val * strides.val[k.val].val := by
       rw [bl_term, vals_getD _ _ hlt', vals_getD _ _ hkd, vals_getD _ _ hks, vals_getD _ _ hko, hc,

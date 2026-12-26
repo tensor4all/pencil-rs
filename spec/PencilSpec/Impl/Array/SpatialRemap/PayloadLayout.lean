@@ -177,7 +177,7 @@ private lemma pd_body_spec (q : pd_Ctx) (extra : Std.Usize) (hlen : q.SameLen)
   dsimp only at hle hnone hl1 hl2 hl3 hl4 hv1 hv2 hv3 hv4 ⊢
   unfold scale_peers_loop.body
   wp_if_lt hlt hp | hge
-  · wp_bind (Slice.index_usize_spec q.rrc peer hp) => x1 hx1
+  · wp_idx q.rrc peer as x1 hx1
     wp_bind (Slice.index_usize_spec q.rrd peer (by omega)) => x2 hx2
     wp_bind (Slice.index_usize_spec q.rc peer (by omega)) => x3 hx3
     wp_bind (Slice.index_usize_spec q.rd peer (by omega)) => x4 hx4
@@ -726,16 +726,7 @@ theorem payload_layout_refines_spec (rrc rrd rc rd : Slice Std.I32)
     cases Result.ok_injective hr₁; cases Result.ok_injective hr₂
     exact ⟨hrr, hA', hB', hC', hD', hvpS, hvpR⟩
   · intro hnot
-    classical
-    have hex : ∃ k, k < cs.val ∧ ¬ ((ivals rrc)[k]! * extra.val ≤ I32.max ∧
-        (ivals rrd)[k]! * extra.val ≤ I32.max ∧ (ivals rc)[k]! * extra.val ≤ I32.max ∧
-        (ivals rd)[k]! * extra.val ≤ I32.max) := by
-      by_contra hne
-      exact hnot fun p hp => by
-        by_contra hc
-        exact hne ⟨p, hp, hc⟩
-    obtain ⟨hk, hkc⟩ := Nat.find_spec hex
-    have hmin := fun p (hp : p < Nat.find hex) => Nat.find_min hex hp
+    obtain ⟨k, hk, hkc, hmin⟩ := pc_first_fail hnot
     have hbd : ∀ p < cs.val, ((ivals rrc)[p]!).toNat * extra.val ≤ Usize.max ∧
         ((ivals rrd)[p]!).toNat * extra.val ≤ Usize.max ∧
         ((ivals rc)[p]!).toNat * extra.val ≤ Usize.max ∧
@@ -750,18 +741,16 @@ theorem payload_layout_refines_spec (rrc rrd rc rd : Slice Std.I32)
         le_trans (Nat.mul_le_mul_right _ (by omega)) hb.2.1⟩
     obtain ⟨sent, hfk⟩ := pd_peer_mpi _ _ _ _ _ _ (hn2 _ hk).1 (hn2 _ hk).2 (hn1 _ hk).1
       (hn1 _ hk).2 (hbd _ hk).1 (hbd _ hk).2.1 (hbd _ hk).2.2.1 (hbd _ hk).2.2.2 hkc
-    have hbefore : ∀ p < Nat.find hex,
+    have hbefore : ∀ p < k,
         peerFailure (ivals rrc) (ivals rrd) (ivals rc) (ivals rd) extra.val p = none := by
       intro p hp
       have hpc : p < cs.val := by omega
-      have hcond := hmin p hp
-      simp only [hpc, true_and, not_not] at hcond
-      obtain ⟨q1, q2, q3, q4⟩ := hcond
+      obtain ⟨q1, q2, q3, q4⟩ := hmin p hp
       exact pd_peer_none _ _ _ _ _ _ (hn2 p hpc).1 (hn2 p hpc).2 (hn1 p hpc).1 (hn1 p hpc).2
         q1 q2 q3 q4
     obtain ⟨a'', b'', c'', d'', hf2, -⟩ :=
       fill_scaled_payload_layout_peer_failure rrc rrd rc rd extra sendLen recvLen sc sd rcc rcd hlen
-        (Nat.find hex) (by omega) _ sent hfk hbefore
+        k (by omega) _ sent hfk hbefore
     rw [hfill] at hf2
     have heq := Result.ok_injective hf2
     simp only [Prod.mk.injEq] at heq

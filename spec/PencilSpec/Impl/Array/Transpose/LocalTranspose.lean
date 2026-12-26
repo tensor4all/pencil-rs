@@ -43,49 +43,46 @@ private lemma pd_lsv_spec (S P Q : Slice Std.Usize) (hP : P.length = S.length)
       | .Ok _ => ∀ i < S.length, ¬ pd_bad (vals S) (vals P) (vals Q) i
       | .Err e => e = .PreparationFailed ∧
           ∃ i < S.length, pd_bad (vals S) (vals P) (vals Q) i ⦄ := by
-  wp_loop local_shape_valid local_shape_valid_loop
+  wp_slice_loop local_shape_valid local_shape_valid_loop body local_shape_valid_loop.body
     measure (fun i : Std.Usize => S.length - i.val)
     inv (fun i : Std.Usize => i.val ≤ S.length ∧
       ∀ j < i.val, ¬ pd_bad (vals S) (vals P) (vals Q) j)
-  · rintro i ⟨hle, hprev⟩
-    unfold local_shape_valid_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hS := vals_get S i.val hlt'
-      have hPv := vals_get P i.val (hP ▸ hlt')
-      have hQv := vals_get Q i.val (hQ ▸ hlt')
-      have hlP : i.val < P.length := hP ▸ hlt'
-      have hlQ : i.val < Q.length := hQ ▸ hlt'
-      wp_bind (Slice.index_usize_spec S i hlt') as x rfl
-      by_cases h0 : S.val[i.val] = 0#usize
-      · simp only [h0, ↓reduceIte, WP.spec_ok]
-        exact ⟨trivial, i.val, hlt', Or.inl (by rw [hS, h0]; rfl)⟩
-      simp only [h0, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec P i (hP ▸ hlt')) as y rfl
-      by_cases hp : P.val[i.val] ≥ Slice.len S
-      · simp only [hp, ↓reduceIte, WP.spec_ok]
-        exact ⟨trivial, i.val, hlt', Or.inr (Or.inl (by rw [hPv, vals_length]; simpa using hp))⟩
-      simp only [hp, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec Q i (hQ ▸ hlt')) as z rfl
-      by_cases hq : Q.val[i.val] ≥ Slice.len S
-      · simp only [hq, ↓reduceIte, WP.spec_ok]
-        exact ⟨trivial, i.val, hlt', Or.inr (Or.inr (by rw [hQv, vals_length]; simpa using hq))⟩
-      simp only [hq, ↓reduceIte]
-      have := slice_len_le_max S
-      wp_add_one i as i1 hi1'
-      simp only [WP.spec_ok]
-      refine ⟨⟨by omega, fun j hj => ?_⟩, by omega⟩
-      rcases Nat.lt_or_ge j i.val with h | h
-      · exact hprev j h
-      obtain rfl : j = i.val := by omega
-      have h0' : (S.val[i.val]).val ≠ 0 := fun e => h0 (UScalar.eq_of_val_eq (by simpa using e))
-      have hp' : (P.val[i.val]).val < S.length := by simpa using hp
-      have hq' : (Q.val[i.val]).val < S.length := by simpa using hq
-      unfold pd_bad
-      rw [hS, hPv, hQv, vals_length]
-      omega
-    · simp only [WP.spec_ok]
-      exact fun j hj => hprev j (by omega)
-  · exact ⟨by simp, fun j hj => absurd hj (Nat.not_lt_zero j)⟩
+    as i ⟨hle, hprev⟩ if hlt' | hge
+  · have hS := vals_get S i.val hlt'
+    have hPv := vals_get P i.val (hP ▸ hlt')
+    have hQv := vals_get Q i.val (hQ ▸ hlt')
+    have hlP : i.val < P.length := hP ▸ hlt'
+    have hlQ : i.val < Q.length := hQ ▸ hlt'
+    wp_idx S i as x rfl
+    by_cases h0 : S.val[i.val] = 0#usize
+    · simp only [h0, ↓reduceIte, WP.spec_ok]
+      exact ⟨trivial, i.val, hlt', Or.inl (by rw [hS, h0]; rfl)⟩
+    simp only [h0, ↓reduceIte]
+    wp_idx P i as y rfl
+    by_cases hp : P.val[i.val] ≥ Slice.len S
+    · simp only [hp, ↓reduceIte, WP.spec_ok]
+      exact ⟨trivial, i.val, hlt', Or.inr (Or.inl (by rw [hPv, vals_length]; simpa using hp))⟩
+    simp only [hp, ↓reduceIte]
+    wp_idx Q i as z rfl
+    by_cases hq : Q.val[i.val] ≥ Slice.len S
+    · simp only [hq, ↓reduceIte, WP.spec_ok]
+      exact ⟨trivial, i.val, hlt', Or.inr (Or.inr (by rw [hQv, vals_length]; simpa using hq))⟩
+    simp only [hq, ↓reduceIte]
+    have := slice_len_le_max S
+    wp_add_one i as i1 hi1'
+    simp only [WP.spec_ok]
+    refine ⟨⟨by omega, fun j hj => ?_⟩, by omega⟩
+    rcases Nat.lt_or_ge j i.val with h | h
+    · exact hprev j h
+    obtain rfl : j = i.val := by omega
+    have h0' : (S.val[i.val]).val ≠ 0 := fun e => h0 (UScalar.eq_of_val_eq (by simpa using e))
+    have hp' : (P.val[i.val]).val < S.length := by simpa using hp
+    have hq' : (Q.val[i.val]).val < S.length := by simpa using hq
+    unfold pd_bad
+    rw [hS, hPv, hQv, vals_length]
+    omega
+  · simp only [WP.spec_ok]
+    exact fun j hj => hprev j (by omega)
 
 /-! ### `decode_logical` -/
 
@@ -93,36 +90,29 @@ private lemma pd_decode_spec (S out : Slice Std.Usize) (m : Std.Usize)
     (hlen : out.length = S.length) (hnz : ∀ i < S.length, (vals S)[i]! ≠ 0) :
     decode_logical m S out ⦃ o => o.length = out.length ∧
       vals o = colMajorDecode (vals S) m.val ⦄ := by
-  wp_loop decode_logical decode_logical_loop
+  wp_slice_loop decode_logical decode_logical_loop body decode_logical_loop.body
     measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => S.length - st.2.2.val)
     inv (fun st : Slice Std.Usize × Std.Usize × Std.Usize =>
       st.1.length = out.length ∧ st.2.2.val ≤ S.length ∧
       (vals st.1).take st.2.2.val ++ colMajorDecode ((vals S).drop st.2.2.val) st.2.1.val =
         colMajorDecode (vals S) m.val)
-  · rintro ⟨o, r, k⟩ ⟨hol, hk, hinv⟩
-    dsimp only at hol hk hinv ⊢
-    unfold decode_logical_loop.body
-    by_cases hlt : k < Slice.len S
-    · have hlt' : k.val < S.length := by simpa using hlt
-      simp only [hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec S k hlt') as e rfl
-      have he : (S.val[k.val]).val ≠ 0 := by rw [← vals_get]; exact hnz _ hlt'
-      wp_bind (Usize.rem_spec r he) => i1 hi1
-      wp_bind (Slice.update_spec o k i1 (by omega)) as o1 rfl
-      wp_bind (Usize.div_spec r he) => r1 hr1
-      have := slice_len_le_max S
-      wp_add_one k as k1 hk1'
-      simp only [WP.spec_ok]
-      refine ⟨⟨by simp [hol], by omega, ?_⟩, by omega⟩
-      rw [hk1', vals_set, hi1, list_take_set _ _ _ (by rw [vals_length]; omega), hr1,
-        List.append_assoc, List.singleton_append, ← hinv, vals_drop S k.val hlt']
-      rfl
-    · have hge : S.length ≤ k.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      rw [List.take_of_length_le (by rw [vals_length]; omega),
-        List.drop_of_length_le (by rw [vals_length]; omega)] at hinv
-      exact ⟨hol, by simpa [colMajorDecode] using hinv⟩
-  · simp
+    as ⟨o, r, k⟩ ⟨hol, hk, hinv⟩ if hlt | hlt
+  · wp_idx S k as e rfl
+    have he : (S.val[k.val]).val ≠ 0 := by rw [← vals_get]; exact hnz _ hlt
+    wp_bind (Usize.rem_spec r he) => i1 hi1
+    wp_bind (Slice.update_spec o k i1 (by omega)) as o1 rfl
+    wp_bind (Usize.div_spec r he) => r1 hr1
+    have := slice_len_le_max S
+    wp_add_one k as k1 hk1'
+    simp only [WP.spec_ok]
+    refine ⟨⟨by simp [hol], by omega, ?_⟩, by omega⟩
+    rw [hk1', vals_set, hi1, list_take_set _ _ _ (by rw [vals_length]; omega), hr1,
+      List.append_assoc, List.singleton_append, ← hinv, vals_drop S k.val hlt]
+    rfl
+  · simp only [WP.spec_ok]
+    rw [List.take_of_length_le (by rw [vals_length]; omega),
+      List.drop_of_length_le (by rw [vals_length]; omega)] at hinv
+    exact ⟨hol, by simpa [colMajorDecode] using hinv⟩
 
 /-! ### `permuted_offset` -/
 
@@ -187,9 +177,9 @@ private lemma pd_po_spec (E P G : Slice Std.Usize) (hP : P.length = E.length)
         have := prod_take_le_of_no_zero (vals E) hnz (j.val + 1)
         exact ⟨hlt2, hstep, by omega, hprod, by omega⟩
       simp only [hlt, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec P j hlt') as x rfl
-      wp_bind (Slice.index_usize_spec G (P.val[j.val]) hG) as idx rfl
-      wp_bind (Slice.index_usize_spec E j hltE) as ext rfl
+      wp_idx P j as x rfl
+      wp_idx G (P.val[j.val]) as idx rfl
+      wp_idx E j as ext rfl
       by_cases hge : G.val[(P.val[j.val]).val] ≥ E.val[j.val]
       · simp only [hge, ↓reduceIte, WP.spec_ok]
         intro hF hpm

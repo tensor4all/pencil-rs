@@ -37,7 +37,7 @@ private lemma clear_option_usize_spec (out : Slice (Option Std.Usize)) :
     inv (fun st => st.2.val ≤ out.length ∧ st.1.length = out.length ∧
       st.1.val = List.replicate st.2.val none ++ out.val.drop st.2.val)
     as ⟨s, i⟩ ⟨hi, hl, hs⟩ if hlt | hlt
-  · wp_bind (Slice.index_mut_usize_spec s i hlt) as ⟨o, back⟩ ⟨-, hback⟩
+  · wp_idx_mut s i as ⟨o, back⟩ ⟨-, hback⟩
     simp only [core.option.Option.take]
     wp_step_i s i as i1 hi1'
     simp only [WP.spec_ok, hback]

@@ -93,46 +93,43 @@ private lemma pe_inside_spec (lr region : Slice AxisRange) (hl : lr.length = reg
         (ends region)[a]! ≤ (ends lr)[a]!) → res = .Ok ()) ∧
       (res = .Ok () → ∀ a < region.length, (starts lr)[a]! ≤ (starts region)[a]! ∧
         (ends region)[a]! ≤ (ends lr)[a]!) ⦄ := by
-  wp_loop region_inside region_inside_loop
+  wp_slice_loop region_inside region_inside_loop body region_inside_loop.body
     measure (fun j : Std.Usize => region.length - j.val)
     inv (fun j => ∀ a < j.val, (starts lr)[a]! ≤ (starts region)[a]! ∧
       (ends region)[a]! ≤ (ends lr)[a]!)
-  · intro j hprev
-    unfold region_inside_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hlt2 : j.val < lr.length := by omega
-      wp_bind (Slice.index_usize_spec lr j hlt2) as x rfl
-      wp_bind (Slice.index_usize_spec region j hlt') as y rfl
-      have h1 := starts_get lr j.val hlt2
-      have h2 := starts_get region j.val hlt'
-      have h3 := ends_get lr j.val hlt2
-      have h4 := ends_get region j.val hlt'
-      by_cases hs : region.val[j.val].start < lr.val[j.val].start
-      · simp only [hs, ↓reduceIte]
-        refine (WP.spec_ok _).2 ⟨fun e he => by cases he; rfl, fun hall => ?_, fun h => by cases h⟩
-        have := (hall j.val hlt').1
-        have : region.val[j.val].start.val < lr.val[j.val].start.val := by simpa using hs
-        omega
-      simp only [hs, ↓reduceIte]
-      by_cases he : region.val[j.val].end > lr.val[j.val].end
-      · simp only [he, ↓reduceIte]
-        refine (WP.spec_ok _).2 ⟨fun e he => by cases he; rfl, fun hall => ?_, fun h => by cases h⟩
-        have := (hall j.val hlt').2
-        have : lr.val[j.val].end.val < region.val[j.val].end.val := by simpa using he
-        omega
-      simp only [he, ↓reduceIte]
-      wp_bind (add_one_spec region j hlt') => j1 hj1
-      simp only [WP.spec_ok]
-      refine ⟨fun a ha => ?_, by omega⟩
-      rw [hj1] at ha
-      rcases Nat.lt_succ_iff_lt_or_eq.1 ha with ha | rfl
-      · exact hprev a ha
-      · have : ¬ region.val[j.val].start.val < lr.val[j.val].start.val := by simpa using hs
-        have : ¬ lr.val[j.val].end.val < region.val[j.val].end.val := by simpa using he
-        omega
-    · exact (WP.spec_ok _).2 ⟨fun _ h => (nomatch h), fun _ => rfl,
-        fun _ a ha => hprev a (by omega)⟩
-  · intro _ h; exact absurd h (Nat.not_lt_zero _)
+    as j hprev if hlt' | hge
+  · have hlt2 : j.val < lr.length := by omega
+    wp_idx lr j as x rfl
+    wp_idx region j as y rfl
+    have h1 := starts_get lr j.val hlt2
+    have h2 := starts_get region j.val hlt'
+    have h3 := ends_get lr j.val hlt2
+    have h4 := ends_get region j.val hlt'
+    by_cases hs : region.val[j.val].start < lr.val[j.val].start
+    · simp only [hs, ↓reduceIte]
+      refine (WP.spec_ok _).2 ⟨fun e he => by cases he; rfl, fun hall => ?_, fun h => by cases h⟩
+      have := (hall j.val hlt').1
+      have : region.val[j.val].start.val < lr.val[j.val].start.val := by simpa using hs
+      omega
+    simp only [hs, ↓reduceIte]
+    by_cases he : region.val[j.val].end > lr.val[j.val].end
+    · simp only [he, ↓reduceIte]
+      refine (WP.spec_ok _).2 ⟨fun e he => by cases he; rfl, fun hall => ?_, fun h => by cases h⟩
+      have := (hall j.val hlt').2
+      have : lr.val[j.val].end.val < region.val[j.val].end.val := by simpa using he
+      omega
+    simp only [he, ↓reduceIte]
+    wp_step_i region j as j1 hj1
+    simp only [WP.spec_ok]
+    refine ⟨fun a ha => ?_, by omega⟩
+    rw [hj1] at ha
+    rcases Nat.lt_succ_iff_lt_or_eq.1 ha with ha | rfl
+    · exact hprev a ha
+    · have : ¬ region.val[j.val].start.val < lr.val[j.val].start.val := by simpa using hs
+      have : ¬ lr.val[j.val].end.val < region.val[j.val].end.val := by simpa using he
+      omega
+  · exact (WP.spec_ok _).2 ⟨fun _ h => (nomatch h), fun _ => rfl,
+      fun _ a ha => hprev a (by omega)⟩
 
 /-! ## The layout facts behind `validate_region_offsets` -/
 
@@ -211,94 +208,91 @@ private lemma pe_corner_spec {N : ℕ} (L : Layout N) (r : Region N) (lr : Slice
       | .Ok v => pe_Hyp lr lsm pa region L r → v.val = L.off (fun a => r.hi a - 1)
       | .Err e => e = .PreparationFailed ∧
           (pe_Hyp lr lsm pa region L r → Usize.max < L.localLen) ⦄ := by
-  wp_loop last_corner_offset last_corner_offset_loop
+  wp_slice_loop' last_corner_offset last_corner_offset_loop body last_corner_offset_loop.body
     measure (fun st : Std.Usize × Std.Usize × Std.Usize => pa.length - st.2.2.val)
     inv (fun st : Std.Usize × Std.Usize × Std.Usize => pe_Hyp lr lsm pa region L r →
       st.1.val = pe_S L r st.2.2.val ∧ st.1.val < pe_P L st.2.2.val ∧
       (st.2.2.val < N → st.2.1.val = pe_P L st.2.2.val))
-  · rintro ⟨off, st, k⟩ hinv
-    dsimp only at hinv
-    unfold last_corner_offset_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hk2 : k.val < lsm.length := by omega
-      wp_bind (Slice.index_usize_spec pa k hlt') as x rfl
-      have hpa (hH : pe_Hyp lr lsm pa region L r) :
-          ∃ hkN : k.val < N, (pa.val[k.val]).val = (L.perm ⟨k.val, hkN⟩).val ∧
-            region.length = N ∧ pa.length = N := by
-        have hN : pa.length = N := pe_len hH.perm
-        exact ⟨by omega, pe_at hH.perm k.val hlt' ⟨k.val, by omega⟩ rfl, pe_len hH.rs, hN⟩
-      by_cases hax : pa.val[k.val] >= Slice.len region
-      · simp only [hax, ↓reduceIte]
-        refine (WP.spec_ok _).2 ⟨rfl, fun hH => ?_⟩
-        obtain ⟨hkN, h1, h2, -⟩ := hpa hH
-        have : region.length ≤ (pa.val[k.val]).val := by simpa using hax
-        have := (L.perm ⟨k.val, hkN⟩).isLt; omega
-      have hx : (pa.val[k.val]).val < region.length := by simpa using hax
-      have hx2 : (pa.val[k.val]).val < lr.length := by omega
-      simp only [hax, ↓reduceIte]
-      have G (hH : pe_Hyp lr lsm pa region L r) :
-          (lr.val[(pa.val[k.val]).val]'hx2).start.val <
-            (region.val[(pa.val[k.val]).val]'hx).end.val ∧
-          (region.val[(pa.val[k.val]).val]'hx).end.val - 1 -
-            (lr.val[(pa.val[k.val]).val]'hx2).start.val < (lsm.val[k.val]'hk2).val ∧
-          off.val = pe_S L r k.val ∧ st.val = pe_P L k.val ∧
-          pe_S L r (k.val + 1) = pe_S L r k.val + ((region.val[(pa.val[k.val]).val]'hx).end.val -
-            1 - (lr.val[(pa.val[k.val]).val]'hx2).start.val) * pe_P L k.val ∧
-          pe_P L (k.val + 1) = pe_P L k.val * (lsm.val[k.val]'hk2).val ∧
-          pe_S L r (k.val + 1) < pe_P L (k.val + 1) ∧ pe_P L (k.val + 1) ≤ L.localLen ∧
-          pa.length = N := by
-        obtain ⟨hkN, hxa, -, hN⟩ := hpa hH
-        obtain ⟨hoff, hoffP, hst⟩ := hinv hH
-        have hE := pe_at hH.re _ hx _ hxa; have hS := pe_at hH.ls _ hx2 _ hxa
-        have hX := pe_at hH.shape k.val hk2 ⟨k.val, hkN⟩ rfl
-        obtain ⟨s1, s2, s3, s4⟩ := pe_step L r hH.pre k.val hkN (hoff ▸ hoffP)
-        have := hH.pre.lo_le (L.perm ⟨k.val, hkN⟩); have := hH.pre.hi_le (L.perm ⟨k.val, hkN⟩)
-        have := hH.pre.nonempty (L.perm ⟨k.val, hkN⟩)
-        have hidx : L.memIdx (fun a => r.hi a - 1) ⟨k.val, hkN⟩ =
-            r.hi (L.perm ⟨k.val, hkN⟩) - 1 - L.lo (L.perm ⟨k.val, hkN⟩) := rfl
-        have hext : L.memExt ⟨k.val, hkN⟩ =
-            L.hi (L.perm ⟨k.val, hkN⟩) - L.lo (L.perm ⟨k.val, hkN⟩) := rfl
-        rw [hE, hS, hX, hoff, hst hkN]; rw [hidx] at s1; rw [hext] at s2 ⊢
-        exact ⟨by omega, by omega, rfl, rfl, s1, s2, s3, s4, hN⟩
-      wp_bind (Slice.index_usize_spec region _ hx) as ar rfl
-      have hlt_ax : (lr.val[(pa.val[k.val]).val]'hx2).start.val <
-          (region.val[(pa.val[k.val]).val]'hx).«end».val := by
-        have := hlr_lt (pa.val[k.val]).val hx
-        rwa [starts_get _ _ hx2, ends_get _ _ hx] at this
-      wp_bind (Usize.sub_spec (y := 1#usize) (by simp; omega)) => v hv_pair
-      have hv : v.val = (region.val[(pa.val[k.val]).val]'hx).«end».val - 1 := by simpa using hv_pair.1
-      wp_bind (Slice.index_usize_spec lr _ hx2) as ar1 rfl
-      wp_bind (Usize.sub_spec (show (lr.val[(pa.val[k.val]).val]'hx2).start.val ≤ v.val by omega)) => v1 hv1_pair
-      have hv1 := hv1_pair.1
-      wp_bind (Slice.index_usize_spec lsm k hk2) as ext rfl
-      by_cases hge : v1 >= lsm.val[k.val]
-      · simp only [hge, ↓reduceIte]
-        refine (WP.spec_ok _).2 ⟨rfl, fun hH => ?_⟩
-        have := (G hH).2.1; have : (lsm.val[k.val]).val ≤ v1.val := by simpa using hge
-        omega
-      simp only [hge, ↓reduceIte]
-      wp_checked_mul hm | v2 hv2
+    as ⟨off, st, k⟩ hinv if hlt' | hge
+  · have hk2 : k.val < lsm.length := by omega
+    wp_idx pa k as x rfl
+    have hpa (hH : pe_Hyp lr lsm pa region L r) :
+        ∃ hkN : k.val < N, (pa.val[k.val]).val = (L.perm ⟨k.val, hkN⟩).val ∧
+          region.length = N ∧ pa.length = N := by
+      have hN : pa.length = N := pe_len hH.perm
+      exact ⟨by omega, pe_at hH.perm k.val hlt' ⟨k.val, by omega⟩ rfl, pe_len hH.rs, hN⟩
+    by_cases hax : pa.val[k.val] >= Slice.len region
+    · simp only [hax, ↓reduceIte]
+      refine (WP.spec_ok _).2 ⟨rfl, fun hH => ?_⟩
+      obtain ⟨hkN, h1, h2, -⟩ := hpa hH
+      have : region.length ≤ (pa.val[k.val]).val := by simpa using hax
+      have := (L.perm ⟨k.val, hkN⟩).isLt; omega
+    have hx : (pa.val[k.val]).val < region.length := by simpa using hax
+    have hx2 : (pa.val[k.val]).val < lr.length := by omega
+    simp only [hax, ↓reduceIte]
+    have G (hH : pe_Hyp lr lsm pa region L r) :
+        (lr.val[(pa.val[k.val]).val]'hx2).start.val <
+          (region.val[(pa.val[k.val]).val]'hx).end.val ∧
+        (region.val[(pa.val[k.val]).val]'hx).end.val - 1 -
+          (lr.val[(pa.val[k.val]).val]'hx2).start.val < (lsm.val[k.val]'hk2).val ∧
+        off.val = pe_S L r k.val ∧ st.val = pe_P L k.val ∧
+        pe_S L r (k.val + 1) = pe_S L r k.val + ((region.val[(pa.val[k.val]).val]'hx).end.val -
+          1 - (lr.val[(pa.val[k.val]).val]'hx2).start.val) * pe_P L k.val ∧
+        pe_P L (k.val + 1) = pe_P L k.val * (lsm.val[k.val]'hk2).val ∧
+        pe_S L r (k.val + 1) < pe_P L (k.val + 1) ∧ pe_P L (k.val + 1) ≤ L.localLen ∧
+        pa.length = N := by
+      obtain ⟨hkN, hxa, -, hN⟩ := hpa hH
+      obtain ⟨hoff, hoffP, hst⟩ := hinv hH
+      have hE := pe_at hH.re _ hx _ hxa; have hS := pe_at hH.ls _ hx2 _ hxa
+      have hX := pe_at hH.shape k.val hk2 ⟨k.val, hkN⟩ rfl
+      obtain ⟨s1, s2, s3, s4⟩ := pe_step L r hH.pre k.val hkN (hoff ▸ hoffP)
+      have := hH.pre.lo_le (L.perm ⟨k.val, hkN⟩); have := hH.pre.hi_le (L.perm ⟨k.val, hkN⟩)
+      have := hH.pre.nonempty (L.perm ⟨k.val, hkN⟩)
+      have hidx : L.memIdx (fun a => r.hi a - 1) ⟨k.val, hkN⟩ =
+          r.hi (L.perm ⟨k.val, hkN⟩) - 1 - L.lo (L.perm ⟨k.val, hkN⟩) := rfl
+      have hext : L.memExt ⟨k.val, hkN⟩ =
+          L.hi (L.perm ⟨k.val, hkN⟩) - L.lo (L.perm ⟨k.val, hkN⟩) := rfl
+      rw [hE, hS, hX, hoff, hst hkN]; rw [hidx] at s1; rw [hext] at s2 ⊢
+      exact ⟨by omega, by omega, rfl, rfl, s1, s2, s3, s4, hN⟩
+    wp_bind (Slice.index_usize_spec region _ hx) as ar rfl
+    have hlt_ax : (lr.val[(pa.val[k.val]).val]'hx2).start.val <
+        (region.val[(pa.val[k.val]).val]'hx).«end».val := by
+      have := hlr_lt (pa.val[k.val]).val hx
+      rwa [starts_get _ _ hx2, ends_get _ _ hx] at this
+    wp_bind (Usize.sub_spec (y := 1#usize) (by simp; omega)) => v hv_pair
+    have hv : v.val = (region.val[(pa.val[k.val]).val]'hx).«end».val - 1 := by simpa using hv_pair.1
+    wp_bind (Slice.index_usize_spec lr _ hx2) as ar1 rfl
+    wp_bind (Usize.sub_spec (show (lr.val[(pa.val[k.val]).val]'hx2).start.val ≤ v.val by omega)) => v1 hv1_pair
+    have hv1 := hv1_pair.1
+    wp_idx lsm k as ext rfl
+    by_cases hge : v1 >= lsm.val[k.val]
+    · simp only [hge, ↓reduceIte]
+      refine (WP.spec_ok _).2 ⟨rfl, fun hH => ?_⟩
+      have := (G hH).2.1; have : (lsm.val[k.val]).val ≤ v1.val := by simpa using hge
+      omega
+    simp only [hge, ↓reduceIte]
+    wp_checked_mul hm | v2 hv2
+    · exact (WP.spec_ok _).2 ⟨rfl, fun hH => by
+        obtain ⟨-, -, -, hst, hs1, -, hs3, hs4, -⟩ := G hH; rw [hv1, hv, hst] at hm; omega⟩
+    · wp_checked_add hm | v3 hv3
       · exact (WP.spec_ok _).2 ⟨rfl, fun hH => by
-          obtain ⟨-, -, -, hst, hs1, -, hs3, hs4, -⟩ := G hH; rw [hv1, hv, hst] at hm; omega⟩
-      · wp_checked_add hm | v3 hv3
-        · exact (WP.spec_ok _).2 ⟨rfl, fun hH => by
-            obtain ⟨-, -, hoff, hst, hs1, -, hs3, hs4, -⟩ := G hH
-            rw [hv2, hv1, hv, hst, hoff] at hm; omega⟩
-        · wp_add_one_slice pa k hlt' as k1 hk1
-          wp_if_lt hk1l _hlt | hk1l'
-          · wp_checked_mul hm | v4 hv4
-            · exact (WP.spec_ok _).2 ⟨rfl, fun hH => by
-                obtain ⟨-, -, -, hst, -, hs2, -, hs4, -⟩ := G hH; rw [hst] at hm; omega⟩
-            · refine (WP.spec_ok _).2 ⟨fun hH => ?_, by simp only; omega⟩
-              obtain ⟨-, -, hoff, hst, hs1, hs2, hs3, -, -⟩ := G hH
-              rw [hk1, hv3, hv2, hv1, hv, hoff, hst]
-              exact ⟨hs1.symm, by omega, fun _ => by rw [hv4, hst, hs2]⟩
+          obtain ⟨-, -, hoff, hst, hs1, -, hs3, hs4, -⟩ := G hH
+          rw [hv2, hv1, hv, hst, hoff] at hm; omega⟩
+      · wp_add_one_slice pa k hlt' as k1 hk1
+        wp_if_lt hk1l _hlt | hk1l'
+        · wp_checked_mul hm | v4 hv4
+          · exact (WP.spec_ok _).2 ⟨rfl, fun hH => by
+              obtain ⟨-, -, -, hst, -, hs2, -, hs4, -⟩ := G hH; rw [hst] at hm; omega⟩
           · refine (WP.spec_ok _).2 ⟨fun hH => ?_, by simp only; omega⟩
-            obtain ⟨-, -, hoff, hst, hs1, -, hs3, -, hN⟩ := G hH
+            obtain ⟨-, -, hoff, hst, hs1, hs2, hs3, -, -⟩ := G hH
             rw [hk1, hv3, hv2, hv1, hv, hoff, hst]
-            exact ⟨hs1.symm, by omega, fun h => by omega⟩
-    · refine (WP.spec_ok _).2 (fun hH => ?_)
-      rw [(hinv hH).1]; exact pe_S_full L r k.val (by rw [← pe_len hH.perm]; exact hge)
+            exact ⟨hs1.symm, by omega, fun _ => by rw [hv4, hst, hs2]⟩
+        · refine (WP.spec_ok _).2 ⟨fun hH => ?_, by simp only; omega⟩
+          obtain ⟨-, -, hoff, hst, hs1, -, hs3, -, hN⟩ := G hH
+          rw [hk1, hv3, hv2, hv1, hv, hoff, hst]
+          exact ⟨hs1.symm, by omega, fun h => by omega⟩
+  · refine (WP.spec_ok _).2 (fun hH => ?_)
+    rw [(hinv hH).1]; exact pe_S_full L r k.val (by rw [← pe_len hH.perm]; exact hge)
   · intro _; simp [pe_S, pe_P]
 
 /-! ## The whole check -/

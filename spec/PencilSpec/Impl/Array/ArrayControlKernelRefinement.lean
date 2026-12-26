@@ -48,26 +48,24 @@ def NonzeroPost (g : Slice Std.Usize) : core.result.Result Unit ArrayControlKern
 theorem validate_grid_nonzero_spec (g : Slice Std.Usize) :
     ∃ r, validate_grid_nonzero g = ok r ∧ NonzeroPost g r := by
   apply wp_spec_to_exists
-  wp_loop validate_grid_nonzero validate_grid_nonzero_loop
+  wp_slice_loop validate_grid_nonzero validate_grid_nonzero_loop
+    body validate_grid_nonzero_loop.body
     measure (fun j : Std.Usize => g.length - j.val)
     inv (fun j : Std.Usize => j.val ≤ g.length ∧ ∀ k < j.val, g.val[k]!.val ≠ 0)
-  · rintro j ⟨hj, hpre⟩
-    unfold validate_grid_nonzero_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec g j hlt') as x rfl
-      rw [getElem_eq_getElem! _ _ hlt']
-      by_cases hz : g.val[j.val]! = 0#usize
-      · simp only [hz, ↓reduceIte]; wp_ok ⟨j, rfl, hlt', by simp [hz], hpre⟩
-      · simp only [hz, ↓reduceIte]
-        have hz' : g.val[j.val]!.val ≠ 0 := by rwa [ne_eq, ← usize_eq_zero_iff]
-        have := slice_len_le_max g
-        wp_add_one j as j1 hj1'
-        wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
-        rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
-        · exact hpre k hk
-        · exact hz'
-    · wp_ok (fun k hk => hpre k (by omega))
-  · exact ⟨by simp, fun k hk => by simp at hk⟩
+    as j ⟨hj, hpre⟩ if hlt' | hge
+  · wp_idx g j as x rfl
+    rw [getElem_eq_getElem! _ _ hlt']
+    by_cases hz : g.val[j.val]! = 0#usize
+    · simp only [hz, ↓reduceIte]; wp_ok ⟨j, rfl, hlt', by simp [hz], hpre⟩
+    · simp only [hz, ↓reduceIte]
+      have hz' : g.val[j.val]!.val ≠ 0 := by rwa [ne_eq, ← usize_eq_zero_iff]
+      have := slice_len_le_max g
+      wp_add_one j as j1 hj1'
+      wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
+      rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
+      · exact hpre k hk
+      · exact hz'
+  · wp_ok (fun k hk => hpre k (by omega))
 
 /-! ## `validate_grid_dims_against_comm` -/
 
@@ -75,61 +73,56 @@ private lemma check_grid_extents_i32_spec (g : Slice Std.Usize) :
     check_grid_extents_i32 g ⦃ r =>
       (r = .Ok () ∧ ∀ j < g.length, g.val[j]!.val ≤ 2147483647) ∨
       (r = .Err .CountOverflow ∧ ∃ j < g.length, 2147483647 < g.val[j]!.val) ⦄ := by
-  wp_loop check_grid_extents_i32 check_grid_extents_i32_loop
+  wp_slice_loop check_grid_extents_i32 check_grid_extents_i32_loop
+    body check_grid_extents_i32_loop.body
     measure (fun j : Std.Usize => g.length - j.val)
     inv (fun j : Std.Usize => j.val ≤ g.length ∧ ∀ k < j.val, g.val[k]!.val ≤ 2147483647)
-  · rintro j ⟨hj, hpre⟩
-    unfold check_grid_extents_i32_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec g j hlt') as x rfl
-      rw [getElem_eq_getElem! _ _ hlt']
-      simp only [lift, bind_ok]
-      by_cases hbig : 2147483647 < g.val[j.val]!.val
-      · have : g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
-          rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
-        simp only [this, ↓reduceIte]; wp_ok (Or.inr ⟨rfl, j.val, hlt', hbig⟩)
-      · have : ¬ g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
-          rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
-        simp only [this, ↓reduceIte]
-        have := slice_len_le_max g
-        wp_add_one j as j1 hj1'
-        wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
-        rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
-        · exact hpre k hk
-        · omega
-    · wp_ok (Or.inl ⟨rfl, fun k hk => hpre k (by omega)⟩)
-  · exact ⟨by simp, fun k hk => by simp at hk⟩
+    as j ⟨hj, hpre⟩ if hlt' | hge
+  · wp_idx g j as x rfl
+    rw [getElem_eq_getElem! _ _ hlt']
+    simp only [lift, bind_ok]
+    by_cases hbig : 2147483647 < g.val[j.val]!.val
+    · have : g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
+        rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
+      simp only [this, ↓reduceIte]; wp_ok (Or.inr ⟨rfl, j.val, hlt', hbig⟩)
+    · have : ¬ g.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
+        rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
+      simp only [this, ↓reduceIte]
+      have := slice_len_le_max g
+      wp_add_one j as j1 hj1'
+      wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
+      rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
+      · exact hpre k hk
+      · omega
+  · wp_ok (Or.inl ⟨rfl, fun k hk => hpre k (by omega)⟩)
 
 private lemma write_dims_loop_spec (g : Slice Std.Usize) (out : Slice Std.I32)
     (hlen : g.length = out.length) (hsmall : ∀ j < g.length, g.val[j]!.val ≤ 2147483647) :
     validate_grid_dims_against_comm_loop g out 0#usize ⦃ out' =>
       out'.val.map (·.val) = g.val.map (fun d => (d.val : ℤ)) ⦄ := by
-  wp_loop validate_grid_dims_against_comm_loop
+  wp_slice_loop' validate_grid_dims_against_comm_loop body validate_grid_dims_against_comm_loop.body
     measure (fun st : Slice Std.I32 × Std.Usize => g.length - st.2.val)
     inv (fun st : Slice Std.I32 × Std.Usize => st.2.val ≤ g.length ∧
       st.1.length = g.length ∧ ∀ k < st.2.val, (st.1.val[k]!.val : ℤ) = g.val[k]!.val)
-  · rintro ⟨o, j⟩ ⟨hj, hol, hpre⟩
-    dsimp only at hj hol hpre
-    unfold validate_grid_dims_against_comm_loop.body
-    wp_if_lt hlt hlt' | hge
-    · wp_bind (Slice.index_usize_spec g j hlt') as x rfl
-      simp only [lift, bind_ok]
-      wp_bind (Slice.update_spec o j _ (by omega)) as o1 rfl
-      have := slice_len_le_max g
-      wp_add_one j as j1 hj1'
-      wp_ok
-      have hcast := hcast_usize_i32 (g.val[j.val]) (by rw [getElem_eq_getElem! _ _ hlt']; exact hsmall _ hlt')
-      have hjo : j.val < o.val.length := by simp only [Slice.length] at hol hlt'; omega
-      refine ⟨⟨by omega, by simp [Slice.length] at hol ⊢; omega, fun k hk => ?_⟩, by omega⟩
-      simp only [Slice.set_val_eq, getElem!_set_eq _ _ _ _ hjo]
-      rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
-      · simp only [show j.val ≠ k by omega, ↓reduceIte]; exact hpre k hk
-      · simp only [↓reduceIte]; rw [hcast, getElem_eq_getElem! _ _ hlt']
-    · wp_ok
-      refine List.ext_getElem (by simp [Slice.length] at hol ⊢; omega) fun k h1 h2 => ?_
-      simp only [List.getElem_map]
-      rw [getElem_eq_getElem! _ _ (by simpa using h1), getElem_eq_getElem! _ _ (by simpa using h2)]
-      exact hpre k (by simp [Slice.length] at hge h2; omega)
+    as ⟨o, j⟩ ⟨hj, hol, hpre⟩ if hlt' | hge
+  · wp_idx g j as x rfl
+    simp only [lift, bind_ok]
+    wp_upd o j _ as o1 rfl
+    have := slice_len_le_max g
+    wp_add_one j as j1 hj1'
+    wp_ok
+    have hcast := hcast_usize_i32 (g.val[j.val]) (by rw [getElem_eq_getElem! _ _ hlt']; exact hsmall _ hlt')
+    have hjo : j.val < o.val.length := by simp only [Slice.length] at hol hlt'; omega
+    refine ⟨⟨by omega, by simp [Slice.length] at hol ⊢; omega, fun k hk => ?_⟩, by omega⟩
+    simp only [Slice.set_val_eq, getElem!_set_eq _ _ _ _ hjo]
+    rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
+    · simp only [show j.val ≠ k by omega, ↓reduceIte]; exact hpre k hk
+    · simp only [↓reduceIte]; rw [hcast, getElem_eq_getElem! _ _ hlt']
+  · wp_ok
+    refine List.ext_getElem (by simp [Slice.length] at hol ⊢; omega) fun k h1 h2 => ?_
+    simp only [List.getElem_map]
+    rw [getElem_eq_getElem! _ _ (by simpa using h1), getElem_eq_getElem! _ _ (by simpa using h2)]
+    exact hpre k (by simp [Slice.length] at hge h2; omega)
   · exact ⟨by simp, by simp [Slice.length] at hlen ⊢; omega, fun k hk => by simp at hk⟩
 
 /-- The exact result of `validate_grid_dims_against_comm`, in Rust's check order. Every error
@@ -460,40 +453,38 @@ private lemma check_rank_coords_valid_spec (g coords : Slice Std.Usize)
       | .Ok _ => ∀ j < coords.length, CoordOk g coords j
       | .Err e => ∃ a : Std.Usize, a.val < coords.length ∧ (∀ j < a.val, CoordOk g coords j) ∧
           ¬ CoordOk g coords a.val ∧ e = coordError g coords a ⦄ := by
-  wp_loop check_rank_coords_valid check_rank_coords_valid_loop
+  wp_slice_loop check_rank_coords_valid check_rank_coords_valid_loop
+    body check_rank_coords_valid_loop.body
     measure (fun j : Std.Usize => coords.length - j.val)
     inv (fun j : Std.Usize => j.val ≤ coords.length ∧ ∀ k < j.val, CoordOk g coords k)
-  · rintro j ⟨hj, hpre⟩
-    unfold check_rank_coords_valid_loop.body
-    wp_if_lt hlt hlt' | hge
-    · have hlg' : j.val < g.length := by omega
-      have hlg : j < Slice.len g := by simpa using hlg'
-      simp only [hlg, ↓reduceIte]
-      wp_bind (Slice.index_usize_spec coords j hlt') as x rfl
-      wp_bind (Slice.index_usize_spec g j hlg') as y rfl
-      rw [getElem_eq_getElem! _ _ hlt', getElem_eq_getElem! _ _ hlg']
-      by_cases hoob : g.val[j.val]!.val ≤ coords.val[j.val]!.val
-      · have : coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
+    as j ⟨hj, hpre⟩ if hlt' | hge
+  · have hlg' : j.val < g.length := by omega
+    have hlg : j < Slice.len g := by simpa using hlg'
+    simp only [hlg, ↓reduceIte]
+    wp_idx coords j as x rfl
+    wp_idx g j as y rfl
+    rw [getElem_eq_getElem! _ _ hlt', getElem_eq_getElem! _ _ hlg']
+    by_cases hoob : g.val[j.val]!.val ≤ coords.val[j.val]!.val
+    · have : coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
+      simp only [this, ↓reduceIte]
+      wp_ok ⟨j, hlt', hpre, fun h => by omega, by simp only [coordError, eq_true hoob, ↓reduceIte]⟩
+    · have : ¬ coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
+      simp only [this, ↓reduceIte, lift, bind_ok]
+      by_cases hbig : 2147483647 < coords.val[j.val]!.val
+      · have : coords.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
+          rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
         simp only [this, ↓reduceIte]
-        wp_ok ⟨j, hlt', hpre, fun h => by omega, by simp only [coordError, eq_true hoob, ↓reduceIte]⟩
-      · have : ¬ coords.val[j.val]! ≥ g.val[j.val]! := by rw [ge_iff_le, UScalar.le_equiv]; exact hoob
-        simp only [this, ↓reduceIte, lift, bind_ok]
-        by_cases hbig : 2147483647 < coords.val[j.val]!.val
-        · have : coords.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
-            rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
-          simp only [this, ↓reduceIte]
-          wp_ok ⟨j, hlt', hpre, fun h => by omega, by simp only [coordError, eq_false hoob, ↓reduceIte]⟩
-        · have : ¬ coords.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
-            rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
-          simp only [this, ↓reduceIte]
-          have := slice_len_le_max coords
-          wp_add_one j as j1 hj1'
-          wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
-          rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
-          · exact hpre k hk
-          · exact ⟨by omega, by omega⟩
-    · wp_ok (fun k hk => hpre k (by omega))
-  · exact ⟨by simp, fun k hk => by simp at hk⟩
+        wp_ok ⟨j, hlt', hpre, fun h => by omega, by simp only [coordError, eq_false hoob, ↓reduceIte]⟩
+      · have : ¬ coords.val[j.val]! > IScalar.hcast .Usize core.num.I32.MAX := by
+          rw [gt_iff_lt, UScalar.lt_equiv, i32_max_usize]; exact hbig
+        simp only [this, ↓reduceIte]
+        have := slice_len_le_max coords
+        wp_add_one j as j1 hj1'
+        wp_ok; refine ⟨⟨by omega, fun k hk => ?_⟩, by omega⟩
+        rcases Nat.lt_succ_iff_lt_or_eq.1 (hj1' ▸ hk) with hk | rfl
+        · exact hpre k hk
+        · exact ⟨by omega, by omega⟩
+  · wp_ok (fun k hk => hpre k (by omega))
 
 private lemma write_coords_loop_eq (s : Slice Std.Usize) (o : Slice Std.I32) (i : Std.Usize) :
     validate_rank_coords_loop s o i = validate_grid_dims_against_comm_loop s o i := rfl
@@ -684,40 +675,37 @@ private lemma flags_ext (a b : Flags) (h : ∀ i < 6, a.val[i]!.val = b.val[i]!.
 private lemma merge_loop_spec (l r : Flags) :
     merge_nonfinite_flags_loop l r 0#usize ⦃ m =>
       ∀ i < 6, m.val[i]!.val = max l.val[i]!.val r.val[i]!.val ⦄ := by
-  wp_loop merge_nonfinite_flags_loop
+  wp_usize_loop merge_nonfinite_flags_loop body merge_nonfinite_flags_loop.body
     measure (fun st : Flags × Std.Usize => 6 - st.2.val)
     inv (fun st : Flags × Std.Usize => st.2.val ≤ 6 ∧
       (∀ i < st.2.val, st.1.val[i]!.val = max l.val[i]!.val r.val[i]!.val) ∧
       ∀ i, st.2.val ≤ i → st.1.val[i]! = l.val[i]!)
-  · rintro ⟨m, k⟩ ⟨hk, hdone, hrest⟩
-    dsimp only at hk hdone hrest
-    unfold merge_nonfinite_flags_loop.body
-    wp_if_ult hlt hlt' | hge
-    · have : (6#usize : Std.Usize).val = 6 := rfl
-      have hkm : k.val < m.val.length := by rw [flags_len]; omega
-      have hkr : k.val < r.val.length := by rw [flags_len]; omega
-      wp_bind (Array.index_usize_spec m k hkm) as x rfl
-      wp_bind (Array.index_usize_spec r k hkr) as y rfl
-      rw [getElem_eq_getElem! _ _ hkm, getElem_eq_getElem! _ _ hkr, hrest k.val le_rfl]
-      wp_bind (show (if l.val[k.val]! ≥ r.val[k.val]! then ok l.val[k.val]! else ok r.val[k.val]!)
-          ⦃ z => z.val = max l.val[k.val]!.val r.val[k.val]!.val ⦄ by
-        by_cases hc : l.val[k.val]! ≥ r.val[k.val]!
-        · have : r.val[k.val]!.val ≤ l.val[k.val]!.val := hc; simp only [hc, ↓reduceIte, WP.spec_ok]; omega
-        · have : ¬ r.val[k.val]!.val ≤ l.val[k.val]!.val := hc; simp only [hc, ↓reduceIte, WP.spec_ok]; omega) => z hz
-      wp_bind (Array.update_spec m k z (by rw [Std.Array.length, flags_len]; omega)) as m1 rfl
-      have := usize_max_gt_i32_max
-      wp_add_one k as k1 hk1'
-      wp_ok
-      have hset (i : ℕ) : (m.set k z).val[i]! = if k.val = i then z else m.val[i]! := by
-        simpa only [Array.set_val_eq] using getElem!_set_eq _ _ _ _ hkm
-      refine ⟨⟨by omega, fun i hi => ?_, fun i hi => ?_⟩, by omega⟩
-      · rw [hset]
-        rcases Nat.lt_succ_iff_lt_or_eq.1 (hk1' ▸ hi) with hi | rfl
-        · simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hdone i hi
-        · simp only [↓reduceIte]; exact hz
-      · rw [hset]; simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hrest i (by omega)
-    · have : (6#usize : Std.Usize).val = 6 := rfl
-      wp_ok (fun i hi => hdone i (by omega))
+    as ⟨m, k⟩ ⟨hk, hdone, hrest⟩ if hlt' | hge
+  · have : (6#usize : Std.Usize).val = 6 := rfl
+    have hkm : k.val < m.val.length := by rw [flags_len]; omega
+    have hkr : k.val < r.val.length := by rw [flags_len]; omega
+    wp_bind (Array.index_usize_spec m k hkm) as x rfl
+    wp_bind (Array.index_usize_spec r k hkr) as y rfl
+    rw [getElem_eq_getElem! _ _ hkm, getElem_eq_getElem! _ _ hkr, hrest k.val le_rfl]
+    wp_bind (show (if l.val[k.val]! ≥ r.val[k.val]! then ok l.val[k.val]! else ok r.val[k.val]!)
+        ⦃ z => z.val = max l.val[k.val]!.val r.val[k.val]!.val ⦄ by
+      by_cases hc : l.val[k.val]! ≥ r.val[k.val]!
+      · have : r.val[k.val]!.val ≤ l.val[k.val]!.val := hc; simp only [hc, ↓reduceIte, WP.spec_ok]; omega
+      · have : ¬ r.val[k.val]!.val ≤ l.val[k.val]!.val := hc; simp only [hc, ↓reduceIte, WP.spec_ok]; omega) => z hz
+    wp_bind (Array.update_spec m k z (by rw [Std.Array.length, flags_len]; omega)) as m1 rfl
+    have := usize_max_gt_i32_max
+    wp_add_one k as k1 hk1'
+    wp_ok
+    have hset (i : ℕ) : (m.set k z).val[i]! = if k.val = i then z else m.val[i]! := by
+      simpa only [Array.set_val_eq] using getElem!_set_eq _ _ _ _ hkm
+    refine ⟨⟨by omega, fun i hi => ?_, fun i hi => ?_⟩, by omega⟩
+    · rw [hset]
+      rcases Nat.lt_succ_iff_lt_or_eq.1 (hk1' ▸ hi) with hi | rfl
+      · simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hdone i hi
+      · simp only [↓reduceIte]; exact hz
+    · rw [hset]; simp only [show k.val ≠ i by omega, ↓reduceIte]; exact hrest i (by omega)
+  · have : (6#usize : Std.Usize).val = 6 := rfl
+    wp_ok (fun i hi => hdone i (by omega))
   · exact ⟨by simp, fun i hi => by simp at hi, fun i _ => rfl⟩
 
 theorem merge_nonfinite_flags_spec (l r : Flags) :

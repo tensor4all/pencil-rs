@@ -146,7 +146,7 @@ theorem move_to_front_perm_spec (prev out : Slice Std.Usize) (axis : Std.Usize) 
       have hpos : 0 < out.length := by
         have := List.count_le_length (a := axis.val) (l := vals prev)
         rw [h1, vals_length] at this; omega
-      wp_bind (Slice.update_spec out 0#usize axis (by simpa using hpos)) => o1 ho1
+      wp_upd out 0#usize axis as o1 ho1
       have hhead : (vals o1).take 1 = [axis.val] := by
         obtain ⟨y, ys, hys⟩ := List.exists_cons_of_length_pos hpos
         simp [ho1, vals, hys]
@@ -244,31 +244,29 @@ private lemma first_free_axis_spec (rank : Std.Usize) (decomp : Slice Std.Usize)
     first_free_axis rank decomp ⦃ o =>
       o.map (·.val) = (List.range rank.val).find? (· ∉ vals decomp) ⦄ := by
   have hrmax := usize_val_le_max rank
-  wp_loop first_free_axis first_free_axis_loop
+  wp_usize_loop first_free_axis first_free_axis_loop body first_free_axis_loop.body
     measure (fun c : Std.Usize => rank.val - c.val)
     inv (fun c => c.val ≤ rank.val ∧ ∀ k < c.val, k ∈ vals decomp)
-  · rintro c ⟨hc, hpre⟩
-    unfold first_free_axis_loop.body
-    wp_if_ult hlt | hlt
-    · wp_bind (find_slot_spec decomp c) => o ho
-      cases o with
-      | none =>
-        simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte, WP.spec_ok,
-          Option.map_some]
-        have hnot : c.val ∉ vals decomp := List.idxOf?_eq_none_iff.1 (by simpa using ho.symm)
-        symm; rw [List.find?_range_eq_some]
-        exact ⟨by simpa using hnot, List.mem_range.2 hlt, fun j hj => by simpa using hpre j hj⟩
-      | some _ =>
-        simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
-        have hmem : c.val ∈ vals decomp := by
-          by_contra h; rw [List.idxOf?_eq_none_iff.2 h] at ho; simp at ho
-        have : c.val < Usize.max := by omega
-        wp_add_one c as c1 hc1'
-        wp_ok ⟨⟨by omega, fun k hk =>
-          (Nat.lt_succ_iff_lt_or_eq.1 (by omega : k < c.val + 1)).elim (hpre k) (· ▸ hmem)⟩, by omega⟩
-    · simp only [WP.spec_ok, Option.map_none]
-      symm; rw [List.find?_range_eq_none]
-      exact fun i hi => by simpa using hpre i (by omega)
+    as c ⟨hc, hpre⟩ if hlt | hlt
+  · wp_bind (find_slot_spec decomp c) => o ho
+    cases o with
+    | none =>
+      simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte, WP.spec_ok,
+        Option.map_some]
+      have hnot : c.val ∉ vals decomp := List.idxOf?_eq_none_iff.1 (by simpa using ho.symm)
+      symm; rw [List.find?_range_eq_some]
+      exact ⟨by simpa using hnot, List.mem_range.2 hlt, fun j hj => by simpa using hpre j hj⟩
+    | some _ =>
+      simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
+      have hmem : c.val ∈ vals decomp := by
+        by_contra h; rw [List.idxOf?_eq_none_iff.2 h] at ho; simp at ho
+      have : c.val < Usize.max := by omega
+      wp_add_one c as c1 hc1'
+      wp_ok ⟨⟨by omega, fun k hk =>
+        (Nat.lt_succ_iff_lt_or_eq.1 (by omega : k < c.val + 1)).elim (hpre k) (· ▸ hmem)⟩, by omega⟩
+  · simp only [WP.spec_ok, Option.map_none]
+    symm; rw [List.find?_range_eq_none]
+    exact fun i hi => by simpa using hpre i (by omega)
   · exact ⟨by simp, by simp⟩
 /-- `route_step_decomp` on values: `none` is `PreparationFailed`. -/
 def stepDecomp (rank stage prevAxis axis : ℕ) (d : List ℕ) : Option (Bool × List ℕ) :=

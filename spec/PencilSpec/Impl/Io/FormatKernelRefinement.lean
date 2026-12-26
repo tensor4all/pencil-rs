@@ -514,9 +514,8 @@ private lemma zero_scan_decode_spec (dims indices : Slice Std.Usize) (flat : Std
 
 /-- `set_indices_column_major` validates before writing: a length mismatch or a zero
 extent returns the matching `Err` with `indices` unchanged. With equal lengths and
-positive extents it writes exactly `Algorithm.Array.ArrayLayout.colMajorDecode` (equivalently
-`Algorithm.Io.IoFormat.colMajorDecode`), and below the extent product the written
-coordinates re-encode to `flat` (`colMajorOffset_decode`). -/
+positive extents it writes exactly `Algorithm.Array.ArrayLayout.colMajorDecode`, and below the
+extent product the written coordinates re-encode to `flat` (`colMajorOffset_decode`). -/
 theorem set_indices_column_major_refines_colMajorDecode
     (flat : Std.Usize) (dims indices : Slice Std.Usize) :
     (dims.length ≠ indices.length →
@@ -528,7 +527,6 @@ theorem set_indices_column_major_refines_colMajorDecode
     (dims.length = indices.length → (∀ d ∈ dims.val, 0 < d.val) →
       ∃ indices' : Slice Std.Usize,
         set_indices_column_major flat dims indices = ok (core.result.Result.Ok (), indices') ∧
-        indices'.val.map (·.val) = colMajorDecode (dims.val.map (·.val)) flat.val ∧
         indices'.val.map (·.val) = colMajorDecode (dims.val.map (·.val)) flat.val ∧
         (flat.val < (dims.val.map (·.val)).prod →
           colMajorOffset (dims.val.map (·.val)) (indices'.val.map (·.val)) = flat.val)) := by
@@ -548,8 +546,7 @@ theorem set_indices_column_major_refines_colMajorDecode
     obtain ⟨res, ind'⟩ := r
     dsimp only at h1 h2
     subst h1
-    refine ⟨ind', hcall, h2, h2,
-      fun hflat => ?_⟩
+    refine ⟨ind', hcall, h2, fun hflat => ?_⟩
     rw [h2]
     exact colMajorOffset_decode _ _ hflat
 
