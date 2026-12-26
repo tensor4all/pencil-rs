@@ -1490,16 +1490,28 @@ theorem invalid_plan :
     R2rKind.ValidLen, List.replicate_succ]
 
 theorem engine_options :
-    let e : Engine := ⟨1, .fftw false 2 (by decide)⟩
-    EngineAgreement (fun _ : Fin 2 => e) ∧
-    ¬ EngineAgreement (fun _ : Fin 2 => { e with cpuThreads := 2 }) ∧
-    ¬ EngineAgreement (fun r : Fin 2 => if r = 0 then e else ⟨1, .fftw true 2 (by decide)⟩) ∧
+    let cpuOne : Engine := ⟨1, .cpu, false⟩
+    let cpuTwo : Engine := ⟨2, .cpu, false⟩
+    let fftwTwoSerial : Engine := ⟨1, .fftw false 2 (by decide), false⟩
+    let fftwTwoNested : Engine := ⟨2, .fftw false 2 (by decide), false⟩
+    let fftwOneWide : Engine := ⟨2, .fftw true 1 (by decide), false⟩
+    let broken : Engine := ⟨2, .cpu, true⟩
+    EngineAgreement (twoRank cpuOne cpuTwo) ∧
+    EngineAgreement (fun _ : Fin 2 => fftwTwoSerial) ∧
+    ¬ EngineAgreement (fun _ : Fin 2 => fftwTwoNested) ∧
+    ¬ EngineAgreement (twoRank cpuOne broken) ∧
+    EngineAgreement (fun _ : Fin 2 => fftwOneWide) ∧
+    ¬ EngineAgreement (twoRank cpuOne fftwOneWide) ∧
+    ¬ EngineAgreement (twoRank fftwTwoSerial ⟨1, .fftw true 2 (by decide), false⟩) ∧
+    executionEngineError .cpu cpuTwo = none ∧
+    executionEngineError .cpu broken = some .otherPreflight ∧
+    executionEngineError .cpu fftwTwoNested = some .unsupported ∧
     OverlapContract false true .pointToPoint none ∧
     OverlapContract false true .allToAllv (some .unsupported) ∧
     OverlapContract true true .pointToPoint (some .unsupported) := by
-  intro e
-  exact ⟨⟨fun _ => rfl, fun _ => rfl⟩, fun h => absurd (h.1 0) (by decide),
-    (fun h => by cases h.2 1), rfl, rfl, rfl⟩
+  dsimp only
+  unfold EngineAgreement OverlapContract
+  decide
 
 theorem local_times :
     let times := fun r : Fin 2 => r.val + 4
@@ -1742,6 +1754,59 @@ theorem checked_standalone_fft_preflight :
       simpa [standaloneWitnessHeaders, standaloneWitnessHeader, inconsistentStandaloneRun, oop] using hop
     exact absurd (standaloneWitnessEncode_injective _ _ _ _ _ _ _ _ henc).1 (by decide)
 
+private def cpuEngineOne : Engine := ⟨1, .cpu, false⟩
+private def cpuEngineTwo : Engine := ⟨2, .cpu, false⟩
+private def asymmetricCpuEngines : Fin 2 → Engine := twoRank cpuEngineOne cpuEngineTwo
+private def brokenCpuEngines : Fin 2 → Engine :=
+  twoRank cpuEngineOne { cpuEngineTwo with broken := true }
+private def mismatchedProviderEngines : Fin 2 → Engine :=
+  twoRank cpuEngineOne ⟨2, .fftw true 1 (by decide), false⟩
+private def cpuBackends : Fin 2 → Provider := fun _ => .cpu
+private def brokenEngineErrors : Fin 2 → Error := fun _ => .otherPreflight
+private def mismatchedProviderErrors : Fin 2 → Error := twoRank .otherPreflight .unsupported
+
+theorem checked_standalone_engine_preflight :
+    let checked engines out member ws :=
+      CheckedStandaloneRun oop .sameType (fun _ : Fin 2 => 10) noStandaloneStructural true
+        out (fun _ => initialMember) (fun _ => member) (fun _ => workspace) (fun _ => ws)
+        cpuBackends engines
+    let rejected := StandaloneOutcome.preflightRejected brokenEngineErrors
+    EngineAgreement asymmetricCpuEngines ∧
+    checked asymmetricCpuEngines (.completed .success) doneMember workspace ∧
+    checked brokenCpuEngines rejected initialMember workspace ∧
+    ¬ checked brokenCpuEngines (.completed .success) doneMember workspace ∧
+    ¬ checked brokenCpuEngines rejected poisonedMember workspace ∧
+    ¬ checked brokenCpuEngines rejected initialMember scratch ∧
+    checked mismatchedProviderEngines (.preflightRejected mismatchedProviderErrors)
+      initialMember workspace := by
+  dsimp only
+  have good : standalonePreflightErrors oop .sameType (fun _ : Fin 2 => initialMember)
+      (fun _ => workspace) noStandaloneStructural true cpuBackends asymmetricCpuEngines = none := by decide
+  have broken : standalonePreflightErrors oop .sameType (fun _ : Fin 2 => initialMember)
+      (fun _ => workspace) noStandaloneStructural true cpuBackends brokenCpuEngines =
+      some brokenEngineErrors := by decide
+  have mismatch : standalonePreflightErrors oop .sameType (fun _ : Fin 2 => initialMember)
+      (fun _ => workspace) noStandaloneStructural true cpuBackends mismatchedProviderEngines =
+      some mismatchedProviderErrors := by decide
+  refine ⟨by unfold EngineAgreement; decide, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold CheckedStandaloneRun; rw [good]
+    refine ⟨fun _ => rfl, fun _ => .inl rfl, ?_⟩
+    simp [RunContract, runPreflightError, resourceError, OwnershipContract, overlapUnsupported,
+      oop, initialMember, workspace, Completed, doneMember, Fin.forall_fin_two,
+      executionEngineError, cpuBackends, asymmetricCpuEngines, cpuEngineOne, cpuEngineTwo,
+      EngineAdmissible]
+  · unfold CheckedStandaloneRun; rw [broken]
+    exact ⟨fun _ => rfl, fun _ => .inl rfl, rfl, fun _ => rfl⟩
+  · simp [CheckedStandaloneRun, broken]
+  · intro h; unfold CheckedStandaloneRun at h; rw [broken] at h
+    have same := congrArg (fun p : Member ℕ × Workspace => p.1.carrier) (h.2.2.2 0)
+    cases same
+  · intro h; unfold CheckedStandaloneRun at h; rw [broken] at h
+    have same := congrArg (fun p : Member ℕ × Workspace => p.2.scratch) (h.2.2.2 0)
+    cases same
+  · unfold CheckedStandaloneRun; rw [mismatch]
+    exact ⟨fun _ => rfl, fun _ => .inl rfl, rfl, fun _ => rfl⟩
+
 private def badMember := { poisonedMember with carrierOwner := 0 }
 private def overlapIp : Run := { ip with overlap := true }
 
@@ -1815,11 +1880,13 @@ private def headers (src dst : ℕ) : Fin 2 → Header := fun _ => ⟨.collectio
 
 theorem count_rejection :
     let c : PencilSpec.Spec.DistributedFft.Collection 2 1 ℕ :=
-      ⟨oop, headers 1 0, rfl, .agreed, fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
+      ⟨oop, headers 1 0, rfl, .agreed, fun _ => .cpu, fun _ => serialEngine,
+        fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
     ∀ b, CollectionStep c .enter (.rejected (fun _ => .countMismatch)) (.ready b) (.returned b) ∧
       ¬ CollectionStep c .enter .accepted (.ready b) (.running b) := by
   intro c b
-  have err : entryError c.headers c.descriptor c.run = some .countMismatch := by
+  have err : entryError c.headers c.descriptor c.run c.backends c.engines =
+      some (fun _ => .countMismatch) := by
     simp [c, headers, entryError]
   refine ⟨.entryFailure err, ?_⟩
   intro step
@@ -1862,20 +1929,29 @@ theorem single_spectrum :
     exact ok.2.2.2.2.2.2.1 rfl
 
 theorem entry_precedence :
-    entryError (headers 0 1) .mismatch oop = some .countMismatch ∧
-    entryError (headers 0 0) .mismatch oop = some .empty ∧
-    entryError (headers 2 2) .mismatch oop = some .headerMismatch ∧
-    entryError (headers 2 2) .preparationError oop = some .descriptor ∧
-    entryError (headers 2 2) .agreed { ip with overlap := true } = some (.member 0 .unsupported) ∧
-    entryError (fun r : Fin 2 => { headers 0 1 r with call := if r = 0 then .collection else .single })
-      .agreed oop = some .headerMismatch := by
-  unfold entryError; decide
+    entryErrorAt (headers 0 1) .mismatch oop (fun _ => .cpu) (fun _ => serialEngine) 0 =
+      some .countMismatch ∧
+    entryErrorAt (headers 0 0) .mismatch oop (fun _ => .cpu) (fun _ => serialEngine) 0 =
+      some .headerMismatch ∧
+    entryErrorAt (headers 0 0) .agreed oop (fun _ => .cpu) (fun _ => serialEngine) 0 =
+      some .empty ∧
+    entryErrorAt (headers 2 2) .mismatch oop (fun _ => .cpu) (fun _ => serialEngine) 0 =
+      some .headerMismatch ∧
+    entryErrorAt (headers 2 2) .preparationError oop (fun _ => .cpu) (fun _ => serialEngine) 0 =
+      some .descriptor ∧
+    entryErrorAt (headers 2 2) .agreed { ip with overlap := true }
+      (fun _ => .cpu) (fun _ => serialEngine) 0 = some (.member 0 .unsupported) ∧
+    entryErrorAt (fun r : Fin 2 => { headers 0 1 r with call := if r = 0 then .collection else .single })
+      .agreed oop (fun _ => .cpu) (fun _ => serialEngine) 0 = some .headerMismatch := by
+  unfold entryErrorAt entryError; decide
 
 private def calls : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ :=
-  ⟨oop, headers 3 3, rfl, .agreed, fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
+  ⟨oop, headers 3 3, rfl, .agreed, fun _ => .cpu, fun _ => serialEngine,
+    fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
 theorem collection_dc :
     let c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℂ :=
-      ⟨oop, headers 3 3, rfl, .agreed, fun _ _ => none, fun _ _ => .sameType, fun _ _ => 4⟩
+      ⟨oop, headers 3 3, rfl, .agreed, fun _ => .cpu, fun _ => serialEngine,
+        fun _ _ => none, fun _ _ => .sameType, fun _ _ => 4⟩
     let project := fun (_ : Fin 2) (field : Fin fftPlan.extra.prod → PencilSpec.Spec.DistributedFft.Field 2) =>
       field ⟨0, by decide⟩ (fun _ => 0)
     let values := fun config => CollectionValues fftPlan config (fun _ _ _ => 1) project
@@ -1892,10 +1968,53 @@ private def batch : Batch 2 3 ℕ := ⟨fun _ _ => initialMember, fun _ => works
 private def afterFailure : Batch 2 3 ℕ :=
   ⟨fun _ i => if i = 2 then initialMember else doneMember, fun _ => scratch⟩
 private def failure : Fin 2 → CollectionError := fun _ => .member 1 .stage
+private def brokenEntryErrors : Fin 2 → CollectionError :=
+  fun _ => .member 0 .otherPreflight
+private def mismatchedEntryErrors : Fin 2 → CollectionError :=
+  twoRank (.member 0 .otherPreflight) (.member 0 .unsupported)
+private def brokenEngineCollection : Collection 2 3 ℕ :=
+  { calls with engines := brokenCpuEngines }
+private def mismatchedEngineCollection : Collection 2 3 ℕ :=
+  { calls with engines := mismatchedProviderEngines }
+private def emptyBrokenCollection : Collection 2 0 ℕ where
+  run := oop
+  headers := headers 0 0
+  count := rfl
+  descriptor := .agreed
+  backends := fun _ => .cpu
+  engines := brokenCpuEngines
+  checks := fun _ i => Fin.elim0 i
+  kinds := fun _ i => Fin.elim0 i
+  expected := fun _ i => Fin.elim0 i
+private def emptyValidCollection : Collection 2 0 ℕ :=
+  { emptyBrokenCollection with engines := asymmetricCpuEngines }
+private def emptyBatch : Batch 2 0 ℕ :=
+  ⟨fun _ i => Fin.elim0 i, fun _ => workspace⟩
+
+theorem collection_engine_preflight :
+    CollectionStep brokenEngineCollection .enter (.rejected brokenEntryErrors)
+      (.ready batch) (.returned batch) ∧
+    CollectionStep mismatchedEngineCollection .enter (.rejected mismatchedEntryErrors)
+      (.ready batch) (.returned batch) ∧
+    CollectionStep emptyBrokenCollection .enter (.rejected brokenEntryErrors)
+      (.ready emptyBatch) (.returned emptyBatch) ∧
+    entryError emptyValidCollection.headers emptyValidCollection.descriptor emptyValidCollection.run
+      emptyValidCollection.backends emptyValidCollection.engines = some (fun _ => .empty) := by
+  have broken : entryError brokenEngineCollection.headers brokenEngineCollection.descriptor
+      brokenEngineCollection.run brokenEngineCollection.backends brokenEngineCollection.engines =
+        some brokenEntryErrors := by decide
+  have mismatched : entryError mismatchedEngineCollection.headers mismatchedEngineCollection.descriptor
+      mismatchedEngineCollection.run mismatchedEngineCollection.backends mismatchedEngineCollection.engines =
+        some mismatchedEntryErrors := by decide
+  have emptyBroken : entryError emptyBrokenCollection.headers emptyBrokenCollection.descriptor
+      emptyBrokenCollection.run emptyBrokenCollection.backends emptyBrokenCollection.engines =
+        some brokenEntryErrors := by decide
+  exact ⟨.entryFailure broken, .entryFailure mismatched, .entryFailure emptyBroken, by decide⟩
 
 private theorem canRun : Prepared calls batch := by
   refine ⟨?_, fun _ => rfl, fun _ _ => ?_⟩
-  · simp [entryError, calls, headers, oop, overlapUnsupported]
+  · simp [entryError, calls, headers, oop, overlapUnsupported, executionEngineError,
+      serialEngine, EngineAdmissible]
   · rfl
 
 theorem member_panic : (collectionSystem calls).Reachable .aborted ∧
@@ -1967,7 +2086,8 @@ theorem member_before_transaction :
     obtain rfl : i = 2 := Fin.ext (by change 1 < i.val at hi; change _ = 2; omega)
     exact same
   have canRunIp : Prepared ipCalls batch :=
-    ⟨by simp [entryError, ipCalls, calls, headers, ip, oop, overlapUnsupported],
+    ⟨by simp [entryError, ipCalls, calls, headers, ip, oop, overlapUnsupported,
+      executionEngineError, serialEngine, EngineAdmissible],
       fun _ => rfl, fun _ _ => rfl⟩
   have noIp {after errs}
       (hpre : ¬ PreTransactionFailure ipCalls.run (ipCalls.kinds 0 1) (ipCalls.expected 0 1)
@@ -2808,8 +2928,8 @@ open Lean in
     if let .thmInfo _ := info then
       if (`SpecSoundnessTests).isPrefixOf userName && (← findDeclarationRanges? declName).isSome then
         thms := thms.push declName
-  if thms.size != 181 then
-    throwError "expected 181 SpecSoundnessTests theorems, found {thms.size}: {thms.map Lean.privateToUserName}"
+  if thms.size != 183 then
+    throwError "expected 183 SpecSoundnessTests theorems, found {thms.size}: {thms.map Lean.privateToUserName}"
   let audited := #[``remFirstPartition1D, ``allOnRank0, ``rowMajor2D] ++ thms
   for n in audited do
     if !env.contains n then
