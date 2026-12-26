@@ -523,15 +523,9 @@ theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : 
     j.halt ≠ .success :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_stage_fault j hi fault
 
-theorem halt_deferred_before_verdict (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
-    (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e)
-    (before : Gate.check ∉ j.route.take i) :
-    (∃ codes w, j.halt = .failed codes w) ∨ ∃ o site w, j.halt = .overlapPanic o site w :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Model.halt_deferred_before_verdict j hi fault before
-
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (hdirect : j.directFinal = true)
-    (notC2r : ∀ acc, j.kind ≠ .complexToReal acc)
+    (notC2r : j.kind ≠ .complexToReal)
     (more : 0 < j.transitions)
     (noPanic : ∀ q, j.faults.panicAt j.run.overlap q = none)
     (noTrans : ∀ q, j.faults.transition q = none)
@@ -542,7 +536,7 @@ theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
 
 theorem directFinalTransition_failure_preserves_written (j : Job n α)
     (hdirect : j.directFinal = true)
-    (notC2r : ∀ acc, j.kind ≠ .complexToReal acc)
+    (notC2r : j.kind ≠ .complexToReal)
     (one : j.transitions = 1) {codes : Fin n → ℕ}
     (calm : j.faults.panicAt j.run.overlap 1 = none)
     (bad : j.faults.transition 1 = some codes) :
@@ -551,19 +545,19 @@ theorem directFinalTransition_failure_preserves_written (j : Job n α)
     j hdirect notC2r one calm bad
 
 section Walk
-variable {f : Faults n α} {ov rej : Bool}
+variable {f : Faults n α} {ov : Bool}
 
 theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
     (clean : ∀ r, a.firstError r = none) {r : Fin n} {e : ℕ} (fault : f.stage r p = some e) :
     (a.stage f p true o).firstError r = some e ∧ (∀ s, (a.stage f p true o).layout s = some p) ∧
       ∀ gs : List Gate, (∀ c o, Gate.stage c o ∈ gs → c = false) → ∀ w,
-        walk f ov rej (p + 1) gs (a.stage f p true o) ≠ .desync w :=
+        walk f ov (p + 1) gs (a.stage f p true o) ≠ .desync w :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.stage_error_activates_layout a clean fault
 
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
-    walk f ov rej p (.transition out :: gs) a = .failed codes a.written :=
+    walk f ov p (.transition out :: gs) a = .failed codes a.written :=
   PencilSpec.Algorithm.FftCollectionProtocol.Model.walk_transition_priority sync calm bad
 
 end Walk
@@ -662,14 +656,6 @@ theorem m_early_carrier_commit :
       ∀ r, ¬ RunContract ipJob.run ipJob.kind (ipJob.expected r) .ipExecErr member
         { y r with carrier := ApiDir.forward.flip |> .active } ipWs.abs ipWs.abs :=
   PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_early_carrier_commit
-
-theorem m_invalid_spectrum_publishes_dst :
-    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => oopWs) ∧
-    ∃ f, c2rJob.invoke (fun _ => member) (fun _ => oopWs) =
-        .done .invalidSpectrum f (fun _ => member) (fun _ => oopWs) ∧
-      ∀ r, ¬ RunContract c2rJob.run c2rJob.kind (c2rJob.expected r) .invalidSpectrum member
-        { member with dst := c2rJob.faults.leftover r } oopWs.abs oopWs.abs :=
-  PencilSpec.Algorithm.FftCollectionProtocol.Mutations.m_invalid_spectrum_publishes_dst
 
 theorem m_reuse_unusable_workspace_single_run :
     (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => poisonedWs) ∧

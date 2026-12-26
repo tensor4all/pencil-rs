@@ -149,7 +149,7 @@ engine admissibility, or plan `r2rError`), static in-place gates fail at Rust ty
 peer `CollectivePreconditionFailed`, layout/extra/buffer-length, and array errors. -/
 inductive Error where
   | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
-  | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum
+  | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState
   | stage | peerPanicked | otherPreflight
   deriving DecidableEq
 
@@ -341,25 +341,6 @@ def TimingContract (timing success : Bool) (localTimes : Fin n → ℕ)
   (success = true → actual = expected) ∧
   ∀ r, report r = if timing && success then some (localTimes r) else none
 
-/-- Exact finite statistics of one endpoint plane. `finite` records the runtime checks on
-components, tolerances and reduction results separately. -/
-structure Plane where
-  finite : Bool
-  maxIm : ℝ
-  normRe : ℝ
-  normIm : ℝ
-
-def SpectrumAccepted (realLen batches : ℕ) (absTol relTol : ℝ)
-    (planes : Fin batches → ℕ → Plane) : Prop :=
-  ∀ b k, IsConstrainedEndpoint realLen k →
-    let stats := planes b k
-    stats.finite = true ∧ SpectrumPlaneAccepted absTol relTol stats.maxIm stats.normRe stats.normIm
-
-/-- Logical values on the complex side of the boundary, after the normalized transverse inverse
-stages but before the real-axis projection. -/
-noncomputable def boundaryValues (p : Plan N) (norm : FftNorm) (x : Field N) (g : Coord N) : ℂ :=
-  ↑(norm.backwardScale (p.axes.dropLast.map p.full).prod) * transverseInverse p x g
-
 /-! ## Single-call transactions -/
 
 inductive CarrierState where
@@ -445,12 +426,12 @@ theorem runPreflightError_none_engine {run : Run} {sameType : Bool} {x : Member 
   | none => simp [executionEngineError, EngineAdmissible, serialEngine]
 
 inductive Execution where
-  | sameType | realToComplex | complexToReal (accepted : Bool)
+  | sameType | realToComplex | complexToReal
   deriving DecidableEq
 
 inductive RunOutcome where
   | preflightErr (error : Error)
-  | success | invalidSpectrum | oopStageErr | oopOverlapPanic | ipExecErr | ipPanic
+  | success | oopStageErr | oopOverlapPanic | ipExecErr | ipPanic
   deriving DecidableEq
 
 inductive StandaloneOutcome (n : ℕ) where
@@ -474,8 +455,7 @@ def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOut
   | _ => err = none ∧ y.src = x.src ∧ y.carrierOwner = x.carrierOwner ∧
       next.owner = ws.owner ∧ next.inPlaceOnly = ws.inPlaceOnly ∧
       match outcome with
-      | .success => kind ≠ .complexToReal false ∧ y = Completed run x expected ∧ next.state = .usable
-      | .invalidSpectrum => kind = .complexToReal false ∧ y = x ∧ next.state = .usable
+      | .success => True ∧ y = Completed run x expected ∧ next.state = .usable
       | .oopStageErr => run.inPlace = false ∧ y.carrier = x.carrier ∧ next.state = .usable
       | .oopOverlapPanic => run.inPlace = false ∧ run.overlap = true ∧ y.carrier = x.carrier ∧
           next.state = .unusable
@@ -753,38 +733,20 @@ theorem unusable_outside_contract (run : Run) (kind : Execution) (expected : α)
   intro h
   exact WorkspaceState.noConfusion (dead.symm.trans h.1)
 
-/-- The flags refer to the post-transverse values and their reductions. Only DC and a present even
-Nyquist plane are inspected in each extra batch. -/
-def BoundaryStatistics (p : Plan N) (a : Fin N) (norm : FftNorm)
-    (input : Fin p.extra.prod → Field N) (planes : Fin p.extra.prod → ℕ → Plane) : Prop :=
-  ∀ b k, IsConstrainedEndpoint (p.full a) k → (planes b k).finite = true →
-    ∃ points : Finset (Coord N),
-      (∀ g, g ∈ points ↔ g a = k ∧ ∀ i, g i < p.full i) ∧
-      let z := boundaryValues p norm (input b)
-      let stats := planes b k
-      (∀ g ∈ points, |(z g).im| ≤ stats.maxIm) ∧
-      (∃ g ∈ points, |(z g).im| = stats.maxIm) ∧
-      stats.normRe = Real.sqrt (∑ g ∈ points, (z g).re ^ 2) ∧
-      stats.normIm = Real.sqrt (∑ g ∈ points, (z g).im ^ 2)
-
-def ExecutionFor (p : Plan N) (dir : ApiDir) (input : Fin p.extra.prod → Field N)
-    (absTol relTol : ℝ) (planes : Fin p.extra.prod → ℕ → Plane) (kind : Execution) : Prop :=
+def ExecutionFor (p : Plan N) (dir : ApiDir) (kind : Execution) : Prop :=
   match p.transform with
-  | .c2r a norm | .r2c a norm =>
+  | .c2r _ _ | .r2c _ _ =>
     match p.transform.direction dir with
     | .forward => kind = .realToComplex
-    | .backward => BoundaryStatistics p a norm input planes ∧
-      ∃ accepted, kind = .complexToReal accepted ∧
-        (accepted = true ↔ SpectrumAccepted (p.full a) p.extra.prod absTol relTol planes)
+    | .backward => kind = .complexToReal
   | _ => kind = .sameType
 
 /-- Attach a transaction to the concrete transform of the immutable input (or to the old carrier
 payload for an in-place call). -/
-def SingleRun (p : Plan N) (run : Run) (absTol relTol : ℝ)
-    (planes : Fin p.extra.prod → ℕ → Plane) (outcome : RunOutcome)
+def SingleRun (p : Plan N) (run : Run) (outcome : RunOutcome)
     (x y : Member (Fin p.extra.prod → Field N)) (ws next : Workspace) : Prop :=
   let input := if run.inPlace then x.dst else x.src
-  ValidTransform p ∧ ∃ kind, ExecutionFor p run.dir input absTol relTol planes kind ∧
+  ValidTransform p ∧ ∃ kind, ExecutionFor p run.dir kind ∧
     RunContract run kind (fun e => globalTransform p run.dir (input e)) outcome x y ws next
 
 /-! ## Collection entry, execution and fail-stop -/
@@ -931,10 +893,9 @@ structure Collection (n m : ℕ) (α : Type) [NeZero n] where
 observes its projection of the same global result. -/
 def CollectionValues [NeZero n] (p : Plan N) (c : Collection n m α)
     (input : Fin m → Fin p.extra.prod → Field N)
-    (project : Fin n → (Fin p.extra.prod → Field N) → α)
-    (absTol relTol : ℝ) (planes : Fin m → Fin p.extra.prod → ℕ → Plane) : Prop :=
+    (project : Fin n → (Fin p.extra.prod → Field N) → α) : Prop :=
   ValidTransform p ∧ ∀ r i,
-    ExecutionFor p c.run.dir (input i) absTol relTol (planes i) (c.kinds r i) ∧
+    ExecutionFor p c.run.dir (c.kinds r i) ∧
     c.expected r i = project r (fun e => globalTransform p c.run.dir (input i e))
 
 section BatchRun
@@ -963,7 +924,6 @@ def FailedMember (run : Run) (kind : Execution) (expected : α) (index : ℕ)
   (run.inPlace = true ∧ (∃ e, error = .member index e) ∧
     RunContract run kind expected .ipExecErr x y ws next) ∨
   (run.inPlace = false ∧ (
-    (error = .member index .invalidSpectrum ∧ RunContract run kind expected .invalidSpectrum x y ws next) ∨
     (error = .member index .stage ∧ RunContract run kind expected .oopStageErr x y ws next) ∨
     (error = .peerExecution index ∧ RunContract run kind expected .success x y ws next)))
 
@@ -977,8 +937,7 @@ def PreTransactionFailure (run : Run) (kind : Execution) (expected : α) (index 
 or every rank takes a `FailedMember` outcome. -/
 def FailureAt (k : Fin m) (before after : Batch n m α) (errors : Fin n → CollectionError) : Prop :=
   (∃ rank e, errors rank = .member k.val e) ∧
-  (∀ r, (∀ i < k, after.member r i = Completed c.run (before.member r i) (c.expected r i) ∧
-      c.kinds r i ≠ .complexToReal false) ∧
+  (∀ r, (∀ i < k, after.member r i = Completed c.run (before.member r i) (c.expected r i)) ∧
     ∀ i > k, after.member r i = before.member r i) ∧
   ((∀ r, PreTransactionFailure c.run (c.kinds r k) (c.expected r k) k.val (before.member r k)
       (after.member r k) (before.work r) (after.work r) (errors r)) ∨
@@ -1001,7 +960,7 @@ inductive CollectionStep : CollectionOp m → CollectionOutcome n →
       CollectionStep .execute .success (.running b) (.returned b')
   | fail {b b' k errors} (ok : Prepared c b) (bad : FailureAt c k b b' errors) :
       CollectionStep (.fail k) (.rejected errors) (.running b) (.returned b')
-  | panic {b k} (ok : Prepared c b) (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
+  | panic {b k} (ok : Prepared c b) :
       CollectionStep (.panic k) .aborted (.running b) .aborted
 
 /-- A member of a `Prepared` batch passed its preflight, so its failure before the transaction is
@@ -1026,13 +985,12 @@ def collectionSystem : Protocol.System (CollectionState n m α) where
 theorem aborted_terminal (t) : ¬ (collectionSystem c).next .aborted t := by
   rintro ⟨_, _, step⟩; cases step
 
-theorem panic_reachable (b : Batch n m α) (ok : Prepared c b) (k : Fin m)
-    (prior : ∀ r, ∀ i < k, c.kinds r i ≠ .complexToReal false) :
+theorem panic_reachable (b : Batch n m α) (ok : Prepared c b) (k : Fin m) :
     (collectionSystem c).Reachable .aborted := by
   have start : (collectionSystem c).Reachable (.ready b) :=
     (collectionSystem c).initial ⟨b, rfl, ok.2.1⟩
   have running := (collectionSystem c).advance start ⟨_, _, .begin ok⟩
-  exact (collectionSystem c).advance running ⟨_, _, .panic (k := k) ok prior⟩
+  exact (collectionSystem c).advance running ⟨_, _, .panic (k := k) ok⟩
 
 end BatchRun
 end PencilSpec.Spec.DistributedFft

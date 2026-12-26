@@ -336,7 +336,7 @@ expect_rejected tests_parent_child_namespace "$case_dir" \
 
 case_dir=$(new_case tests_extra_theorem)
 write_test_mod "$case_dir" Extra $'namespace PencilSpecTests.Extra\nprivate theorem extra : True := trivial\nend PencilSpecTests.Extra'
-expect_rejected tests_extra_theorem "$case_dir" 'expected 183 soundness theorems, found 184'
+expect_rejected tests_extra_theorem "$case_dir" 'expected 179 soundness theorems, found 180'
 
 case_dir=$(new_case tests_orphan_module)
 write_test_mod "$case_dir" Orphan $'namespace PencilSpecTests.Orphan\nend PencilSpecTests.Orphan' 0
