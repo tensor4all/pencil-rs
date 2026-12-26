@@ -499,12 +499,12 @@ fn spectrum_values(n: usize, case: SpectrumCase) -> Vec<Complex<f64>> {
                         if k2 == 0 {
                             im = 1000.0 + 13.0 * q as f64;
                         }
-                        if n % 2 == 0 && k2 == bins - 1 {
+                        if n.is_multiple_of(2) && k2 == bins - 1 {
                             im = -2000.0 + 7.0 * q as f64;
                         }
                     }
                     SpectrumCase::Arbitrary => {
-                        if n % 2 == 1 && n > 1 && k2 == bins - 1 {
+                        if !n.is_multiple_of(2) && n > 1 && k2 == bins - 1 {
                             im = 3000.0 + 11.0 * q as f64;
                         }
                     }

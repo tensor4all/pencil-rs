@@ -1320,7 +1320,7 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
             Request::Fft {
                 boundary: Some(boundary),
                 ..
-            } => Some(real::prepare_boundary::<R, N, M>(
+            } => Some(real::prepare_boundary::<N, M>(
                 &parts,
                 *boundary,
                 &stages,

@@ -329,7 +329,7 @@ fn real_families(topology: &Arc<MpiTopology<1>>, engine: &mut CpuEngine) {
             .copy_from_slice(spectra[member].as_slice());
     }
     if let Some(dc) = bad[1].get_global_mut(&[], [0, 0]) {
-        *dc = Complex::new(1.0, 1.0e6);
+        dc.im = 1.0e6;
     }
     c2r.forward_many_into(&bad, &mut real_many, &mut c2r_workspace, &run, engine)
         .expect("an arbitrary spectrum is accepted");

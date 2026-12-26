@@ -41,7 +41,7 @@ impl Orientation {
 }
 
 /// Checks the boundary of a real route.
-pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
+pub(super) fn prepare_boundary<const N: usize, const M: usize>(
     parts: &RouteParts<N, M>,
     RequestedBoundary {
         orientation,
