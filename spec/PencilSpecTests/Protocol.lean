@@ -2,18 +2,18 @@ import PencilSpecTests.Fixtures
 
 namespace PencilSpecTests.Protocol
 
-open PencilSpec.Spec.Distribution
-open PencilSpec.Spec.Remap
-open PencilSpec.Spec.Transpose
-open PencilSpec.Spec.Collectives
-open PencilSpec.Spec.ArrayOps
-open PencilSpec.Spec.ArrayConstruction
-open PencilSpec.Spec.FftApi
+open PencilSpec.Spec.Array.Distribution
+open PencilSpec.Spec.Array.Remap
+open PencilSpec.Spec.Array.Transpose
+open PencilSpec.Spec.Array.Collectives
+open PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Spec.Array.ArrayConstruction
+open PencilSpec.Spec.Fft.FftApi
 open PencilSpecTests.Fixtures
 
 section ProtocolContracts
 
-open PencilSpec.Spec.CollectiveOperationContract
+open PencilSpec.Spec.Array.CollectiveOperationContract
 
 theorem metadata_first_call : (contract 2).Reachable (commit 2 1) :=
   (contract 2).advance ((contract 2).initial rfl) (Step.admitAndCommitAll 1)
@@ -38,7 +38,7 @@ end ProtocolContracts
 
 section IdlePeer
 
-open PencilSpec.Spec.P2pTransposeContract
+open PencilSpec.Spec.Array.P2pTransposeContract
 
 private def idle : Input 1 := ⟨fun _ => true, fun _ => true, fun _ => false, fun _ => false⟩
 

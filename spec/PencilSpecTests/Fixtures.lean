@@ -1,33 +1,33 @@
-import PencilSpec.Spec.Distribution
-import PencilSpec.Spec.Remap
-import PencilSpec.Spec.Transpose
-import PencilSpec.Spec.Collectives
-import PencilSpec.Spec.ArrayOps
-import PencilSpec.Spec.ArrayConstruction
-import PencilSpec.Spec.IoPersistence
-import PencilSpec.Spec.IoSession
-import PencilSpec.Spec.DistributedFft
+import PencilSpec.Spec.Array.Distribution
+import PencilSpec.Spec.Array.Remap
+import PencilSpec.Spec.Array.Transpose
+import PencilSpec.Spec.Array.Collectives
+import PencilSpec.Spec.Array.ArrayOps
+import PencilSpec.Spec.Array.ArrayConstruction
+import PencilSpec.Spec.Io.IoPersistence
+import PencilSpec.Spec.Io.IoSession
+import PencilSpec.Spec.Fft.DistributedFft
 import PencilSpec.Spec.Protocol
-import PencilSpec.Spec.Fft
-import PencilSpec.Spec.R2cNd
-import PencilSpec.Spec.FftApi
+import PencilSpec.Spec.Fft.Dft
+import PencilSpec.Spec.Fft.R2cNd
+import PencilSpec.Spec.Fft.FftApi
 import Mathlib.Tactic.FinCases
-import PencilSpec.Spec.CollectiveOperationContract
-import PencilSpec.Spec.P2pTransposeContract
+import PencilSpec.Spec.Array.CollectiveOperationContract
+import PencilSpec.Spec.Array.P2pTransposeContract
 import Mathlib.Data.Finset.Lattice.Fold
 import Mathlib.Tactic.Linarith
 import Lean
 
 namespace PencilSpecTests.Fixtures
 
-open PencilSpec.Spec.Distribution
-open PencilSpec.Spec.Remap
-open PencilSpec.Spec.Transpose
-open PencilSpec.Spec.Collectives
-open PencilSpec.Spec.ArrayOps
-open PencilSpec.Spec.ArrayConstruction
-open PencilSpec.Spec.FftApi
-open PencilSpec.Spec.IoSession
+open PencilSpec.Spec.Array.Distribution
+open PencilSpec.Spec.Array.Remap
+open PencilSpec.Spec.Array.Transpose
+open PencilSpec.Spec.Array.Collectives
+open PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Spec.Array.ArrayConstruction
+open PencilSpec.Spec.Fft.FftApi
+open PencilSpec.Spec.Io.IoSession
 
 @[simp] def twoRank {α} (a b : α) (r : Fin 2) : α := if r.val = 0 then a else b
 
@@ -70,7 +70,7 @@ theorem remFirstHi_le_length (length parts c : ℕ) (hparts : 0 < parts) (hc : c
     _ ≤ remFirstLo length parts parts := remFirstLo_mono length parts (Nat.succ_le_of_lt hc)
     _ = length := remFirstLo_parts length parts hparts
 
-/-- Remainder-first partition satisfies `Spec.Distribution.Partition1D`. -/
+/-- Remainder-first partition satisfies `Spec.Array.Distribution.Partition1D`. -/
 def remFirstPartition1D (length parts : ℕ) (hparts : 0 < parts) :
     Partition1D length parts where
   lo := remFirstLo length parts

@@ -2,17 +2,17 @@ import PencilSpecTests.Fixtures
 
 namespace PencilSpecTests.DistributedFft
 
-open PencilSpec.Spec.Distribution
-open PencilSpec.Spec.Remap
-open PencilSpec.Spec.Transpose
-open PencilSpec.Spec.Collectives
-open PencilSpec.Spec.ArrayOps
-open PencilSpec.Spec.ArrayConstruction
-open PencilSpec.Spec.FftApi
+open PencilSpec.Spec.Array.Distribution
+open PencilSpec.Spec.Array.Remap
+open PencilSpec.Spec.Array.Transpose
+open PencilSpec.Spec.Array.Collectives
+open PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Spec.Array.ArrayConstruction
+open PencilSpec.Spec.Fft.FftApi
 open PencilSpecTests.Fixtures
 
 section Distributed
-open PencilSpec.Spec.DistributedFft PencilSpec.Spec.ArrayOps PencilSpec.Spec.Fft PencilSpec.Spec.Transpose
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Array.ArrayOps PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Array.Transpose
 
 private def fftPlan : Plan 2 :=
   ⟨fun _ => 2, [0, 1], by decide, by decide, .c2c .backward, [2]⟩
@@ -55,7 +55,7 @@ theorem two_layouts :
       (fun e => globalTransform fftPlan .forward (x e))
     exact ⟨src, dst, hs, legal_route perm, x, hs, by simp [fftPlan, Transform.realAxis], hd⟩
   · norm_num [globalTransform, fftPlan, Plan.scale, FftNorm.forwardScale,
-      Transform.direction, PencilSpec.Spec.R2cNd.applyAxisList, PencilSpec.Spec.R2cNd.applyAxis,
+      Transform.direction, PencilSpec.Spec.Fft.R2cNd.applyAxisList, PencilSpec.Spec.Fft.R2cNd.applyAxis,
       fourierKernel, dftKernel, Finset.sum_range_succ]
 
 theorem illegal_route : ¬ ValidRoute fftPlan sourceLayout (targetLayout (Equiv.refl _))
@@ -78,8 +78,8 @@ theorem real_dc :
     globalTransform realPlan .forward (fun _ => 1) (fun _ => 0) = 1 := by
   norm_num [globalTransform, realPlan, Plan.scale, Plan.factor, Transform.direction,
     FftNorm.forwardScale, FftNorm.backwardScale, r2cNd, c2rNd, transverseInverse,
-    PencilSpec.Spec.R2cNd.applyAxisList, PencilSpec.Spec.R2cNd.applyAxis,
-    PencilSpec.Spec.R2cNd.r2c, PencilSpec.Spec.R2cNd.c2r, PencilSpec.Spec.R2cNd.c2rExtend,
+    PencilSpec.Spec.Fft.R2cNd.applyAxisList, PencilSpec.Spec.Fft.R2cNd.applyAxis,
+    PencilSpec.Spec.Fft.R2cNd.r2c, PencilSpec.Spec.Fft.R2cNd.c2r, PencilSpec.Spec.Fft.R2cNd.c2rExtend,
     fourierKernel, dft, dftKernel, Finset.sum_range_succ]
 
 theorem real_boundary :
@@ -153,7 +153,7 @@ theorem dht_and_r2r_values :
     globalTransform dhtPlan .inverse (fun _ => 1) (fun _ => 0) = 1 ∧
     globalTransform cosine .forward (fun _ => 1) (fun _ => 0) = 16 := by
   norm_num [globalTransform, fftPlan, Plan.scale, Plan.factor, R2rNorm.scale, effectiveKind,
-    PencilSpec.Spec.R2cNd.applyAxisList, PencilSpec.Spec.R2cNd.applyAxis,
+    PencilSpec.Spec.Fft.R2cNd.applyAxisList, PencilSpec.Spec.Fft.R2cNd.applyAxis,
     r2rCoeff, dftKernel, Finset.sum_range_succ]
 
 theorem invalid_plan :
@@ -554,7 +554,7 @@ theorem endpoint_planes :
 private def headers (src dst : ℕ) : Fin 2 → Header := fun _ => ⟨.collection, 7, 1, src, dst⟩
 
 theorem count_rejection :
-    let c : PencilSpec.Spec.DistributedFft.Collection 2 1 ℕ :=
+    let c : PencilSpec.Spec.Fft.DistributedFft.Collection 2 1 ℕ :=
       ⟨oop, headers 1 0, rfl, .agreed, fun _ => .cpu, fun _ => serialEngine,
         fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
     ∀ b, CollectionStep c .enter (.rejected (fun _ => .countMismatch)) (.ready b) (.returned b) ∧
@@ -596,7 +596,7 @@ theorem single_spectrum :
         · rintro rfl; exact ⟨rfl, fun _ => Nat.zero_lt_succ _⟩
         · intro h; funext i; exact Nat.eq_zero_of_le_zero (Nat.le_of_lt_succ (h.2 i))
       · simp [boundaryValues, p, data, oop, badPlane, FftNorm.backwardScale, transverseInverse,
-          PencilSpec.Spec.R2cNd.applyAxisList]
+          PencilSpec.Spec.Fft.R2cNd.applyAxisList]
     · simp [RunContract, resourceError, overlapUnsupported, OwnershipContract, oop, workspace, scratch]
   · rintro ⟨_, kind, ⟨_, accepted, rfl, ha⟩, ok⟩
     have hf : accepted = false := Bool.eq_false_iff.mpr (fun h => rejected (ha.mp h))
@@ -620,14 +620,14 @@ theorem entry_precedence :
       .agreed oop (fun _ => .cpu) (fun _ => serialEngine) 0 = some .headerMismatch := by
   unfold entryErrorAt entryError; decide
 
-private def calls : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ :=
+private def calls : PencilSpec.Spec.Fft.DistributedFft.Collection 2 3 ℕ :=
   ⟨oop, headers 3 3, rfl, .agreed, fun _ => .cpu, fun _ => serialEngine,
     fun _ _ => none, fun _ _ => .sameType, fun _ _ => 10⟩
 theorem collection_dc :
-    let c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℂ :=
+    let c : PencilSpec.Spec.Fft.DistributedFft.Collection 2 3 ℂ :=
       ⟨oop, headers 3 3, rfl, .agreed, fun _ => .cpu, fun _ => serialEngine,
         fun _ _ => none, fun _ _ => .sameType, fun _ _ => 4⟩
-    let project := fun (_ : Fin 2) (field : Fin fftPlan.extra.prod → PencilSpec.Spec.DistributedFft.Field 2) =>
+    let project := fun (_ : Fin 2) (field : Fin fftPlan.extra.prod → PencilSpec.Spec.Fft.DistributedFft.Field 2) =>
       field ⟨0, by decide⟩ (fun _ => 0)
     let values := fun config => CollectionValues fftPlan config (fun _ _ _ => 1) project
       0 0 (fun _ _ _ => zeroPlane)
@@ -697,7 +697,7 @@ theorem member_panic : (collectionSystem calls).Reachable .aborted ∧
   ⟨panic_reachable calls batch canRun 1 (by intro _ _ _ h; cases h), aborted_terminal calls⟩
 
 theorem member_preflight :
-    let check : Fin 2 → Fin 3 → Option PencilSpec.Spec.DistributedFft.Error :=
+    let check : Fin 2 → Fin 3 → Option PencilSpec.Spec.Fft.DistributedFft.Error :=
       fun r i => if r = 1 ∧ i = 2 then some .invalidInputLayout else none
     let rejected := { calls with checks := check }
     let errors : Fin 2 → CollectionError := fun r =>
@@ -730,7 +730,7 @@ theorem execution_prefix :
   · intro h; exact absurd ((h.2.1 0).2 2 (by decide)) (by decide)
   · rintro ⟨⟨_, _, eq⟩, _⟩; cases eq
 
-private def ipCalls : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ := { calls with run := ip }
+private def ipCalls : PencilSpec.Spec.Fft.DistributedFft.Collection 2 3 ℕ := { calls with run := ip }
 private def ipDone : Batch 2 3 ℕ :=
   ⟨fun _ i => if i = 0 then { doneMember with carrier := .active .inverse } else initialMember,
     fun _ => workspace⟩
@@ -749,7 +749,7 @@ theorem member_before_transaction :
     ¬ FailureAt ipCalls 1 batch ipDone (fun _ => .member 1 .workspaceMismatch) ∧
     ¬ FailureAt ipCalls 1 batch { ipDone with work := fun _ => scratch } unready ∧
     ¬ FailureAt calls 1 batch { oopDone with work := fun _ => scratch } unready := by
-  have head (c : PencilSpec.Spec.DistributedFft.Collection 2 3 ℕ) (after : Batch 2 3 ℕ)
+  have head (c : PencilSpec.Spec.Fft.DistributedFft.Collection 2 3 ℕ) (after : Batch 2 3 ℕ)
       (done : ∀ r, after.member r 0 = Completed c.run initialMember 10)
       (kinds : ∀ r i, c.kinds r i = .sameType) (expected : ∀ r i, c.expected r i = 10) (r) :
       ∀ i < (1 : Fin 3), after.member r i = Completed c.run (batch.member r i) (c.expected r i) ∧

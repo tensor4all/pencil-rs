@@ -118,7 +118,7 @@ reject_outside_ns() {
 # 1. Valid forward wrappers (Algorithm -> Spec, Impl -> Algorithm) and string/brace cases.
 case_dir=$(new_case valid_wrappers)
 write_mod "$case_dir" Algorithm/SpecWrapper <<'LEAN'
-import PencilSpec.Spec.Fft
+import PencilSpec.Spec.Fft.Dft
 namespace PencilSpec.Algorithm.SpecWrapper
 def id! (x : String) : String := x
 def addDecl' : Nat := 0
@@ -132,7 +132,7 @@ def sampleQualifiedS : String := Helper.s! "{"
 end PencilSpec.Algorithm.SpecWrapper
 LEAN
 write_mod "$case_dir" Impl/AlgorithmWrapper \
-  $'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.AlgorithmWrapper\nend PencilSpec.Impl.AlgorithmWrapper'
+  $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.AlgorithmWrapper\nend PencilSpec.Impl.AlgorithmWrapper'
 if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
   printf 'valid_wrappers: accepted by moduleData imports\n'
   rm -rf -- "$case_dir"
@@ -144,16 +144,16 @@ fi
 
 # 2-4. Reverse and transitive layer dependencies.
 reject_ns spec_to_algorithm Spec/BadSpec 'transitive reverse layer dependency:' \
-  'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.ArrayLayout' 'import PencilSpec.Algorithm.ArrayLayout' ''
+  'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.Array.ArrayLayout' 'import PencilSpec.Algorithm.Array.ArrayLayout' ''
 
 case_dir=$(new_case algorithm_to_impl)
-write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub'
+write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub'
 write_mod "$case_dir" Algorithm/BadAlgo $'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.BadAlgo\nend PencilSpec.Algorithm.BadAlgo'
 expect_rejected algorithm_to_impl "$case_dir" 'transitive reverse layer dependency:' \
   'PencilSpec.Algorithm.BadAlgo -> PencilSpec.Impl.Stub'
 
 case_dir=$(new_case via_intermediary)
-write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub' 0
+write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub' 0
 write_mod "$case_dir" Algorithm/Bridge $'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.Bridge\nend PencilSpec.Algorithm.Bridge' 0
 write_mod "$case_dir" Spec/Bridge $'import PencilSpec.Algorithm.Bridge\nnamespace PencilSpec.Spec.Bridge\nend PencilSpec.Spec.Bridge'
 expect_rejected via_intermediary "$case_dir" 'transitive Spec-to-Impl dependency:' \
@@ -177,8 +177,8 @@ reject_mod comment_only_namespace Impl/CommentNs 1 'out-of-layer namespace:' '' 
 reject_outside_ns out_of_namespace_decl Impl/EscapedDecl 'Rogue.escaped' '' '' 'def Rogue.escaped : Nat := 0'
 reject_static_ns anonymous_example_sorry Impl/AnonSorry "forbidden 'sorry' or 'admit'" '' '' 'example : False := sorry'
 reject_outside_ns underscore_outside_namespace Impl/UnderscoreEscape 'Rogue._escaped' '' '' 'def Rogue._escaped : Nat := 0'
-reject_outside_ns fake_imported_eq_def Impl/FakeEqDef 'PencilSpec.Spec.Fft.injected.eq_def' \
-  'import PencilSpec.Spec.Fft' '' 'def PencilSpec.Spec.Fft.injected.eq_def : Nat := 0'
+reject_outside_ns fake_imported_eq_def Impl/FakeEqDef 'PencilSpec.Spec.Fft.Dft.injected.eq_def' \
+  'import PencilSpec.Spec.Fft.Dft' '' 'def PencilSpec.Spec.Fft.Dft.injected.eq_def : Nat := 0'
 reject_static_ns interpolated_sorry Impl/InterpSorry "forbidden 'sorry' or 'admit'" '' '' 'example : String := s!"{(sorry : Nat)}"'
 
 case_dir=$(new_case build_warning_sorry)
@@ -190,14 +190,14 @@ reject_static_ns spaced_interp_char_sorry Impl/SpacedInterpSorry "forbidden 'sor
   $'example : String := s! "{let _ := \'}\'; (sorry : Nat)}"'
 reject_static_ns guard_msgs_forbidden Impl/GuardMsgs "forbidden '#guard_msgs'" '' '' \
   $'#guard_msgs (drop warning) in\nexample : Nat := 0'
-reject_outside_ns forged_eq_suffix Impl/ForgedEq 'PencilSpec.Spec.Fft.dft.eq_forged' \
-  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft.eq_forged : True := trivial'
-reject_outside_ns forged_else_eq Impl/ForgedElseEq 'PencilSpec.Spec.Fft.dft.else_eq' \
-  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft.else_eq : 0 = 0 := rfl'
-reject_outside_ns forged_congr_eq_with_range Impl/ForgedCongrEq 'PencilSpec.Spec.Fft.dft.congr_eq_987654' \
-  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft.congr_eq_987654 : 0 = 0 := rfl'
-reject_outside_ns forged_sparse_else_eq_with_range Impl/ForgedSparseElseEq 'PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq' \
-  'import PencilSpec.Spec.Fft' '' 'theorem PencilSpec.Spec.Fft.dft._sparseCasesOn_999.else_eq : 0 = 0 := rfl'
+reject_outside_ns forged_eq_suffix Impl/ForgedEq 'PencilSpec.Spec.Fft.Dft.dft.eq_forged' \
+  'import PencilSpec.Spec.Fft.Dft' '' 'theorem PencilSpec.Spec.Fft.Dft.dft.eq_forged : True := trivial'
+reject_outside_ns forged_else_eq Impl/ForgedElseEq 'PencilSpec.Spec.Fft.Dft.dft.else_eq' \
+  'import PencilSpec.Spec.Fft.Dft' '' 'theorem PencilSpec.Spec.Fft.Dft.dft.else_eq : 0 = 0 := rfl'
+reject_outside_ns forged_congr_eq_with_range Impl/ForgedCongrEq 'PencilSpec.Spec.Fft.Dft.dft.congr_eq_987654' \
+  'import PencilSpec.Spec.Fft.Dft' '#check @PencilSpec.Spec.Fft.Dft.dft' 'theorem PencilSpec.Spec.Fft.Dft.dft.congr_eq_987654 : 0 = 0 := rfl'
+reject_outside_ns forged_sparse_else_eq_with_range Impl/ForgedSparseElseEq 'PencilSpec.Spec.Fft.Dft.dft._sparseCasesOn_999.else_eq' \
+  'import PencilSpec.Spec.Fft.Dft' '#check @PencilSpec.Spec.Fft.Dft.dft' 'theorem PencilSpec.Spec.Fft.Dft.dft._sparseCasesOn_999.else_eq : 0 = 0 := rfl'
 reject_static_ns comment_between_s_bang_and_quote Impl/CommentSBang "forbidden 'sorry' or 'admit'" '' '' \
   'example : String := s! /- comment -/ "{(sorry : Nat)}"'
 reject_static_ns metaprogramming_add_decl Impl/MetaInject 'forbidden metaprogramming declaration hook' '' \
@@ -224,7 +224,7 @@ reject_test_mod tests_sorry Sorry "forbidden 'sorry' or 'admit'" '' \
   $'namespace PencilSpecTests.Sorry\ntheorem bad : False := sorry\nend PencilSpecTests.Sorry'
 reject_test_mod tests_public_import PublicImport \
   'PencilSpecTests may import only PencilSpec.Spec.*' '' \
-  $'public import PencilSpec.Algorithm.ArrayLayout\nnamespace PencilSpecTests.PublicImport\nend PencilSpecTests.PublicImport'
+  $'public import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpecTests.PublicImport\nend PencilSpecTests.PublicImport'
 reject_test_mod tests_meta_import MetaImport \
   'PencilSpecTests may import only PencilSpec.Spec.*' '' \
   $'meta import PencilSpec.Impl.ScalarKernel\nnamespace PencilSpecTests.MetaImport\nend PencilSpecTests.MetaImport'
@@ -281,7 +281,7 @@ printf '\nimport PencilSpecTests\n' >> "$case_dir/PencilSpec.lean"
 bypass_static_audit "$case_dir"
 expect_rejected reverse_root_import "$case_dir" 'PencilSpec imports PencilSpecTests'
 
-for dependency in PencilSpec.Algorithm.ArrayLayout PencilSpec.Impl.ScalarKernel PencilSpec; do
+for dependency in PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Impl.ScalarKernel PencilSpec; do
   for route in direct transitive; do
     name="tests_${route}_${dependency}"
     case_dir=$(new_case "$name")
@@ -320,10 +320,10 @@ expect_rejected tests_native_decide_axiom "$case_dir" 'custom axiom in' \
 
 case_dir=$(new_case tests_out_of_namespace)
 write_test_mod "$case_dir" Escaped \
-  $'namespace PencilSpecTests.Escaped\nend PencilSpecTests.Escaped\ndef PencilSpec.Spec.Fft.forgedByTest : Nat := 0'
+  $'namespace PencilSpecTests.Escaped\nend PencilSpecTests.Escaped\ndef PencilSpec.Spec.Fft.Dft.forgedByTest : Nat := 0'
 bypass_static_audit "$case_dir"
 expect_rejected tests_out_of_namespace "$case_dir" \
-  'declaration outside module namespace in PencilSpecTests.Escaped:' 'PencilSpec.Spec.Fft.forgedByTest'
+  'declaration outside module namespace in PencilSpecTests.Escaped:' 'PencilSpec.Spec.Fft.Dft.forgedByTest'
 
 case_dir=$(new_case tests_parent_child_namespace)
 write_test_mod "$case_dir" Parent/Child \
@@ -485,18 +485,18 @@ bad_registry registry_duplicate_lean_module "scalar_kernel\\t$rust\\nscalar__ker
 case_dir=$(new_case forged_macro_discriminant_in_impl)
 write_mod "$case_dir" Impl/MacroForgedDiscr <<'LEAN'
 import Aeneas
-import PencilSpec.Spec.Fft
+import PencilSpec.Spec.Fft.Dft
 namespace PencilSpec.Impl.MacroForgedDiscr
-end PencilSpec.Impl.MacroForgedDiscr
-local macro "emit_forged_discr" t:ident i:ident : command => `(
+macro "emit_forged_discr" t:ident i:ident : command => `(
   inductive $t where | a
   instance $i:ident : Aeneas.Std.Discriminant $t Aeneas.Std.Isize where
     read_discriminant _ := 0#isize
 )
-emit_forged_discr PencilSpec.Impl.MacroForgedDiscr.LocalTag PencilSpec.Spec.Fft.forgedDiscrInst
+end PencilSpec.Impl.MacroForgedDiscr
+emit_forged_discr PencilSpec.Impl.MacroForgedDiscr.LocalTag PencilSpec.Spec.Fft.Dft.forgedDiscrInst
 LEAN
 expect_rejected forged_macro_discriminant_in_impl "$case_dir" \
-  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.forgedDiscrInst'
+  'declaration outside module namespace in PencilSpec.Impl.MacroForgedDiscr:' 'PencilSpec.Spec.Fft.Dft.forgedDiscrInst'
 
 export AENEAS_EXTRACTED_MODULES=$'PencilSpec.Impl.ScalarKernel\nPencilSpec.Impl.ForgedEnv'
 reject_outside_ns forged_extracted_modules_env Impl/ForgedEnv '' 'import Aeneas' \
@@ -526,9 +526,9 @@ PY
   expect_rejected "$1" "$dir" "$5" "$6"
 }
 
-protocol_case missing_witness Algorithm/P2pOverlap/Witnesses \
+protocol_case missing_witness Algorithm/Array/P2pOverlap/Witnesses \
   'theorem p2p_ok :' 'theorem dropped_ok :' 'ProtocolClaims.lean:' 'Witnesses.p2p_ok'
-protocol_case extra_premise Algorithm/P2pOverlap/Progress \
+protocol_case extra_premise Algorithm/Array/P2pOverlap/Progress \
   'theorem eventually_done' 'theorem eventually_done (_extra : False)' 'ProtocolClaims.lean:' 'Application type mismatch'
 protocol_case immediate_progress Spec/Protocol \
   '∀ i, ∃ j ≥ i, ¬ p.Enabled (x j) ∨ p.Moves (x j) (x (j+1))' \
