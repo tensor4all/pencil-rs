@@ -1,10 +1,4 @@
-//! Standalone distributed FFT axis, route, fold, and C2R endpoint kernels (`PencilSpec.Impl.FftRouteKernel`).
-
-/// Extra-shape batches fused into one endpoint statistics reduction. Each statistics buffer
-/// holds at most this many batches per rank, and endpoint validation runs one MAX and one SUM
-/// reduction per chunk. For `B` batches that is `2 * B.div_ceil(ENDPOINT_BATCH_CHUNK)`
-/// all-reduces instead of two per batch.
-pub const ENDPOINT_BATCH_CHUNK: usize = 1024;
+//! Standalone distributed FFT axis, route, and fold kernels (`PencilSpec.Impl.FftRouteKernel`).
 
 pub enum RouteKernelError {
     InvalidAxis { axis: isize },
@@ -13,16 +7,6 @@ pub enum RouteKernelError {
     LengthMismatch,
     InvalidKinds { axes: usize, actual: usize },
     InvalidAxisIndex,
-}
-
-/// The fields of a valid C2R boundary endpoint layout.
-pub struct BoundaryEndpointLayoutKernel {
-    pub complex_len: usize,
-    pub axis_end: usize,
-    pub line_block: usize,
-    pub outer_count: usize,
-    pub batch_count: usize,
-    pub plane_count: usize,
 }
 
 /// Resolves one signed axis against `rank` axes; negative axes count from `rank`.
@@ -347,62 +331,4 @@ pub fn fold_len(dims: [usize; 3]) -> Result<usize, RouteKernelError> {
         Some(len) => Ok(len),
         None => Err(RouteKernelError::PreparationFailed),
     }
-}
-
-/// Number of endpoint statistics chunks for `batch_count` batches.
-pub fn endpoint_chunk_count(batch_count: usize) -> usize {
-    batch_count.div_ceil(ENDPOINT_BATCH_CHUNK)
-}
-
-/// Batches in the chunk that starts at batch `chunk_start`.
-pub fn endpoint_chunk_len(
-    batch_count: usize,
-    chunk_start: usize,
-) -> Result<usize, RouteKernelError> {
-    if chunk_start > batch_count {
-        return Err(RouteKernelError::PreparationFailed);
-    }
-    Ok((batch_count - chunk_start).min(ENDPOINT_BATCH_CHUNK))
-}
-
-/// The endpoint walk layout of a C2R boundary buffer, `None` when it is empty.
-pub fn parse_boundary_endpoint_layout(
-    values_len: usize,
-    local_len: usize,
-    local_axis_len: usize,
-    global_axis_start: usize,
-    stride: usize,
-    real_len: usize,
-) -> Result<Option<BoundaryEndpointLayoutKernel>, RouteKernelError> {
-    if values_len == 0 {
-        return Ok(None);
-    }
-    if local_len == 0
-        || local_axis_len == 0
-        || stride == 0
-        || real_len == 0
-        || !values_len.is_multiple_of(local_len)
-    {
-        return Err(RouteKernelError::PreparationFailed);
-    }
-    let complex_len = half_spectrum_len(real_len);
-    let axis_end = match global_axis_start.checked_add(local_axis_len) {
-        Some(axis_end) => axis_end,
-        None => return Err(RouteKernelError::PreparationFailed),
-    };
-    let line_block = match local_axis_len.checked_mul(stride) {
-        Some(line_block) => line_block,
-        None => return Err(RouteKernelError::PreparationFailed),
-    };
-    if axis_end > complex_len || line_block == 0 || !local_len.is_multiple_of(line_block) {
-        return Err(RouteKernelError::PreparationFailed);
-    }
-    Ok(Some(BoundaryEndpointLayoutKernel {
-        complex_len,
-        axis_end,
-        line_block,
-        outer_count: local_len / line_block,
-        batch_count: values_len / local_len,
-        plane_count: if real_len.is_multiple_of(2) { 2 } else { 1 },
-    }))
 }

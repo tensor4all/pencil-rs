@@ -141,6 +141,24 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         &self.local_ranges
     }
 
+    /// Collectively checks that every rank's [`Self::local_ranges`] equals the
+    /// caller's expected ranges.
+    ///
+    /// This is the check for a caller that already has its own grid partition:
+    /// compare this rank's expected block with the pencil before filling a
+    /// canonical input array. It returns [`PencilError::LocalRangesMismatch`]
+    /// on every rank when any rank differs, including a partition whose block
+    /// lengths agree but whose rank order does not match the topology's
+    /// Cartesian numbering. All ranks must call it in the same order on the
+    /// topology's Cartesian communicator; it performs one collective reduction.
+    pub fn check_local_ranges(&self, expected: [Range<usize>; N]) -> Result<(), PencilError> {
+        if crate::preflight::all_ranks_succeeded(&self.topology, self.local_ranges == expected) {
+            Ok(())
+        } else {
+            Err(PencilError::LocalRangesMismatch)
+        }
+    }
+
     /// Returns the calling rank's local spatial shape in logical-axis order.
     pub fn local_shape_logical(&self) -> [usize; N] {
         self.local_shape_logical

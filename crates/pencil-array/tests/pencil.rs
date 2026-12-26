@@ -180,3 +180,44 @@ fn immutable_pencils_define_and_derive_row_major_layouts() {
         }
     );
 }
+
+#[test]
+fn collective_local_ranges_check_rejects_reordered_grid_partition() {
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    let grid = match world.size() {
+        1 => [1, 1],
+        4 => [2, 2],
+        other => panic!("run this test with mpiexec -n 1 or -n 4, got {other}"),
+    };
+    let topology = MpiTopology::<2>::new(&world, grid).unwrap();
+    let global_shape = [4, 4];
+    let pencil = Pencil::<2, 2>::new_default(Arc::clone(&topology), global_shape).unwrap();
+    let [c0, c1] = *topology.local_coords();
+    let matching = [
+        expected_range(global_shape[0], c0, grid[0]),
+        expected_range(global_shape[1], c1, grid[1]),
+    ];
+    assert_eq!(pencil.check_local_ranges(matching), Ok(()));
+
+    if grid == [2, 2] {
+        // A partition numbered with the first grid axis fastest swaps the
+        // coordinates. Equal block sizes hide the mistake unless the check
+        // compares actual ranges; only some ranks differ, but every rank must
+        // report the error.
+        let first_axis_fastest = [
+            expected_range(global_shape[0], c1, grid[1]),
+            expected_range(global_shape[1], c0, grid[0]),
+        ];
+        assert_eq!(
+            pencil.check_local_ranges(first_axis_fastest),
+            Err(PencilError::LocalRangesMismatch)
+        );
+    } else {
+        let wrong = [0..2, 0..4];
+        assert_eq!(
+            pencil.check_local_ranges(wrong),
+            Err(PencilError::LocalRangesMismatch)
+        );
+    }
+}

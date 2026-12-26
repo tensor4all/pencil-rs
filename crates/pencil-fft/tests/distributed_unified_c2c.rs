@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use array::elem_array;
 use mpi::{datatype::Equivalence, traits::*};
-use pencil_array::{ExtraShape, MpiTopology, Pencil};
+use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil};
 use pencil_fft::{
-    Complex, CpuEngine, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftPlan,
-    MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
+    Complex, CpuEngine, DistributedLayout, FftError, FftNorm, FftReal, FftnOptions, MpiFftError,
+    MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace, TransposeMethod,
 };
 use tenferro_tensor::TensorScalar;
 
@@ -504,6 +504,113 @@ where
     }
 }
 
+/// The canonical input layout is required at construction and execution:
+/// non-canonical pencils fail with `InvalidInputLayout`, arrays on another
+/// pencil fail with `InputLayoutMismatch`/`OutputLayoutMismatch`, and a
+/// mismatch on one rank fails every rank.
+fn layout_errors(world: &mpi::topology::SimpleCommunicator, engine: &mut CpuEngine) {
+    let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+    let rank = world.rank();
+    let topology = MpiTopology::<1>::new(world, [ranks]).expect("one-dimensional grid");
+    let shape = [2, 2 * ranks];
+    let extra = ExtraShape::scalar();
+    let layout = DistributedLayout::default();
+    let options = FftnOptions::default();
+    let canonical = Pencil::new_default(Arc::clone(&topology), shape).expect("canonical pencil");
+    let noncanonical =
+        Pencil::<2, 1>::new(Arc::clone(&topology), shape, [0]).expect("swapped decomposition");
+    let permuted = canonical
+        .with_permutation(AxisPermutation::new([1, 0]).expect("permutation"))
+        .expect("permuted pencil");
+    let make = |pencil: Arc<Pencil<2, 1>>, engine: &mut CpuEngine| {
+        MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            pencil,
+            extra.clone(),
+            &options,
+            layout,
+            Ok(engine),
+        )
+    };
+
+    // Non-canonical decomposition and permutation are rejected on every rank.
+    for (label, pencil) in [
+        ("non-canonical decomposition", Arc::clone(&noncanonical)),
+        ("non-canonical permutation", permuted),
+    ] {
+        match make(pencil, engine).map(|_| ()) {
+            Err(MpiFftError::Fft(FftError::InvalidInputLayout)) => {}
+            other => panic!("{label}: expected InvalidInputLayout, got {other:?}"),
+        }
+    }
+    // If only one rank passes a non-canonical pencil, every rank still errors.
+    let mixed = if rank == 0 {
+        Arc::clone(&noncanonical)
+    } else {
+        Arc::clone(&canonical)
+    };
+    match make(mixed, engine).map(|_| ()) {
+        Err(MpiFftError::Fft(FftError::InvalidInputLayout)) => assert_eq!(rank, 0),
+        Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => assert_ne!(rank, 0),
+        other => panic!("asymmetric non-canonical construction: got {other:?}"),
+    }
+
+    let plan = make(Arc::clone(&canonical), engine).expect("canonical plan");
+    let zero = Complex::new(0.0, 0.0);
+    let mut workspace = plan.allocate_workspace().expect("workspace");
+    let run = MpiFftRunOptions::default();
+    let wrong_input = canonical
+        .with_decomposition([0])
+        .expect("wrong input pencil");
+    let output_decomposition = if plan.output_pencil().decomposition()[0].index() == 0 {
+        [1]
+    } else {
+        [0]
+    };
+    let wrong_output = plan
+        .output_pencil()
+        .with_decomposition(output_decomposition)
+        .expect("wrong output pencil");
+
+    let good_src = elem_array(plan.input_pencil(), &extra, zero, "src");
+    let mut good_dst = elem_array(plan.output_pencil(), &extra, zero, "dst");
+    let wrong_src = elem_array(&wrong_input, &extra, zero, "wrong src");
+    let mut wrong_dst = elem_array(&wrong_output, &extra, zero, "wrong dst");
+
+    // All ranks wrong: every rank gets the specific layout error.
+    match plan.forward_into(&wrong_src, &mut good_dst, &mut workspace, &run, engine) {
+        Err(MpiFftError::Fft(FftError::InputLayoutMismatch)) => {}
+        other => panic!("all-ranks wrong input: got {other:?}"),
+    }
+    match plan.forward_into(&good_src, &mut wrong_dst, &mut workspace, &run, engine) {
+        Err(MpiFftError::Fft(FftError::OutputLayoutMismatch)) => {}
+        other => panic!("all-ranks wrong output: got {other:?}"),
+    }
+
+    // Only rank 0 wrong: every rank returns an error, the failing rank keeps
+    // its specific error and peers see the shared precondition failure.
+    let mixed_src = if rank == 0 { &wrong_src } else { &good_src };
+    let mut dst = elem_array(plan.output_pencil(), &extra, zero, "mixed dst");
+    match plan.forward_into(mixed_src, &mut dst, &mut workspace, &run, engine) {
+        Err(MpiFftError::Fft(FftError::InputLayoutMismatch)) => assert_eq!(rank, 0),
+        Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => assert_ne!(rank, 0),
+        other => panic!("asymmetric wrong input: got {other:?}"),
+    }
+    let mut mixed_dst = if rank == 0 {
+        elem_array(&wrong_output, &extra, zero, "mixed wrong dst")
+    } else {
+        elem_array(plan.output_pencil(), &extra, zero, "mixed dst")
+    };
+    match plan.forward_into(&good_src, &mut mixed_dst, &mut workspace, &run, engine) {
+        Err(MpiFftError::Fft(FftError::OutputLayoutMismatch)) => assert_eq!(rank, 0),
+        Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed)) => assert_ne!(rank, 0),
+        other => panic!("asymmetric wrong output: got {other:?}"),
+    }
+
+    // The plan and workspace still run after those rejections.
+    plan.forward_into(&good_src, &mut good_dst, &mut workspace, &run, engine)
+        .expect("canonical run after layout rejections");
+}
+
 /// Tests 64-word chunk-boundary descriptor lengths (`63, 64, 65, 128, 129`)
 /// through public C2C plans with norm-word and extra-extent mismatches,
 /// descriptor-over-resource and descriptor-over-overlap precedence, collection
@@ -625,6 +732,7 @@ fn distributed_unified_c2c_one_mpi_binary() {
         let mut engine = CpuEngine::serial();
         cases::<f64>(&world, &mut engine);
         cases::<f32>(&world, &mut engine);
+        layout_errors(&world, &mut engine);
         chunk_boundary_descriptor_cases(&world, &mut engine);
     }
     drop(universe);
