@@ -6,7 +6,7 @@ import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
 import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Impl.ArrayControlKernel
-import PencilSpec.Impl.Array.LayoutKernelRefinement
+import PencilSpec.Impl.Array.Layout.Arithmetic
 import PencilSpec.Impl.RefinementCommon
 
 /-!
@@ -34,7 +34,7 @@ namespace PencilSpec.Impl.Array.ArrayControlKernelRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.ArrayControlKernel
-open PencilSpec.Impl.Array.LayoutKernelRefinement (checked_product_refines_spec)
+open PencilSpec.Impl.Array.Layout.Arithmetic (checked_product_refines_spec)
 open PencilSpec.Impl.RefinementCommon
 
 /-! ## `validate_grid_nonzero` -/
