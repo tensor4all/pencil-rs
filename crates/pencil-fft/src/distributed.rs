@@ -12,6 +12,7 @@ use mpi::{
     collective::{CommunicatorCollectives, SystemOperation},
     datatype::Equivalence,
 };
+use pencil_array::threadteam::Exec;
 use pencil_array::{
     AllToAllvTransposePlan, ArrayError, AxisPermutation, ExtraShape, LocalTransposeError,
     LocalTransposePlan, ManyPencilArray, MpiTopology, Pencil, PencilConfig, PencilError,
@@ -530,30 +531,35 @@ enum TransitionTarget<'a, T, const N: usize, const M: usize> {
     ),
 }
 
-fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+fn execute_transition_timed<
+    T: Equivalence + Copy + Clone + Send + Sync,
+    const N: usize,
+    const M: usize,
+>(
     transition: &Transition<N, M>,
     target: TransitionTarget<'_, T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     mut report: Option<&mut TransformTiming<N>>,
     stage_index: usize,
+    exec: Exec<'_>,
 ) -> Result<(), FftError> {
     let started = report.as_ref().map(|_| Instant::now());
     let timed = report.is_some();
     macro_rules! run_distributed {
         ($plan:expr, $target:expr) => {
             match ($target, timed) {
-                (TransitionTarget::InPlace(i), true) => {
-                    $plan.execute_in_place_with_timing(i, workspace).map(Some)
-                }
-                (TransitionTarget::InPlace(i), false) => {
-                    $plan.execute_in_place(i, workspace).map(|_| None)
-                }
-                (TransitionTarget::Views(s, d), true) => {
-                    $plan.execute_views_with_timing(s, d, workspace).map(Some)
-                }
-                (TransitionTarget::Views(s, d), false) => {
-                    $plan.execute_views(s, d, workspace).map(|_| None)
-                }
+                (TransitionTarget::InPlace(i), true) => $plan
+                    .execute_in_place_with_timing_and_exec(i, workspace, exec)
+                    .map(Some),
+                (TransitionTarget::InPlace(i), false) => $plan
+                    .execute_in_place_with_exec(i, workspace, exec)
+                    .map(|_| None),
+                (TransitionTarget::Views(s, d), true) => $plan
+                    .execute_views_with_timing_and_exec(s, d, workspace, exec)
+                    .map(Some),
+                (TransitionTarget::Views(s, d), false) => $plan
+                    .execute_views_with_exec(s, d, workspace, exec)
+                    .map(|_| None),
             }
             .map_err(FftError::Transpose)
         };
@@ -567,12 +573,12 @@ fn execute_transition_timed<T: Equivalence + Copy + Clone, const N: usize, const
             Ok(None)
         }
         (Transition::Local(plan), TransitionTarget::InPlace(intermediate)) => {
-            plan.execute_in_place_with_transpose_workspace(intermediate, workspace)
+            plan.execute_in_place_with_exec(intermediate, workspace, exec)
                 .expect("local transition was preflighted");
             Ok(None)
         }
         (Transition::Local(plan), TransitionTarget::Views(source, destination)) => {
-            plan.execute_views(source, destination)
+            plan.execute_views_with_exec(source, destination, exec)
                 .expect("local transition was preflighted");
             Ok(None)
         }

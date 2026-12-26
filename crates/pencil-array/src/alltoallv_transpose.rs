@@ -42,6 +42,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
         mut timing: Option<&mut TransposeTiming>,
+        unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
         T: Equivalence + Copy,
@@ -72,10 +73,10 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         self.core.timed_unpack_views(
             source.as_slice(),
             destination.as_mut_slice(),
-            &prepared,
-            workspace,
+            &workspace.receive_buffer[..prepared.requirements.receive_len],
             extra_count,
             timing,
+            unpack,
         );
         Ok(())
     }
@@ -86,6 +87,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
         mut timing: Option<&mut TransposeTiming>,
+        unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
         T: Equivalence + Copy,
@@ -111,7 +113,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
             execute_exchange(&self.core, &prepared.exchange, workspace);
         });
         self.core
-            .timed_finish_in_place(array, &prepared, workspace, timing);
+            .timed_finish_in_place(array, &prepared, workspace, timing, unpack);
         Ok(())
     }
 }

@@ -16,6 +16,22 @@ the same order with compatible descriptors. Coordinate local allocation or
 validation failures before entering the next collective. Drop MPI-owned objects
 before MPI finalization. See the API documentation for individual contracts.
 
+## Caller-owned transpose workers
+
+`LocalTransposePlan`, `AllToAllvTransposePlan`, and `PointToPointTransposePlan`
+accept a `pencil_array::threadteam::Exec` as the last argument of
+`execute_views_with_exec` and `execute_in_place_with_exec`. The in-place calls
+use `TransposeWorkspace`. Distributed plans also provide
+`execute_views_with_timing_and_exec` and `execute_in_place_with_timing_and_exec`.
+These entry points require `Send + Sync` elements. The original methods keep
+their serial bounds and behavior.
+
+Enable `threadteam/parallel` in the application to use a team. The standalone
+array dependency disables `threadteam`'s default features. Large local copies
+and distributed unpacking can use the caller's workers. MPI, packing, and
+callbacks stay on the calling thread. Request at least `MPI_THREAD_FUNNELED`
+and run collective operations and MPI object drops on the initializing thread.
+
 ## Compatibility notes
 
 `AxisPermutation::position_of` was removed in #201. Use `inverse_position`,

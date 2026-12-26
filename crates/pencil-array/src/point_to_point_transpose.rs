@@ -80,6 +80,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
         mut timing: Option<&mut TransposeTiming>,
+        unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
         T: Equivalence + Copy,
@@ -103,10 +104,10 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         self.core.timed_unpack_views(
             source.as_slice(),
             destination.as_mut_slice(),
-            &prepared,
-            workspace,
+            &workspace.receive_buffer[..prepared.requirements.receive_len],
             extra_count,
             timing,
+            unpack,
         );
         Ok(())
     }
@@ -154,6 +155,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                     destination.as_mut_slice(),
                     receive_buffer,
                     extra_count,
+                    crate::transpose::Serial,
                 );
                 #[cfg(test)]
                 test_trace_event("unpack");
@@ -210,8 +212,13 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
                 let mut g = pending.0.borrow_mut();
                 let dst = &mut g.as_mut().expect("packing created guard").storage_mut()
                     [..receive_buffer.len()];
-                self.core
-                    .unpack_in_place(dst, send_buffer, receive_buffer, extra_count);
+                self.core.unpack_in_place(
+                    dst,
+                    send_buffer,
+                    receive_buffer,
+                    extra_count,
+                    crate::transpose::Serial,
+                );
                 #[cfg(test)]
                 test_trace_event("unpack");
                 callback(dst)
@@ -231,6 +238,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
         mut timing: Option<&mut TransposeTiming>,
+        unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
         T: Equivalence + Copy,
@@ -252,7 +260,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             false,
         )?;
         self.core
-            .timed_finish_in_place(array, &prepared, workspace, timing);
+            .timed_finish_in_place(array, &prepared, workspace, timing, unpack);
         Ok(())
     }
 }

@@ -48,7 +48,11 @@ The caller owns the `CpuEngine`. Pass `Ok(&mut engine)` last at construction
 and `&mut engine` last on every execution. Use `CpuEngine::serial()` or reserve
 a team per rank with `CpuEngine::try_new(pool)`. CPU widths may differ by rank.
 For hybrid runs request at least `MPI_THREAD_FUNNELED` and keep MPI calls and
-MPI object destruction on the initializing thread.
+MPI object destruction on the initializing thread. Non-overlapped FFTs reuse
+the same team for large local transposes and distributed unpacking. Applications
+can also pass `engine.exec()?.into_token()` directly to the
+[`pencil-array` transpose methods](crates/pencil-array/README.md#caller-owned-transpose-workers).
+Packing and overlapped exchanges keep their serial copy paths.
 Axis resolution, real-axis-last and `irfftn` `shape` rules, `FftNorm` and
 `R2rNorm` scaling, DC/Nyquist `InvalidSpectrum` checks, in-place
 `MpiFftInPlaceArray` carriers, `MpiFftRunOptions` (`timing` and `overlap`), and

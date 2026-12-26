@@ -960,7 +960,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
     /// Runs the forward transition chain after stage 0, writing the final stage
     /// directly into `dst` whenever the final transition is not an overlapped
     /// point-to-point exchange.
-    fn run_forward_tail<T: Equivalence + Copy>(
+    fn run_forward_tail<T: Equivalence + Copy + Send + Sync>(
         &self,
         outcome: &mut StageOutcome<N>,
         intermediate: &mut ManyPencilArray<T, N, M>,
@@ -978,7 +978,15 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             let next = index + 1;
             let step = &step.forward;
             if next == last && !(outcome.overlap && matches!(step, Transition::PointToPoint(_))) {
-                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
+                run_transition_into(
+                    outcome,
+                    step,
+                    intermediate,
+                    dst,
+                    transpose,
+                    Some(index),
+                    engine,
+                )?;
                 outcome.stage(last, || {
                     run_stage(
                         last,
@@ -1014,7 +1022,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 
     /// Runs a reverse out-of-place pipeline from stage `last` back to `dst`,
     /// writing the final transition directly into `dst` when allowed.
-    fn run_reverse_out_of_place<T: Equivalence + Copy>(
+    fn run_reverse_out_of_place<T: Equivalence + Copy + Send + Sync>(
         &self,
         outcome: &mut StageOutcome<N>,
         intermediate: &mut ManyPencilArray<T, N, M>,
@@ -1042,7 +1050,15 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 && !has_init
                 && !(outcome.overlap && matches!(step, Transition::PointToPoint(_)))
             {
-                run_transition_into(outcome, step, intermediate, dst, transpose, Some(index))?;
+                run_transition_into(
+                    outcome,
+                    step,
+                    intermediate,
+                    dst,
+                    transpose,
+                    Some(index),
+                    engine,
+                )?;
                 outcome.stage(0, || rest_stage(0, dst.as_mut_slice(), engine));
                 wrote_dst = true;
             } else {
@@ -1066,6 +1082,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 dst,
                 transpose,
                 self.initial_slot(),
+                engine,
             )?;
         } else if !wrote_dst {
             outcome.local(|| copy_out(intermediate, dst.as_mut_slice()));
@@ -1749,25 +1766,40 @@ impl<const N: usize> StageOutcome<N> {
     }
 }
 
-fn run_target<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+fn run_target<T: Equivalence + Copy + Clone + Send + Sync, const N: usize, const M: usize>(
     outcome: &mut StageOutcome<N>,
     transition: &Transition<N, M>,
     target: TransitionTarget<'_, T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     slot: Option<usize>,
+    engine: &mut CpuEngine,
 ) -> Result<(), MpiFftError> {
+    // ponytail: overlapped callbacks keep serial copies until measured separately.
+    let exec = if outcome.overlap {
+        pencil_array::threadteam::Exec::serial()
+    } else {
+        engine.exec().map_err(map_backend)?.into_token()
+    };
     let report = slot.and(outcome.timing());
-    execute_transition_timed(transition, target, workspace, report, slot.unwrap_or(0))
-        .map_err(MpiFftError::from)
+    execute_transition_timed(
+        transition,
+        target,
+        workspace,
+        report,
+        slot.unwrap_or(0),
+        exec,
+    )
+    .map_err(MpiFftError::from)
 }
 
 /// Runs one route transition, recording it in `slot` when it has one.
-fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+fn run_transition<T: Equivalence + Copy + Clone + Send + Sync, const N: usize, const M: usize>(
     outcome: &mut StageOutcome<N>,
     transition: &Transition<N, M>,
     intermediate: &mut ManyPencilArray<T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     slot: Option<usize>,
+    engine: &mut CpuEngine,
 ) -> Result<(), MpiFftError> {
     run_target(
         outcome,
@@ -1775,19 +1807,25 @@ fn run_transition<T: Equivalence + Copy + Clone, const N: usize, const M: usize>
         TransitionTarget::InPlace(intermediate),
         workspace,
         slot,
+        engine,
     )
 }
 
 /// Runs one route transition directly from `intermediate` into `dst`, avoiding
 /// an extra full-volume copy into or out of `intermediate` and enabling direct
 /// self-region transfer on out-of-place endpoints.
-fn run_transition_into<T: Equivalence + Copy + Clone, const N: usize, const M: usize>(
+fn run_transition_into<
+    T: Equivalence + Copy + Clone + Send + Sync,
+    const N: usize,
+    const M: usize,
+>(
     outcome: &mut StageOutcome<N>,
     transition: &Transition<N, M>,
     intermediate: &ManyPencilArray<T, N, M>,
     dst: &mut PencilArray<T, N, M>,
     workspace: &mut TransposeWorkspace<T>,
     slot: Option<usize>,
+    engine: &mut CpuEngine,
 ) -> Result<(), MpiFftError> {
     let source = intermediate.active_view().map_err(map_array)?;
     run_target(
@@ -1796,6 +1834,7 @@ fn run_transition_into<T: Equivalence + Copy + Clone, const N: usize, const M: u
         TransitionTarget::Views(source, dst.view_mut()),
         workspace,
         slot,
+        engine,
     )
 }
 
@@ -1818,7 +1857,7 @@ fn run_transition_and_stage<T, const N: usize, const M: usize>(
     stage: impl FnOnce(&mut [T], &mut CpuEngine) -> Result<(), MpiFftError>,
 ) -> Result<(), MpiFftError>
 where
-    T: Equivalence + Copy + Clone,
+    T: Equivalence + Copy + Clone + Send + Sync,
 {
     let overlapped = match (outcome.overlap, transition) {
         (true, Transition::PointToPoint(plan)) => Some(plan),
@@ -1831,6 +1870,7 @@ where
             intermediate,
             workspace,
             transition_slot,
+            engine,
         )?;
         outcome.stage(stage_slot, || {
             let mut active = intermediate.active_view_mut().map_err(map_array)?;

@@ -358,6 +358,7 @@ fn pack_and_unpack_match_elementwise_reference() {
                 extra_count,
                 &source,
                 &mut send_buffer,
+                &mut Serial,
             );
             assert_eq!(send_buffer, expected_send);
 
@@ -382,6 +383,7 @@ fn pack_and_unpack_match_elementwise_reference() {
                 extra_count,
                 &receive_buffer,
                 &mut storage,
+                &mut Serial,
             );
             assert_eq!(storage, expected_storage);
         }
@@ -442,6 +444,7 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                         batch,
                         &source,
                         &mut packed,
+                        &mut Serial,
                     );
                     transfer_region_regions::<_, 3, false>(
                         peers,
@@ -452,6 +455,7 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                         batch,
                         &received,
                         &mut storage,
+                        &mut Serial,
                     );
                     assert_eq!(packed, expected);
                     assert_eq!(storage, restored);
@@ -504,13 +508,12 @@ fn self_region_copy_matches_elementwise_reference() {
                     }
                 }
                 copy_self_region_regions(
-                    &src_layout,
-                    &region,
+                    (&src_layout, &region),
                     &source,
-                    &dst_layout,
-                    &region,
+                    (&dst_layout, &region),
                     &mut destination,
                     extra_count,
+                    &mut Serial,
                 );
                 assert_eq!(destination, expected);
             }
@@ -561,6 +564,7 @@ fn region_walk_wraps_length_one_axis_without_overflow() {
         1,
         &storage,
         &mut send_buffer,
+        &mut Serial,
     );
 }
 

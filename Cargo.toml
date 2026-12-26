@@ -15,6 +15,7 @@ repository = "https://github.com/tensor4all/pencil-rs"
 # default-features = false: no backend is selected implicitly; enable a crate's
 # `system` feature. No runtime backend is offered.
 mpi = { package = "rsmpi-rt", version = "0.9.0", default-features = false }
+threadteam = { version = "0.7.4", default-features = false }
 thiserror = "2"
 proptest = "1"
 
