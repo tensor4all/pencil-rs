@@ -111,8 +111,10 @@ collective progress; fail-stop is terminal).
 
 ### `pencil-fft` distributed transforms
 
-[`DistributedFft`](PencilSpec/Spec/Fft/DistributedFft.lean) separates exact
-transforms from resource state (standalone `irfftn` runs backward C2R in
+[`DistributedFft`](PencilSpec/Spec/Fft/DistributedFft.lean) specifies exact
+transforms, routes and planning errors.
+[`DistributedFftExecution`](PencilSpec/Spec/Fft/DistributedFftExecution.lean)
+specifies the resource state of calls (standalone `irfftn` runs backward C2R in
 `forward_into` and forward R2C in `inverse_into`):
 
 | Public behavior | Spec contract |

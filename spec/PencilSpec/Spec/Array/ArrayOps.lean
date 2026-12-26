@@ -309,7 +309,7 @@ inductive PublicPointwiseOrder : PointwiseApi → Bool → ℕ → Order → Pro
   | threeInPlace : PublicPointwiseOrder .three true 2 (.perInput 1)
   | many {inPlace k} : PublicPointwiseOrder .many inPlace k (.perInput 0)
 
-private def extentError (index : Option ℕ) (input output : List ℕ) : Option PointwiseError :=
+def extentError (index : Option ℕ) (input output : List ℕ) : Option PointwiseError :=
   if input.length ≠ output.length then some (.rank index output.length input.length)
   else (input.zip output).zipIdx.findSome? fun ((i, o), axis) =>
     if i = o ∨ i = 1 then none else some (.extent index axis i o)

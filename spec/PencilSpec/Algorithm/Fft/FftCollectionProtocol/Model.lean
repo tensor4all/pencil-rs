@@ -1,4 +1,4 @@
-import PencilSpec.Spec.Fft.DistributedFft
+import PencilSpec.Spec.Fft.DistributedFftExecution
 import PencilSpec.Algorithm.Array.Preflight
 
 /-! The concrete single-run transaction and collection protocol of `crates/pencil-fft`
@@ -7,7 +7,7 @@ import PencilSpec.Algorithm.Array.Preflight
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
 
 open Finset
-open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Protocol PencilSpec.Algorithm.Array.Preflight
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution PencilSpec.Spec.Protocol PencilSpec.Algorithm.Array.Preflight
 
 variable {n m : ℕ} {α : Type}
 

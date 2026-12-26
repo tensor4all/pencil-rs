@@ -1,11 +1,11 @@
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
 
-/-! The concrete protocol refines `Spec.Fft.DistributedFft`: every single call meets `RunContract`, an
+/-! The concrete protocol refines `Spec.Fft.DistributedFftExecution`: every single call meets `RunContract`, an
 in-flight carrier stutters on its snapshot, and the collection machine refines
 `collectionSystem` with the exact per-rank error labels. -/
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
-open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Protocol
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution PencilSpec.Spec.Protocol
 open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
 
 variable {n m : ℕ} {α : Type}

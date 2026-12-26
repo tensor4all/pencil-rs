@@ -11,6 +11,14 @@ namespace PencilSpec.Spec.Array.Distribution
 
 open Finset
 
+/-- `extent` distinct values below `extent` cover `[0, extent)`. -/
+theorem mem_of_nodup_of_bounded {extent c : ℕ} {xs : List ℕ} (hlen : xs.length = extent)
+    (hnodup : xs.Nodup) (hbound : ∀ x ∈ xs, x < extent) (hc : c < extent) : c ∈ xs := by
+  have h : xs.toFinset = Finset.range extent :=
+    Finset.eq_of_subset_of_card_le (fun x hx => by simpa using hbound x (by simpa using hx))
+      (by simp [List.toFinset_card_of_nodup hnodup, hlen])
+  simpa [← h] using Finset.mem_range.mpr hc
+
 /-! ## Abstract 1-D partition -/
 
 /-- A 1-D half-open partition of `0 ..< length` across `parts` ranks. -/

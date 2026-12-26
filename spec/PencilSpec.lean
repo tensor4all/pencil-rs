@@ -11,6 +11,7 @@ import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Spec.Io.IoSession
 import PencilSpec.Spec.Fft.FftApi
 import PencilSpec.Spec.Fft.DistributedFft
+import PencilSpec.Spec.Fft.DistributedFftExecution
 import PencilSpec.Spec.Array.P2pTransposeContract
 import PencilSpec.Spec.Array.CollectiveOperationContract
 import PencilSpec.Algorithm.Array.ArrayLayout
