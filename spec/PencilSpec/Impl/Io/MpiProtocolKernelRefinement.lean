@@ -20,8 +20,6 @@ open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.IoFormat PencilSpe
 open PencilSpec.Impl.MpiProtocolKernel
 open PencilSpec.Impl.RefinementCommon PencilSpec.Impl.Io.IoCommon
 
-attribute [local step] le_word_step put_word_step
-
 theorem encode_named_report_spec (fields : Array Std.U64 5#usize) :
     encode_named_report fields ⦃ r => ∀ k < 5, wordAt r.val (8 * k) = (fields.val[k]!).val ⦄ := by
   unfold encode_named_report; step*
