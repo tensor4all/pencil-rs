@@ -4,7 +4,7 @@ on:
   push:
     paths:
       - 'spec/**'
-      # Every rust_rel in spec/lean/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
+      # Every rust_rel in spec/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
       - 'crates/pencil-array/src/preflight_kernel.rs'
       - 'crates/pencil-array/src/scalar_kernel.rs'
       - 'crates/pencil-io/src/scalar_code_kernel.rs'
@@ -23,7 +23,7 @@ on:
   pull_request:
     paths:
       - 'spec/**'
-      # Every rust_rel in spec/lean/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
+      # Every rust_rel in spec/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
       - 'crates/pencil-array/src/preflight_kernel.rs'
       - 'crates/pencil-array/src/scalar_kernel.rs'
       - 'crates/pencil-io/src/scalar_code_kernel.rs'
@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/mathlib
-          key: mathlib-cache-${{ hashFiles('spec/lean/lake-manifest.json') }}
+          key: mathlib-cache-${{ hashFiles('spec/lake-manifest.json') }}
           restore-keys: |
             mathlib-cache-
 
@@ -77,15 +77,15 @@ jobs:
           tar -xzf /tmp/elan.tar.gz -C /tmp/elan-init
           /tmp/elan-init/elan-init -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean/lean-toolchain)"
-          (cd spec/lean && "$HOME/.elan/bin/lean" --version)
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean-toolchain)"
+          (cd spec && "$HOME/.elan/bin/lean" --version)
 
       - name: Fetch Mathlib prebuilt cache
-        working-directory: spec/lean
+        working-directory: spec
         run: lake exe cache get
 
       - name: Build and audit Lean 4 proofs
-        run: ./spec/lean/verify_lean.sh
+        run: ./spec/verify_lean.sh
 
   # The verification scripts must run on macOS's own bash 3.2 and BSD tools (#384).
   # Intel (14 GB), not arm64 (7 GB): `import PencilSpec` peaks at 7.7 GB RSS on Linux,
@@ -104,7 +104,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/mathlib
-          key: mathlib-cache-${{ hashFiles('spec/lean/lake-manifest.json') }}
+          key: mathlib-cache-${{ hashFiles('spec/lake-manifest.json') }}
           restore-keys: |
             mathlib-cache-
 
@@ -118,11 +118,11 @@ jobs:
           tar -xzf "$RUNNER_TEMP/elan.tar.gz" -C "$RUNNER_TEMP/elan-init"
           "$RUNNER_TEMP/elan-init/elan-init" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean/lean-toolchain)"
-          (cd spec/lean && "$HOME/.elan/bin/lean" --version)
+          "$HOME/.elan/bin/elan" toolchain install "$(cat spec/lean-toolchain)"
+          (cd spec && "$HOME/.elan/bin/lean" --version)
 
       - name: Fetch Mathlib prebuilt cache
-        working-directory: spec/lean
+        working-directory: spec
         run: lake exe cache get
 
       - name: Build and audit Lean 4 proofs with the system shell and tools
@@ -130,4 +130,4 @@ jobs:
           # Drop Homebrew from PATH so bash, sed, awk and friends are the macOS ones.
           export PATH="$HOME/.elan/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           bash -c '[[ "${BASH_VERSINFO[0]}" == 3 ]]' || { bash --version; exit 1; }
-          ./spec/lean/verify_lean.sh
+          ./spec/verify_lean.sh

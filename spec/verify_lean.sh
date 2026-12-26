@@ -29,7 +29,7 @@ if [[ "${SKIP_LAYER_MUTATIONS:-0}" != 1 ]]; then
 fi
 
 # NUL-separated identifier paths via file so `set -e` sees a failing `find` on bash 3.2.
-find . -path './.lake' -prune -o -name '*.lean' -print0 > "$LEAN_PATHS"
+find . -name .lake -prune -o -name '*.lean' -print0 > "$LEAN_PATHS"
 EXPECTED_PATHS=""
 while IFS= read -r -d '' path; do
   path=${path#./}
