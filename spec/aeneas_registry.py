@@ -8,9 +8,9 @@ uppercase the first character and each character that follows a `_` run, so
 `scalar_kernel -> ScalarKernel` and `a1_2b -> A12b`.
 
   lean_module    = CamelCase(crate_name)
-  lean_rel       = spec/lean/PencilSpec/Impl/<lean_module>.lean
+  lean_rel       = spec/PencilSpec/Impl/<lean_module>.lean
   lean_namespace = PencilSpec.Impl.<lean_module>
-  hash_rel       = spec/lean/PencilSpec/Impl/<lean_module>.sha256
+  hash_rel       = spec/PencilSpec/Impl/<lean_module>.sha256
 
 Subcommands (paths are repository-relative):
   rows            print `crate_name rust_rel lean_module lean_rel hash_rel`
@@ -28,7 +28,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REGISTRY = HERE / "aeneas_kernels.tsv"
-WORKFLOW = HERE.parent.parent / ".github" / "workflows" / "formal-spec.yml"
+WORKFLOW = HERE.parent / ".github" / "workflows" / "formal-spec.yml"
 CRATE_NAME = re.compile(r"[a-z][a-z0-9_]*")
 # No `.`-leading segment, so `..`, `.` and hidden directories are rejected.
 SEGMENT = r"[A-Za-z0-9_-][A-Za-z0-9_.-]*"
@@ -83,7 +83,7 @@ def load() -> list[tuple[str, str, str, str, str]]:
             if (kind, value) in seen:
                 raise fail(f"line {lineno}: duplicate {kind} {value!r} (first on line {seen[kind, value]})")
             seen[kind, value] = lineno
-        impl = f"spec/lean/PencilSpec/Impl/{lean_module}"
+        impl = f"spec/PencilSpec/Impl/{lean_module}"
         rows.append((crate_name, rust_rel, lean_module, f"{impl}.lean", f"{impl}.sha256"))
     return rows
 

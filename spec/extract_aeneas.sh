@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Local-only extraction script: runs pinned Charon (f981ec142c425fd41aa6b1087112af0cb55c9409)
 # and Aeneas (b89ab1eb38812ae8d668fae9974bbb92ca3eb37f) on every kernel registered in
-# `spec/lean/aeneas_kernels.tsv` to regenerate `spec/lean/PencilSpec/Impl/<LeanModule>.lean`
+# `spec/aeneas_kernels.tsv` to regenerate `spec/PencilSpec/Impl/<LeanModule>.lean`
 # and its canonical two-line `<LeanModule>.sha256` manifest.
 #
 # Usage:
@@ -19,7 +19,7 @@ set -euo pipefail
 #   AENEAS_BIN  Explicit path to `aeneas` (overrides AENEAS_DIR / PATH).
 
 SCRIPT_DIR="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
-REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/../.." && pwd)"
+REPO_ROOT="$(CDPATH='' cd -- "$SCRIPT_DIR/.." && pwd)"
 
 CHECK_MODE=0
 TARGET=""
@@ -56,7 +56,7 @@ done
 ROWS="$(python3 -B "$SCRIPT_DIR/aeneas_registry.py" rows)"
 if [[ -n "$TARGET" ]]; then
   ROWS="$(awk -F '\t' -v t="$TARGET" '$1 == t' <<<"$ROWS")"
-  [[ -n "$ROWS" ]] || { echo "error: --target $TARGET is not registered in spec/lean/aeneas_kernels.tsv" >&2; exit 2; }
+  [[ -n "$ROWS" ]] || { echo "error: --target $TARGET is not registered in spec/aeneas_kernels.tsv" >&2; exit 2; }
 fi
 
 if [[ -n "$AENEAS_DIR" ]]; then

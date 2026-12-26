@@ -199,13 +199,13 @@ expect_rejected forged_discriminant_child_module "$case_dir" \
 # Lean-free mock repository holding the registry, helper scripts, workflow, and kernel files.
 new_mock_repo() {
   local repo="$tmp/$1" path rust_rel lean_rel hash_rel
-  mkdir -p "$repo/spec/lean" "$repo/.github/workflows"
-  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh verify_lean.sh "$repo/spec/lean/"
-  cp ../../.github/workflows/formal-spec.yml "$repo/.github/workflows/"
+  mkdir -p "$repo/spec" "$repo/.github/workflows"
+  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh verify_lean.sh "$repo/spec/"
+  cp ../.github/workflows/formal-spec.yml "$repo/.github/workflows/"
   while IFS=$'\t' read -r _ rust_rel _ lean_rel hash_rel; do
     for path in "$rust_rel" "$lean_rel" "$hash_rel"; do
       mkdir -p "$repo/$(dirname -- "$path")"
-      cp "../../$path" "$repo/$path"
+      cp "../$path" "$repo/$path"
     done
   done < <(python3 -B aeneas_registry.py rows)
   printf '%s' "$repo"
@@ -213,7 +213,7 @@ new_mock_repo() {
 
 expect_manifest_accepted() {
   local name=$1 repo=$2 label=$3
-  if ! "$repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
+  if ! "$repo/spec/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
     printf '%s:\n' "$label" >&2
     tail -30 "$tmp/$name.out" >&2
     exit 1
@@ -223,7 +223,7 @@ expect_manifest_accepted() {
 
 expect_manifest_rejected() {
   local name=$1 repo=$2 diagnostic=$3
-  if "$repo/spec/lean/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
+  if "$repo/spec/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
     printf 'check_aeneas_manifests.sh accepted mutation %s\n' "$name" >&2
     exit 1
   fi
@@ -240,8 +240,8 @@ expect_manifest_accepted clean_manifests "$mock_repo" 'clean mock repository was
 
 # 27. Reject omitted Rust entry, tampered digest, orphan/newline manifests, missing workflow path, or missing banner.
 mock_repo=$(new_mock_repo omitted_manifest_entry)
-grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
-if (cd "$mock_repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
+grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.sha256"
+if (cd "$mock_repo/spec" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
   printf 'verify_lean.sh accepted ScalarKernel.sha256 with omitted Rust entry\n' >&2
   exit 1
 fi
@@ -255,26 +255,26 @@ printf 'omitted_manifest_entry: rejected (Rust/Lean Aeneas extraction manifest m
 mock_repo=$(new_mock_repo tampered_manifest_entry)
 # No `sed -i` in this file: GNU and BSD sed disagree on its argument.
 sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' \
-  "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256" > "$tmp/ScalarKernel.sha256"
-cp "$tmp/ScalarKernel.sha256" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.sha256"
+  "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.sha256" > "$tmp/ScalarKernel.sha256"
+cp "$tmp/ScalarKernel.sha256" "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.sha256"
 expect_manifest_rejected tampered_manifest_entry "$mock_repo" 'Rust/Lean Aeneas extraction manifest mismatch'
 
 mock_repo=$(new_mock_repo orphan_manifest)
-cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/spec/lean/PencilSpec/Impl/Orphan.sha256"
-expect_manifest_rejected orphan_manifest "$mock_repo" 'unregistered manifest spec/lean/PencilSpec/Impl/Orphan.sha256'
+cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/spec/PencilSpec/Impl/Orphan.sha256"
+expect_manifest_rejected orphan_manifest "$mock_repo" 'unregistered manifest spec/PencilSpec/Impl/Orphan.sha256'
 
 mock_repo=$(new_mock_repo newline_joined_manifest)
-joined=spec/lean/PencilSpec/Impl/ScalarKernel.lean$'\n'spec/lean/PencilSpec/Impl/ScalarKernel.sha256
+joined=spec/PencilSpec/Impl/ScalarKernel.lean$'\n'spec/PencilSpec/Impl/ScalarKernel.sha256
 mkdir -p "$(dirname -- "$mock_repo/$joined")"
 cp PencilSpec/Impl/ScalarKernel.sha256 "$mock_repo/$joined"
-expect_manifest_rejected newline_joined_manifest "$mock_repo" 'unregistered manifest spec/lean/PencilSpec/Impl/ScalarKernel.lean'
+expect_manifest_rejected newline_joined_manifest "$mock_repo" 'unregistered manifest spec/PencilSpec/Impl/ScalarKernel.lean'
 
 mock_repo=$(new_mock_repo second_kernel)
-cp ../../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/ghost_kernel.rs"
-cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.lean"
-(cd "$mock_repo" && sha256 crates/pencil-array/src/ghost_kernel.rs spec/lean/PencilSpec/Impl/GhostKernel.lean \
-  > spec/lean/PencilSpec/Impl/GhostKernel.sha256)
-printf 'ghost_kernel\tcrates/pencil-array/src/ghost_kernel.rs\n' >> "$mock_repo/spec/lean/aeneas_kernels.tsv"
+cp ../crates/pencil-array/src/scalar_kernel.rs "$mock_repo/crates/pencil-array/src/ghost_kernel.rs"
+cp PencilSpec/Impl/ScalarKernel.lean "$mock_repo/spec/PencilSpec/Impl/GhostKernel.lean"
+(cd "$mock_repo" && sha256 crates/pencil-array/src/ghost_kernel.rs spec/PencilSpec/Impl/GhostKernel.lean \
+  > spec/PencilSpec/Impl/GhostKernel.sha256)
+printf 'ghost_kernel\tcrates/pencil-array/src/ghost_kernel.rs\n' >> "$mock_repo/spec/aeneas_kernels.tsv"
 awk '{ print } index($0, "- '\''crates/pencil-array/src/scalar_kernel.rs'\''") {
   sub(/- .*/, "- '\''crates/pencil-array/src/ghost_kernel.rs'\''"); print }' \
   "$mock_repo/.github/workflows/formal-spec.yml" > "$tmp/formal-spec.yml"
@@ -285,25 +285,25 @@ awk 'index($0, "- '\''crates/pencil-array/src/ghost_kernel.rs'\''") == 0 || ++n 
 cp "$tmp/formal-spec.yml" "$mock_repo/.github/workflows/formal-spec.yml"
 expect_manifest_rejected workflow_path_missing "$mock_repo" \
   'crates/pencil-array/src/ghost_kernel.rs is registered in aeneas_kernels.tsv but missing from the pull_request: paths'
-cp aeneas_kernels.tsv "$mock_repo/spec/lean/aeneas_kernels.tsv"
-rm "$mock_repo/spec/lean/PencilSpec/Impl/GhostKernel.sha256"
+cp aeneas_kernels.tsv "$mock_repo/spec/aeneas_kernels.tsv"
+rm "$mock_repo/spec/PencilSpec/Impl/GhostKernel.sha256"
 expect_manifest_rejected deleted_row_and_manifest "$mock_repo" \
-  'unregistered Aeneas-generated file spec/lean/PencilSpec/Impl/GhostKernel.lean'
+  'unregistered Aeneas-generated file spec/PencilSpec/Impl/GhostKernel.lean'
 
 mock_repo=$(new_mock_repo bannerless_registered)
-sed 1d "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean" > "$tmp/ScalarKernel.lean"
-cp "$tmp/ScalarKernel.lean" "$mock_repo/spec/lean/PencilSpec/Impl/ScalarKernel.lean"
-(cd "$mock_repo" && sha256 crates/pencil-array/src/scalar_kernel.rs spec/lean/PencilSpec/Impl/ScalarKernel.lean \
-  > spec/lean/PencilSpec/Impl/ScalarKernel.sha256)
+sed 1d "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.lean" > "$tmp/ScalarKernel.lean"
+cp "$tmp/ScalarKernel.lean" "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.lean"
+(cd "$mock_repo" && sha256 crates/pencil-array/src/scalar_kernel.rs spec/PencilSpec/Impl/ScalarKernel.lean \
+  > spec/PencilSpec/Impl/ScalarKernel.sha256)
 expect_manifest_rejected bannerless_registered "$mock_repo" \
-  'spec/lean/PencilSpec/Impl/ScalarKernel.lean is registered for scalar_kernel but lacks the Aeneas banner'
+  'spec/PencilSpec/Impl/ScalarKernel.lean is registered for scalar_kernel but lacks the Aeneas banner'
 
 bad_registry() {
   local name=$1 content=$2 diagnostic=$3 repo
   repo=$(new_mock_repo "$name")
-  printf '%b' "$content" > "$repo/spec/lean/aeneas_kernels.tsv"
+  printf '%b' "$content" > "$repo/spec/aeneas_kernels.tsv"
   expect_manifest_rejected "$name" "$repo" "$diagnostic"
-  if (cd "$repo/spec/lean" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
+  if (cd "$repo/spec" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
     >"$tmp/$name.verify.out" 2>&1 || ! grep -F -- "$diagnostic" "$tmp/$name.verify.out" >/dev/null; then
     printf 'verify_lean.sh Step A did not reject registry %s:\n' "$name" >&2
     tail -30 "$tmp/$name.verify.out" >&2
@@ -320,7 +320,7 @@ bad_registry registry_space_separated "scalar_kernel $rust\\n" 'line 1: expected
 bad_registry registry_bad_crate_name "Scalar_kernel\\t$rust\\n" "crate_name 'Scalar_kernel' does not match"
 bad_registry registry_dotdot "scalar_kernel\\tcrates/pencil-array/../pencil-array/src/scalar_kernel.rs\\n" 'is not a canonical crates/.../*.rs path'
 bad_registry registry_absolute "scalar_kernel\\t/$rust\\n" 'is not a canonical crates/.../*.rs path'
-bad_registry registry_outside_crates 'scalar_kernel\tspec/lean/scalar_kernel.rs\n' 'is not a canonical crates/.../*.rs path'
+bad_registry registry_outside_crates 'scalar_kernel\tspec/scalar_kernel.rs\n' 'is not a canonical crates/.../*.rs path'
 bad_registry registry_not_rust 'scalar_kernel\tcrates/pencil-array/src/scalar_kernel.lean\n' 'is not a canonical crates/.../*.rs path'
 bad_registry registry_duplicate_crate_name "scalar_kernel\\t$rust\\nscalar_kernel\\tcrates/pencil-array/src/other.rs\\n" "line 2: duplicate crate_name 'scalar_kernel'"
 bad_registry registry_duplicate_rust_rel "scalar_kernel\\t$rust\\nother_kernel\\t$rust\\n" "line 2: duplicate rust_rel '$rust'"
