@@ -98,14 +98,9 @@ theorem broadcastLinearRust_eq_colMajorOffset {input output : List ℕ}
   simp only [broadcastIndex, List.getElem_zipWith, finCongr_apply,
     Fin.val_cast, decode_digit output n a.val a.isLt]
 
-def validateExtents (index : Option ℕ) (input output : List ℕ) : Option PointwiseError :=
-  if input.length ≠ output.length then some (.rank index output.length input.length)
-  else (input.zip output).zipIdx.findSome? fun ((i, o), axis) =>
-    if i = o ∨ i = 1 then none else some (.extent index axis i o)
-
 theorem validateExtents_ok (idx input output) :
-    validateExtents idx input output = none ↔ BroadcastCompatible input output := by
-  rw [validateExtents, BroadcastCompatible, List.forall₂_iff_get]
+    extentError idx input output = none ↔ BroadcastCompatible input output := by
+  rw [extentError, BroadcastCompatible, List.forall₂_iff_get]
   split
   · simp_all
   · rename_i length
@@ -123,8 +118,8 @@ noncomputable def validateTwoInputs (inputs : Fin 2 → Operand N M) (output : O
     Option PointwiseError := by
   classical
   exact if SameLayout (inputs 0).layout output.layout ∧ SameLayout (inputs 1).layout output.layout then
-    (validateExtents none (inputs 0).extra output.extra).or
-      (validateExtents none (inputs 1).extra output.extra)
+    (extentError none (inputs 0).extra output.extra).or
+      (extentError none (inputs 1).extra output.extra)
   else some (.layout none)
 
 noncomputable def validateIndexed (base : ℕ) (inputs : Fin k → Operand N M)
@@ -134,7 +129,7 @@ noncomputable def validateIndexed (base : ℕ) (inputs : Fin k → Operand N M)
     (List.finRange k).findSome? fun i =>
       let index := some (base + i.val)
       if SameLayout (inputs i).layout output.layout then
-        validateExtents index (inputs i).extra output.extra
+        extentError index (inputs i).extra output.extra
       else some (.layout index)
 
 theorem validateTwoInputs_refines_spec (inputs : Fin 2 → Operand N M) (output) :
@@ -144,10 +139,10 @@ theorem validateTwoInputs_refines_spec (inputs : Fin 2 → Operand N M) (output)
     by_cases g : SameLayout (inputs 1).layout output.layout <;>
     simp [validateTwoInputs, validationError, List.finRange_succ, List.findSome?, h, g]
   split <;> rename_i e <;>
-    change validateExtents none (inputs 0).extra output.extra = _ at e <;> rw [e]
+    change extentError none (inputs 0).extra output.extra = _ at e <;> rw [e]
   · rfl
   · split <;> rename_i f <;>
-      change validateExtents none (inputs 1).extra output.extra = _ at f <;> rw [f] <;> rfl
+      change extentError none (inputs 1).extra output.extra = _ at f <;> rw [f] <;> rfl
 
 /-- In place, Rust passes the destination as its own left input. The public contract counts only
 the RHS, which alone can broadcast. -/
@@ -155,13 +150,12 @@ theorem validateTwoInPlace_refines_spec (left right : Operand N M) :
     validateTwoInputs (fun i => if i = 0 then left else right) left =
       validationError .layoutsFirst (fun _ : Fin 1 => right) left := by
   have self : SameLayout left.layout left.layout := ⟨rfl, rfl, rfl, rfl, rfl⟩
-  have valid : validateExtents none left.extra left.extra = none := by
+  have valid : extentError none left.extra left.extra = none := by
     rw [validateExtents_ok, BroadcastCompatible, List.forall₂_iff_get]
     exact ⟨rfl, fun _ _ _ => .inl rfl⟩
   classical
   by_cases h : SameLayout right.layout left.layout <;>
     simp [validateTwoInputs, validationError, self, valid, List.finRange_succ, h]
-  rfl
 
 theorem validateIndexed_refines_spec (base : ℕ) (inputs : Fin k → Operand N M) (output) :
     validateIndexed base inputs output = validationError (.perInput base) inputs output := by

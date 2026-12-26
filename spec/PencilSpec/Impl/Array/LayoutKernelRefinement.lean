@@ -20,7 +20,7 @@ give the exact `Ok` values, `Err` variants and mutable-slice post-states:
   `Algorithm.Array.ArrayLayout.colMajorOffset`, (c) guaranteed success, with witnesses showing
   which hypotheses are needed.
 - `write_strides`: `Algorithm.Array.ArrayOps.Pointwise.extraStrides`, and the exact `out` after an overflow.
-- `validate_extents`: `Algorithm.Array.ArrayOps.Pointwise.validateExtents`.
+- `validate_extents`: `Spec.Array.ArrayOps.extentError`.
 - `broadcast_linear_index`: `Algorithm.Array.ArrayOps.Pointwise.broadcastLinearRust`, in bounds for the input.
 - `advance_memory_indices`: `Algorithm.Array.ArrayOps.GridAndGuards.advanceMemoryIndices` and the zero-stride
   `Algorithm.Array.RegionWalk.Core.advanceOuter`; every `Err` leaves the indices unchanged.
@@ -954,22 +954,22 @@ private lemma ve_loop_spec (input output : Slice Std.Usize) (hlen : input.length
   · rfl
 
 private lemma ve_rest_zero (input output : List ℕ) (h : input.length = output.length) :
-    PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents none input output = ve_rest input output 0 := by
-  simp only [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents, h, ne_eq, not_true_eq_false,
+    PencilSpec.Spec.Array.ArrayOps.extentError none input output = ve_rest input output 0 := by
+  simp only [PencilSpec.Spec.Array.ArrayOps.extentError, h, ne_eq, not_true_eq_false,
     ↓reduceIte, ve_rest, List.drop_zero]
   rfl
 
-/-- Exact agreement with `Algorithm.Array.ArrayOps.Pointwise.validateExtents` (no index tag). -/
+/-- Exact agreement with `Spec.Array.ArrayOps.extentError` (no index tag). -/
 theorem validate_extents_refines_spec (input output : Slice Std.Usize) :
     ∃ r, validate_extents input output = ok r ∧
       match r with
       | .Ok () =>
-          PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents none (vals input) (vals output) = none
+          PencilSpec.Spec.Array.ArrayOps.extentError none (vals input) (vals output) = none
       | .Err (.RankMismatch expected actual) =>
-          PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents none (vals input) (vals output) =
+          PencilSpec.Spec.Array.ArrayOps.extentError none (vals input) (vals output) =
             some (.rank none expected.val actual.val)
       | .Err (.ExtentMismatch axis out inp) =>
-          PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents none (vals input) (vals output) =
+          PencilSpec.Spec.Array.ArrayOps.extentError none (vals input) (vals output) =
             some (.extent none axis.val inp.val out.val)
       | .Err _ => False := by
   apply wp_spec_to_exists
@@ -983,7 +983,7 @@ theorem validate_extents_refines_spec (input output : Slice Std.Usize) :
     · exact hr
     · cases e <;> first | exact hr | exact hr.elim
   · simp only [slice_len_ne_true hl, ↓reduceIte, WP.spec_ok]
-    simp [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.validateExtents, hl]
+    simp [PencilSpec.Spec.Array.ArrayOps.extentError, hl]
 
 /-- `validate_extents` succeeds exactly on broadcast-compatible extents. -/
 theorem validate_extents_ok_iff (input output : Slice Std.Usize) :

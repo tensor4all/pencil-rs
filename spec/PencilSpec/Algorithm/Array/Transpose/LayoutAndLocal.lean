@@ -199,28 +199,27 @@ theorem ext_pos (L : Layout N) (h : 0 < L.localLen) (a : Fin N) : 0 < L.ext a :=
   rw [hp] at h
   exact Nat.lt_irrefl 0 h
 
+/-- An in-box coordinate is within the extents in memory order. -/
+theorem memIdx_lt_memExt (L : Layout N) {g : Fin N → ℕ} (hg : L.inBox g) (p : Fin N) :
+    L.memIdx g p < L.memExt p := by
+  have := hg (L.perm p)
+  simp only [memIdx, memExt, Layout.ext]
+  omega
+
 /-- The offset of an in-box coordinate lies inside its storage block. -/
 theorem off_lt_localLen (L : Layout N) (g : Fin N → ℕ) (hg : L.inBox g) :
     L.off g < L.localLen := by
   rw [off_eq_finColMajor_mem, localLen_eq_memProd]
-  refine finColMajor_lt _ _ (fun p => ?_)
-  have h := hg (L.perm p)
-  simp only [memIdx, memExt, Layout.ext]
-  omega
+  exact finColMajor_lt _ _ (L.memIdx_lt_memExt hg)
 
 /-- The offset is injective on the box: two in-box coordinates with equal offsets are equal, so no
 two coordinates share a storage slot. -/
 theorem off_injOn (L : Layout N) : Set.InjOn L.off {g | L.inBox g} := by
-  have hb : ∀ f : Fin N → ℕ, L.inBox f → ∀ p, L.memIdx f p < L.memExt p := by
-    intro f hf p
-    have h := hf (L.perm p)
-    simp only [memIdx, memExt, Layout.ext]
-    omega
   intro g hg g' hg' heq
   have hmem : L.memIdx g = L.memIdx g' := by
     rw [off_eq_finColMajor_mem, off_eq_finColMajor_mem,
       ← finColOff_eq_finColMajor, ← finColOff_eq_finColMajor] at heq
-    exact finColOff_inj N L.memExt _ _ (hb g hg) (hb g' hg') heq
+    exact finColOff_inj N L.memExt _ _ (L.memIdx_lt_memExt hg) (L.memIdx_lt_memExt hg') heq
   funext a
   have h1 := (hg a).1
   have h2 := (hg' a).1

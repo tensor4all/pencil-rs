@@ -21,37 +21,11 @@ def advanceMemoryIndices (shape cur : Fin N → ℕ) :=
 
 def memIdxAt (shape : Fin N → ℕ) := finColDecode N shape
 
-private theorem carry (shape cur : Fin N → ℕ) (bound : ∀ i, cur i < shape i)
-    (last : finColOff N shape cur + 1 = ∏ i, shape i) :
-    advanceMemoryIndices shape cur = fun _ => 0 := by
-  induction N with
-  | zero => funext i; exact Fin.elim0 i
-  | succ n ih =>
-    let d := fun i : Fin n => shape i.succ
-    let c := fun i : Fin n => cur i.succ
-    have hb : ∀ i, c i < d i := fun i => bound i.succ
-    have lt := finColOff_lt n d c hb
-    have h := Nat.mul_le_mul_left (shape 0) lt
-    rw [Nat.mul_succ] at h
-    rw [finColOff, Fin.prod_univ_succ] at last
-    change cur 0 + shape 0 * finColOff n d c + 1 = shape 0 * ∏ i, d i at last
-    have b := bound 0
-    have h0 : cur 0 + 1 = shape 0 := by omega
-    have ht : finColOff n d c + 1 = ∏ i, d i := by
-      apply Nat.eq_of_mul_eq_mul_left (Nat.zero_lt_of_lt b)
-      rw [Nat.mul_succ]; omega
-    have wrapped := ih d c hb ht
-    simp only [advanceMemoryIndices, advanceOuter, h0, lt_self_iff_false, ↓reduceIte,
-      mul_zero, Nat.sub_zero]
-    funext i
-    refine Fin.cases rfl (fun j => ?_) i
-    exact congrFun wrapped j
-
 theorem advanceMemoryIndices_wraps (shape : Fin N → ℕ) (pos : ∀ i, 0 < shape i)
     (k : ℕ) (last : k + 1 = ∏ i, shape i) :
     advanceMemoryIndices shape (memIdxAt shape k) = fun _ => 0 := by
   have hk : k < ∏ i, shape i := by omega
-  exact carry shape _ (finColDecode_lt N shape pos k hk)
+  exact advanceOuter_wrap N shape _ ⟨_, 0⟩ (finColDecode_lt N shape pos k hk)
     (by rw [memIdxAt, finColOff_finColDecode _ _ pos _ hk]; exact last)
 
 structure LocalGridIterState (N : ℕ) where
@@ -111,12 +85,6 @@ theorem iterStep_spec (i : ℕ) (hi : i < L.localLen) :
     rw [← last, stateAt]
     simp [iterStep, one]
 
-private theorem fin_list (d v : Fin N → ℕ) :
-    finColOff N d v = colMajorOffset (List.ofFn d) (List.ofFn v) := by
-  induction N with
-  | zero => rfl
-  | succ n ih => simp only [finColOff, List.ofFn_succ, colMajorOffset, ih]
-
 variable (P : Pencil N M) (c : Fin M → ℕ) (hc : P.Valid c)
 
 private def spatialSlot (g : Spatial P.toPencilDist c) : Fin (P.layout c).localLen :=
@@ -172,16 +140,9 @@ theorem localGridIter_refines_spec (axes : Fin N → List α)
     · intro g
       change ValidExtra (List.ofFn layout.memExt) (List.ofFn (layout.memIdx g.val)) ∧
         layout.off g.val = colMajorOffset _ _
-      constructor
-      · apply List.forall₂_iff_get.mpr
-        refine ⟨by simp, ?_⟩
-        intro i hi hd
-        have iN : i < N := by simpa using hi
-        have b := inBox g (layout.perm ⟨i, iN⟩)
-        simp only [List.get_ofFn]
-        change layout.memIdx g.val ⟨i, iN⟩ < layout.memExt ⟨i, iN⟩
-        simp only [Transpose.LayoutAndLocal.Layout.memIdx, Transpose.LayoutAndLocal.Layout.memExt, Transpose.LayoutAndLocal.Layout.ext]; omega
-      · rw [layout.off_eq_finColMajor_mem, ← finColOff_eq_finColMajor, fin_list]; rfl
+      exact ⟨(forall₂_ofFn _ _).mpr (layout.memIdx_lt_memExt (inBox g)), by
+        rw [layout.off_eq_finColMajor_mem, ← finColOff_eq_finColMajor, finColOff_eq_colMajorOffset]
+        rfl⟩
   · have lengths : (fun a => (axes a).length) = P.globalShape := funext (of_decide_eq_true ok)
     refine ⟨iff_of_false (by simp) (fun h => h lengths), ?_⟩
     intro returned eq i a; cases eq
@@ -189,10 +150,7 @@ theorem localGridIter_refines_spec (axes : Fin N → List α)
     have off : layout.off g.val = i.val := congrArg Fin.val ((spatialOrder P c hc).apply_symm_apply i)
     have counter := (iterStep_spec layout values i.val i.isLt).1
     rw [← off, layout.off_eq_finColMajor_mem, ← finColOff_eq_finColMajor] at counter
-    have bounds : ∀ j, layout.memIdx g.val j < layout.memExt j := by
-      intro j; have b := inBox g (layout.perm j)
-      simp only [Transpose.LayoutAndLocal.Layout.memIdx, Transpose.LayoutAndLocal.Layout.memExt, Transpose.LayoutAndLocal.Layout.ext]; omega
-    have idx := finColDecode_finColOff N layout.memExt (layout.memIdx g.val) bounds
+    have idx := finColDecode_finColOff N layout.memExt _ (layout.memIdx_lt_memExt (inBox g))
     change values a _ = values a (g.val a)
     apply congrArg (values a)
     rw [← off, layout.off_eq_finColMajor_mem, ← finColOff_eq_finColMajor, counter]

@@ -71,20 +71,6 @@ theorem fusedOffsetPairs_append (xs ys : List FusedAxis) :
     congr 1; funext p; congr 1; funext q; congr 1; funext c
     ext <;> dsimp <;> omega
 
-theorem rawOffsetPairs_append (xs ys : List (ℕ × ℕ × ℕ)) :
-    rawOffsetPairs (xs ++ ys) =
-      (rawOffsetPairs ys).flatMap fun (sy, dy) =>
-        (rawOffsetPairs xs).map fun (sx, dx) => (sy + sx, dy + dx) := by
-  induction xs with
-  | nil =>
-    simp [rawOffsetPairs]
-  | cons t xs ih =>
-    rcases t with ⟨e, ss, ds⟩
-    simp only [List.cons_append, rawOffsetPairs, ih, List.flatMap_assoc, List.flatMap_map,
-      List.map_flatMap, List.map_map]
-    congr 1; funext p; congr 1; funext q; congr 1; funext c
-    ext <;> dsimp <;> omega
-
 theorem fusedOffsetPairs_singleton (a : FusedAxis) :
     fusedOffsetPairs [a] = (List.range a.ext).map fun c => (c * a.srcStride, c * a.dstStride) := by
   simp [fusedOffsetPairs]
@@ -108,28 +94,32 @@ theorem fusedOffsetPairs_coalesce (e1 e2 s1 d1 : ℕ) :
 
 private lemma fuseStep_eq (acc : List FusedAxis) (ext ss ds : ℕ) :
     (ext ≤ 1 ∧ fuseStep acc ext ss ds = acc) ∨
-    (1 < ext ∧ acc = [] ∧ fuseStep acc ext ss ds = [⟨ext, ss, ds⟩]) ∨
-    (∃ p last, 1 < ext ∧ acc = p ++ [last] ∧
+    (1 < ext ∧ fuseStep acc ext ss ds = acc ++ [⟨ext, ss, ds⟩]) ∨
+    ∃ p last, 1 < ext ∧ acc = p ++ [last] ∧
       ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext ∧
-      fuseStep acc ext ss ds = p ++ [{ last with ext := last.ext * ext }]) ∨
-    (∃ p last, 1 < ext ∧ acc = p ++ [last] ∧
-      ¬(ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext) ∧
-      fuseStep acc ext ss ds = acc ++ [⟨ext, ss, ds⟩]) := by
+      fuseStep acc ext ss ds = p ++ [{ last with ext := last.ext * ext }] := by
   unfold fuseStep
-  by_cases hle : ext ≤ 1
-  · exact Or.inl ⟨hle, by simp [hle]⟩
-  · have hext : 1 < ext := by omega
-    cases hrev : acc.reverse with
-    | nil =>
-      exact Or.inr (Or.inl ⟨hext, List.reverse_eq_nil_iff.mp hrev, by simp [hle]⟩)
-    | cons last revInit =>
-      have hacc : acc = revInit.reverse ++ [last] := by
-        simpa [List.reverse_cons] using congrArg List.reverse hrev
-      by_cases hm : ss = last.srcStride * last.ext ∧ ds = last.dstStride * last.ext
-      · exact Or.inr (Or.inr (Or.inl ⟨revInit.reverse, last, hext, hacc, hm.1, hm.2,
-          by simp [hle, hm.1, hm.2]⟩))
-      · exact Or.inr (Or.inr (Or.inr ⟨revInit.reverse, last, hext, hacc, hm,
-          by simp [hle, hm]⟩))
+  split_ifs with hle
+  · exact .inl ⟨hle, rfl⟩
+  have hext : 1 < ext := by omega
+  split
+  · next last revInit hrev =>
+    split_ifs with hm
+    · exact .inr (.inr ⟨_, last, hext, by simpa using congrArg List.reverse hrev, hm.1, hm.2, rfl⟩)
+    · exact .inr (.inl ⟨hext, rfl⟩)
+  · next hrev => exact .inr (.inl ⟨hext, by rw [List.reverse_eq_nil_iff.mp hrev]; rfl⟩)
+
+/-- A property of fused axes survives one step when the new axis and every merged axis have it. -/
+private lemma forall_mem_fuseStep {P : FusedAxis → Prop} {acc : List FusedAxis} {ext ss ds : ℕ}
+    (hacc : ∀ a ∈ acc, P a) (hnew : 1 < ext → P ⟨ext, ss, ds⟩)
+    (hmerge : ∀ a, P a → 1 < ext → P { a with ext := a.ext * ext }) :
+    ∀ a ∈ fuseStep acc ext ss ds, P a := by
+  rcases fuseStep_eq acc ext ss ds with ⟨_, h⟩ | ⟨hext, h⟩ | ⟨p, last, hext, rfl, _, _, h⟩ <;>
+    rw [h]
+  · exact hacc
+  · simpa [or_imp, forall_and] using ⟨hacc, hnew hext⟩
+  · simp only [List.mem_append, List.mem_singleton, or_imp, forall_and, forall_eq] at hacc ⊢
+    exact ⟨hacc.1, hmerge last hacc.2 hext⟩
 
 /-- One `fuseStep` appends `(ext, ss, ds)` while preserving the exact list of `(srcOffset,
 dstOffset)` pairs for any positive extent `ext > 0`. -/
@@ -144,17 +134,16 @@ theorem fusedOffsetPairs_fuseStep (acc : List FusedAxis) {ext ss ds : ℕ} (hext
     rw [fusedOffsetPairs_append, fusedOffsetPairs_singleton, List.flatMap_map]
     congr 1; funext c; dsimp; congr 1; funext ⟨sa, da⟩; ext <;> dsimp <;> omega
   rcases fuseStep_eq acc ext ss ds with
-    ⟨hle, hstep⟩ | ⟨_, hacc, hstep⟩ | ⟨p, last, _, hacc, hss, hds, hstep⟩ | ⟨_, _, _, _, _, hstep⟩
+    ⟨hle, hstep⟩ | ⟨_, hstep⟩ | ⟨p, last, _, hacc, hss, hds, hstep⟩
   · obtain rfl : ext = 1 := by omega
     simp [hstep, List.range_one]
-  · rw [hstep, hacc]; exact happEq []
+  · rw [hstep, happEq]
   · rw [hstep, ← happEq acc, hacc, hss, hds, List.append_assoc,
       fusedOffsetPairs_append p, fusedOffsetPairs_append p,
       show [last] ++ [⟨ext, last.srcStride * last.ext, last.dstStride * last.ext⟩] =
         [⟨last.ext, last.srcStride, last.dstStride⟩,
           ⟨ext, last.srcStride * last.ext, last.dstStride * last.ext⟩] from rfl,
       fusedOffsetPairs_coalesce]
-  · rw [hstep, happEq]
 
 /-- **Semantic preservation of axis fusion.** For any layouts over the same non-empty box,
 iterating the fused axes visits the exact same list of `(srcOffset, dstOffset)` pairs as
@@ -188,27 +177,6 @@ theorem fuseAxes_offsetPairs_eq {N : ℕ} (Ls Ld : Layout N) (hpos : 0 < Ls.loca
     rcases ht with ⟨p, rfl⟩
     exact hext _)]
   simp [fusedOffsetPairs]
-
-/-- Evaluating `rawOffsetPairs` on `rawAxisTriples Ls Ld` lists `(Ls.off g, Ld.off g)` for every
-in-box coordinate `g`, indexed directly by destination offset `k = Ld.off g`. -/
-theorem rawOffsetPairs_length {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld) :
-    (rawOffsetPairs (rawAxisTriples Ls Ld)).length = Ls.localLen := by
-  have go : ∀ xs : List (ℕ × ℕ × ℕ), (rawOffsetPairs xs).length = (xs.map (·.1)).prod := by
-    intro xs
-    induction xs with
-    | nil => simp [rawOffsetPairs]
-    | cons t xs ih =>
-      rcases t with ⟨e, ss, ds⟩
-      simp only [rawOffsetPairs, List.length_flatMap, List.map_cons, List.prod_cons]
-      have hlen : ((rawOffsetPairs xs).map fun p => ((List.range e).map fun c =>
-          (p.1 + c * ss, p.2 + c * ds)).length).sum = (rawOffsetPairs xs).length * e := by
-        simp [List.map_const', List.sum_replicate, Nat.mul_comm]
-      rw [hlen, ih, Nat.mul_comm]
-  rw [go, rawAxisTriples, List.map_ofFn, List.prod_ofFn]
-  simp only [Function.comp_def]
-  have hEq : (∏ p : Fin N, Ls.ext (Ld.perm p)) = ∏ p : Fin N, Ld.memExt p :=
-    Finset.prod_congr rfl fun p _ => hbox.ext_eq (Ld.perm p)
-  rw [hEq, ← Layout.localLen_eq_memProd, ← hbox.localLen_eq]
 
 private lemma flatMap_const_getElem {α β : Type} (xs : List α) (e : ℕ) (g : α → List β)
     (hg : ∀ p, (g p).length = e) {i j : ℕ} (hi : i < xs.length) (hj : j < e) :
@@ -271,7 +239,7 @@ theorem fuseAxes_offsetPairs_getElem {N : ℕ} (Ls Ld : Layout N) (hbox : SameBo
     unfold Layout.memExt; simp [rawAxisTriples, Function.comp_def, hbox.ext_eq]
   have hb : List.Forall₂ (· < ·) (List.ofFn (Ld.memIdx g)) ((rawAxisTriples Ls Ld).map (·.1)) := by
     rw [hmap, forall₂_ofFn]
-    intro p; have := hgD (Ld.perm p); simp only [Layout.memIdx, Layout.memExt, Layout.ext]; omega
+    exact Ld.memIdx_lt_memExt hgD
   obtain ⟨hlt, hget⟩ := rawOffsetPairs_getElem (rawAxisTriples Ls Ld) (List.ofFn (Ld.memIdx g)) hb
   have hidx : colMajorOffset ((rawAxisTriples Ls Ld).map (·.1)) (List.ofFn (Ld.memIdx g)) =
       Ld.off g := by
@@ -295,37 +263,22 @@ theorem fuseAxes_offsetPairs_getElem {N : ℕ} (Ls Ld : Layout N) (hbox : SameBo
 
 theorem fuseStep_ext_gt_one {acc : List FusedAxis} {ext ss ds : ℕ}
     (hacc : ∀ a ∈ acc, 1 < a.ext) :
-    ∀ a ∈ fuseStep acc ext ss ds, 1 < a.ext := by
-  rcases fuseStep_eq acc ext ss ds with
-    ⟨_, h⟩ | ⟨hext, _, h⟩ | ⟨p, last, hext, haccEq, _, _, h⟩ | ⟨_, _, hext, _, _, h⟩ <;> rw [h]
-  · exact hacc
-  · intro a ha; obtain rfl := List.mem_singleton.mp ha; exact hext
-  · intro a ha; rcases List.mem_append.mp ha with ha | ha
-    · exact hacc a (haccEq ▸ List.mem_append_left _ ha)
-    · obtain rfl := List.mem_singleton.mp ha
-      exact lt_of_lt_of_le (hacc last (by simp [haccEq])) (Nat.le_mul_of_pos_right _ (by omega))
-  · intro a ha; rcases List.mem_append.mp ha with ha | ha
-    · exact hacc a ha
-    · obtain rfl := List.mem_singleton.mp ha; exact hext
+    ∀ a ∈ fuseStep acc ext ss ds, 1 < a.ext :=
+  forall_mem_fuseStep hacc id fun _ ha hext => ha.trans_le (Nat.le_mul_of_pos_right _ (by omega))
 
 theorem fuseStep_prod (acc : List FusedAxis) {ext ss ds : ℕ} (hext : 0 < ext) :
     ((fuseStep acc ext ss ds).map (·.ext)).prod = (acc.map (·.ext)).prod * ext := by
   rcases fuseStep_eq acc ext ss ds with
-    ⟨hle, h⟩ | ⟨_, hacc, h⟩ | ⟨_, _, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩ <;> rw [h]
+    ⟨hle, h⟩ | ⟨_, h⟩ | ⟨_, _, _, rfl, _, _, h⟩ <;> rw [h]
   · obtain rfl : ext = 1 := by omega
     simp
-  · simp [hacc]
-  · simp [hacc, List.map_append, List.prod_append, Nat.mul_assoc]
-  · simp [List.map_append, List.prod_append]
+  · simp
+  · simp [Nat.mul_assoc]
 
 theorem fuseStep_length_le (acc : List FusedAxis) (ext ss ds : ℕ) :
     (fuseStep acc ext ss ds).length ≤ acc.length + 1 := by
   rcases fuseStep_eq acc ext ss ds with
-    ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, _, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩ <;> rw [h]
-  · omega
-  · simp
-  · simp [hacc]
-  · simp
+    ⟨_, h⟩ | ⟨_, h⟩ | ⟨_, _, _, rfl, _, _, h⟩ <;> simp [h]
 
 theorem fuseStep_preserves_head_strides {acc : List FusedAxis} (hne : acc ≠ [])
     (ext ss ds : ℕ) :
@@ -333,53 +286,33 @@ theorem fuseStep_preserves_head_strides {acc : List FusedAxis} (hne : acc ≠ []
       ((fuseStep acc ext ss ds).head hne').srcStride = (acc.head hne).srcStride ∧
       ((fuseStep acc ext ss ds).head hne').dstStride = (acc.head hne).dstStride := by
   rcases fuseStep_eq acc ext ss ds with
-    ⟨_, h⟩ | ⟨_, hacc, _⟩ | ⟨p, last, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rw [h]; exact ⟨hne, rfl, rfl⟩
-  · exact absurd hacc hne
-  · rw [h]; cases p <;> subst hacc <;> exact ⟨by simp, rfl, rfl⟩
-  · rw [h]; cases acc with
-    | nil => exact absurd rfl hne
-    | cons _ _ => exact ⟨by simp, rfl, rfl⟩
+    ⟨_, h⟩ | ⟨_, h⟩ | ⟨p, last, _, rfl, _, _, h⟩ <;> simp only [h]
+  · exact ⟨hne, trivial, trivial⟩
+  · exact ⟨by simp, by rw [List.head_append_left hne], by rw [List.head_append_left hne]⟩
+  · cases p <;> exact ⟨by simp, rfl, rfl⟩
 
 theorem fuseStep_preserves_srcStride_mem {acc : List FusedAxis} {s : ℕ}
     (hmem : ∃ a ∈ acc, a.srcStride = s) (ext ss ds : ℕ) :
     ∃ a ∈ fuseStep acc ext ss ds, a.srcStride = s := by
   rcases hmem with ⟨a, ha, hs⟩
   rcases fuseStep_eq acc ext ss ds with
-    ⟨_, h⟩ | ⟨_, hacc, _⟩ | ⟨p, last, _, hacc, _, _, h⟩ | ⟨_, _, _, _, _, h⟩
-  · rw [h]; exact ⟨a, ha, hs⟩
-  · simp [hacc] at ha
-  · rw [h]
-    rcases List.mem_append.mp (hacc ▸ ha) with ha' | ha'
+    ⟨_, h⟩ | ⟨_, h⟩ | ⟨p, last, _, rfl, _, _, h⟩ <;> rw [h]
+  · exact ⟨a, ha, hs⟩
+  · exact ⟨a, List.mem_append_left _ ha, hs⟩
+  · rcases List.mem_append.mp ha with ha' | ha'
     · exact ⟨a, List.mem_append_left _ ha', hs⟩
     · obtain rfl := List.mem_singleton.mp ha'
       exact ⟨{ a with ext := a.ext * ext }, by simp, hs⟩
-  · rw [h]; exact ⟨a, List.mem_append_left _ ha, hs⟩
 
 theorem fuseStep_inserts_srcStride_one {acc : List FusedAxis}
     (hgt : ∀ a ∈ acc, 1 < a.ext) (hpos : ∀ a ∈ acc, 0 < a.srcStride)
     {ext ds : ℕ} (hext : 1 < ext) :
     ∃ a ∈ fuseStep acc ext 1 ds, a.srcStride = 1 := by
   rcases fuseStep_eq acc ext 1 ds with
-    ⟨hle, _⟩ | ⟨_, _, h⟩ | ⟨_, last, _, hacc, h1, _, _⟩ | ⟨_, _, _, _, _, h⟩
+    ⟨hle, _⟩ | ⟨_, h⟩ | ⟨_, last, _, rfl, h1, _, _⟩
   · omega
   · exact ⟨⟨ext, 1, ds⟩, by simp [h], rfl⟩
-  · have := Nat.mul_le_mul (hpos last (by simp [hacc])) (hgt last (by simp [hacc])); omega
-  · exact ⟨⟨ext, 1, ds⟩, by simp [h], rfl⟩
-
-private lemma fuseStep_srcStride_pos {acc : List FusedAxis} {ext ss ds : ℕ}
-    (hacc : ∀ a ∈ acc, 0 < a.srcStride) (hss : 0 < ss) :
-    ∀ a ∈ fuseStep acc ext ss ds, 0 < a.srcStride := by
-  rcases fuseStep_eq acc ext ss ds with
-    ⟨_, h⟩ | ⟨_, _, h⟩ | ⟨_, last, _, haccEq, _, _, h⟩ | ⟨_, _, _, _, _, h⟩ <;> rw [h]
-  · exact hacc
-  · intro a ha; obtain rfl := List.mem_singleton.mp ha; exact hss
-  · intro a ha; rcases List.mem_append.mp ha with ha | ha
-    · exact hacc a (haccEq ▸ List.mem_append_left _ ha)
-    · obtain rfl := List.mem_singleton.mp ha; exact hacc last (by simp [haccEq])
-  · intro a ha; rcases List.mem_append.mp ha with ha | ha
-    · exact hacc a ha
-    · obtain rfl := List.mem_singleton.mp ha; exact hss
+  · have := Nat.mul_le_mul (hpos last (by simp)) (hgt last (by simp)); omega
 
 private lemma fuseStep_foldl_empty (xs : List (ℕ × ℕ × ℕ)) (hxs : ∀ t ∈ xs, t.1 ≤ 1) :
     xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = [] := by
@@ -402,7 +335,7 @@ private lemma fuseStep_foldl_srcStride_pos (xs : List (ℕ × ℕ × ℕ)) (acc 
   induction xs generalizing acc with
   | nil => exact hacc
   | cons t xs ih =>
-    exact ih _ (fuseStep_srcStride_pos hacc (hxs t (List.mem_cons_self ..)))
+    exact ih _ (forall_mem_fuseStep hacc (fun _ => hxs t List.mem_cons_self) fun _ ha _ => ha)
       (fun u hu => hxs u (List.mem_cons_of_mem _ hu))
 
 /-- Every fused axis has extent strictly greater than `1`. -/

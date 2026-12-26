@@ -1,4 +1,5 @@
 import PencilSpec.Algorithm.Array.TransposeDistributed
+import PencilSpec.Spec.Array.Remap
 import Mathlib.Tactic.Linarith
 
 /-! Spatial remap arithmetic: the affine map and `partition_owner`. Formalizes, independently of
@@ -10,19 +11,11 @@ open ArrayLayout Transpose.LayoutAndLocal TransposeBuffer TransposeDistributed
 /-! ## The affine map on one axis -/
 
 /-- Destination-to-source map on one axis, `source[a] = (sign * d + offset) mod extent`. -/
-def affineAxis (d extent : ℕ) (sign offset : ℤ) : ℕ := ((sign * d + offset) % extent).toNat
+abbrev affineAxis := PencilSpec.Spec.Array.Remap.affineAxis
 
 /-- The inverse of `affineAxis` on one axis: the destination index that reads source index `s`.
 With `sign * sign = 1` it is a genuine inverse. -/
-def affineAxisInv (s extent : ℕ) (sign offset : ℤ) : ℕ := ((sign * ((s : ℤ) - offset)) % extent).toNat
-
-/-- Multiplying by a sign of square `1` twice is the identity. -/
-theorem sign_mul_self (sign y : ℤ) (hs : sign * sign = 1) : sign * (sign * y) = y := by
-  rw [← Int.mul_assoc, hs, Int.one_mul]
-
-/-- Multiplying on the left by `sign` commutes with taking the residue. -/
-theorem sign_mul_emod (a b : ℤ) (n : ℕ) : a * (b % n) % n = a * b % n := by
-  rw [Int.mul_emod a (b % n) n, Int.mul_emod a b n, Int.emod_emod]
+abbrev affineAxisInv := PencilSpec.Spec.Array.Remap.affineAxisInv
 
 /-- **Two-stage normalization.** Adding the offset after reducing it and adding the raw offset
 agree modulo the extent. -/
@@ -71,57 +64,34 @@ theorem affineAxis_i128_bounds (d extent : ℕ) (sign offset : ℤ) (he : 0 < ex
   have hpos : (0 : ℤ) ≤ (extent : ℤ) - 1 := by omega
   constructor <;> linarith
 
-private lemma toNat_emod_lt (z : ℤ) {extent : ℕ} (he : 0 < extent) :
-    (z % (extent : ℤ)).toNat < extent :=
-  (Int.toNat_lt (Int.emod_nonneg _ (by omega))).mpr (Int.emod_lt_of_pos _ (by exact_mod_cast he))
-
 /-- The axis index stays below the extent, so `usize::try_from` in `affine_coordinate` is total. -/
 theorem affineAxis_lt (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent) :
-    affineAxis d extent sign offset < extent := toNat_emod_lt _ he
+    affineAxis d extent sign offset < extent :=
+  PencilSpec.Spec.Array.Remap.affineAxis_lt d extent sign offset he
 
 /-- The inverse map stays below the extent as well. -/
 theorem affineAxisInv_lt (s extent : ℕ) (sign offset : ℤ) (he : 0 < extent) :
-    affineAxisInv s extent sign offset < extent := toNat_emod_lt _ he
-
-/-- Undoing the offset and the sign after the forward residue returns the index. -/
-theorem inv_cancel (sign o x : ℤ) (n : ℕ) (hs : sign * sign = 1) :
-    (sign * ((sign * x + o) % n) - sign * o) % n = x % n := by
-  rw [Int.sub_emod, sign_mul_emod, ← Int.sub_emod, Int.mul_add, sign_mul_self sign x hs,
-    add_sub_cancel_right]
-
-/-- Undoing the offset and the sign after the inverse residue returns the index. -/
-theorem fwd_cancel (sign o x : ℤ) (n : ℕ) (hs : sign * sign = 1) :
-    (sign * ((sign * (x - o)) % n) + o) % n = x % n := by
-  rw [Int.add_emod, sign_mul_emod, ← Int.add_emod, sign_mul_self sign (x - o) hs,
-    Int.sub_add_cancel]
+    affineAxisInv s extent sign offset < extent :=
+  PencilSpec.Spec.Array.Remap.affineAxisInv_lt s extent sign offset he
 
 /-- **The forward map followed by the inverse map returns the destination index.** This is the
 bijection half of `affineAxis` inside the box. -/
 theorem affineAxisInv_affineAxis (d extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hd : d < extent) (hs : sign * sign = 1) :
     affineAxisInv (affineAxis d extent sign offset) extent sign offset = d :=
-  Nat.cast_injective (R := ℤ) <| by
-    rw [affineAxisInv_value _ _ _ _ he, affineAxis_value _ _ _ _ he, mul_sub,
-      inv_cancel sign offset (d : ℤ) extent hs,
-      Int.emod_eq_of_lt (Int.natCast_nonneg d) (by exact_mod_cast hd)]
+  PencilSpec.Spec.Array.Remap.affineAxis_left_inv _ _ _ _ he hd (mul_self_eq_one_iff.mp hs)
 
 /-- The inverse map followed by the forward map returns the source index. -/
 theorem affineAxis_affineAxisInv (s extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hs' : s < extent) (hs : sign * sign = 1) :
     affineAxis (affineAxisInv s extent sign offset) extent sign offset = s :=
-  Nat.cast_injective (R := ℤ) <| by
-    rw [affineAxis_value _ _ _ _ he, affineAxisInv_value _ _ _ _ he,
-      fwd_cancel sign offset (s : ℤ) extent hs,
-      Int.emod_eq_of_lt (Int.natCast_nonneg s) (by exact_mod_cast hs')]
+  PencilSpec.Spec.Array.Remap.affineAxis_right_inv _ _ _ _ he hs' (mul_self_eq_one_iff.mp hs)
 
 /-- **The per-axis bijection.** Every bounded destination index has exactly one source index, and
 the inverse map names it. -/
 def affineAxisEquiv (extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
-    (hs : sign * sign = 1) : Fin extent ≃ Fin extent where
-  toFun d := ⟨affineAxis d extent sign offset, affineAxis_lt d extent sign offset he⟩
-  invFun s := ⟨affineAxisInv s extent sign offset, affineAxisInv_lt s extent sign offset he⟩
-  left_inv d := Fin.ext (affineAxisInv_affineAxis d extent sign offset he d.isLt hs)
-  right_inv s := Fin.ext (affineAxis_affineAxisInv s extent sign offset he s.isLt hs)
+    (hs : sign * sign = 1) : Fin extent ≃ Fin extent :=
+  PencilSpec.Spec.Array.Remap.affineAxisEquiv extent sign offset he (mul_self_eq_one_iff.mp hs)
 
 @[simp] theorem affineAxisEquiv_apply (extent : ℕ) (sign offset : ℤ) (he : 0 < extent)
     (hs : sign * sign = 1) (d : Fin extent) :
@@ -218,11 +188,6 @@ theorem partitionOwnerAux_sound (index extent parts : ℕ) :
     obtain ⟨a, b, c, d⟩ := ih hp m hres; exact ⟨by omega, b, c, d⟩
   · rw [partitionOwnerAux, dite_eq_right hge] at hres; cases hres
 
-/-- Floor-rule start boundaries are monotone in the rank. -/
-theorem partStart_mono {length parts c c' : ℕ} (h : c ≤ c') :
-    partStart length parts c ≤ partStart length parts c' :=
-  Nat.div_le_div_right (Nat.mul_le_mul_left length h)
-
 /-- Consecutive floor-rule ranges are adjacent: the end of rank `c` is the start of rank `c + 1`,
 so no index falls between them. -/
 theorem partEnd_eq_partStart_succ (length parts c : ℕ) :
@@ -313,17 +278,13 @@ theorem partitionOwner_isSome (index extent parts : ℕ) (hparts : 0 < parts)
 /-! ## Boundary and negative examples -/
 
 /-- `extent = 1` with `sign = -1`: the single axis index is its own source. -/
-example (offset : ℤ) : affineAxis 0 1 (-1) offset = 0 := by
-  unfold affineAxis
-  norm_num
+example (offset : ℤ) : affineAxis 0 1 (-1) offset = 0 :=
+  Nat.lt_one_iff.mp (affineAxis_lt 0 1 (-1) offset one_pos)
 
 /-- `extent = 1` with `sign = -1` keeps the bijection: the box is a single point. -/
 example (offset : ℤ) :
-    (affineAxisEquiv 1 (-1) offset (by omega) (by norm_num)) ⟨0, by omega⟩ = ⟨0, by omega⟩ := by
-  apply Fin.ext
-  show affineAxis 0 1 (-1) offset = 0
-  unfold affineAxis
-  norm_num
+    (affineAxisEquiv 1 (-1) offset (by omega) (by norm_num)) ⟨0, by omega⟩ = ⟨0, by omega⟩ :=
+  Subsingleton.elim _ _
 
 /-- An empty rank, `local_len = 0`: when one axis extent is zero the box holds no coordinate, so
 the remap's destination loop over that rank adds no route. -/

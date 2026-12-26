@@ -186,6 +186,25 @@ theorem advanceOuter_spec (n : ℕ) (ext stride : Fin n → ℕ) (cur : Cursor n
         simp only [Fin.cons_zero, Fin.cons_succ, Nat.zero_mul, Nat.zero_add]
         exact hsum
 
+/-- **The last advance.** From the last run every counter wraps to `0`. -/
+theorem advanceOuter_wrap (n : ℕ) (ext stride : Fin n → ℕ) (cur : Cursor n)
+    (hc : ∀ j, cur.counter j < ext j) (hlast : finColOff n ext cur.counter + 1 = ∏ j, ext j) :
+    (advanceOuter n ext stride cur).counter = fun _ => 0 := by
+  induction n with
+  | zero => funext j; exact j.elim0
+  | succ n ih =>
+    rw [finColOff, Fin.prod_univ_succ] at hlast
+    have h0 := hc 0
+    have hlt := Nat.mul_le_mul_left (ext 0) (finColOff_lt n _ _ fun j => hc j.succ)
+    rw [Nat.mul_succ] at hlt
+    have hstep : ¬ cur.counter 0 + 1 < ext 0 := by omega
+    have htail : finColOff n (fun j => ext j.succ) (fun j => cur.counter j.succ) + 1 =
+        ∏ j : Fin n, ext j.succ :=
+      Nat.eq_of_mul_eq_mul_left (Nat.zero_lt_of_lt h0) (by rw [Nat.mul_succ]; omega)
+    simp only [advanceOuter, hstep, ↓reduceIte]
+    funext j
+    exact Fin.cases rfl (congrFun (ih _ _ ⟨_, _⟩ (fun j => hc j.succ) htail)) j
+
 /-- A length-1 outer axis carries at once: its counter stays `0` and its stride never enters the
 offset, which is why `advance_region` subtracts before it adds. -/
 theorem advanceOuter_unit (n : ℕ) (ext stride : Fin (n + 1) → ℕ) (cur : Cursor (n + 1))

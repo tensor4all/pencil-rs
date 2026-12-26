@@ -55,40 +55,13 @@ theorem coordsAt_spec (g : Fin M → ℕ) (hpos : ∀ a, 0 < g a) (k : ℕ)
     · simp only [coordsAt, ordinal, advance, reverse_twice]
       exact hoff.trans (congrArg Nat.succ hr)
 
-private theorem carry_wrap : (n : ℕ) → (ext : Fin n → ℕ) → (cur : Cursor n) →
-    (∀ j, cur.counter j + 1 = ext j) →
-      (advanceOuter n ext (fun _ => 0) cur).counter = fun _ => 0
-  | 0, _, _, _ => by funext j; exact j.elim0
-  | n + 1, ext, cur, hc => by
-    have noNext : ¬ (cur.counter 0 + 1 < ext 0) := by rw [hc]; exact Nat.lt_irrefl _
-    have ih := carry_wrap n (fun i => ext i.succ)
-      ⟨fun i => cur.counter i.succ, cur.offset - cur.counter 0 * 0⟩ (fun i => hc i.succ)
-    simp only [advanceOuter, noNext, ↓reduceIte, ih]
-    funext i
-    refine Fin.cases ?_ (fun j => ?_) i <;> rfl
-
-private theorem ordinal_last (n : ℕ) (d : Fin n → ℕ) (hd : ∀ i, 0 < d i) :
-    finColOff n d (fun i => d i - 1) + 1 = ∏ i, d i := by
-  induction n with
-  | zero => simp [finColOff]
-  | succ n ih =>
-    rw [finColOff, Fin.prod_univ_succ, ← ih (fun i => d i.succ) (fun i => hd i.succ), Nat.mul_succ]
-    have := hd 0
-    omega
-
 /-- At the last visit every digit wraps. Before it, `coordsAt_spec` gives strictly increasing
 ordinals, so the loop never terminates early. -/
 theorem coordsAt_last (g : Fin M → ℕ) (hpos : ∀ a, 0 < g a) (k : ℕ)
     (hk : k + 1 = gridSize g) : advance g (coordsAt g k) = fun _ => 0 := by
   obtain ⟨hb, hr⟩ := coordsAt_spec g hpos k (by omega)
-  have hd : ∀ i, 0 < lastFirst g i := fun i => hpos i.rev
-  have hm := ordinal_last M (lastFirst g) hd
-  rw [prod_lastFirst, ← hk] at hm
-  have h := finColOff_inj M (lastFirst g) (lastFirst (coordsAt g k)) (fun i => lastFirst g i - 1)
-    (fun i => hb i.rev) (fun i => Nat.sub_lt (hd i) one_pos) (hr.trans (Nat.succ.inj hm).symm)
-  have wrap := carry_wrap M (lastFirst g) ⟨lastFirst (coordsAt g k), 0⟩
-    (fun i => by change lastFirst (coordsAt g k) i + 1 = _; rw [h]; exact Nat.sub_add_cancel (hd i))
-  simp only [advance, wrap]
+  rw [advance, advanceOuter_wrap M (lastFirst g) _ ⟨lastFirst (coordsAt g k), 0⟩ (fun i => hb i.rev)
+    ((congrArg (· + 1) hr).trans (hk.trans (prod_lastFirst g).symm))]
   rfl
 
 end Grid
@@ -211,15 +184,10 @@ def unpackCoord (L : Layout N) (i : ℕ) : Fin N → ℕ :=
 
 theorem unpackCoord_off (L : Layout N) {g : Fin N → ℕ} (hg : L.inBox g) :
     unpackCoord L (L.off g) = g := by
-  have hb : ∀ j, L.memIdx g j < L.memExt j := by
-    intro j
-    have := hg (L.perm j)
-    simp only [Layout.memIdx, Layout.memExt, Layout.ext]
-    omega
   funext a
   unfold unpackCoord
   rw [Layout.off_eq_finColMajor_mem, ← finColOff_eq_finColMajor,
-      finColDecode_finColOff N L.memExt (L.memIdx g) hb]
+      finColDecode_finColOff N L.memExt (L.memIdx g) (L.memIdx_lt_memExt hg)]
   have := hg a
   simp only [Layout.memIdx, Equiv.apply_symm_apply]
   omega
