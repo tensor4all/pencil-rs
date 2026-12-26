@@ -118,9 +118,17 @@ transforms from resource state (standalone `irfftn` runs backward C2R in
 | Public behavior | Spec contract |
 |---|---|
 | `fftn`, `rfftn`, `irfftn`, `r2rn`, `dhtn` | `ValidPlan` (positive extents, canonical input, resolved spatial axes), `ValidRequest` (real axis, C2R lengths, R2R kinds), and `ValidRoute` (local stage axes). |
-| `forward_into`, `inverse_into`, engines, timing | `DistributedFftPreservesGlobal` (R2C real-first, C2R transverse-first, `scale_by_axis` logical-length factors), `EngineAgreement` (serial CPU engines with matching provider, FFTW mode, and threads), out-of-place P2P `overlap`, and rank-local `TimingContract` on success. |
+| `forward_into`, `inverse_into`, engines, timing | `DistributedFftPreservesGlobal` (R2C real-first, C2R transverse-first, `scale_by_axis` logical-length factors), `EngineAgreement` (healthy engines with rank-local CPU widths, matching providers and FFTW settings, and no nested thread pools), out-of-place P2P `overlap`, and rank-local `TimingContract` on success. |
 | Endpoint checks, workspaces, carriers | `ExecutionFor` checks DC and even-length Nyquist planes per batch after transverse inverses (`InvalidSpectrum` preserves `dst`); `RunContract` and `CheckedStandaloneRun` preserve resources on preflight rejection, poison same-type carriers on mid-run failure across all ranks, and retire workspaces on overlap panic. |
-| Collections | `entryError` checks header, counts, emptiness, descriptor, and overlap before `FirstRejected`; `FailureAt` preserves completed prefixes and untouched suffixes, while `PreTransactionFailure` (`otherPreflight` in `Prepared` batches via `prepared_member_preflightErr`) fails uniformly across ranks before transaction entry and panics reach terminal `aborted`. |
+| Collections | `entryError` checks header, counts, descriptor, overlap, engine compatibility, then emptiness before `FirstRejected`; `FailureAt` preserves completed prefixes and untouched suffixes, while `PreTransactionFailure` (`otherPreflight` in `Prepared` batches via `prepared_member_preflightErr`) fails uniformly across ranks before transaction entry and panics reach terminal `aborted`. |
+
+`executionEngineError` checks each borrowed engine against the plan. The CPU
+width must be positive and may differ across ranks, but native FFTW thread
+counts above one require CPU width one. Standalone calls include engine errors
+in the final preflight reduction after resource checks. Collections agree engine
+errors before checking any member and report them at index zero, even for an
+empty collection. FFT header schema 6 rejects older ranks that would skip this
+agreement. The header still has five words.
 
 Routes specify legal layouts rather than exact planner choices. Resource
 checks (`RunContract`, `CheckedStandaloneRun`, `CheckedStandaloneCall`) treat
@@ -189,7 +197,7 @@ coordinates, invalid commit and recovery, mixed infinity and NaN, and infinite
 `hypot` with finite components), 1 reachable tail-mutation counterexample
 showing why unrestricted writes break refinement, and 1 witness separating
 stage-error activation from complete overwrite. The separate Spec-only suite has
-184 checks.
+186 checks.
 
 ### I/O format refinements
 

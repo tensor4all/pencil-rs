@@ -9,8 +9,8 @@
 //!
 //! # Distributed compatibility and failure contract
 //!
-//! Build plans from a canonical input `Pencil`, `ExtraShape`, options, and
-//! `DistributedLayout` via `fftn`, `rfftn`, `irfftn` (real axis listed last;
+//! Build plans from a canonical input `Pencil`, `ExtraShape`, options,
+//! `DistributedLayout`, and `Ok(&mut engine)` via `fftn`, `rfftn`, `irfftn` (real axis listed last;
 //! `irfftn` requires the real length in `shape`), `r2rn`, or `dhtn`. Only
 //! same-type plans run in place. Construction and execution are collective on
 //! the topology's Cartesian communicator (matching calls/options required;
@@ -19,7 +19,11 @@
 //! must match topology object, global shape, decomposition, permutation, and
 //! `ExtraShape`. Workspaces and carriers belong to their creating plan.
 //!
-//! Structural preflight validates all inputs (and every collection member)
+//! Pass `&mut engine` last at execution. Use `CpuEngine::serial()` or reserve a
+//! team per rank with `CpuEngine::try_new(pool)`. With workers, request at least
+//! `MPI_THREAD_FUNNELED` and keep MPI calls and drops on the initializing thread.
+//!
+//! Structural preflight validates the engine and all inputs (including every collection member)
 //! before the first write, preserving arrays and workspace on rejection;
 //! out-of-place calls always preserve `src`. Complex-to-real runs check DC and
 //! even-length Nyquist planes before writing real output (`InvalidSpectrum`
@@ -30,9 +34,9 @@
 //! # Native FFTW
 //!
 //! With `system,fftw`, install `Fftw` (`f32`+`f64` required; threads > 1 need
-//! FFTW >= 3.3.9 + thread runtime; no fallback on load failure) on a serial
-//! `CpuEngine` for `*_with_engine`. Separate GPL/commercial FFTW terms apply;
-//! no native FFTW binaries are bundled.
+//! FFTW >= 3.3.9 + thread runtime; no fallback on load failure) on the
+//! caller-owned `CpuEngine` passed to plan constructors and execution methods.
+//! Separate GPL/commercial FFTW terms apply; no native FFTW binaries are bundled.
 
 /// Complex scalar used by the Fourier and real-to-real plans.
 pub use num_complex::Complex;

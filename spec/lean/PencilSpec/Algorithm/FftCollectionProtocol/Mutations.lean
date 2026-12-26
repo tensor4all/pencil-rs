@@ -14,7 +14,7 @@ def desc (method : Method) : DescriptorFields :=
   ⟨[4, 4], [2], [], 8, [1, 1], (1, 1), 0, 0, 0, method, false, [0, 0, 0], 0⟩
 
 def call (ip ov : Bool) (method : Method) : RankCall :=
-  ⟨true, .forward, ip, false, ov, 1, 2, 2, desc method⟩
+  ⟨true, .forward, ip, false, ov, 1, 2, 2, desc method, .cpu, rfl, serialEngine⟩
 
 def member : Member ℕ := ⟨0, 0, 0, .active .forward⟩
 
@@ -34,7 +34,8 @@ def stageFault : Faults 2 ℕ := { quiet with stage := fun r p => if r = 0 ∧ p
 def overlapFault : Faults 2 ℕ := { quiet with overlapPanic := some (0, 1, .intermediate) }
 
 def single (ip ov : Bool) (kind : Execution) (f : Faults 2 ℕ) : Job 2 ℕ :=
-  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1, true, !ip && !ov⟩
+  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1,
+    true, !ip && !ov, fun _ => .cpu, fun _ => serialEngine⟩
 
 def setup (calls : Fin 2 → RankCall) (coll : (calls 0).collection = true)
     (bounded : ∀ r, (calls r).Bounded) (wf : ∀ r, (calls r).WellFormed)
@@ -237,8 +238,8 @@ theorem m_descriptor_mismatch_wrong_variant :
       (view (.returned (batch oopWs) (.rejected fun _ => .descriptor))) := by
   have entry : ∀ r, entryAt s5.calls r = some .headerMismatch := fun r => by fin_cases r <;> decide
   refine ⟨(system s5).initial ⟨_, rfl, fun _ => rfl⟩, entry, ⟨_, .refuse entry⟩, fun step => ?_⟩
-  have e : entryError s5.spec.headers s5.spec.descriptor s5.spec.run = some .headerMismatch :=
-    (entry_spec s5 0).symm.trans (entry 0)
+  have e : entryError s5.spec.headers s5.spec.descriptor s5.spec.run
+      s5.spec.backends s5.spec.engines = some (fun _ => .headerMismatch) := by decide
   generalize hl : CollectionOutcome.rejected (fun _ : Fin 2 => CollectionError.descriptor) = out at step
   cases step with
   | entryFailure bad =>
@@ -364,7 +365,7 @@ complemented-MAX comparison). -/
 def standaloneInverseCalls (ov matched : Bool) : Fin 2 → RankCall :=
   fun r =>
     ⟨false, .inverse, true, false, ov, 0, 0, 0,
-      desc (if matched || r == 0 then .pointToPoint else .allToAllv)⟩
+      desc (if matched || r == 0 then .pointToPoint else .allToAllv), .cpu, rfl, serialEngine⟩
 
 /-- Standalone inverse job wired through `Job.withEntry` on `standaloneInverseCalls`. -/
 def inverseJob (ov matched : Bool) : Job 2 ℕ :=

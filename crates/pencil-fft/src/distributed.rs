@@ -22,7 +22,8 @@ use thiserror::Error;
 
 use crate::{Complex, FftReal, route_kernel};
 
-const DESCRIPTOR_SCHEMA: u64 = 5;
+// Schema 5 ranks return early on empty collections, before engine agreement.
+const DESCRIPTOR_SCHEMA: u64 = 6;
 const INVALID_WORD: u64 = u64::MAX;
 const METHOD_ALL_TO_ALLV: u64 = 0;
 const METHOD_POINT_TO_POINT: u64 = 1;
@@ -30,7 +31,7 @@ const HEADER_WORDS: usize = 5;
 
 #[cfg(test)]
 const _: () = {
-    assert!(DESCRIPTOR_SCHEMA == 5);
+    assert!(DESCRIPTOR_SCHEMA == 6);
     assert!(HEADER_WORDS == 5);
 };
 

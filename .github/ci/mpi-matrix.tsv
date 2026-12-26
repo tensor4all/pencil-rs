@@ -4,6 +4,8 @@ rust-mpi	plain	-	1,4,6	pencil-array	system	array_access,collectives	-	-
 rust-mpi	plain	fg:120s	1,4	pencil-array	system	local_transpose	-	-
 rust-mpi	plain	fg:120s	1,4,6	pencil-array	system	alltoallv_transpose	-	-
 rust-mpi	plain	fg:240s	1,4,6	pencil-fft	system	distributed_unified_c2c,distributed_unified_real,distributed_unified_no_alloc	-	-
+rust-hybrid	one	ka:240s	2	pencil-fft	system	distributed_unified_hybrid,distributed_unified_no_alloc	-	-
+rust-hybrid	one	ka:240s	2	pencil-fft	system,fftw	distributed_unified_fftw	distributed_unified_fftw_one_mpi_binary	exact,ignored
 rust-contracts	one	ka:240s	1,2,4,6	pencil-io	no-default+system	lib	tests::mpi_payload_limit_precedes_allocation	exact,ignored
 rust-contracts	one	ka:240s	2	pencil-io	system,parallel-hdf5	lib	tests::mpi_payload_limit_precedes_allocation	exact,ignored
 rust-contracts	one	ka:240s	2	pencil-array	system	lib	point_to_point_transpose::tests::fused_descriptor_and_failure_precedence	exact,ignored

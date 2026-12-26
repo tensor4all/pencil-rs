@@ -110,7 +110,7 @@ pub(super) fn prepare_boundary<R: FftReal, const N: usize, const M: usize>(
 }
 
 fn run_folded_into<S: TensorScalar, D: TensorScalar>(
-    exec: &LocalExec,
+    exec: &mut LocalExec<'_>,
     src_fold: Fold,
     dst_fold: Fold,
     is_empty: bool,
@@ -132,12 +132,11 @@ fn run_folded_into<S: TensorScalar, D: TensorScalar>(
     let target = TypedTensorViewMut::from_slice(dst_fold.dims, dst_fold.strides()?, 0, destination)
         .map_err(map_backend)?;
     let write = Dest::overwrite(TypedTensorWrite::from_view(target).into_tensor_write());
-    exec.with(|executor, engine| op(executor, &view, engine, write))
-        .map_err(map_backend)
+    op(exec.executor, &view, exec.engine, write).map_err(map_backend)
 }
 
 fn rfft_folded<R: FftReal + TensorScalar>(
-    exec: &LocalExec,
+    exec: &mut LocalExec<'_>,
     real: Fold,
     complex: Fold,
     norm: FftNorm,
@@ -159,7 +158,7 @@ where
 }
 
 fn irfft_folded<R: FftReal + TensorScalar>(
-    exec: &LocalExec,
+    exec: &mut LocalExec<'_>,
     complex: Fold,
     real: Fold,
     norm: FftNorm,
@@ -183,7 +182,7 @@ where
 /// Primes the backend's plan and schedule caches and scratch pool with the
 /// route's local calls in both directions.
 fn warm_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
-    exec: &LocalExec,
+    exec: &mut LocalExec<'_>,
     stages: &[UnifiedStage<N, M>],
     real: Option<&RealBoundary<N, M>>,
     norm: FftNorm,
@@ -275,6 +274,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         src: &PencilArray<R, N, M>,
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
+        engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError>
     where
         Complex<R>: Equivalence + TensorScalar,
@@ -298,34 +298,40 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 intermediate,
                 dst,
                 transpose,
-                |target| {
-                    rfft_folded(
-                        &self.exec,
-                        real.fold,
-                        boundary.fold,
-                        norm,
-                        src.as_slice(),
-                        target,
-                    )
+                engine,
+                |target, engine| {
+                    self.with_local(engine, |exec| {
+                        rfft_folded(exec, real.fold, boundary.fold, norm, src.as_slice(), target)
+                    })
                 },
-                |i, data| {
-                    same_type::c2c(self, i, RunDirection::Forward, StageBuffers::InPlace(data))
+                |i, data, engine| {
+                    same_type::c2c(
+                        self,
+                        i,
+                        RunDirection::Forward,
+                        StageBuffers::InPlace(data),
+                        engine,
+                    )
                 },
             );
         }
-        let mut run_boundary = |source: &[R]| {
+        let mut run_boundary = |source: &[R], engine: &mut CpuEngine| {
             if last == 0 {
-                rfft_folded(
-                    &self.exec,
-                    real.fold,
-                    boundary.fold,
-                    norm,
-                    source,
-                    dst.as_mut_slice(),
-                )
+                self.with_local(engine, |exec| {
+                    rfft_folded(
+                        exec,
+                        real.fold,
+                        boundary.fold,
+                        norm,
+                        source,
+                        dst.as_mut_slice(),
+                    )
+                })
             } else {
                 write_stage_and_commit_layout(intermediate, &boundary.output, |target| {
-                    rfft_folded(&self.exec, real.fold, boundary.fold, norm, source, target)
+                    self.with_local(engine, |exec| {
+                        rfft_folded(exec, real.fold, boundary.fold, norm, source, target)
+                    })
                 })
             }
         };
@@ -345,14 +351,20 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     &mut staging.transpose,
                     None,
                     0,
-                    |source: &mut [R]| run_boundary(source),
+                    engine,
+                    |source: &mut [R], engine| run_boundary(source, engine),
                 )?;
             }
-            None => outcome.stage(0, || run_boundary(src.as_slice())),
+            None => outcome.stage(0, || run_boundary(src.as_slice(), engine)),
         }
-        self.run_forward_tail(outcome, intermediate, dst, transpose, |i, b| {
-            same_type::c2c(self, i, RunDirection::Forward, b)
-        })
+        self.run_forward_tail(
+            outcome,
+            intermediate,
+            dst,
+            transpose,
+            engine,
+            |i, b, engine| same_type::c2c(self, i, RunDirection::Forward, b, engine),
+        )
     }
 
     /// Shared complex-to-real execution (`rfftn` inverse and `irfftn` forward).
@@ -365,6 +377,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         src: &PencilArray<Complex<R>, N, M>,
         dst: &mut PencilArray<R, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
+        engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError>
     where
         Complex<R>: Equivalence + TensorScalar,
@@ -389,7 +402,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                                       intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
                                       transpose: &mut TransposeWorkspace<Complex<R>>,
                                       slot: Option<usize>,
-                                      idx: usize| {
+                                      idx: usize,
+                                      engine: &mut CpuEngine| {
             run_transition_and_stage(
                 outcome,
                 transition,
@@ -397,12 +411,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 transpose,
                 slot,
                 idx,
-                |data| {
+                engine,
+                |data, engine| {
                     same_type::c2c(
                         self,
                         idx,
                         RunDirection::Inverse,
                         StageBuffers::InPlace(data),
+                        engine,
                     )
                 },
             )
@@ -420,6 +436,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                                 last,
                                 RunDirection::Inverse,
                                 StageBuffers::Split(src.as_slice(), target),
+                                engine,
                             )
                         },
                     )
@@ -432,6 +449,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         transpose,
                         Some(index),
                         index,
+                        engine,
                     )?;
                 }
                 run_transition(
@@ -453,6 +471,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         transpose,
                         None,
                         0,
+                        engine,
                     )?;
                     for (index, step) in self.transitions.iter().enumerate() {
                         if index + 1 < last {
@@ -463,6 +482,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                                 transpose,
                                 Some(index),
                                 index + 1,
+                                engine,
                             )?;
                         } else {
                             run_transition(
@@ -510,21 +530,20 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let norm = self.fft_norm();
         match staging.as_mut() {
             None => outcome.stage(b_idx, || {
-                irfft_folded(
-                    &self.exec,
-                    b_fold,
-                    real.fold,
-                    norm,
-                    source,
-                    dst.as_mut_slice(),
-                )
+                self.with_local(engine, |exec| {
+                    irfft_folded(exec, b_fold, real.fold, norm, source, dst.as_mut_slice())
+                })
             }),
             Some(staging) => {
                 outcome.stage(0, || {
                     write_stage_and_commit_layout(
                         &mut staging.intermediate,
                         &real.pencil,
-                        |target| irfft_folded(&self.exec, b_fold, real.fold, norm, source, target),
+                        |target| {
+                            self.with_local(engine, |exec| {
+                                irfft_folded(exec, b_fold, real.fold, norm, source, target)
+                            })
+                        },
                     )
                 });
                 run_transition_into(
@@ -577,6 +596,7 @@ type RealBody<A, B, R, const N: usize, const M: usize> = fn(
     &PencilArray<A, N, M>,
     &mut PencilArray<B, N, M>,
     &mut RealWorkspace<R, N, M>,
+    &mut CpuEngine,
 ) -> Result<(), MpiFftError>;
 
 fn execute_real<A, B, R, const N: usize, const M: usize>(
@@ -586,6 +606,7 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
     dst: &mut PencilArray<B, N, M>,
     ws: &mut RealWorkspace<R, N, M>,
     run: MpiFftRunOptions,
+    engine: &mut CpuEngine,
     body: RealBody<A, B, R, N, M>,
 ) -> Result<MpiFftRunReport<N>, MpiFftError> {
     execute_out_of_place(
@@ -595,8 +616,9 @@ fn execute_real<A, B, R, const N: usize, const M: usize>(
         dst,
         ws,
         run,
+        engine,
         |ws| preflight_real_extra(core, ws),
-        |outcome, src, dst, ws| body(core, outcome, src, dst, ws),
+        |outcome, src, dst, ws, engine| body(core, outcome, src, dst, ws, engine),
     )
 }
 
@@ -643,6 +665,7 @@ fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
     destinations: &mut [PencilArray<B, N, M>],
     workspace: &mut RealWorkspace<R, N, M>,
     run: &MpiFftRunOptions,
+    engine: &mut CpuEngine,
     body: RealBody<A, B, R, N, M>,
 ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
     let mut state = (destinations, workspace);
@@ -654,12 +677,24 @@ fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
         sources.len(),
         state.0.len(),
         *run,
+        engine,
         &mut state,
         |i, (d, ws)| {
             preflight_out_of_place(core, direction, &sources[i], &d[i], ws)?;
             preflight_real_extra(core, ws)
         },
-        |i, (d, ws)| execute_real(core, direction, &sources[i], &mut d[i], ws, *run, body),
+        |i, (d, ws), engine| {
+            execute_real(
+                core,
+                direction,
+                &sources[i],
+                &mut d[i],
+                ws,
+                *run,
+                engine,
+                body,
+            )
+        },
     )
 }
 
@@ -672,7 +707,6 @@ macro_rules! impl_real_plan {
         $fwd_body:ident,
         $inv_body:ident,
         $(#[$ctor_doc:meta])* $ctor:ident,
-        $(#[$engine_doc:meta])* $ctor_engine:ident,
         $(#[$ws_doc:meta])* allocate_workspace,
         $(#[$fwd_doc:meta])* forward_into,
         $(#[$inv_doc:meta])* inverse_into,
@@ -690,17 +724,7 @@ macro_rules! impl_real_plan {
                 extra: ExtraShape,
                 options: &FftnOptions,
                 layout: DistributedLayout,
-            ) -> Result<Self, MpiFftError> {
-                Self::$ctor_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
-            }
-
-            $(#[$engine_doc])*
-            pub fn $ctor_engine(
-                input: Arc<Pencil<N, M>>,
-                extra: ExtraShape,
-                options: &FftnOptions,
-                layout: DistributedLayout,
-                engine: Result<CpuEngine, MpiFftError>,
+                engine: Result<&mut CpuEngine, MpiFftError>,
             ) -> Result<Self, MpiFftError> {
                 build_fft_core::<R, N, M>(
                     input,
@@ -728,8 +752,9 @@ macro_rules! impl_real_plan {
                 dst: &mut PencilArray<$out_ty, N, M>,
                 ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
                 run: &MpiFftRunOptions,
+                engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-                execute_real(&self.core, RunDirection::Forward, src, dst, ws, *run, UnifiedCore::$fwd_body::<R>)
+                execute_real(&self.core, RunDirection::Forward, src, dst, ws, *run, engine, UnifiedCore::$fwd_body::<R>)
             }
 
             $(#[$inv_doc])*
@@ -739,8 +764,9 @@ macro_rules! impl_real_plan {
                 dst: &mut PencilArray<$in_ty, N, M>,
                 ws: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
                 run: &MpiFftRunOptions,
+                engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-                execute_real(&self.core, RunDirection::Inverse, src, dst, ws, *run, UnifiedCore::$inv_body::<R>)
+                execute_real(&self.core, RunDirection::Inverse, src, dst, ws, *run, engine, UnifiedCore::$inv_body::<R>)
             }
 
             $(#[$f_many_doc])*
@@ -750,8 +776,9 @@ macro_rules! impl_real_plan {
                 destinations: &mut [PencilArray<$out_ty, N, M>],
                 workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
                 run: &MpiFftRunOptions,
+                engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-                execute_real_many(&self.core, $family, RunDirection::Forward, sources, destinations, workspace, run, UnifiedCore::$fwd_body::<R>)
+                execute_real_many(&self.core, $family, RunDirection::Forward, sources, destinations, workspace, run, engine, UnifiedCore::$fwd_body::<R>)
             }
 
             $(#[$i_many_doc])*
@@ -761,8 +788,9 @@ macro_rules! impl_real_plan {
                 destinations: &mut [PencilArray<$in_ty, N, M>],
                 workspace: &mut MpiFftWorkspace<Complex<R>, N, M, R>,
                 run: &MpiFftRunOptions,
+                engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-                execute_real_many(&self.core, $family, RunDirection::Inverse, sources, destinations, workspace, run, UnifiedCore::$inv_body::<R>)
+                execute_real_many(&self.core, $family, RunDirection::Inverse, sources, destinations, workspace, run, engine, UnifiedCore::$inv_body::<R>)
             }
         }
     };
@@ -775,7 +803,8 @@ impl_real_plan! {
     collections::FAMILY_R2C,
     run_r2c,
     run_c2r,
-    /// Collectively builds a distributed real-to-complex plan.
+    /// Collectively builds a distributed real-to-complex plan using the
+    /// caller-owned `engine` (borrowed only during construction and warm-up).
     ///
     /// `input` is the canonical real pencil; [`FftnOptions::axes`] resolves as
     /// in [`MpiFftPlan::fftn`] with the last listed axis (`N - 1` if empty) as
@@ -790,7 +819,7 @@ impl_real_plan! {
     /// ```
     /// use mpi::traits::*;
     /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+    /// use pencil_fft::{Complex, CpuEngine, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -799,8 +828,9 @@ impl_real_plan! {
     ///     let topology = MpiTopology::<1>::new(&world, [ranks])?;
     ///     let input = Pencil::<2, 1>::new_default(topology, [4, 6 * ranks])?;
     ///     let extra = ExtraShape::scalar();
+    ///     let mut engine = CpuEngine::serial();
     ///     let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
-    ///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(),
+    ///         input, extra.clone(), &FftnOptions::default(), DistributedLayout::default(), Ok(&mut engine),
     ///     )?;
     ///     assert_eq!(plan.output_pencil().global_shape(), &[4, 3 * ranks + 1]);
     ///     let mut src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0)?;
@@ -809,8 +839,8 @@ impl_real_plan! {
     ///     let mut spec = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), Complex::new(0.0, 0.0))?;
     ///     let mut out = PencilArray::from_elem(plan.input_pencil().clone(), extra, 0.0)?;
     ///     let (mut ws, run) = (plan.allocate_workspace()?, MpiFftRunOptions::default());
-    ///     plan.forward_into(&src, &mut spec, &mut ws, &run)?;
-    ///     plan.inverse_into(&spec, &mut out, &mut ws, &run)?;
+    ///     plan.forward_into(&src, &mut spec, &mut ws, &run, &mut engine)?;
+    ///     plan.inverse_into(&spec, &mut out, &mut ws, &run, &mut engine)?;
     ///     for (a, e) in out.as_slice().iter().zip(&orig) { assert!((a - e).abs() < 1e-9); }
     ///     Ok(())
     /// }
@@ -820,18 +850,12 @@ impl_real_plan! {
     ///
     /// Collectively returns [`MpiFftError::Unsupported`] when `shape` is set,
     /// [`MpiFftError::InvalidAxes`] or [`MpiFftError::DuplicateAxes`] for bad
-    /// axes, [`MpiFftError::Backend`] on stage warm-up failure, and
-    /// [`FftError`] variants for descriptor, route, or preparation failures.
+    /// axes, [`MpiFftError::BrokenEngine`] for a broken engine,
+    /// [`MpiFftError::Unsupported`] for unknown providers or dual thread pools,
+    /// this rank's engine setup error (with `fftw`), [`MpiFftError::Backend`]
+    /// on stage warm-up failure, and [`FftError`] variants for descriptor,
+    /// route, or preparation failures.
     rfftn,
-    /// Collectively builds a real-to-complex plan taking a serial `engine`
-    /// under [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
-    ///
-    /// # Errors
-    ///
-    /// Collectively returns [`MpiFftPlan::rfftn`]'s errors, this rank's FFTW
-    /// load error (with `fftw`), or [`MpiFftError::Unsupported`] for non-serial
-    /// engines or unknown providers.
-    rfftn_with_engine,
     /// Noncollectively allocates a zero-initialized workspace (complex route,
     /// optional real staging, and C2R spectrum-check buffers).
     ///
@@ -883,7 +907,8 @@ impl_real_plan! {
     collections::FAMILY_C2R,
     run_c2r,
     run_r2c,
-    /// Collectively builds a standalone distributed complex-to-real plan.
+    /// Collectively builds a standalone distributed complex-to-real plan using
+    /// the caller-owned `engine` (borrowed only during construction and warm-up).
     ///
     /// `input` is the canonical complex pencil; [`FftnOptions::axes`] lists the
     /// real axis last (`N - 1` if empty), and [`FftnOptions::shape`] is
@@ -898,7 +923,7 @@ impl_real_plan! {
     /// ```
     /// use mpi::traits::*;
     /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-    /// use pencil_fft::{Complex, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
+    /// use pencil_fft::{Complex, CpuEngine, DistributedLayout, FftnOptions, MpiFftPlan, MpiFftRunOptions};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI must not already be initialized");
@@ -908,15 +933,16 @@ impl_real_plan! {
     ///     let input = Pencil::<2, 1>::new_default(topology, [6 * ranks, 3])?;
     ///     let opts = FftnOptions::default().axes(vec![0, 1]).shape(Some(vec![6 * ranks, 4]));
     ///     let extra = ExtraShape::scalar();
+    ///     let mut engine = CpuEngine::serial();
     ///     let plan = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
-    ///         input, extra.clone(), &opts, DistributedLayout::default(),
+    ///         input, extra.clone(), &opts, DistributedLayout::default(), Ok(&mut engine),
     ///     )?;
     ///     assert_eq!(plan.output_pencil().global_shape(), &[6 * ranks, 4]);
     ///     let mut spec = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), Complex::new(0.0, 0.0))?;
     ///     if let Some(dc) = spec.get_global_mut(&[], [0, 0]) { *dc = Complex::new(1.0, 0.0); }
     ///     let mut real = PencilArray::from_elem(plan.output_pencil().clone(), extra, 0.0)?;
     ///     let mut ws = plan.allocate_workspace()?;
-    ///     plan.forward_into(&spec, &mut real, &mut ws, &MpiFftRunOptions::default())?;
+    ///     plan.forward_into(&spec, &mut real, &mut ws, &MpiFftRunOptions::default(), &mut engine)?;
     ///     let expected = 1.0 / (6 * ranks * 4) as f64;
     ///     for v in real.as_slice() { assert!((v - expected).abs() < 1e-12); }
     ///     Ok(())
@@ -928,19 +954,13 @@ impl_real_plan! {
     /// Collectively returns [`MpiFftError::InvalidShape`] for missing,
     /// wrong-length, or zero-real-length `shape`, [`MpiFftError::Unsupported`]
     /// for padded/cropped shapes, [`MpiFftError::InvalidAxes`] or
-    /// [`MpiFftError::DuplicateAxes`] for bad axes, [`MpiFftError::Backend`]
-    /// on stage warm-up failure, and [`FftError`] variants for descriptor
-    /// (including real-length disagreement), route, or preparation failures.
+    /// [`MpiFftError::DuplicateAxes`] for bad axes, [`MpiFftError::BrokenEngine`]
+    /// for a broken engine, [`MpiFftError::Unsupported`] for unknown providers
+    /// or dual thread pools, this rank's engine setup error (with `fftw`),
+    /// [`MpiFftError::Backend`] on stage warm-up failure, and [`FftError`]
+    /// variants for descriptor (including real-length disagreement), route, or
+    /// preparation failures.
     irfftn,
-    /// Collectively builds a standalone complex-to-real plan taking a serial
-    /// `engine` under [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
-    ///
-    /// # Errors
-    ///
-    /// Collectively returns [`MpiFftPlan::irfftn`]'s errors, this rank's FFTW
-    /// load error (with `fftw`), or [`MpiFftError::Unsupported`] for non-serial
-    /// engines or unknown providers.
-    irfftn_with_engine,
     /// Noncollectively allocates a zero-initialized workspace (complex route,
     /// transpose, and `forward_into` spectrum-check buffers).
     ///

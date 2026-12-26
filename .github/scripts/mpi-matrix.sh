@@ -56,6 +56,9 @@ while IFS=$'\t' read -u 3 -r group mode tmo ranks pkg feats targets filters flag
     IFS='*' read -r n rep <<<"$rspec"
     rep=${rep:-1}
     [[ "$n" == "-" ]] && mpi_cmd=() || mpi_cmd=(mpiexec --oversubscribe -n "$n")
+    if [[ "$group" == rust-hybrid ]]; then
+      mpi_cmd+=(--bind-to none)
+    fi
     for target in "${target_list[@]}"; do
       [[ "$target" == "lib" ]] && tgt_args=(--lib) || tgt_args=(--test "$target")
       for flt in "${filter_list[@]}"; do

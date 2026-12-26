@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use mpi::datatype::Equivalence;
 use pencil_array::{Pencil, PencilArray};
-use pencil_fft::{MpiFftPlan, MpiFftRunOptions, R2rScalar};
+use pencil_fft::{CpuEngine, MpiFftPlan, MpiFftRunOptions, R2rScalar};
 
 use crate::counting_alloc::measure;
 
 pub(crate) fn measure_forwards<T, const RUNS: usize, const N: usize, const M: usize>(
     plan: &MpiFftPlan<T, T, N, M>,
+    engine: &mut CpuEngine,
 ) -> [usize; RUNS]
 where
     T: R2rScalar + Equivalence + Default,
@@ -27,7 +28,7 @@ where
     let mut ws = plan.allocate_workspace().expect("workspace");
     std::array::from_fn(|_| {
         measure(|| {
-            plan.forward_into(&src, &mut dst, &mut ws, &run)
+            plan.forward_into(&src, &mut dst, &mut ws, &run, engine)
                 .expect("forward");
         })
     })
@@ -35,6 +36,7 @@ where
 
 pub(crate) fn measure_real_same_rounds<T, const N: usize, const M: usize>(
     plan: &MpiFftPlan<T, T, N, M>,
+    engine: &mut CpuEngine,
     inverse_first: bool,
     separate_in_place_ws: bool,
     sample: impl Fn(usize) -> T,
@@ -64,16 +66,20 @@ where
     std::array::from_fn(|_| {
         let first = measure(|| {
             if inverse_first {
-                plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
+                plan.inverse_into(&dst, &mut back, &mut ws, &run, engine)
+                    .unwrap();
             } else {
-                plan.forward_into(&src, &mut dst, &mut ws, &run).unwrap();
+                plan.forward_into(&src, &mut dst, &mut ws, &run, engine)
+                    .unwrap();
             }
         });
         let second = measure(|| {
             if inverse_first {
-                plan.forward_into(&back, &mut dst, &mut ws, &run).unwrap();
+                plan.forward_into(&back, &mut dst, &mut ws, &run, engine)
+                    .unwrap();
             } else {
-                plan.inverse_into(&dst, &mut back, &mut ws, &run).unwrap();
+                plan.inverse_into(&dst, &mut back, &mut ws, &run, engine)
+                    .unwrap();
             }
         });
         let ip_ws = ip_only.as_mut().unwrap_or(&mut ws);
@@ -81,10 +87,12 @@ where
             first,
             second,
             measure(|| {
-                plan.forward_in_place(&mut carrier, ip_ws, &run).unwrap();
+                plan.forward_in_place(&mut carrier, ip_ws, &run, engine)
+                    .unwrap();
             }),
             measure(|| {
-                plan.inverse_in_place(&mut carrier, ip_ws, &run).unwrap();
+                plan.inverse_in_place(&mut carrier, ip_ws, &run, engine)
+                    .unwrap();
             }),
         ]
     })

@@ -30,7 +30,7 @@ impl R2rOp {
 
     fn run<T: TensorScalar>(
         self,
-        exec: &LocalExec,
+        exec: &mut LocalExec<'_>,
         fold: Fold,
         norm: R2rNorm,
         buffers: StageBuffers<'_, T>,
@@ -54,7 +54,8 @@ impl R2rOp {
         let dst = TypedTensorViewMut::from_slice(fold.dims, strides, 0, destination)
             .map_err(map_backend)?;
         let write = TypedTensorWrite::from_view(dst).into_tensor_write();
-        exec.with(|fft, engine| match self {
+        let (fft, engine) = (&mut *exec.executor, &mut *exec.engine);
+        match self {
             Self::R2r(kind) => {
                 let opts = R2rOptions::default().axis(1).kind(kind).norm(norm);
                 match src {
@@ -69,7 +70,7 @@ impl R2rOp {
                     None => fft.dht_in_place(write, &opts, engine),
                 }
             }
-        })
+        }
         .map_err(map_backend)
     }
 }
@@ -81,7 +82,7 @@ pub(super) struct R2rStages {
 
 impl R2rStages {
     pub(super) fn prepare<T: R2rScalar + TensorScalar>(
-        exec: &LocalExec,
+        exec: &mut LocalExec<'_>,
         stages: impl Iterator<Item = (Fold, R2rOp)> + Clone,
         norm: R2rNorm,
     ) -> Result<Self, MpiFftError> {
@@ -122,7 +123,7 @@ impl R2rStages {
 
     pub(super) fn run<T: TensorScalar>(
         &self,
-        exec: &LocalExec,
+        exec: &mut LocalExec<'_>,
         stage: usize,
         fold: Fold,
         direction: RunDirection,
@@ -153,7 +154,7 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     /// ```
     /// use mpi::traits::*;
     /// use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
-    /// use pencil_fft::{DhtnOptions, DistributedLayout, MpiFftPlan, MpiFftRunOptions, R2rnOptions};
+    /// use pencil_fft::{CpuEngine, DhtnOptions, DistributedLayout, MpiFftPlan, MpiFftRunOptions, R2rnOptions};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let universe = mpi::initialize().expect("MPI is not yet initialized");
@@ -161,14 +162,15 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     ///     let ranks = usize::try_from(world.size())?;
     ///     let input = Pencil::new_default(MpiTopology::<1>::new(&world, [ranks])?, [3, 2 * ranks])?;
     ///     let (extra, layout) = (ExtraShape::scalar(), DistributedLayout::default());
+    ///     let mut engine = CpuEngine::serial();
     ///     type Plan = MpiFftPlan<f64, f64, 2, 1>;
-    ///     let cosine = Plan::r2rn(input.clone(), extra.clone(), &R2rnOptions::default().axes(vec![0]), layout)?;
-    ///     let hartley = Plan::dhtn(input, extra.clone(), &DhtnOptions::default().axes(vec![0]), layout)?;
+    ///     let cosine = Plan::r2rn(input.clone(), extra.clone(), &R2rnOptions::default().axes(vec![0]), layout, Ok(&mut engine))?;
+    ///     let hartley = Plan::dhtn(input, extra.clone(), &DhtnOptions::default().axes(vec![0]), layout, Ok(&mut engine))?;
     ///     for (plan, dc) in [(cosine, 6.0), (hartley, 3.0)] {
     ///         let src = PencilArray::from_elem(plan.input_pencil().clone(), extra.clone(), 1.0)?;
     ///         let mut dst = PencilArray::from_elem(plan.output_pencil().clone(), extra.clone(), 0.0)?;
     ///         let mut ws = plan.allocate_workspace()?;
-    ///         plan.forward_into(&src, &mut dst, &mut ws, &MpiFftRunOptions::default())?;
+    ///         plan.forward_into(&src, &mut dst, &mut ws, &MpiFftRunOptions::default(), &mut engine)?;
     ///         assert!(!dst.as_slice().is_empty());
     ///         for line in dst.as_slice().chunks_exact(3) {
     ///             assert!((line[0] - dc).abs() < 1e-12 && line[1..].iter().all(|x| x.abs() < 1e-12));
@@ -182,31 +184,16 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     ///
     /// Collectively returns [`MpiFftError::InvalidAxes`],
     /// [`MpiFftError::DuplicateAxes`], [`MpiFftError::InvalidKinds`],
-    /// [`MpiFftError::Unsupported`] (when `shape` is set),
-    /// [`MpiFftError::InvalidShape`] (e.g. DCT-I of length 1),
+    /// [`MpiFftError::Unsupported`] (when `shape` is set or for unknown
+    /// providers or dual thread pools), [`MpiFftError::BrokenEngine`] for a
+    /// broken engine, [`MpiFftError::InvalidShape`] (e.g. DCT-I of length 1),
     /// [`MpiFftError::Backend`], or [`MpiFftError::Fft`].
     pub fn r2rn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
         options: &R2rnOptions,
         layout: DistributedLayout,
-    ) -> Result<Self, MpiFftError> {
-        Self::r2rn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
-    }
-
-    /// Collectively builds a DCT/DST plan taking a serial `engine` under
-    /// [`MpiFftPlan::fftn_with_engine`]'s ownership and agreement rules.
-    ///
-    /// # Errors
-    ///
-    /// Collectively returns [`Self::r2rn`]'s errors, rank-local engine setup
-    /// errors, or [`MpiFftError::Unsupported`] for non-serial engines or unknown providers.
-    pub fn r2rn_with_engine(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &R2rnOptions,
-        layout: DistributedLayout,
-        engine: Result<CpuEngine, MpiFftError>,
+        engine: Result<&mut CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
         build::<T, N, M>(
             input,
@@ -237,35 +224,21 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
     ///
     /// Axes and `shape` follow [`Self::r2rn`]; [`crate::R2rNorm::Inverse`]
     /// divides both directions by the selected spatial-extent product while
-    /// [`crate::R2rNorm::None`] leaves both unscaled.
+    /// [`crate::R2rNorm::None`] leaves both unscaled. Uses the caller-owned
+    /// `engine`, borrowed only during construction and warm-up.
     ///
     /// # Errors
     ///
     /// Collectively returns [`MpiFftError::InvalidAxes`],
     /// [`MpiFftError::DuplicateAxes`], [`MpiFftError::Unsupported`] (when
-    /// `shape` is set), [`MpiFftError::Backend`], or [`MpiFftError::Fft`].
+    /// `shape` is set or for unknown providers or dual thread pools),
+    /// [`MpiFftError::BrokenEngine`], [`MpiFftError::Backend`], or [`MpiFftError::Fft`].
     pub fn dhtn(
         input: Arc<Pencil<N, M>>,
         extra: ExtraShape,
         options: &DhtnOptions,
         layout: DistributedLayout,
-    ) -> Result<Self, MpiFftError> {
-        Self::dhtn_with_engine(input, extra, options, layout, Ok(CpuEngine::serial()))
-    }
-
-    /// Collectively builds a Hartley plan taking a serial `engine` under
-    /// [`Self::r2rn_with_engine`]'s ownership and agreement rules.
-    ///
-    /// # Errors
-    ///
-    /// Collectively returns [`Self::dhtn`]'s errors, rank-local engine setup
-    /// errors, or [`MpiFftError::Unsupported`] for non-serial engines or unknown providers.
-    pub fn dhtn_with_engine(
-        input: Arc<Pencil<N, M>>,
-        extra: ExtraShape,
-        options: &DhtnOptions,
-        layout: DistributedLayout,
-        engine: Result<CpuEngine, MpiFftError>,
+        engine: Result<&mut CpuEngine, MpiFftError>,
     ) -> Result<Self, MpiFftError> {
         build::<T, N, M>(
             input,
@@ -290,7 +263,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
     layout: DistributedLayout,
-    engine: Result<CpuEngine, MpiFftError>,
+    engine: Result<&mut CpuEngine, MpiFftError>,
     shape: Option<&[usize]>,
     axes: &[isize],
     norm: R2rNorm,
@@ -323,18 +296,14 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
         },
     )?;
     Ok(
-        MpiFftPlan::from_core(core).with_stage(move |core, stage, direction, buffers| {
+        MpiFftPlan::from_core(core).with_stage(move |core, stage, direction, buffers, engine| {
             #[cfg(test)]
             if super::consume_stage_failure() {
                 return Err(crate::FftError::PreparationFailed.into());
             }
-            local.run(
-                &core.exec,
-                stage,
-                core.stages[stage].fold,
-                direction,
-                buffers,
-            )
+            core.with_local(engine, |exec| {
+                local.run(exec, stage, core.stages[stage].fold, direction, buffers)
+            })
         }),
     )
 }

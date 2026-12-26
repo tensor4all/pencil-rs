@@ -37,8 +37,9 @@ theorem contract_carrier {run : Run} {kind : Execution} {expected : α} {out : R
     {x y : Member α} {ws next : Workspace} (h : RunContract run kind expected out x y ws next) :
     carrierSystem.Allowed x.carrier y.carrier := by
   obtain ⟨-, h⟩ := h
-  have active (err : resourceError run (kind == .sameType) x ws = none) (ip : run.inPlace = true) :
-      x.carrier = .active run.dir := ((resource_none err).2.1 ip).2
+  have active (err : runPreflightError run (kind == .sameType) x ws none true .cpu serialEngine = none)
+      (ip : run.inPlace = true) : x.carrier = .active run.dir :=
+    ((resource_none (runPreflightError_none_resource err)).2.1 ip).2
   cases out with
   | preflightErr => exact .inr (congrArg Member.carrier (Prod.mk.inj h.2).1).symm
   | success =>
@@ -201,7 +202,8 @@ section Collection
 variable [NeZero n] (s : Setup n m α)
 
 theorem entry_spec (r : Fin n) :
-    entryAt s.calls r = entryError s.spec.headers s.spec.descriptor s.spec.run :=
+    entryAt s.calls r = entryErrorAt s.spec.headers s.spec.descriptor s.spec.run
+      s.spec.backends s.spec.engines r :=
   entryAt_eq_entryError s.collection s.bounded s.wellFormed s.plan r
 
 theorem pre_spec {b : CBatch n m α} (usable : ∀ r, (b.work r).poisoned = false) (r : Fin n)
@@ -212,8 +214,9 @@ theorem pre_spec {b : CBatch n m α} (usable : ∀ r, (b.work r).poisoned = fals
 unchanged, so member `k` meets its own agreed preflight again. -/
 def Inv : Machine n m α → Prop
   | .ready b => ∀ r, (b.work r).poisoned = false
-  | .checking b i => entryError s.spec.headers s.spec.descriptor s.spec.run = none ∧
-      (∀ r, (b.work r).poisoned = false) ∧ i ≤ m ∧ ∀ j : Fin m, j.val < i → ∀ r, s.pre b r j = none
+  | .checking b i => entryError s.spec.headers s.spec.descriptor s.spec.run
+      s.spec.backends s.spec.engines = none ∧ (∀ r, (b.work r).poisoned = false) ∧
+      i ≤ m ∧ ∀ j : Fin m, j.val < i → ∀ r, s.pre b r j = none
   | .executing b0 b k => Prepared s.spec b0.abs ∧ (∀ r, (b0.work r).poisoned = false) ∧ k ≤ m ∧
       b.work = b0.work ∧
       (∀ r (j : Fin m), j.val < k →
@@ -255,8 +258,7 @@ theorem checking_prepared {b : CBatch n m α} (inv : Inv s (.checking b m)) :
 
 theorem prepared_err {b : CBatch n m α} (prep : Prepared s.spec b.abs) (r : Fin n) (i : Fin m) :
     resourceError s.run (s.kind i == .sameType) (b.member r i) (b.work r).abs = none := by
-  have h := prep.2.2 r i
-  unfold preflight at h
+  have h := runPreflightError_none_resource (prep.2.2 r i)
   have structural := (resource_none h).1
   simp only [Setup.spec, CBatch.abs] at h structural
   rwa [structural] at h
@@ -287,7 +289,9 @@ theorem reachable_inv {a : Machine n m α} (h : (system s).Reachable a) : Inv s 
   cases step with
   | @refuse b errors bad => intro r i; exact entryAt_not_peer s r _ (bad r) i
   | agree ok =>
-    exact ⟨(entry_spec s 0) ▸ ok 0, inv, Nat.zero_le _, fun j hj => absurd hj (Nat.not_lt_zero _)⟩
+    have accepted := (entry_spec s 0).symm.trans (ok 0)
+    simp only [entryErrorAt, Option.map_eq_none_iff] at accepted
+    exact ⟨accepted, inv, Nat.zero_le _, fun j hj => absurd hj (Nat.not_lt_zero _)⟩
   | @pass b i h ok =>
     obtain ⟨e, usable, -, prior⟩ := inv
     refine ⟨e, usable, h, fun j hj r => ?_⟩
@@ -359,18 +363,26 @@ def Simulates : Label n m → CollectionState n m α → CollectionState n m α 
   | .internal, x, y => x = y
   | .step op out, x, y => CollectionStep s.spec op out x y
 
-/-- Each concrete step is one labelled specification step, or a stutter. Every rank's label is its
-own error, with peers reporting `PeerPreflight`. -/
+/-- Each concrete step is one labelled specification step, or a stutter. Engine-entry failures
+report member 0's local error or `otherPreflight` on peers; member preflight keeps `PeerPreflight`. -/
 theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n m α}
     (reach : (system s).Reachable a) (step : Move s l a b) :
     Simulates s l (view a) (view b) := by
   have inv := reachable_inv s reach
   cases step with
   | @refuse b errors bad =>
-    have same : errors = fun _ => errors 0 := funext fun r => Option.some.inj
-      ((bad r).symm.trans ((entry_spec s r).trans ((entry_spec s 0).symm.trans (bad 0))))
-    rw [same]
-    exact .entryFailure ((entry_spec s 0).symm.trans (bad 0))
+    cases hEntry : entryError s.spec.headers s.spec.descriptor s.spec.run
+        s.spec.backends s.spec.engines with
+    | none =>
+      have impossible := (bad 0).symm.trans (entry_spec s 0)
+      simp [entryErrorAt, hEntry] at impossible
+    | some expected =>
+      have same : errors = expected := funext fun r => by
+        have atRank := (bad r).symm.trans (entry_spec s r)
+        simp [entryErrorAt, hEntry] at atRank
+        exact atRank
+      rw [same]
+      exact .entryFailure hEntry
   | agree | pass | member => rfl
   | @reject b i errors h bad =>
     obtain ⟨e, usable, -, prior⟩ := inv
@@ -398,7 +410,7 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
       · subst o
         have kind := rc.2.2.2.2.2.2.1
         have op : s.run.inPlace = false := by
-          cases ip : s.run.inPlace <;> [rfl; (have := ((resource_none rc.2.1).2.1 ip).1; simp_all [Setup.job])]
+          cases ip : s.run.inPlace <;> [rfl; (have := ((resource_none (runPreflightError_none_resource rc.2.1)).2.1 ip).1; simp_all [Setup.job])]
         exact .inr ⟨op, .inl ⟨rfl, rc⟩⟩
       · subst o; unfold Job.failedOutcome at rc ⊢
         cases ip : s.run.inPlace <;> simp only [Setup.job, ip] at rc ⊢
@@ -412,8 +424,9 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
     refine .success prep fun r i => ?_
     obtain ⟨eq, kind⟩ := before r i i.isLt
     simp only [CBatch.abs, work, eq]
-    exact ⟨Ws.abs_usable (usable r), prepared_err s prep r i, rfl, rfl, rfl, rfl, kind, rfl,
-      Ws.abs_usable (usable r)⟩
+    refine ⟨Ws.abs_usable (usable r), ?_, rfl, rfl, rfl, rfl, kind, rfl, Ws.abs_usable (usable r)⟩
+    rw [runPreflightError_serial]
+    exact prepared_err s prep r i
 
 theorem fftCollection_refines_spec : (system s).Refines (collectionSystem s.spec) view where
   initial := by
@@ -444,9 +457,11 @@ theorem collection_enabled {a : Machine n m α} (reach : (system s).Reachable a)
   have inv := reachable_inv s reach
   cases a with
   | ready b =>
-    cases he : entryError s.spec.headers s.spec.descriptor s.spec.run with
-    | none => exact enabled_of_move s (.agree fun r => (entry_spec s r).trans he) (by simp [measure])
-    | some e => exact enabled_of_move s (.refuse (errors := fun _ => e) fun r => (entry_spec s r).trans he) (by simp [measure])
+    cases he : entryError s.spec.headers s.spec.descriptor s.spec.run
+        s.spec.backends s.spec.engines with
+    | none => exact enabled_of_move s (.agree fun r => by rw [entry_spec]; simp [entryErrorAt, he]) (by simp [measure])
+    | some errors => exact enabled_of_move s (.refuse (errors := errors) fun r => by
+        rw [entry_spec]; simp [entryErrorAt, he]) (by simp [measure])
   | checking b i =>
     by_cases h : i < m
     · cases hr : memberResult i true (fun r => s.pre b r ⟨i, h⟩) with

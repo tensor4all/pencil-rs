@@ -44,16 +44,19 @@ fn topology(world: &SimpleCommunicator) -> Arc<MpiTopology<1>> {
 
 fn unified_fftn(
     world: &SimpleCommunicator,
-    engine: Result<CpuEngine, MpiFftError>,
+    mut engine: Result<CpuEngine, MpiFftError>,
 ) -> Result<MpiFftPlan<Complex<f64>, Complex<f64>, 2, 1>, MpiFftError> {
     let input =
         Pencil::<2, 1>::new_default(topology(world), [4 * ranks(world), 4]).expect("input pencil");
-    MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn_with_engine(
+    MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
         input,
         ExtraShape::scalar(),
         &FftnOptions::default(),
         DistributedLayout::default(),
-        engine,
+        match engine {
+            Ok(ref mut cpu) => Ok(cpu),
+            Err(error) => Err(error),
+        },
     )
 }
 
@@ -62,6 +65,7 @@ fn in_place_parity<T: RealSameValue>(
     fill: &[T],
     expected_forward: &[T],
     expected_inverse: &[T],
+    engine: &mut CpuEngine,
     label: &str,
 ) {
     let run = MpiFftRunOptions::default();
@@ -74,14 +78,14 @@ fn in_place_parity<T: RealSameValue>(
     let mut in_place_workspace = plan
         .allocate_in_place_workspace()
         .expect("in-place workspace");
-    plan.forward_in_place(&mut carrier, &mut in_place_workspace, &run)
+    plan.forward_in_place(&mut carrier, &mut in_place_workspace, &run, engine)
         .expect("FFTW forward in place");
     T::assert_close(
         carrier.view().expect("carrier view").as_slice(),
         expected_forward,
         &format!("{label}: in-place forward"),
     );
-    plan.inverse_in_place(&mut carrier, &mut in_place_workspace, &run)
+    plan.inverse_in_place(&mut carrier, &mut in_place_workspace, &run, engine)
         .expect("FFTW inverse in place");
     T::assert_close(
         carrier.view().expect("carrier view").as_slice(),
@@ -96,16 +100,17 @@ fn c2r_dc_unfold(
     real_shape: [usize; 2],
     label: &str,
 ) {
+    let mut native_engine = fftw_engine(FftwPlanning::Estimate, 1);
     let spectrum_pencil =
         Pencil::<2, 1>::new_default(Arc::clone(topology), [real_shape[0], real_shape[1] / 2 + 1])
             .expect("spectrum pencil");
     let options = FftnOptions::default().shape(Some(real_shape.to_vec()));
-    let plan = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn_with_engine(
+    let plan = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
         spectrum_pencil,
         extra.clone(),
         &options,
         DistributedLayout::default(),
-        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        Ok(&mut native_engine),
     )
     .expect("FFTW C2R plan");
     assert_eq!(plan.output_pencil().global_shape(), &real_shape);
@@ -125,6 +130,7 @@ fn c2r_dc_unfold(
         &mut unfolded,
         &mut workspace,
         &MpiFftRunOptions::default(),
+        &mut native_engine,
     )
     .expect("FFTW C2R forward");
     let expected = 1.0 / (real_shape[0] * real_shape[1]) as f64;
@@ -141,23 +147,30 @@ fn forward_out<T: R2rScalar + Equivalence + Default>(
     source: &PencilArray<T, 2, 1>,
     run: &MpiFftRunOptions,
     what: &str,
+    engine: &mut CpuEngine,
 ) -> (PencilArray<T, 2, 1>, pencil_fft::MpiFftWorkspace<T, 2, 1>) {
     let mut out = arr(plan.output_pencil(), plan.extra_shape(), T::default(), what);
     let mut ws = plan.allocate_workspace().expect(what);
-    plan.forward_into(source, &mut out, &mut ws, run)
+    plan.forward_into(source, &mut out, &mut ws, run, engine)
         .expect(what);
     (out, ws)
 }
 
-fn c2c_case<R>(world: &SimpleCommunicator, label: &str)
+fn c2c_case<R>(world: &SimpleCommunicator, label: &str, width: usize, threads: usize)
 where
     R: pencil_fft::FftReal + TensorScalar,
     Complex<R>: RealSameValue + Equivalence + TensorScalar,
 {
+    let mut cpu_engine = CpuEngine::serial();
+    let mut native_engine = fftw::fftw_engine_with_width(FftwPlanning::Estimate, threads, width);
     let topology = topology(world);
     let input = Pencil::<2, 1>::new_default(Arc::clone(&topology), [4 * ranks(world), 4])
         .expect("input pencil");
-    let extra = ExtraShape::scalar();
+    let extra = if width > 1 || threads > 1 {
+        ExtraShape::new([2048]).unwrap()
+    } else {
+        ExtraShape::scalar()
+    };
     let options = FftnOptions::default();
     let layout = DistributedLayout::default();
     let reference = MpiFftPlan::<Complex<R>, Complex<R>, 2, 1>::fftn(
@@ -165,24 +178,22 @@ where
         extra.clone(),
         &options,
         layout,
+        Ok(&mut cpu_engine),
     )
     .expect("default-engine plan");
-    let explicit = MpiFftPlan::<Complex<R>, Complex<R>, 2, 1>::fftn_with_engine(
-        Arc::clone(&input),
-        extra.clone(),
-        &options,
-        layout,
-        Ok(CpuEngine::serial()),
-    )
-    .expect("explicit serial-engine plan");
-    let native = MpiFftPlan::<Complex<R>, Complex<R>, 2, 1>::fftn_with_engine(
+    let mut second_engine = CpuEngine::serial();
+    let native = MpiFftPlan::<Complex<R>, Complex<R>, 2, 1>::fftn(
         input,
         extra.clone(),
         &options,
         layout,
-        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
-    )
-    .expect("FFTW plan");
+        Ok(&mut native_engine),
+    );
+    if width > 1 && threads > 1 {
+        assert!(matches!(native, Err(MpiFftError::Unsupported(_))));
+        return;
+    }
+    let native = native.expect("FFTW plan");
 
     let mut source = arr(
         reference.input_pencil(),
@@ -200,14 +211,27 @@ where
     let original = source.as_slice().to_vec();
     let run = MpiFftRunOptions::default();
 
-    let (reference_out, _) = forward_out(&reference, &source, &run, "default forward");
-    let (explicit_out, _) = forward_out(&explicit, &source, &run, "explicit forward");
+    let (reference_out, _) = forward_out(
+        &reference,
+        &source,
+        &run,
+        "default forward",
+        &mut cpu_engine,
+    );
+    let (explicit_out, _) = forward_out(
+        &reference,
+        &source,
+        &run,
+        "second CPU engine",
+        &mut second_engine,
+    );
     assert_eq!(
         explicit_out.as_slice(),
         reference_out.as_slice(),
-        "{label}: an explicit serial engine changed the default backend's result"
+        "{label}: switching serial engines changed the result"
     );
-    let (native_out, mut native_workspace) = forward_out(&native, &source, &run, "FFTW forward");
+    let (native_out, mut native_workspace) =
+        forward_out(&native, &source, &run, "FFTW forward", &mut native_engine);
     Complex::<R>::assert_close(
         native_out.as_slice(),
         reference_out.as_slice(),
@@ -220,8 +244,38 @@ where
         Complex::<R>::default(),
         "restored",
     );
+    if world.size() == 2 {
+        let engine = if world.rank() == 0 {
+            &mut cpu_engine
+        } else {
+            &mut native_engine
+        };
+        assert_rank0_rejection(
+            native.inverse_into(
+                &native_out,
+                &mut restored,
+                &mut native_workspace,
+                &run,
+                engine,
+            ),
+            world.rank(),
+            |e| assert!(matches!(e, MpiFftError::Unsupported(_))),
+        );
+        assert!(
+            restored
+                .as_slice()
+                .iter()
+                .all(|&v| v == Complex::<R>::default())
+        );
+    }
     native
-        .inverse_into(&native_out, &mut restored, &mut native_workspace, &run)
+        .inverse_into(
+            &native_out,
+            &mut restored,
+            &mut native_workspace,
+            &run,
+            &mut native_engine,
+        )
         .expect("FFTW inverse");
     Complex::<R>::assert_close(
         restored.as_slice(),
@@ -233,11 +287,14 @@ where
         &original,
         reference_out.as_slice(),
         &original,
+        &mut native_engine,
         label,
     );
 }
 
 fn overlap_case(world: &SimpleCommunicator) {
+    let mut cpu_engine = CpuEngine::serial();
+    let mut native_engine = fftw_engine(FftwPlanning::Estimate, 1);
     let ranks = ranks(world);
     let topology = topology(world);
     let extra = ExtraShape::scalar();
@@ -253,14 +310,15 @@ fn overlap_case(world: &SimpleCommunicator) {
         extra.clone(),
         &options,
         layout,
+        Ok(&mut cpu_engine),
     )
     .expect("CPU plan");
-    let native = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn_with_engine(
+    let native = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
         input,
         extra.clone(),
         &options,
         layout,
-        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        Ok(&mut native_engine),
     )
     .expect("FFTW plan");
     let mut source = arr(cpu.input_pencil(), &extra, Complex::default(), "source");
@@ -272,9 +330,20 @@ fn overlap_case(world: &SimpleCommunicator) {
     let mut run = MpiFftRunOptions::default();
     run.overlap = true;
 
-    let (cpu_out, _) = forward_out(&cpu, &source, &run, "overlapped CPU forward");
-    let (native_out, mut native_workspace) =
-        forward_out(&native, &source, &run, "overlapped FFTW forward");
+    let (cpu_out, _) = forward_out(
+        &cpu,
+        &source,
+        &run,
+        "overlapped CPU forward",
+        &mut cpu_engine,
+    );
+    let (native_out, mut native_workspace) = forward_out(
+        &native,
+        &source,
+        &run,
+        "overlapped FFTW forward",
+        &mut native_engine,
+    );
     Complex::<f64>::assert_close(
         native_out.as_slice(),
         cpu_out.as_slice(),
@@ -292,12 +361,20 @@ fn overlap_case(world: &SimpleCommunicator) {
         "restored",
     );
     native
-        .inverse_into(&native_out, &mut restored, &mut native_workspace, &run)
+        .inverse_into(
+            &native_out,
+            &mut restored,
+            &mut native_workspace,
+            &run,
+            &mut native_engine,
+        )
         .expect("overlapped FFTW inverse");
     Complex::<f64>::assert_close(restored.as_slice(), &original, "FFTW overlapped round trip");
 }
 
 fn real_cases(world: &SimpleCommunicator) {
+    let mut cpu_engine = CpuEngine::serial();
+    let mut native_engine = fftw_engine(FftwPlanning::Estimate, 1);
     let ranks = ranks(world);
     let topology = topology(world);
     let extra = ExtraShape::scalar();
@@ -311,14 +388,15 @@ fn real_cases(world: &SimpleCommunicator) {
         extra.clone(),
         &FftnOptions::default(),
         DistributedLayout::default(),
+        Ok(&mut cpu_engine),
     )
     .expect("default-engine R2C plan");
-    let native = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn_with_engine(
+    let native = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
         input,
         extra.clone(),
         &FftnOptions::default(),
         DistributedLayout::default(),
-        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        Ok(&mut native_engine),
     )
     .expect("FFTW R2C plan");
     let mut real = arr(native.input_pencil(), &extra, 0.0, "real input");
@@ -326,15 +404,16 @@ fn real_cases(world: &SimpleCommunicator) {
         *value = (index as f64 * 0.11).sin() + index as f64 * 0.01;
     }
     let original = real.as_slice().to_vec();
-    let run_r2c = |plan: &MpiFftPlan<f64, Complex<f64>, 2, 1>, what: &str| {
-        let mut out = arr(plan.output_pencil(), &extra, Complex::default(), what);
-        let mut ws = plan.allocate_workspace().expect(what);
-        plan.forward_into(&real, &mut out, &mut ws, &run)
-            .expect(what);
-        (out, ws)
-    };
-    let (reference_spectrum, _) = run_r2c(&reference, "default R2C forward");
-    let (spectrum, mut workspace) = run_r2c(&native, "FFTW R2C forward");
+    let run_r2c =
+        |plan: &MpiFftPlan<f64, Complex<f64>, 2, 1>, what: &str, engine: &mut CpuEngine| {
+            let mut out = arr(plan.output_pencil(), &extra, Complex::default(), what);
+            let mut ws = plan.allocate_workspace().expect(what);
+            plan.forward_into(&real, &mut out, &mut ws, &run, engine)
+                .expect(what);
+            (out, ws)
+        };
+    let (reference_spectrum, _) = run_r2c(&reference, "default R2C forward", &mut cpu_engine);
+    let (spectrum, mut workspace) = run_r2c(&native, "FFTW R2C forward", &mut native_engine);
     Complex::<f64>::assert_close(
         spectrum.as_slice(),
         reference_spectrum.as_slice(),
@@ -342,7 +421,13 @@ fn real_cases(world: &SimpleCommunicator) {
     );
     let mut restored = arr(native.input_pencil(), &extra, 0.0, "restored");
     native
-        .inverse_into(&spectrum, &mut restored, &mut workspace, &run)
+        .inverse_into(
+            &spectrum,
+            &mut restored,
+            &mut workspace,
+            &run,
+            &mut native_engine,
+        )
         .expect("FFTW R2C inverse");
     f64::assert_close(restored.as_slice(), &original, "R2C: FFTW round trip");
 
@@ -351,14 +436,15 @@ fn real_cases(world: &SimpleCommunicator) {
 }
 
 fn real32_case(world: &SimpleCommunicator) {
+    let mut native_engine = fftw_engine(FftwPlanning::Estimate, 1);
     let input = Pencil::new_default(topology(world), [4, 2 * ranks(world)]).unwrap();
     let extra = ExtraShape::scalar();
-    let plan = MpiFftPlan::<f32, Complex<f32>, 2, 1>::rfftn_with_engine(
+    let plan = MpiFftPlan::<f32, Complex<f32>, 2, 1>::rfftn(
         input,
         extra.clone(),
         &FftnOptions::default().axes(vec![0]),
         DistributedLayout::default(),
-        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        Ok(&mut native_engine),
     )
     .unwrap();
     let src = arr(plan.input_pencil(), &extra, 1.0, "src");
@@ -366,7 +452,7 @@ fn real32_case(world: &SimpleCommunicator) {
     let mut restored = arr(plan.input_pencil(), &extra, 0.0, "restored");
     let mut ws = plan.allocate_workspace().unwrap();
     let run = MpiFftRunOptions::default();
-    plan.forward_into(&src, &mut spectrum, &mut ws, &run)
+    plan.forward_into(&src, &mut spectrum, &mut ws, &run, &mut native_engine)
         .unwrap();
     let expected = [
         Complex::new(4.0, 0.0),
@@ -378,23 +464,24 @@ fn real32_case(world: &SimpleCommunicator) {
     for line in lines {
         Complex::<f32>::assert_close(line, &expected, "f32 real FFT of a constant");
     }
-    plan.inverse_into(&spectrum, &mut restored, &mut ws, &run)
+    plan.inverse_into(&spectrum, &mut restored, &mut ws, &run, &mut native_engine)
         .unwrap();
     assert!(restored.as_slice().iter().all(|x| (x - 1.0).abs() < 3e-5));
 }
 
 fn allocation_counts(world: &SimpleCommunicator, batches: usize) -> [usize; 2] {
+    let mut native_engine = fftw_engine(FftwPlanning::Estimate, 1);
     let extra = ExtraShape::new(vec![batches]).unwrap();
     let input = Pencil::new_default(topology(world), [4, 2 * ranks(world)]).unwrap();
-    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn_with_engine(
+    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
         input,
         extra,
         &FftnOptions::default().axes(vec![0]),
         DistributedLayout::default(),
-        Ok(fftw_engine(FftwPlanning::Estimate, 1)),
+        Ok(&mut native_engine),
     )
     .unwrap();
-    alloc_harness::measure_forwards::<_, 2, 2, 1>(&plan)
+    alloc_harness::measure_forwards::<_, 2, 2, 1>(&plan, &mut native_engine)
 }
 
 /// One R2R or DHT family with the options that select its route.
@@ -482,7 +569,7 @@ fn real_same_plan<T>(
     input: Arc<Pencil<2, 1>>,
     extra: &ExtraShape,
     case: RealSameCase,
-    engine: Option<CpuEngine>,
+    engine: &mut CpuEngine,
 ) -> Result<MpiFftPlan<T, T, 2, 1>, MpiFftError>
 where
     T: R2rScalar + TensorScalar + Equivalence,
@@ -493,31 +580,13 @@ where
                 .axes(case.axes.to_vec())
                 .kinds(vec![kind])
                 .norm(case.norm);
-            match engine {
-                Some(engine) => MpiFftPlan::r2rn_with_engine(
-                    input,
-                    extra.clone(),
-                    &options,
-                    case.layout,
-                    Ok(engine),
-                ),
-                None => MpiFftPlan::r2rn(input, extra.clone(), &options, case.layout),
-            }
+            MpiFftPlan::r2rn(input, extra.clone(), &options, case.layout, Ok(engine))
         }
         RealSame::Dht => {
             let options = DhtnOptions::default()
                 .axes(case.axes.to_vec())
                 .norm(case.norm);
-            match engine {
-                Some(engine) => MpiFftPlan::dhtn_with_engine(
-                    input,
-                    extra.clone(),
-                    &options,
-                    case.layout,
-                    Ok(engine),
-                ),
-                None => MpiFftPlan::dhtn(input, extra.clone(), &options, case.layout),
-            }
+            MpiFftPlan::dhtn(input, extra.clone(), &options, case.layout, Ok(engine))
         }
     }
 }
@@ -531,11 +600,12 @@ fn real_same_parity<T: RealSameValue>(
     case: RealSameCase,
     label: &str,
 ) {
+    let mut cpu_engine = CpuEngine::serial();
+    let mut native_engine = fftw_engine(case.planning, 1);
     let input = Pencil::<2, 1>::new_default(topology(world), shape).expect("input pencil");
-    let reference =
-        real_same_plan::<T>(Arc::clone(&input), extra, case, None).expect("default-engine plan");
-    let native = real_same_plan::<T>(input, extra, case, Some(fftw_engine(case.planning, 1)))
-        .expect("FFTW plan");
+    let reference = real_same_plan::<T>(Arc::clone(&input), extra, case, &mut cpu_engine)
+        .expect("default-engine plan");
+    let native = real_same_plan::<T>(input, extra, case, &mut native_engine).expect("FFTW plan");
     assert_eq!(
         native.output_pencil().global_shape(),
         reference.output_pencil().global_shape(),
@@ -549,9 +619,15 @@ fn real_same_parity<T: RealSameValue>(
     }
     let original = source.as_slice().to_vec();
 
-    let (reference_out, mut reference_workspace) =
-        forward_out(&reference, &source, &run, "default forward");
-    let (native_out, mut native_workspace) = forward_out(&native, &source, &run, "FFTW forward");
+    let (reference_out, mut reference_workspace) = forward_out(
+        &reference,
+        &source,
+        &run,
+        "default forward",
+        &mut cpu_engine,
+    );
+    let (native_out, mut native_workspace) =
+        forward_out(&native, &source, &run, "FFTW forward", &mut native_engine);
     T::assert_close(
         native_out.as_slice(),
         reference_out.as_slice(),
@@ -565,11 +641,18 @@ fn real_same_parity<T: RealSameValue>(
             &mut reference_restored,
             &mut reference_workspace,
             &run,
+            &mut cpu_engine,
         )
         .expect("default inverse");
     let mut restored = arr(native.input_pencil(), extra, zero, "restored");
     native
-        .inverse_into(&native_out, &mut restored, &mut native_workspace, &run)
+        .inverse_into(
+            &native_out,
+            &mut restored,
+            &mut native_workspace,
+            &run,
+            &mut native_engine,
+        )
         .expect("FFTW inverse");
     T::assert_close(
         restored.as_slice(),
@@ -581,13 +664,19 @@ fn real_same_parity<T: RealSameValue>(
         native.input_pencil().clone(),
         extra,
         case,
-        Some(fftw_engine(case.planning, 1)),
+        &mut native_engine,
     )
     .expect("inverse-first FFTW plan");
     let mut first_out = arr(inverse_first.input_pencil(), extra, zero, "first out");
     let mut first_workspace = inverse_first.allocate_workspace().unwrap();
     inverse_first
-        .inverse_into(&reference_out, &mut first_out, &mut first_workspace, &run)
+        .inverse_into(
+            &reference_out,
+            &mut first_out,
+            &mut first_workspace,
+            &run,
+            &mut native_engine,
+        )
         .unwrap();
     T::assert_close(first_out.as_slice(), reference_restored.as_slice(), label);
 
@@ -596,6 +685,7 @@ fn real_same_parity<T: RealSameValue>(
         &original,
         reference_out.as_slice(),
         reference_restored.as_slice(),
+        &mut native_engine,
         label,
     );
 }
@@ -612,10 +702,10 @@ fn real_same_dc<T: RealSameValue>(
         [0],
         "{label}: the DC case needs the leading axis"
     );
+    let mut native_engine = fftw_engine(case.planning, 1);
     let scalar = ExtraShape::scalar();
     let input = Pencil::<2, 1>::new_default(topology(world), shape).expect("input pencil");
-    let native = real_same_plan::<T>(input, &scalar, case, Some(fftw_engine(case.planning, 1)))
-        .expect("FFTW plan");
+    let native = real_same_plan::<T>(input, &scalar, case, &mut native_engine).expect("FFTW plan");
     let constant = T::sample(0);
     let source = arr(native.input_pencil(), &scalar, constant, "constant input");
     let (out, _) = forward_out(
@@ -623,6 +713,7 @@ fn real_same_dc<T: RealSameValue>(
         &source,
         &MpiFftRunOptions::default(),
         "FFTW forward",
+        &mut native_engine,
     );
     for line in out.as_slice().chunks(shape[0]) {
         for (k, value) in line.iter().enumerate() {
@@ -642,6 +733,7 @@ fn real_same_alloc<T: RealSameValue>(
     batches: usize,
     inverse_first: bool,
 ) -> [[usize; 4]; 2] {
+    let mut native_engine = fftw_engine(case.planning, 1);
     let shape = if case.axes == [0] {
         [n, 3 * ranks(world)]
     } else {
@@ -649,9 +741,14 @@ fn real_same_alloc<T: RealSameValue>(
     };
     let input = Pencil::<2, 1>::new_default(topology(world), shape).expect("input pencil");
     let extra = ExtraShape::new(vec![batches]).expect("extra shape");
-    let plan = real_same_plan::<T>(input, &extra, case, Some(fftw_engine(case.planning, 1)))
-        .expect("FFTW plan");
-    alloc_harness::measure_real_same_rounds(&plan, inverse_first, true, T::sample)
+    let plan = real_same_plan::<T>(input, &extra, case, &mut native_engine).expect("FFTW plan");
+    alloc_harness::measure_real_same_rounds(
+        &plan,
+        &mut native_engine,
+        inverse_first,
+        true,
+        T::sample,
+    )
 }
 
 fn real_same_cases(world: &SimpleCommunicator) {
@@ -773,15 +870,15 @@ fn assert_rank0_rejection<T>(
 
 fn rejection_cases(world: &SimpleCommunicator) {
     let rank = world.rank();
-    let r2r = |shape, kind, engine| {
+    let r2r = |shape, kind, mut engine: CpuEngine| {
         let input = Pencil::new_default(topology(world), shape).unwrap();
         let options = R2rnOptions::default().axes(vec![0]).kinds(vec![kind]);
-        MpiFftPlan::<f64, f64, 2, 1>::r2rn_with_engine(
+        MpiFftPlan::<f64, f64, 2, 1>::r2rn(
             input,
             ExtraShape::scalar(),
             &options,
             DistributedLayout::default(),
-            Ok(engine),
+            Ok(&mut engine),
         )
     };
     let est = || fftw_engine(FftwPlanning::Estimate, 1);
@@ -860,11 +957,22 @@ fn rejection_cases(world: &SimpleCommunicator) {
 #[test]
 #[ignore = "needs a native FFTW host; one MPI binary per invocation, run with --ignored --exact"]
 fn distributed_unified_fftw_one_mpi_binary() {
-    let universe = mpi::initialize().expect("MPI initialization failed");
+    let (universe, provided) = mpi::initialize_with_threading(mpi::Threading::Funneled)
+        .expect("MPI initialization failed");
+    assert!(
+        provided >= mpi::Threading::Funneled,
+        "MPI must provide FUNNELED"
+    );
     let world = universe.world();
     {
-        c2c_case::<f64>(&world, "f64 C2C");
-        c2c_case::<f32>(&world, "f32 C2C");
+        c2c_case::<f64>(&world, "f64 C2C", 1, 1);
+        c2c_case::<f32>(&world, "f32 C2C", 1, 1);
+        if world.size() == 2 {
+            for (width, threads) in [(2, 1), (1, 2), (2, 2)] {
+                c2c_case::<f64>(&world, "f64 hybrid", width, threads);
+                c2c_case::<f32>(&world, "f32 hybrid", width, threads);
+            }
+        }
         real_cases(&world);
         real32_case(&world);
         overlap_case(&world);

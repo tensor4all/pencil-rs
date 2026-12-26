@@ -188,6 +188,9 @@ jobs:
       - name: Run FFT, array-operation, named-I/O, and execution-contract matrices
         run: .github/scripts/mpi-matrix.sh rust-contracts
 
+      - name: Run hybrid FFTs on two unbound MPI ranks
+        run: .github/scripts/mpi-matrix.sh rust-hybrid
+
       - name: Verify collection member panic fails stop rather than hangs
         run: |
           set -euo pipefail

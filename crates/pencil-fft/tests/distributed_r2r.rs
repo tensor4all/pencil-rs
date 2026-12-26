@@ -29,7 +29,7 @@ use mpi::{
     traits::*,
 };
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArrayViewMut, SpatialAxis};
-use pencil_fft::{Complex, FftError, R2rScalar};
+use pencil_fft::{Complex, CpuEngine, FftError, R2rScalar};
 use r2r_oracle::{dht_factor, dht_oracle, product, r2r_factor, row_offset, tensor_oracle, unravel};
 
 trait TestValue:
@@ -243,7 +243,8 @@ fn distributed_r2r_oracle_matrix_and_negative_contracts() {
         _ => unreachable!(),
     };
     let topology_2d = MpiTopology::<2>::new(&world, grid).unwrap();
-    unified::check(&topology_1d, &topology_2d);
-    dht_contract::empty_axes_select_every_axis(&topology_1d);
-    dht_contract::negative_collective_cases(&world, &topology_1d);
+    let mut engine = CpuEngine::serial();
+    unified::check(&topology_1d, &topology_2d, &mut engine);
+    dht_contract::empty_axes_select_every_axis(&topology_1d, &mut engine);
+    dht_contract::negative_collective_cases(&world, &topology_1d, &mut engine);
 }

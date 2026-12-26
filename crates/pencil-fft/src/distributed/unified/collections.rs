@@ -11,17 +11,21 @@ use std::time::Instant;
 
 use mpi::topology::Communicator;
 
-use super::{MpiFftError, MpiFftRunOptions, MpiFftRunReport, RunDirection, UnifiedCore};
+use super::{
+    MpiFftError, MpiFftRunOptions, MpiFftRunReport, RunDirection, UnifiedCore,
+    check_execution_engine,
+};
 #[cfg(test)]
 use crate::Complex;
 use crate::distributed::{
     DESCRIPTOR_SCHEMA, FftError, INVALID_WORD, TransformTiming, agree_execution_descriptor_ref,
-    agree_words, collective_valid,
+    agree_result, agree_words, collective_valid,
 };
 #[cfg(test)]
 use crate::distributed::{DistributedLayout, FftnOptions, MpiFftPlan};
 #[cfg(test)]
 use pencil_array::{ExtraShape, MpiTopology, Pencil};
+use tenferro_cpu::CpuEngine;
 
 pub(super) const FAMILY_SAME_TYPE: u64 = 1;
 pub(super) const FAMILY_R2C: u64 = 2;
@@ -100,9 +104,10 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
     sources_len: usize,
     destinations_len: usize,
     run: MpiFftRunOptions,
+    engine: &mut CpuEngine,
     state: &mut S,
     mut preflight: impl FnMut(usize, &S) -> Result<(), MpiFftError>,
-    mut execute: impl FnMut(usize, &mut S) -> Result<MpiFftRunReport<N>, MpiFftError>,
+    mut execute: impl FnMut(usize, &mut S, &mut CpuEngine) -> Result<MpiFftRunReport<N>, MpiFftError>,
 ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
     let communicator = core.input_pencil().topology().communicator();
     let start = run.timing.then(Instant::now);
@@ -125,13 +130,15 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
             destinations: destinations_len,
         });
     }
-    if sources_len == 0 {
-        return Err(CollectionError::Empty);
-    }
     agree_execution_descriptor_ref::<N, M>(communicator, operation, &core.descriptor)
         .map_err(|_| CollectionError::HeaderMismatch)?;
     run.validate(in_place, core.layout.transpose_method)
         .map_err(|error| CollectionError::Member { index: 0, error })?;
+    agree_result(communicator, check_execution_engine(engine, core.backend))
+        .map_err(|error| CollectionError::Member { index: 0, error })?;
+    if sources_len == 0 {
+        return Err(CollectionError::Empty);
+    }
     for index in 0..sources_len {
         member_result(communicator, index, preflight(index, state), true)?;
     }
@@ -146,7 +153,7 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
         // Single execution retains its own result agreement; an arbitrary panic
         // unwinds owned guards and aborts via a single stack-buffered write (#253).
         let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            execute(index, state)
+            execute(index, state, engine)
         })) {
             Ok(result) => result,
             Err(_) => {
@@ -227,10 +234,29 @@ fn panic_regression() {
     let extra = ExtraShape::scalar();
     let layout = DistributedLayout::default();
     type Plan = MpiFftPlan<Complex<f64>, Complex<f64>, 2, 1>;
+    let mut engine = CpuEngine::serial();
     let plan = match std::env::var("PENCIL_COLLECTION_PANIC_SUBPROCESS").as_deref() {
-        Ok("c2c") => Plan::fftn(pencil, extra, &FftnOptions::default(), layout),
-        Ok("r2r") => Plan::r2rn(pencil, extra, &R2rnOptions::default(), layout),
-        Ok("dht") => Plan::dhtn(pencil, extra, &DhtnOptions::default(), layout),
+        Ok("c2c") => Plan::fftn(
+            pencil,
+            extra,
+            &FftnOptions::default(),
+            layout,
+            Ok(&mut engine),
+        ),
+        Ok("r2r") => Plan::r2rn(
+            pencil,
+            extra,
+            &R2rnOptions::default(),
+            layout,
+            Ok(&mut engine),
+        ),
+        Ok("dht") => Plan::dhtn(
+            pencil,
+            extra,
+            &DhtnOptions::default(),
+            layout,
+            Ok(&mut engine),
+        ),
         _ => panic!("run via collections_panic.sh"),
     }
     .unwrap();
@@ -239,6 +265,11 @@ fn panic_regression() {
         .collect::<Vec<_>>();
     let mut workspace = plan.allocate_in_place_workspace().unwrap();
     PANIC_MEMBER.with(|slot| slot.set(communicator.rank() == 0));
-    let _ = plan.forward_many_in_place(&mut arrays, &mut workspace, &MpiFftRunOptions::default());
+    let _ = plan.forward_many_in_place(
+        &mut arrays,
+        &mut workspace,
+        &MpiFftRunOptions::default(),
+        &mut engine,
+    );
     panic!("collection unexpectedly survived member panic");
 }

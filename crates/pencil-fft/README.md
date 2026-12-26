@@ -35,8 +35,9 @@ for the checks required when updating the pins.
 
 Construct `MpiFftPlan<Tin, Tout, N, M>` collectively from a canonical input
 `Pencil`, exact `ExtraShape`, n-axis options (`FftnOptions` for `fftn`,
-`rfftn`, `irfftn`; `R2rnOptions` for `r2rn`; `DhtnOptions` for `dhtn`), and
-`DistributedLayout`. Construction agrees the header, resolved axis mask, norm,
+`rfftn`, `irfftn`; `R2rnOptions` for `r2rn`; `DhtnOptions` for `dhtn`),
+`DistributedLayout`, and `Ok(&mut engine)`. Pass `&mut engine` after the run
+options on every execution. Construction agrees the header, resolved axis mask, norm,
 layout, engine descriptor, and local stage preparation under dedicated
 operation words so rank-local rejections fail on all ranks instead of hanging.
 Every execution re-agrees the descriptor and `MpiFftRunOptions` before the
@@ -75,16 +76,34 @@ DST-I, `2n` for other DCT/DST kinds, `n` for DHT; DCT-I rejects `n = 1` with
 `MpiFftError::InvalidShape`). Native FFTW R2R/DHT uses dedicated FFTW
 real-to-real kernels rather than complex embeddings.
 
-The `*_with_engine` constructors adopt a serial `Result<CpuEngine, MpiFftError>`
-(`num_threads() == 1`, raising buffer retention for allocation-free warmed
-stages and rejecting non-serial engines or unknown providers with
-`MpiFftError::Unsupported`). Pass `Fftw::load(planning, threads)` (`Estimate`
-or `Measure` only; `Patient`, `Exhaustive`, wisdom, `time_limit`,
-`conserve_memory`, and `runtime_version` are not offered) installed on
-`CpuEngine::serial()` as `Result` so a rank-local load failure keeps
-`MpiFftError::Fftw` locally while peers get
-`FftError::CollectivePreconditionFailed`, and engine mismatches fail with
-`FftError::CollectiveDescriptorMismatch`.
+The caller owns the engine and all CPU workers. Use `CpuEngine::serial()` for
+inline work or pass a `tenferro_cpu::Pool` to `CpuEngine::try_new` once per MPI
+rank. For hybrid runs call `mpi::initialize_with_threading(Threading::Funneled)`
+and check the provided level before starting workers. Keep MPI calls and drops
+on the initializing thread. All local workers join before control returns to MPI.
+Ranks may use different CPU widths. The plan retains the FFT executor and the
+agreed backend, not the engine or a pool.
+
+Construction warms both directions. Local stages need no new scratch on the
+first execution with the warmed engine while the plans and buffers remain
+cached. Another compatible engine or a change of width may need its own warm-up.
+The plan never changes `CpuEngine::buffer_pool_limit_bytes()`. The default
+100 MiB normally covers 1D lane scratch. Set `CpuEngine::set_buffer_pool_limit_bytes`
+when larger stages or other users of the pool displace those buffers.
+
+With `system,fftw`, install `Fftw::load(planning, threads)` on the engine.
+One FFTW thread allows the CPU team to process lanes in parallel. Multiple
+FFTW threads require a single-threaded engine. Ranks must agree on the provider,
+planning mode (`Estimate` or `Measure`) and FFTW thread count. Pass setup
+failures as `Err` to the constructor so peers also return rather than hang.
+A load failure keeps `MpiFftError::Fftw` locally. Inconsistent valid descriptors
+return `FftError::CollectiveDescriptorMismatch`.
+
+Execution checks the engine against the plan before any writes. A broken engine
+returns `MpiFftError::BrokenEngine`. An unknown or incompatible provider or
+nested thread pools return `MpiFftError::Unsupported`. Peers return
+`FftError::CollectivePreconditionFailed`. Collections wrap engine errors in
+`CollectionError::Member` at index zero, even for empty slices.
 
 `MpiFftRunOptions::timing` populates `MpiFftRunReport::timing` with one slot
 per route stage in forward route order (transition `i -> i + 1` in slot `i`,

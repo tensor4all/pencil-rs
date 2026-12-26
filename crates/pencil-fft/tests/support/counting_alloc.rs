@@ -1,25 +1,21 @@
-//! Rust-allocator counting for the distributed allocation suites.
+//! Process-wide Rust allocation counting for distributed allocation suites.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-thread_local! {
-    static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static COUNT: Cell<usize> = const { Cell::new(0) };
-}
+static TRACKING: AtomicBool = AtomicBool::new(false);
+static COUNT: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) struct CountingAllocator;
 
 fn record() {
-    TRACKING.with(|tracking| {
-        if tracking.get() {
-            COUNT.with(|count| count.set(count.get() + 1));
-        }
-    });
+    if TRACKING.load(Ordering::Relaxed) {
+        COUNT.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
-// SAFETY: every method delegates to `System` with the same arguments, and the
-// tracked state is thread-local, so other test threads are unaffected.
+// SAFETY: every method delegates to `System` with the same arguments. The
+// process-wide atomics let allocations from worker threads be observed.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record();
@@ -34,21 +30,21 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        // SAFETY: forwards the caller's layout and pointer contract to `System`.
+        // SAFETY: forwards the caller's pointer and layout contract to `System`.
         unsafe { System.dealloc(pointer, layout) }
     }
 
     unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record();
-        // SAFETY: forwards the caller's layout, size and pointer contract to `System`.
+        // SAFETY: forwards the caller's pointer, layout, and size contract to `System`.
         unsafe { System.realloc(pointer, layout, new_size) }
     }
 }
 
 pub(crate) fn measure(run: impl FnOnce()) -> usize {
-    COUNT.with(|slot| slot.set(0));
-    TRACKING.with(|tracking| tracking.set(true));
+    COUNT.store(0, Ordering::Relaxed);
+    TRACKING.store(true, Ordering::SeqCst);
     run();
-    TRACKING.with(|tracking| tracking.set(false));
-    COUNT.with(Cell::get)
+    TRACKING.store(false, Ordering::SeqCst);
+    COUNT.load(Ordering::Relaxed)
 }

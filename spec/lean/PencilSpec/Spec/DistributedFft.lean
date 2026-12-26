@@ -141,12 +141,12 @@ noncomputable def globalTransform (p : Plan N) (d : ApiDir) (x : Field N) (g : C
 
 /-! ## Requests and legal distributed routes -/
 
-/-- Rust preflight error mapping: `unsupported` is `MpiFftError::Unsupported` (`run.validate` or
-plan `r2rError`), static in-place gates fail at Rust typecheck, `workspaceMismatch` is
-`FftError::WorkspaceMismatch`, `invalidCarrierState` is `MpiFftError::InvalidCarrierState`
-(`.active dir` matches state and active layout), and `otherPreflight` covers `PreparationFailed`,
-`CollectiveDescriptorMismatch`, peer `CollectivePreconditionFailed`, layout/extra/buffer-length,
-and array errors. -/
+/-- Rust preflight error mapping: `unsupported` is `MpiFftError::Unsupported` (`run.validate`,
+engine admissibility, or plan `r2rError`), static in-place gates fail at Rust typecheck,
+`workspaceMismatch` is `FftError::WorkspaceMismatch`, `invalidCarrierState` is
+`MpiFftError::InvalidCarrierState` (`.active dir` matches state and active layout), and
+`otherPreflight` covers `PreparationFailed`, `CollectiveDescriptorMismatch`, `BrokenEngine`,
+peer `CollectivePreconditionFailed`, layout/extra/buffer-length, and array errors. -/
 inductive Error where
   | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
   | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum
@@ -294,13 +294,35 @@ theorem r2rErrorBounded_eq_r2rError_of_representable (usizeMax : ℕ) (full : Co
 inductive Provider where
   | cpu
   | fftw (measure : Bool) (threads : ℕ) (positive : 0 < threads)
+  deriving DecidableEq
 
 structure Engine where
   cpuThreads : ℕ
   provider : Provider
+  broken : Bool
+  deriving DecidableEq
+
+def serialEngine : Engine := ⟨1, .cpu, false⟩
+
+def EngineAdmissible (engine : Engine) : Prop :=
+  0 < engine.cpuThreads ∧ engine.broken = false ∧
+    match engine.provider with
+    | .cpu => True
+    | .fftw _ threads _ => 1 < threads → engine.cpuThreads = 1
+
+instance (engine : Engine) : Decidable (EngineAdmissible engine) := by
+  unfold EngineAdmissible
+  cases engine.provider <;> infer_instance
 
 def EngineAgreement [NeZero n] (engines : Fin n → Engine) : Prop :=
-  (∀ r, (engines r).cpuThreads = 1) ∧ ∀ r, (engines r).provider = (engines 0).provider
+  (∀ r, EngineAdmissible (engines r)) ∧
+    ∀ r, (engines r).provider = (engines 0).provider
+
+def executionEngineError (backend : Provider) (engine : Engine) : Option Error :=
+  if engine.broken then some .otherPreflight
+  else if ¬ EngineAdmissible engine then some .unsupported
+  else if engine.provider ≠ backend then some .unsupported
+  else none
 
 inductive Method where
   | pointToPoint | allToAllv
@@ -386,6 +408,42 @@ def resourceError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
     else if structural.isSome then structural
     else if !run.inPlace && ws.inPlaceOnly then some .workspaceMismatch else none
 
+def runPreflightError (run : Run) (sameType : Bool) (x : Member α) (ws : Workspace)
+    (structural : Option Error) (descriptorReady : Bool) (backend : Provider) (engine : Engine) :
+    Option Error :=
+  match resourceError run sameType x ws structural descriptorReady with
+  | some error => some error
+  | none => executionEngineError backend engine
+
+theorem runPreflightError_none_resource {run : Run} {sameType : Bool} {x : Member α}
+    {ws : Workspace} {structural : Option Error} {descriptorReady : Bool}
+    {backend : Provider} {engine : Engine}
+    (h : runPreflightError run sameType x ws structural descriptorReady backend engine = none) :
+    resourceError run sameType x ws structural descriptorReady = none := by
+  unfold runPreflightError at h
+  cases hr : resourceError run sameType x ws structural descriptorReady with
+  | some error => simp [hr] at h
+  | none => rfl
+
+theorem runPreflightError_none_engine {run : Run} {sameType : Bool} {x : Member α}
+    {ws : Workspace} {structural : Option Error} {descriptorReady : Bool}
+    {backend : Provider} {engine : Engine}
+    (h : runPreflightError run sameType x ws structural descriptorReady backend engine = none) :
+    executionEngineError backend engine = none := by
+  unfold runPreflightError at h
+  cases hr : resourceError run sameType x ws structural descriptorReady with
+  | some error => simp [hr] at h
+  | none => simpa [hr] using h
+
+@[simp] theorem runPreflightError_serial (run : Run) (sameType : Bool) (x : Member α)
+    (ws : Workspace) (structural : Option Error) (descriptorReady : Bool) :
+    runPreflightError run sameType x ws structural descriptorReady .cpu serialEngine =
+      resourceError run sameType x ws structural descriptorReady := by
+  unfold runPreflightError
+  cases resourceError run sameType x ws structural descriptorReady with
+  | some error => rfl
+  | none => simp [executionEngineError, EngineAdmissible, serialEngine]
+
 inductive Execution where
   | sameType | realToComplex | complexToReal (accepted : Bool)
   deriving DecidableEq
@@ -406,8 +464,9 @@ def Completed (run : Run) (before : Member α) (expected : α) : Member α :=
 /-- A failed descriptor agreement may preempt every resource check except the static in-place gate
 (`resource_structural_subsumed` covers a structural error). -/
 def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOutcome)
-    (x y : Member α) (ws next : Workspace) : Prop :=
-  let err := resourceError run (kind == .sameType) x ws
+    (x y : Member α) (ws next : Workspace) (backend : Provider := .cpu)
+    (engine : Engine := serialEngine) : Prop :=
+  let err := runPreflightError run (kind == .sameType) x ws none true backend engine
   ws.state = .usable ∧ match outcome with
   | .preflightErr e => (err = some e ∨
       resourceError run (kind == .sameType) x ws none false = some e) ∧
@@ -426,34 +485,38 @@ def RunContract (run : Run) (kind : Execution) (expected : α) (outcome : RunOut
 
 /-- The agreed standalone preflight retains each rank's diagnostic and the origin of an unwind. -/
 def standalonePreflightErrors (run : Run) (kind : Execution) (x : Fin n → Member α)
-    (ws : Fin n → Workspace) (structural : Fin n → Option Error) (descriptorReady : Bool) :
-    Option (Fin n → Error) :=
-  let loc := fun r => resourceError run (kind == .sameType) (x r) (ws r)
-    (structural r) descriptorReady
+    (ws : Fin n → Workspace) (structural : Fin n → Option Error) (descriptorReady : Bool)
+    (backends : Fin n → Provider := fun _ => .cpu)
+    (engines : Fin n → Engine := fun _ => serialEngine) : Option (Fin n → Error) :=
+  let loc := fun r => runPreflightError run (kind == .sameType) (x r) (ws r)
+    (structural r) descriptorReady (backends r) (engines r)
   if ∀ r, loc r = none then none
   else some fun r => (loc r).getD .otherPreflight
 
 def CheckedStandaloneRun [NeZero n] (run : Run) (kind : Execution)
     (expected : Fin n → α) (structural : Fin n → Option Error) (descriptorReady : Bool)
     (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
-    (ws next : Fin n → Workspace) : Prop :=
+    (ws next : Fin n → Workspace) (backends : Fin n → Provider := fun _ => .cpu)
+    (engines : Fin n → Engine := fun _ => serialEngine) : Prop :=
   (∀ r, (ws r).state = .usable) ∧
   (∀ r, structural r = none ∨ structural r = some .otherPreflight) ∧
   match outcome with
   | .preflightRejected actual =>
-      match standalonePreflightErrors run kind x ws structural descriptorReady with
+      match standalonePreflightErrors run kind x ws structural descriptorReady backends engines with
       | some errs =>
           actual = errs ∧ ∀ r, Transpose.PreflightFailurePreservesState (x r, ws r) (y r, next r)
       | none => False
   | .unwound o =>
-      match standalonePreflightErrors run kind x ws structural descriptorReady with
+      match standalonePreflightErrors run kind x ws structural descriptorReady backends engines with
       | none => RunContract run kind (expected o) .ipPanic (x o) (y o) (ws o) (next o)
+          (backends o) (engines o)
       | some _ => False
   | .completed out =>
-      match standalonePreflightErrors run kind x ws structural descriptorReady with
+      match standalonePreflightErrors run kind x ws structural descriptorReady backends engines with
       | none =>
           (∀ e, out ≠ .preflightErr e) ∧ out ≠ .ipPanic ∧
             ∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)
+              (backends r) (engines r)
       | some _ => False
 
 /-- An asymmetric stage error still poisons all carriers. -/
@@ -463,8 +526,10 @@ inductive RankFailure where
 
 def AgreedFailure [NeZero n] (run : Run) (kind : Execution) (expected : Fin n → α)
     (out : RunOutcome) (failure : Fin n → RankFailure) (x y : Fin n → Member α)
-    (ws next : Fin n → Workspace) : Prop :=
-  (∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)) ∧
+    (ws next : Fin n → Workspace) (backends : Fin n → Provider := fun _ => .cpu)
+    (engines : Fin n → Engine := fun _ => serialEngine) : Prop :=
+  (∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)
+    (backends r) (engines r)) ∧
   match out with
   | .ipExecErr => ∀ r, ∃ code, failure r = .localError code
   | .oopOverlapPanic => (∃ r, failure r = .unwind) ∧
@@ -491,7 +556,7 @@ private theorem standalonePreflightErrors_apply {run : Run} {kind : Execution}
     (r : Fin n) : errs r =
       (resourceError run (kind == .sameType) (x r) (ws r) (structural r) descriptorReady).getD
         .otherPreflight := by
-  dsimp [standalonePreflightErrors] at h
+  simp only [standalonePreflightErrors, runPreflightError_serial] at h
   by_cases hall : ∀ s, resourceError run (kind == .sameType) (x s) (ws s)
       (structural s) descriptorReady = none
   · simp [hall] at h
@@ -570,7 +635,8 @@ theorem checkedStandaloneRun_refines_runContract [NeZero n]
         · cases descriptorReady
           · right; simpa [hnone] using hreported
           · left; simpa [hnone] using hreported
-        · exact resourceError_structural_subsumed_ready (by simpa [hother] using hreported)
+        · simpa only [runPreflightError_serial] using
+            (resourceError_structural_subsumed_ready (by simpa [hother] using hreported))
       | none =>
         have hcode : errs r = .otherPreflight := by simpa [herror] using hvalue
         rcases hstructural r with hnone | hother
@@ -678,7 +744,7 @@ theorem poisoned_run_rejected {run : Run} {kind : Execution} {expected : α}
   replace step := step.2
   cases outcome <;> simp only at step
   · exact Prod.mk.inj step.2
-  all_goals exact (blocked step.1).elim
+  all_goals exact (blocked (runPreflightError_none_resource step.1)).elim
 
 /-- A caller obligation, not a promise that Rust detects a dead workspace. -/
 theorem unusable_outside_contract (run : Run) (kind : Execution) (expected : α)
@@ -795,12 +861,13 @@ def CheckedStandaloneCall [NeZero n] (encode : ApiDir → Bool → Bool → Bool
     (headers : Fin n → StandaloneHeader) (descriptor : Descriptor) (run : Run)
     (kind : Execution) (expected : Fin n → α) (structural : Fin n → Option Error)
     (outcome : StandaloneOutcome n) (x y : Fin n → Member α)
-    (ws next : Fin n → Workspace) : Prop :=
+    (ws next : Fin n → Workspace) (backends : Fin n → Provider := fun _ => .cpu)
+    (engines : Fin n → Engine := fun _ => serialEngine) : Prop :=
   StandaloneOpEncodeInjective encode ∧
   (standaloneEntryError headers descriptor = none →
     StandaloneHeaderConsistent encode (headers 0) run) ∧
   CheckedStandaloneRun run kind expected structural
-    (decide (standaloneEntryError headers descriptor = none)) outcome x y ws next
+    (decide (standaloneEntryError headers descriptor = none)) outcome x y ws next backends engines
 
 inductive CollectionError where
   | headerMismatch | countMismatch | empty | descriptor
@@ -811,16 +878,27 @@ inductive CollectionError where
 /-- Header equality covers operation, family and both counts. The complete plan descriptor is
 compared only after the count and empty checks. -/
 def entryError [NeZero n] (headers : Fin n → Header) (descriptor : Descriptor)
-    (run : Run) : Option CollectionError :=
+    (run : Run) (backends : Fin n → Provider := fun _ => .cpu)
+    (engines : Fin n → Engine := fun _ => serialEngine) : Option (Fin n → CollectionError) :=
   let first := headers 0
-  if first.call ≠ .collection ∨ ∃ r, headers r ≠ first then some .headerMismatch
-  else if first.srcCount ≠ first.dstCount then some .countMismatch
-  else if first.srcCount = 0 then some .empty
+  if first.call ≠ .collection ∨ ∃ r, headers r ≠ first then some fun _ => .headerMismatch
+  else if first.srcCount ≠ first.dstCount then some fun _ => .countMismatch
   else match descriptor with
-    | .mismatch => some .headerMismatch
-    | .preparationError => some .descriptor
-    | .agreed => if overlapUnsupported run.inPlace run.overlap run.method
-        then some (.member 0 .unsupported) else none
+    | .mismatch => some fun _ => .headerMismatch
+    | .preparationError => some fun _ => .descriptor
+    | .agreed =>
+      if overlapUnsupported run.inPlace run.overlap run.method then
+        some fun _ => .member 0 .unsupported
+      else if ∀ r, executionEngineError (backends r) (engines r) = none then
+        if first.srcCount = 0 then some fun _ => .empty else none
+      else
+        some fun r => .member 0
+          ((executionEngineError (backends r) (engines r)).getD .otherPreflight)
+
+def entryErrorAt [NeZero n] (headers : Fin n → Header) (descriptor : Descriptor)
+    (run : Run) (backends : Fin n → Provider) (engines : Fin n → Engine) (r : Fin n) :
+    Option CollectionError :=
+  (entryError headers descriptor run backends engines).map (fun errors => errors r)
 
 structure Batch (n m : ℕ) (α : Type) where
   member : Fin n → Fin m → Member α
@@ -843,6 +921,8 @@ structure Collection (n m : ℕ) (α : Type) [NeZero n] where
   headers : Fin n → Header
   count : (headers 0).srcCount = m
   descriptor : Descriptor
+  backends : Fin n → Provider
+  engines : Fin n → Engine
   checks : Fin n → Fin m → Option Error
   kinds : Fin n → Fin m → Execution
   expected : Fin n → Fin m → α
@@ -861,11 +941,12 @@ section BatchRun
 variable [NeZero n] (c : Collection n m α)
 
 def preflight (b : Batch n m α) (r : Fin n) (i : Fin m) : Option Error :=
-  resourceError c.run (c.kinds r i == .sameType) (b.member r i) (b.work r) (c.checks r i)
+  runPreflightError c.run (c.kinds r i == .sameType) (b.member r i) (b.work r) (c.checks r i)
+    true (c.backends r) (c.engines r)
 
 def Prepared (b : Batch n m α) : Prop :=
-  entryError c.headers c.descriptor c.run = none ∧ (∀ r, (b.work r).state = .usable) ∧
-  ∀ r i, preflight c b r i = none
+  entryError c.headers c.descriptor c.run c.backends c.engines = none ∧
+    (∀ r, (b.work r).state = .usable) ∧ ∀ r i, preflight c b r i = none
 
 def FirstRejected (b : Batch n m α) (i : Fin m) : Prop :=
   (∀ j < i, ∀ r, preflight c b r j = none) ∧ ∃ r, preflight c b r i ≠ none
@@ -906,9 +987,11 @@ def FailureAt (k : Fin m) (before after : Batch n m α) (errors : Fin n → Coll
 
 inductive CollectionStep : CollectionOp m → CollectionOutcome n →
     CollectionState n m α → CollectionState n m α → Prop where
-  | entryFailure {b e} (bad : entryError c.headers c.descriptor c.run = some e) :
-      CollectionStep .enter (.rejected (fun _ => e)) (.ready b) (.returned b)
-  | memberFailure {b i} (ok : entryError c.headers c.descriptor c.run = none)
+  | entryFailure {b errors}
+      (bad : entryError c.headers c.descriptor c.run c.backends c.engines = some errors) :
+      CollectionStep .enter (.rejected errors) (.ready b) (.returned b)
+  | memberFailure {b i}
+      (ok : entryError c.headers c.descriptor c.run c.backends c.engines = none)
       (bad : FirstRejected c b i) :
       CollectionStep .enter (.rejected (memberError c b i)) (.ready b) (.returned b)
   | begin {b} (ok : Prepared c b) : CollectionStep .enter .accepted (.ready b) (.running b)
@@ -928,11 +1011,11 @@ theorem prepared_member_preflightErr {b : Batch n m α} (ok : Prepared c b) (r :
     (h : PreTransactionFailure c.run (c.kinds r k) (c.expected r k) k.val (b.member r k) y
       (b.work r) next error) :
     error = .member k.val .otherPreflight ∧ y = b.member r k ∧ next = b.work r := by
-  have pass := ok.2.2 r k
+  have pass := runPreflightError_none_resource (ok.2.2 r k)
   obtain ⟨e, rfl, -, err, same⟩ := h
   obtain ⟨rfl, rfl⟩ := Prod.mk.inj same
-  unfold preflight resourceError at pass
-  unfold resourceError at err
+  simp only [runPreflightError_serial] at err
+  unfold resourceError at pass err
   refine ⟨?_, rfl, rfl⟩
   rcases err with err | err <;> split_ifs at pass err <;> simp_all
 

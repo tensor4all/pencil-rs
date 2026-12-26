@@ -9,8 +9,8 @@ mod checks {
     use mpi::topology::Communicator;
     use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
     use pencil_fft::{
-        Complex, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftInPlaceArray, MpiFftPlan,
-        MpiFftRunOptions, TransposeMethod,
+        Complex, CpuEngine, DistributedLayout, FftNorm, FftReal, FftnOptions, MpiFftInPlaceArray,
+        MpiFftPlan, MpiFftRunOptions, TransposeMethod,
     };
     use std::sync::Arc;
     use tenferro_tensor::TensorScalar;
@@ -158,7 +158,7 @@ mod checks {
             },
         );
     }
-    fn real<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout)
+    fn real<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout, engine: &mut CpuEngine)
     where
         Complex<R>: Equivalence + TensorScalar,
     {
@@ -178,6 +178,7 @@ mod checks {
                 extra.clone(),
                 &FftnOptions::default().norm(norm),
                 layout,
+                Ok(engine),
             )
             .unwrap();
             let mut input = arr_zero(r2c.input_pencil(), R::cast(0.));
@@ -191,12 +192,12 @@ mod checks {
             let mut spectrum = arr_zero(r2c.output_pencil(), zero_c);
             let mut restored = arr_zero(r2c.input_pencil(), R::cast(0.));
             let mut ws = r2c.allocate_workspace().unwrap();
-            r2c.forward_into(&input, &mut spectrum, &mut ws, &run)
+            r2c.forward_into(&input, &mut spectrum, &mut ws, &run, engine)
                 .unwrap();
             check_arr(&format!("r2c forward {norm:?}"), &spectrum, reduced, |e| {
                 half_spec(e, scale)
             });
-            r2c.inverse_into(&spectrum, &mut restored, &mut ws, &run)
+            r2c.inverse_into(&spectrum, &mut restored, &mut ws, &run, engine)
                 .unwrap();
             check_real(&format!("r2c inverse {norm:?}"), &restored, s, 1.0);
 
@@ -205,17 +206,22 @@ mod checks {
                 extra.clone(),
                 &FftnOptions::default().shape(Some(s.to_vec())).norm(norm),
                 layout,
+                Ok(engine),
             )
             .unwrap();
             let half = make_complex(c2r.input_pencil(), reduced, |e| half_spec(e, 1.0));
             let mut output = arr_zero(c2r.output_pencil(), R::cast(0.));
             let mut ws = c2r.allocate_workspace().unwrap();
-            c2r.forward_into(&half, &mut output, &mut ws, &run).unwrap();
+            c2r.forward_into(&half, &mut output, &mut ws, &run, engine)
+                .unwrap();
             check_real(&format!("c2r forward {norm:?}"), &output, s, scale);
         }
     }
-    fn complex<R: Real>(top: &Arc<MpiTopology<1>>, layout: DistributedLayout)
-    where
+    fn complex<R: Real>(
+        top: &Arc<MpiTopology<1>>,
+        layout: DistributedLayout,
+        engine: &mut CpuEngine,
+    ) where
         Complex<R>: Equivalence + TensorScalar,
     {
         let (s, extra, run) = (
@@ -237,6 +243,7 @@ mod checks {
                     extra.clone(),
                     &FftnOptions::default().axes(axes.clone()).norm(norm),
                     layout,
+                    Ok(engine),
                 )
                 .unwrap();
                 let raw = |e| values(s, e, false);
@@ -251,16 +258,16 @@ mod checks {
                 let mut output = arr_zero(plan.output_pencil(), zero_c);
                 let mut restored = arr_zero(plan.input_pencil(), zero_c);
                 let mut ws = plan.allocate_workspace().unwrap();
-                plan.forward_into(&input, &mut output, &mut ws, &run)
+                plan.forward_into(&input, &mut output, &mut ws, &run, engine)
                     .unwrap();
                 assert_eq!(input.as_slice(), before);
                 check_arr(&format!("c2c forward {tag}"), &output, s, fwd);
-                plan.inverse_into(&output, &mut restored, &mut ws, &run)
+                plan.inverse_into(&output, &mut restored, &mut ws, &run, engine)
                     .unwrap();
                 check_arr(&format!("c2c round trip {tag}"), &restored, s, raw);
                 restored.as_mut_slice().fill(zero_c);
                 let exact = make_complex(plan.output_pencil(), s, |e| direct(raw(e), s, selected));
-                plan.inverse_into(&exact, &mut restored, &mut ws, &run)
+                plan.inverse_into(&exact, &mut restored, &mut ws, &run, engine)
                     .unwrap();
                 check_arr(&format!("c2c inverse {tag}"), &restored, s, |e| {
                     raw(e).into_iter().map(|x| x * scale).collect()
@@ -272,10 +279,10 @@ mod checks {
                     .unwrap()
                     .as_mut_slice()
                     .copy_from_slice(&before);
-                plan.forward_in_place(&mut carrier, &mut in_place, &run)
+                plan.forward_in_place(&mut carrier, &mut in_place, &run, engine)
                     .unwrap();
                 check_carrier(&format!("c2c in place forward {tag}"), &carrier, s, fwd);
-                plan.inverse_in_place(&mut carrier, &mut in_place, &run)
+                plan.inverse_in_place(&mut carrier, &mut in_place, &run, engine)
                     .unwrap();
                 check_carrier(&format!("c2c in place round trip {tag}"), &carrier, s, raw);
             }
@@ -286,16 +293,17 @@ mod checks {
         let world = u.world();
         let n = world.size() as usize;
         let top = MpiTopology::new(&world, [n]).unwrap();
+        let mut engine = CpuEngine::serial();
         for transpose_method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
             for permute_dims in [false, true] {
                 let layout = DistributedLayout {
                     transpose_method,
                     permute_dims,
                 };
-                complex::<f32>(&top, layout);
-                complex::<f64>(&top, layout);
-                real::<f32>(&top, layout);
-                real::<f64>(&top, layout);
+                complex::<f32>(&top, layout, &mut engine);
+                complex::<f64>(&top, layout, &mut engine);
+                real::<f32>(&top, layout, &mut engine);
+                real::<f64>(&top, layout, &mut engine);
             }
         }
         if world.rank() == 0 {

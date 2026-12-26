@@ -129,7 +129,11 @@ theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w 
   · intro h i
     exact (bridge.2 (fun r _ s _ => (h r).trans (h s).symm) i).symm
 
-/-- One rank's call. -/
+def backendWords : Provider → List ℕ
+  | .cpu => [0, 0, 0]
+  | .fftw measure threads _ => [1, if measure then 1 else 0, threads]
+
+/-- One rank's call and its caller-owned execution engine. -/
 structure RankCall where
   collection : Bool
   dir : ApiDir
@@ -140,6 +144,9 @@ structure RankCall where
   sources : ℕ
   destinations : ℕ
   desc : DescriptorFields
+  planProvider : Provider
+  backendMatches : desc.backend = backendWords planProvider
+  engine : Engine
 
 namespace RankCall
 
@@ -148,12 +155,12 @@ def opWord (c : RankCall) : ℕ :=
 
 /-- `distributed.rs::agree_plan_header` with the descriptor length. -/
 def planWords (c : RankCall) : Fin 5 → ℕ :=
-  ![5, c.opWord, countWord c.desc.shape.length, countWord c.desc.grid.length,
+  ![6, c.opWord, countWord c.desc.shape.length, countWord c.desc.grid.length,
     countWord c.desc.words.length]
 
 /-- `begin`'s first header (`collections.rs:79-89`). -/
 def headerWords (c : RankCall) : Fin 5 → ℕ :=
-  if c.collection then ![5, c.opWord, countWord c.sources, countWord c.destinations, c.family.toNat]
+  if c.collection then ![6, c.opWord, countWord c.sources, countWord c.destinations, c.family.toNat]
   else c.planWords
 
 def header (c : RankCall) : Header :=
@@ -353,16 +360,19 @@ def fusedDescriptorAndPreflightNoDescCheck [NeZero n] {len : ℕ} (_hlen : 0 < l
   | some e => some e
   | none => if reducedFlag ≠ 0 then some ((localErr r).getD .otherPreflight) else none
 
-/-- `begin` then `begin_collection`'s `run.validate` (`collections.rs:72-108`,
-`unified/collections.rs:41-59`), as seen by rank `r`. -/
+/-- Collection entry agreement (`collections.rs:72-108`, `unified/collections.rs:41-59`), as seen
+by rank `r`. Descriptor and run-option checks precede engine agreement, which precedes the valid
+zero-member rejection. -/
 def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option CollectionError :=
   let c := calls r
   if ¬ Agreed fun s => (calls s).headerWords then some .headerMismatch
   else if c.sources ≠ c.destinations then some .countMismatch
-  else if c.sources = 0 then some .empty
   else if ¬ Agreed fun s => (calls s).planWords then some .headerMismatch
   else if ¬ DescriptorAgrees calls then some .headerMismatch
   else if overlapUnsupported c.inPlace c.overlap c.desc.method then some (.member 0 .unsupported)
+  else if ∃ q, executionEngineError (calls q).planProvider (calls q).engine ≠ none then
+    some (.member 0 ((executionEngineError c.planProvider c.engine).getD .otherPreflight))
+  else if c.sources = 0 then some .empty
   else none
 
 /-- The descriptor outcome `entryError` reads: the second header then the chunked descriptor
@@ -461,13 +471,13 @@ theorem validate_inputs_agree [NeZero n] {calls : Fin n → RankCall}
   exact ⟨flags.2.1.symm, flags.2.2.2.2.symm,
     descriptor_fixes_transposeMethod shape grid (by rw [wf r, wf 0, shape]) (descriptor r)⟩
 
-/-- Every rank's entry result is the specification's `entryError` of the agreed collection: the
-Rust order and variants, read through the header bridge. -/
+/-- Every rank's entry result is the specification's projected `entryError`: header and count
+agreement, descriptor and run-option checks, collective engine agreement, then empty rejection. -/
 theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
     (coll : (calls 0).collection = true) (bounded : ∀ r, (calls r).Bounded)
     (wf : ∀ r, (calls r).WellFormed) (plan : ℕ) (r : Fin n) :
-    entryAt calls r =
-      entryError (fun s => (calls s).header) (specDescriptor calls) ((calls 0).run plan) := by
+    entryAt calls r = entryErrorAt (fun s => (calls s).header) (specDescriptor calls)
+      ((calls 0).run plan) (fun s => (calls s).planProvider) (fun s => (calls s).engine) r := by
   have bridge := agreed_iff _ fun s => (calls s).headerWords_lt
   by_cases h : Agreed fun s => (calls s).headerWords
   · have fix (s : Fin n) := collectionHeader_fixes_counts coll (bounded 0) (bounded s) (bridge.1 h s).symm
@@ -476,20 +486,19 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
     obtain ⟨-, -, src, dst, -⟩ := fix r
     have first : ¬ ((calls 0).header.call ≠ .collection ∨ ∃ s, (calls s).header ≠ (calls 0).header) := by
       simp only [ne_eq, not_or, not_not, not_exists]; exact ⟨by simp [RankCall.header, coll], heads⟩
-    simp only [entryAt, entryError, h, first, ← src, ← dst, not_true, ite_false]
+    simp only [entryAt, entryErrorAt, entryError, h, first, ← src, ← dst, not_true, ite_false]
     simp only [RankCall.header, specDescriptor]
     by_cases count : (calls 0).sources ≠ (calls 0).destinations
     · simp [count]
-    by_cases empty : (calls 0).sources = 0
-    · simp [empty]
     by_cases planned : Agreed fun s => (calls s).planWords <;> by_cases same : DescriptorAgrees calls
     · obtain ⟨v1, v2, v3⟩ := validate_inputs_agree coll bounded wf h planned same r
-      simp only [count, empty, planned, same, RankCall.run, v1, v2, v3, not_true, ite_false]; rfl
-    all_goals simp [count, empty, planned, same]
+      simp only [count, planned, same, RankCall.run, v1, v2, v3, not_true, ite_false]
+      split_ifs <;> grind
+    all_goals simp [count, planned, same]
   · have mixed : ∃ s, (calls s).header ≠ (calls 0).header := by
       by_contra all; push Not at all
       exact h (bridge.2 fun s => (RankCall.headerWords_of_header coll (all s).symm).symm)
-    simp [entryAt, entryError, h, mixed]
+    simp [entryAt, entryErrorAt, entryError, h, mixed]
 
 /-! ## One single run -/
 
@@ -641,6 +650,8 @@ structure Job (n : ℕ) (α : Type) where
   expected : Fin n → α
   descriptorAgreed : Bool := true
   directFinal : Bool := false
+  backends : Fin n → Provider
+  engines : Fin n → Engine
 
 inductive Reply (n : ℕ) (α : Type) where
   | rejected (errors : Fin n → Error)
@@ -672,7 +683,8 @@ namespace Job
 
 /-- The local preflight. -/
 def pre (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (r : Fin n) : Option Error :=
-  match resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (j.structural r) with
+  match runPreflightError j.run (j.kind == .sameType) (x r) (ws r).abs (j.structural r) true
+      (j.backends r) (j.engines r) with
   | some e => some e
   | none => if !j.run.inPlace && (ws r).poisoned then some .otherPreflight else none
 
@@ -717,8 +729,11 @@ def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply 
   else .rejected fun r => (j.pre x ws r).getD .otherPreflight
 
 def withEntry [NeZero n] (j : Job n α) (calls : Fin n → RankCall) : Job n α :=
-  ⟨(calls 0).run j.run.plan, j.kind, j.transitions, j.structural, j.faults, j.expected,
-    decide (standaloneEntryAt calls = none), j.directFinal⟩
+  { j with
+    run := (calls 0).run j.run.plan
+    descriptorAgreed := decide (standaloneEntryAt calls = none)
+    backends := fun r => (calls r).planProvider
+    engines := fun r => (calls r).engine }
 
 end Job
 
@@ -1044,17 +1059,18 @@ end Contract
 def Contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) :
     Reply n α → Prop
   | .rejected errors => ∀ r, RunContract j.run j.kind (j.expected r) (.preflightErr (errors r))
-      (x r) (x r) (ws r).abs (ws r).abs
+      (x r) (x r) (ws r).abs (ws r).abs (j.backends r) (j.engines r)
   | .unwound o => RunContract j.run j.kind (j.expected o) .ipPanic (x o)
       { x o with carrier := .poisoned } (ws o).abs (ws o).abs
   | .done out failure y next => out ≠ .ipPanic ∧
       (∀ r, RunContract j.run j.kind (j.expected r) out (x r) (y r) (ws r).abs (next r).abs) ∧
       (out = .ipExecErr ∨ out = .oopOverlapPanic → AgreedFailure j.run j.kind j.expected out
-        failure x y (fun r => (ws r).abs) fun r => (next r).abs)
+        failure x y (fun r => (ws r).abs) (fun r => (next r).abs))
 
 theorem pre_usable (j : Job n α) (x : Fin n → Member α) {ws : Fin n → Ws} {r : Fin n}
     (usable : (ws r).poisoned = false) :
-    j.pre x ws r = resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (j.structural r) := by
+    j.pre x ws r = runPreflightError j.run (j.kind == .sameType) (x r) (ws r).abs
+      (j.structural r) true (j.backends r) (j.engines r) := by
   unfold Job.pre; split <;> simp_all
 
 /-- A passed preflight leaves no structural error, so the specification's `err` is `none` on every
@@ -1066,7 +1082,8 @@ theorem pre_passed (j : Job n α) {x : Fin n → Member α} {ws : Fin n → Ws} 
   unfold Job.pre at ok
   split at ok
   · cases ok
-  · rename_i h
+  · rename_i passed
+    have h := runPreflightError_none_resource passed
     have s := (resource_none h).1
     rw [s] at h
     refine ⟨h, fun op => ?_, s⟩
@@ -1079,8 +1096,10 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
   unfold Job.invoke
   split_ifs with unready ok
   · exact fun r => ⟨st r, .inr (resource_unready unready.1), rfl⟩
-  · have err (r : Fin n) := (pre_passed j (ok r)).1
-    have facts (r : Fin n) := resource_none (err r)
+  · have facts (r : Fin n) := resource_none (pre_passed j (ok r)).1
+    have err (r : Fin n) : runPreflightError j.run (j.kind == .sameType) (x r) (ws r).abs
+        none true .cpu serialEngine = none := by
+      simpa only [runPreflightError_serial] using (pre_passed j (ok r)).1
     generalize hp : j.ipPanic = po
     cases po with
     | some o =>
@@ -1128,12 +1147,17 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
     refine ⟨st r, ?_, rfl⟩
     simp only [pre_usable j x (usable r)]
     rcases structural r with hs | hs <;> rw [hs]
-    · cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs none with
-      | none => exact .inr (resource_unready (resource_static hr))
-      | some e => exact .inl rfl
-    · cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (some .otherPreflight) with
+    · cases hr : runPreflightError j.run (j.kind == .sameType) (x r) (ws r).abs none true
+          (j.backends r) (j.engines r) with
+      | none => exact .inr (resource_unready (resource_static (runPreflightError_none_resource hr)))
+      | some _ => exact .inl rfl
+    · unfold runPreflightError
+      cases hr : resourceError j.run (j.kind == .sameType) (x r) (ws r).abs (some .otherPreflight) with
       | none => exact (resource_some _ hr).elim
-      | some e => exact resource_structural_subsumed hr
+      | some e =>
+        rcases resource_structural_subsumed hr with h | h
+        · exact .inl (by rw [h]; rfl)
+        · exact .inr h
 
 /-- Reusing an `unusable` workspace in place is a caller obligation: the in-place preflight
 (`same_type.rs:747-775`) never reads either intermediate. -/
@@ -1202,6 +1226,16 @@ theorem invoke_agreed_rejection (j : Job n α) (x : Fin n → Member α) (ws : F
   unfold Job.invoke
   simp [agreed, bad]
 
+private theorem compatible_runContract {j : Job n α} {x : Fin n → Member α} {ws : Fin n → Ws}
+    {r : Fin n} (usable : (ws r).poisoned = false) (ok : j.pre x ws r = none)
+    {out : RunOutcome} {y : Member α} {next : Workspace}
+    (h : RunContract j.run j.kind (j.expected r) out (x r) y (ws r).abs next) :
+    RunContract j.run j.kind (j.expected r) out (x r) y (ws r).abs next (j.backends r) (j.engines r) := by
+  have passed := (pre_usable j x usable).symm.trans ok
+  have hp := pre_passed j ok
+  rw [hp.2.2] at passed
+  simpa only [RunContract, runPreflightError_serial, hp.1, passed] using h
+
 theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Member α)
     (ws : Fin n → Ws)
     (structural : ∀ r, j.structural r = none ∨ j.structural r = some .otherPreflight)
@@ -1209,13 +1243,13 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
     CheckedStandaloneRun j.run j.kind j.expected j.structural
       j.descriptorAgreed (j.invoke x ws).toStandalone x
       ((j.invoke x ws).postStates x ws).1 (fun r => (ws r).abs)
-      ((j.invoke x ws).postStates x ws).2 := by
+      ((j.invoke x ws).postStates x ws).2 j.backends j.engines := by
   have usableWorkspace (r : Fin n) : (ws r).abs.state = .usable := Ws.abs_usable (usable r)
   have hContract := invoke_contract j x ws structural usable
   have hPassed : (∀ errors, j.invoke x ws ≠ Reply.rejected errors) →
       (∀ r, j.pre x ws r = none) ∧ j.static = false ∧ j.descriptorAgreed = true ∧
       standalonePreflightErrors j.run j.kind x (fun r => (ws r).abs) j.structural
-        j.descriptorAgreed = none := by
+        j.descriptorAgreed j.backends j.engines = none := by
     intro hNoRej
     have hpass := invoke_passed hNoRej
     have hstatic : j.static = false := by
@@ -1224,15 +1258,13 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
       cases h : j.descriptorAgreed
       · exact absurd (invoke_descriptor_mismatch j x ws hstatic h) (hNoRej _)
       · rfl
-    have hnone : ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
-        (j.structural r) true = none := fun r => by
-      have hp := pre_passed j (hpass r); simpa [hp.2.2] using hp.1
+    have hnone r := (pre_usable j x (usable r)).symm.trans (hpass r)
     exact ⟨hpass, hstatic, hagreed, by simp [standalonePreflightErrors, hagreed, hnone]⟩
   refine ⟨usableWorkspace, structural, ?_⟩
   cases hrun : j.invoke x ws with
   | rejected errors =>
     suffices standalonePreflightErrors j.run j.kind x (fun r => (ws r).abs) j.structural
-        j.descriptorAgreed = some errors by
+        j.descriptorAgreed j.backends j.engines = some errors by
       simp [Reply.toStandalone, Reply.postStates,
         PencilSpec.Spec.Transpose.PreflightFailurePreservesState, this]
     cases hstatic : j.static with
@@ -1245,27 +1277,22 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
             simp [Job.invoke, Job.publish, hstatic, hagreed, hpass, hp, hh] at hrun
         have hEq : errors = fun r => (j.pre x ws r).getD .otherPreflight :=
           Reply.rejected.inj (hrun.symm.trans (invoke_agreed_rejection j x ws hagreed hbad))
-        have hnot : ¬ ∀ r, resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
-            (j.structural r) true = none := fun hnone =>
-          hbad fun r => by rw [pre_usable j x (usable r)]; exact hnone r
-        dsimp [standalonePreflightErrors]; simp [hnot]
-        funext r; rw [hEq]
-        change (resourceError j.run (j.kind == .sameType) (x r) (ws r).abs
-          (j.structural r) true).getD .otherPreflight = (j.pre x ws r).getD .otherPreflight
-        rw [pre_usable j x (usable r)]
+        have hpre r := (pre_usable j x (usable r)).symm
+        simp [standalonePreflightErrors, hpre, hbad, hEq]
       | false =>
         obtain rfl : errors = fun _ => Error.otherPreflight :=
           Reply.rejected.inj (hrun.symm.trans (invoke_descriptor_mismatch j x ws hstatic hagreed))
-        simp [standalonePreflightErrors, resourceError, hstaticBool]
+        simp [standalonePreflightErrors, runPreflightError, resourceError, hstaticBool]
     | true =>
       have hstaticBool : (j.run.inPlace && !(j.kind == .sameType)) = true := hstatic
       obtain rfl : errors = fun _ => Error.unsupported :=
-        Reply.rejected.inj (hrun.symm.trans (by simp [Job.invoke, Job.pre, resourceError, hstatic, hstaticBool]))
-      simp [standalonePreflightErrors, resourceError, hstaticBool]
+        Reply.rejected.inj (hrun.symm.trans (by simp [Job.invoke, Job.pre, runPreflightError, resourceError, hstatic, hstaticBool]))
+      simp [standalonePreflightErrors, runPreflightError, resourceError, hstaticBool]
   | unwound origin =>
-    obtain ⟨_, _, _, hErrors⟩ := hPassed (fun _ h => by rw [hrun] at h; cases h)
-    simpa [CheckedStandaloneRun, Reply.toStandalone, Reply.postStates,
-      PencilSpec.Spec.Transpose.PreflightFailurePreservesState, hrun, hErrors, Contract] using hContract
+    obtain ⟨hpass, _, _, hErrors⟩ := hPassed (fun _ h => by rw [hrun] at h; cases h)
+    simp [Reply.toStandalone, Reply.postStates, hErrors]
+    apply compatible_runContract (usable origin) (hpass origin)
+    simpa [hrun, Contract] using hContract
   | done out failure y next =>
     obtain ⟨hpass, hstatic, hagreed, hErrors⟩ := hPassed (fun _ h => by rw [hrun] at h; cases h)
     have hContractDone := by simpa [Contract, hrun] using hContract
@@ -1275,8 +1302,8 @@ theorem invoke_checkedStandaloneRun [NeZero n] (j : Job n α) (x : Fin n → Mem
       simpa [Job.invoke, hstatic, hagreed, hpass, hPanicNone] using hrun
     have hNotPreflight : ∀ e, out ≠ .preflightErr e := fun e he => by
       cases hhalt : j.halt <;> cases hip : j.run.inPlace <;> simp_all [Job.publish, Job.failedOutcome]
-    simp [Reply.toStandalone, Reply.postStates, hErrors, hNotPreflight,
-      hContractDone.1, hContractDone.2.1]
+    simp [Reply.toStandalone, Reply.postStates, hErrors, hNotPreflight, hContractDone.1]
+    exact fun r => compatible_runContract (usable r) (hpass r) (hContractDone.2.1 r)
 
 theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     (calls : Fin n → RankCall) (x : Fin n → Member α) (ws : Fin n → Ws)
@@ -1291,7 +1318,7 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
     let states := reply.postStates x ws
     CheckedStandaloneCall standaloneWireEncode (fun r => (calls r).standaloneHeader)
       (specDescriptor calls) job.run job.kind job.expected job.structural reply.toStandalone x states.1
-      (fun r => (ws r).abs) states.2 ∧
+      (fun r => (ws r).abs) states.2 job.backends job.engines ∧
       (standaloneEntryAt calls = none →
         ∀ r, (calls r).run j.run.plan = job.run) := by
   intro job reply states
@@ -1304,7 +1331,8 @@ theorem invoke_withEntry_checkedStandaloneCall [NeZero n] (j : Job n α)
         job, Job.withEntry, RankCall.run]⟩
   refine ⟨⟨standaloneWireEncode_injective, fun _ => headerRun, ?_⟩,
     fun entered r => standaloneEntryAt_fixes_run calls j.run.plan single bounded wellFormed entered r⟩
-  simpa only [reply, states, descriptorAgreedEq] using invoke_checkedStandaloneRun job x ws structural usable
+  simpa only [reply, states, descriptorAgreedEq] using
+    invoke_checkedStandaloneRun job x ws structural usable
 
 /-- Direct bridge from `fusedDescriptorAndPreflight` over the actual `RankCall.desc.words` to
 `(Job.withEntry j calls).invoke`, proving `validateAgreed` from `planWords` + descriptor
@@ -1371,7 +1399,7 @@ theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
       have hpreUnsup (q : Fin n) : j'.pre x ws q = some .unsupported := by
         have hst : (j'.run.inPlace && !(j'.kind == .sameType)) = false := hstatic
         have hov' : overlapUnsupported j'.run.inPlace j'.run.overlap j'.run.method = true := hov
-        simp [Job.pre, resourceError, hst, hov']
+        simp [Job.pre, runPreflightError, resourceError, hst, hov']
       exact hrejIff (fun _ => .unsupported)
         (fun r => by rw [hspec r, ite_eq_right (not_not.mpr hw), hvalAgreed hw r]; simp [RankCall.validateErr, hov])
         (by unfold Job.invoke; simp [hagr, hpreUnsup])
@@ -1475,14 +1503,24 @@ def spec : Collection n m α where
   headers r := (s.calls r).header
   count := s.count
   descriptor := specDescriptor s.calls
+  backends r := (s.calls r).planProvider
+  engines r := (s.calls r).engine
   checks := s.checks
   kinds _ := s.kind
   expected := s.expected
 
 /-- Member `k` runs the checked single call with the collection's shared workspace. -/
 def job (k : Fin m) : Job n α :=
-  ⟨s.run, s.kind k, s.transitions, fun r => s.checks r k, s.faults k, fun r => s.expected r k,
-    decide (specDescriptor s.calls = .agreed), s.directFinal⟩
+  { run := s.run
+    kind := s.kind k
+    transitions := s.transitions
+    structural := fun r => s.checks r k
+    faults := s.faults k
+    expected := fun r => s.expected r k
+    descriptorAgreed := decide (specDescriptor s.calls = .agreed)
+    directFinal := s.directFinal
+    backends := fun r => (s.calls r).planProvider
+    engines := fun r => (s.calls r).engine }
 
 def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
   (s.job i).pre (b.column i) b.work r

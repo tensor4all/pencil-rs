@@ -78,6 +78,7 @@ fn endpoint_reductions_are_chunked() {
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let topology = MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
+    let mut engine = tenferro_cpu::CpuEngine::serial();
     let chunk = ENDPOINT_BATCH_CHUNK;
     assert_eq!(chunk, 1024);
     let run = MpiFftRunOptions::default();
@@ -89,6 +90,7 @@ fn endpoint_reductions_are_chunked() {
                 extra.clone(),
                 &FftnOptions::default().axes(vec![0]),
                 DistributedLayout::default(),
+                Ok(&mut engine),
             )
             .unwrap();
             let clean = Complex::new(1.0e20, 0.0);
@@ -138,7 +140,7 @@ fn endpoint_reductions_are_chunked() {
                     }
                     reset_endpoint_reduction_log();
                     assert!(matches!(
-                        plan.inverse_into(&input, &mut output, &mut workspace, &run),
+                        plan.inverse_into(&input, &mut output, &mut workspace, &run, &mut engine),
                         Err(MpiFftError::InvalidSpectrum)
                     ));
                     assert_eq!(endpoint_reduction_log(), expected);
@@ -153,7 +155,7 @@ fn endpoint_reductions_are_chunked() {
                 }
             }
             reset_endpoint_reduction_log();
-            plan.inverse_into(&input, &mut output, &mut workspace, &run)
+            plan.inverse_into(&input, &mut output, &mut workspace, &run, &mut engine)
                 .unwrap();
             assert_eq!(endpoint_reduction_log(), expected);
         }
@@ -165,6 +167,7 @@ fn endpoint_reductions_are_chunked() {
         ExtraShape::scalar(),
         &FftnOptions::default().axes(vec![0]),
         DistributedLayout::default(),
+        Ok(&mut engine),
     )
     .unwrap();
     let mut workspace = plan.allocate_workspace().unwrap();
@@ -186,7 +189,8 @@ fn endpoint_reductions_are_chunked() {
                 if let Some(bin) = input.get_global_mut(&[], [k, 0]) {
                     bin.im = im;
                 }
-                let result = plan.inverse_into(&input, &mut output, &mut workspace, &run);
+                let result =
+                    plan.inverse_into(&input, &mut output, &mut workspace, &run, &mut engine);
                 if im <= bound {
                     result.unwrap();
                 } else {
