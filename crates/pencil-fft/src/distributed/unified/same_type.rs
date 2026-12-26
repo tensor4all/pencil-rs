@@ -587,6 +587,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 &mut carrier.array,
                 transpose,
                 core.initial_slot(),
+                engine,
             )?;
         }
         let first = if direction == RunDirection::Forward {
@@ -612,6 +613,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 &mut carrier.array,
                 transpose,
                 Some(step),
+                engine,
             )?;
             outcome.stage(exit, || {
                 self.stage_on(exit, direction, &mut carrier.array, engine)
@@ -624,6 +626,7 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                 &mut carrier.array,
                 transpose,
                 core.initial_slot(),
+                engine,
             )?;
         }
         Ok(())

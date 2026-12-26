@@ -27,6 +27,10 @@ use crate::{
 
 pub(crate) use crate::preflight::agree_preflight;
 
+mod unpack;
+use unpack::Region;
+pub(crate) use unpack::{Serial, Unpack, for_each_slab};
+
 const DESCRIPTOR_SCHEMA: u64 = 2;
 const LAYOUT_COLUMN_MAJOR: u64 = 0x434d_0001;
 // The operation word combines transport and operation; keep these values
@@ -644,6 +648,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             extra_count,
             source_storage,
             send_buffer,
+            &mut Serial,
         );
     }
 
@@ -653,16 +658,19 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         destination: &mut [T],
         receive_buffer: &[T],
         extra_count: usize,
+        mut unpack: impl Unpack<T>,
     ) {
         let self_peer = &self.peers[self.self_peer_index];
         copy_self_region_regions(
-            &LocalLayout::new(&self.source),
-            &self_peer.send_region,
+            (&LocalLayout::new(&self.source), &self_peer.send_region),
             source,
-            &LocalLayout::new(&self.destination),
-            &self_peer.receive_region,
+            (
+                &LocalLayout::new(&self.destination),
+                &self_peer.receive_region,
+            ),
             destination,
             extra_count,
+            &mut unpack,
         );
         transfer_region_regions::<T, N, false>(
             &self.peers,
@@ -673,6 +681,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             extra_count,
             receive_buffer,
             destination,
+            &mut unpack,
         );
     }
 
@@ -680,18 +689,13 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         &self,
         source: &[T],
         destination: &mut [T],
-        exchange: &PreparedExchange<'_>,
-        workspace: &TransposeWorkspace<T>,
+        receive: &[T],
         extra_count: usize,
         timing: Option<&mut TransposeTiming>,
+        unpack: impl Unpack<T>,
     ) {
         timed(timing.map(|t| &mut t.unpack), || {
-            self.unpack_views(
-                source,
-                destination,
-                &workspace.receive_buffer[..exchange.requirements.receive_len],
-                extra_count,
-            );
+            self.unpack_views(source, destination, receive, extra_count, unpack);
         });
     }
 
@@ -701,6 +705,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         send: &[T],
         receive: &[T],
         extra_count: usize,
+        mut unpack: impl Unpack<T>,
     ) {
         let packed_self = Some((self.peers[self.self_peer_index].peer_coordinate, send));
         transfer_region_regions::<T, N, false>(
@@ -712,6 +717,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             extra_count,
             receive,
             destination,
+            &mut unpack,
         );
     }
 
@@ -721,6 +727,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         prepared: &PreparedInPlace<'_>,
         workspace: &TransposeWorkspace<T>,
         timing: Option<&mut TransposeTiming>,
+        unpack: impl Unpack<T>,
     ) {
         let extra_count = array.extra_shape().element_count();
         let req = prepared.exchange.requirements;
@@ -733,6 +740,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 &workspace.send_buffer[..req.send_len],
                 &workspace.receive_buffer[..req.receive_len],
                 extra_count,
+                unpack,
             );
             guard
                 .commit(prepared.destination_index)
@@ -852,6 +860,7 @@ macro_rules! impl_transpose_plan_api {
                     workspace,
                     $mode.views_operation(),
                     None,
+                    $crate::transpose::Serial,
                 )
             }
 
@@ -872,6 +881,7 @@ macro_rules! impl_transpose_plan_api {
                         workspace,
                         $mode.timed_views_operation(),
                         timing,
+                        $crate::transpose::Serial,
                     )
                 })
             }
@@ -890,7 +900,13 @@ macro_rules! impl_transpose_plan_api {
             where
                 T: Equivalence + Copy,
             {
-                self.execute_in_place_impl(array, workspace, $mode.in_place_operation(), None)
+                self.execute_in_place_impl(
+                    array,
+                    workspace,
+                    $mode.in_place_operation(),
+                    None,
+                    $crate::transpose::Serial,
+                )
             }
 
             /// Executes [`Self::execute_in_place`] and returns local phase wall-clock timings.
@@ -908,6 +924,85 @@ macro_rules! impl_transpose_plan_api {
                         workspace,
                         $mode.timed_in_place_operation(),
                         timing,
+                        $crate::transpose::Serial,
+                    )
+                })
+            }
+
+            /// Like [`Self::execute_views`], using the caller's team for local unpacking only.
+            ///
+            /// # Errors
+            /// Returns the same collective preflight errors as [`Self::execute_views`].
+            pub fn execute_views_with_exec<T: Equivalence + Copy + Send + Sync>(
+                &self,
+                source: PencilArrayView<'_, T, N, M>,
+                destination: PencilArrayViewMut<'_, T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+                exec: threadteam::Exec<'_>,
+            ) -> Result<(), TransposeError> {
+                self.execute_views_impl(
+                    source,
+                    destination,
+                    workspace,
+                    $mode.views_operation(),
+                    None,
+                    exec,
+                )
+            }
+
+            /// Times [`Self::execute_views_with_exec`], including all workers in `unpack`.
+            ///
+            /// # Errors
+            /// Returns the same collective preflight errors as [`Self::execute_views`].
+            pub fn execute_views_with_timing_and_exec<T: Equivalence + Copy + Send + Sync>(
+                &self,
+                source: PencilArrayView<'_, T, N, M>,
+                destination: PencilArrayViewMut<'_, T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+                exec: threadteam::Exec<'_>,
+            ) -> Result<TransposeTiming, TransposeError> {
+                timed_total(|timing| {
+                    self.execute_views_impl(
+                        source,
+                        destination,
+                        workspace,
+                        $mode.timed_views_operation(),
+                        timing,
+                        exec,
+                    )
+                })
+            }
+
+            /// Like [`Self::execute_in_place`], joining the caller's workers before layout commit.
+            ///
+            /// # Errors
+            /// Returns the same collective preflight errors as [`Self::execute_in_place`].
+            pub fn execute_in_place_with_exec<T: Equivalence + Copy + Send + Sync>(
+                &self,
+                array: &mut ManyPencilArray<T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+                exec: threadteam::Exec<'_>,
+            ) -> Result<(), TransposeError> {
+                self.execute_in_place_impl(array, workspace, $mode.in_place_operation(), None, exec)
+            }
+
+            /// Times [`Self::execute_in_place_with_exec`], including all workers in `unpack`.
+            ///
+            /// # Errors
+            /// Returns the same collective preflight errors as [`Self::execute_in_place`].
+            pub fn execute_in_place_with_timing_and_exec<T: Equivalence + Copy + Send + Sync>(
+                &self,
+                array: &mut ManyPencilArray<T, N, M>,
+                workspace: &mut TransposeWorkspace<T>,
+                exec: threadteam::Exec<'_>,
+            ) -> Result<TransposeTiming, TransposeError> {
+                timed_total(|timing| {
+                    self.execute_in_place_impl(
+                        array,
+                        workspace,
+                        $mode.timed_in_place_operation(),
+                        timing,
+                        exec,
                     )
                 })
             }
@@ -1222,6 +1317,7 @@ impl<'a, const N: usize> LocalLayout<'a, N> {
 ///
 /// The walk carries an odometer over axes 1..N of that order (logical order for
 /// `region_walk`, wire order for `permuted_region_walk`) and copies axis 0 as a run.
+#[derive(Clone, Copy)]
 struct RegionWalk<const N: usize> {
     /// Memory offset of the region's start corner inside one extra block.
     start: usize,
@@ -1568,6 +1664,7 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     extra_count: usize,
     source: &[T],
     destination: &mut [T],
+    unpack: &mut impl Unpack<T>,
 ) {
     if extra_count == 0 {
         return;
@@ -1610,38 +1707,38 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
             .expect(msg);
         debug_assert!(max_offset < layout.local_len.saturating_mul(extra_count));
         let segment_start = displacement.checked_mul(extra_count).expect(msg);
-        for extra_linear in 0..extra_count {
-            let storage_offset = extra_linear.checked_mul(layout.local_len).expect(msg);
-            let payload_offset = extra_linear
-                .checked_mul(spatial_len)
-                .and_then(|off| segment_start.checked_add(off))
-                .expect(msg);
-            let payload_end = payload_offset.checked_add(spatial_len).expect(msg);
-            if PAYLOAD_IS_DESTINATION {
-                copy_region_payload::<T, N, true>(
-                    &storage_walk,
-                    &source[storage_offset..],
-                    &mut destination[payload_offset..payload_end],
-                );
-            } else {
-                copy_region_payload::<T, N, false>(
-                    &storage_walk,
-                    &source[payload_offset..payload_end],
-                    &mut destination[storage_offset..],
-                );
+        let segment_end = segment_start
+            .checked_add(spatial_len.checked_mul(extra_count).expect(msg))
+            .expect(msg);
+        if PAYLOAD_IS_DESTINATION {
+            for (src, dst) in source
+                .chunks_exact(layout.local_len)
+                .zip(destination[segment_start..segment_end].chunks_exact_mut(spatial_len))
+            {
+                copy_region_payload::<T, N, true>(&storage_walk, src, dst);
             }
+        } else {
+            unpack.copy(
+                Region {
+                    src: &source[segment_start..segment_end],
+                    src_block: spatial_len,
+                    dst_block: layout.local_len,
+                    src_walk: None,
+                    dst_walk: &storage_walk,
+                },
+                &mut destination[..layout.local_len * extra_count],
+            );
         }
     }
 }
 
 fn copy_self_region_regions<T: Copy, const N: usize>(
-    source_layout: &LocalLayout<'_, N>,
-    source_region: &[Range<usize>; N],
+    (source_layout, source_region): (&LocalLayout<'_, N>, &[Range<usize>; N]),
     source_storage: &[T],
-    destination_layout: &LocalLayout<'_, N>,
-    destination_region: &[Range<usize>; N],
+    (destination_layout, destination_region): (&LocalLayout<'_, N>, &[Range<usize>; N]),
     destination_storage: &mut [T],
     extra_count: usize,
+    unpack: &mut impl Unpack<T>,
 ) {
     if extra_count == 0 {
         return;
@@ -1660,20 +1757,16 @@ fn copy_self_region_regions<T: Copy, const N: usize>(
         destination_walk.outer_len * destination_walk.run_len,
         spatial_len
     );
-    for extra_linear in 0..extra_count {
-        let source_extra_offset = extra_linear
-            .checked_mul(source_layout.local_len)
-            .expect("checked exchange preflight validated source offset");
-        let destination_extra_offset = extra_linear
-            .checked_mul(destination_layout.local_len)
-            .expect("checked exchange preflight validated destination offset");
-        copy_region_between(
-            &source_walk,
-            &destination_walk,
-            &source_storage[source_extra_offset..],
-            &mut destination_storage[destination_extra_offset..],
-        );
-    }
+    unpack.copy(
+        Region {
+            src: source_storage,
+            src_block: source_layout.local_len,
+            dst_block: destination_layout.local_len,
+            src_walk: Some(&source_walk),
+            dst_walk: &destination_walk,
+        },
+        &mut destination_storage[..destination_layout.local_len * extra_count],
+    );
 }
 
 fn plan_descriptor_len<const N: usize, const M: usize>() -> Result<usize, ()> {

@@ -288,6 +288,7 @@ pub use pointwise::{
 };
 pub use preflight::all_ranks_succeeded;
 pub use spatial_remap::{SpatialRemapError, SpatialRemapPlan};
+pub use threadteam;
 pub use topology::MpiTopology;
 pub use transpose::{
     OverlapError, TransposeError, TransposeTiming, TransposeWorkspace,

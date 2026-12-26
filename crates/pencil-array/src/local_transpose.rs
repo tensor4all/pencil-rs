@@ -43,7 +43,7 @@ pub enum LocalTransposeError {
 }
 
 /// Precomputed, allocation-free axis-fused plan for permuting one local spatial block.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct FusedPlan<const N: usize> {
     local_len: usize,
     rank: usize,
@@ -114,54 +114,69 @@ impl<const N: usize> FusedPlan<N> {
         }
         let src = &src[..required];
         let dst = &mut dst[..required];
-
-        if self.rank == 0
-            || (self.rank == 1 && self.src_strides[0] == 1 && self.dst_strides[0] == 1)
-        {
+        if self.rank <= 1 {
             dst.clone_from_slice(src);
             return;
         }
-
-        if self.rank == 2 && self.dst_strides[0] == 1 && self.src_strides[1] == 1 {
-            let cols = self.extents[0];
-            let rows = self.extents[1];
-            let desc = Strided2d {
-                src_base: 0,
-                dst_base: 0,
-                src_col_stride: rows,
-                dst_row_stride: cols,
-            };
-            for (s_blk, d_blk) in src
-                .chunks_exact(self.local_len)
-                .zip(dst.chunks_exact_mut(self.local_len))
-            {
-                copy_2d_oblivious_clone(s_blk, d_blk, desc, 0..rows, 0..cols);
-            }
-            return;
-        }
-
-        if self.dst_strides[0] == 1 && self.src_strides[0] == 1 {
-            let run = self.extents[0];
-            for (s_blk, d_blk) in src
-                .chunks_exact(self.local_len)
-                .zip(dst.chunks_exact_mut(self.local_len))
-            {
-                self.copy_leading_contiguous(s_blk, d_blk, run);
-            }
-            return;
-        }
-
-        let Some(src_unit) = self.src_unit_axis else {
-            unreachable!("every non-empty dense permutation has a unit-stride source axis");
-        };
-        debug_assert_eq!(self.dst_strides[0], 1);
-        debug_assert!(src_unit > 0);
         for (s_blk, d_blk) in src
             .chunks_exact(self.local_len)
             .zip(dst.chunks_exact_mut(self.local_len))
         {
-            self.copy_tiled_general(s_blk, d_blk, src_unit);
+            self.copy_single(s_blk, d_blk);
         }
+    }
+
+    fn copy_single<T: Clone>(&self, src: &[T], dst: &mut [T]) {
+        if self.rank == 2 && self.dst_strides[0] == 1 && self.src_strides[1] == 1 {
+            let desc = Strided2d {
+                src_base: 0,
+                dst_base: 0,
+                src_col_stride: self.src_strides[0],
+                dst_row_stride: self.extents[0],
+            };
+            copy_2d_oblivious_clone(src, dst, desc, 0..self.extents[1], 0..self.extents[0]);
+        } else if self.dst_strides[0] == 1 && self.src_strides[0] == 1 {
+            self.copy_leading_contiguous(src, dst, self.extents[0]);
+        } else {
+            let Some(src_unit) = self.src_unit_axis else {
+                unreachable!("every non-empty dense permutation has a unit-stride source axis");
+            };
+            self.copy_tiled_general(src, dst, src_unit);
+        }
+    }
+
+    fn copy_with_exec<T: Clone + Send + Sync>(
+        &self,
+        src: &[T],
+        dst: &mut [T],
+        required: usize,
+        exec: threadteam::Exec<'_>,
+    ) {
+        if required == 0 || self.rank <= 1 || exec.is_serial() {
+            return self.copy(src, dst, required);
+        }
+        let dst = &mut dst[..required];
+        if required > self.local_len {
+            crate::transpose::for_each_slab(
+                exec,
+                dst,
+                self.local_len,
+                |first_extra, destination| {
+                    let source_start = first_extra * self.local_len;
+                    self.copy(&src[source_start..], destination, destination.len());
+                },
+            );
+            return;
+        }
+
+        let outer = self.rank - 1;
+        let slab_len = self.dst_strides[outer];
+        crate::transpose::for_each_slab(exec, dst, slab_len, |first_slab, destination| {
+            let source_start = first_slab * self.src_strides[outer];
+            let mut slab_plan = *self;
+            slab_plan.extents[outer] = destination.len() / slab_len;
+            slab_plan.copy_single(&src[source_start..], destination);
+        });
     }
 
     #[inline]
@@ -255,7 +270,51 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
     pub fn execute_views<T: Clone>(
         &self,
         source: PencilArrayView<'_, T, N, M>,
+        destination: PencilArrayViewMut<'_, T, N, M>,
+    ) -> Result<(), LocalTransposeError> {
+        self.execute_views_impl(source, destination, FusedPlan::copy)
+    }
+
+    /// Like [`Self::execute_views`], with caller-provided workers for large permutations.
+    /// Element cloning may run on workers and must not call MPI.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mpi::traits::*;
+    /// use pencil_array::{AxisPermutation, ExtraShape, LocalTransposePlan, MpiTopology,
+    ///     Pencil, PencilArray, threadteam::Exec};
+    /// let mpi = mpi::initialize().unwrap();
+    /// let world = mpi.world();
+    /// let n = world.size() as usize;
+    /// let topology = MpiTopology::new(&world, [n]).unwrap();
+    /// let src = Pencil::new_default(topology, [2, 3 * n]).unwrap();
+    /// let dst = src.with_permutation(AxisPermutation::new([1, 0]).unwrap()).unwrap();
+    /// let plan = LocalTransposePlan::new(src.clone(), dst.clone()).unwrap();
+    /// let x = PencilArray::from_vec(src, ExtraShape::scalar(), vec![0, 1, 2, 3, 4, 5]).unwrap();
+    /// let mut y = PencilArray::from_elem(dst, ExtraShape::scalar(), 0).unwrap();
+    /// plan.execute_views_with_exec(x.view(), y.view_mut(), Exec::serial()).unwrap();
+    /// assert_eq!(y.as_slice(), &[0, 2, 4, 1, 3, 5]);
+    /// ```
+    ///
+    /// # Errors
+    /// Returns the same layout and storage errors as [`Self::execute_views`].
+    pub fn execute_views_with_exec<T: Clone + Send + Sync>(
+        &self,
+        source: PencilArrayView<'_, T, N, M>,
+        destination: PencilArrayViewMut<'_, T, N, M>,
+        exec: crate::threadteam::Exec<'_>,
+    ) -> Result<(), LocalTransposeError> {
+        self.execute_views_impl(source, destination, |plan, src, dst, required| {
+            plan.copy_with_exec(src, dst, required, exec);
+        })
+    }
+
+    fn execute_views_impl<T: Clone>(
+        &self,
+        source: PencilArrayView<'_, T, N, M>,
         mut destination: PencilArrayViewMut<'_, T, N, M>,
+        copy: impl FnOnce(&FusedPlan<N>, &[T], &mut [T], usize),
     ) -> Result<(), LocalTransposeError> {
         if !source.pencil().same_layout(self.source.as_ref()) {
             return Err(LocalTransposeError::SourceLayoutMismatch);
@@ -271,8 +330,12 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         check_storage_len(required, source.len())?;
         check_storage_len(required, destination.len())?;
 
-        self.plan
-            .copy(source.as_slice(), destination.as_mut_slice(), required);
+        copy(
+            &self.plan,
+            source.as_slice(),
+            destination.as_mut_slice(),
+            required,
+        );
 
         Ok(())
     }
@@ -300,7 +363,29 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
             scratch.extend_from_slice(source.as_slice());
         }
 
-        self.write_staged_in_place(array, destination_index, required, &scratch[..required])
+        self.write_staged_in_place(
+            array,
+            destination_index,
+            required,
+            &scratch[..required],
+            FusedPlan::copy,
+        )
+    }
+
+    /// Like [`Self::execute_in_place_with_transpose_workspace`], joining workers before commit.
+    /// Element cloning may run on workers and must not call MPI.
+    ///
+    /// # Errors
+    /// Returns the same layout and scratch errors as [`Self::execute_in_place_with_transpose_workspace`].
+    pub fn execute_in_place_with_exec<T: Clone + Send + Sync>(
+        &self,
+        array: &mut ManyPencilArray<T, N, M>,
+        workspace: &mut TransposeWorkspace<T>,
+        exec: crate::threadteam::Exec<'_>,
+    ) -> Result<(), LocalTransposeError> {
+        self.execute_in_place_with_workspace_impl(array, workspace, |plan, src, dst, required| {
+            plan.copy_with_exec(src, dst, required, exec);
+        })
     }
 
     /// Process-local in-place adapter using `workspace.send_len()` (never
@@ -310,6 +395,15 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         &self,
         array: &mut ManyPencilArray<T, N, M>,
         workspace: &mut TransposeWorkspace<T>,
+    ) -> Result<(), LocalTransposeError> {
+        self.execute_in_place_with_workspace_impl(array, workspace, FusedPlan::copy)
+    }
+
+    fn execute_in_place_with_workspace_impl<T: Clone>(
+        &self,
+        array: &mut ManyPencilArray<T, N, M>,
+        workspace: &mut TransposeWorkspace<T>,
+        copy: impl FnOnce(&FusedPlan<N>, &[T], &mut [T], usize),
     ) -> Result<(), LocalTransposeError> {
         let (destination_index, required) = self.validate_in_place(array)?;
         require_scratch(required, workspace.send_buffer.len())?;
@@ -325,6 +419,7 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
             destination_index,
             required,
             &workspace.send_buffer[..required],
+            copy,
         )
     }
 
@@ -335,10 +430,11 @@ impl<const N: usize, const M: usize> LocalTransposePlan<N, M> {
         destination_index: usize,
         required: usize,
         staged: &[T],
+        copy: impl FnOnce(&FusedPlan<N>, &[T], &mut [T], usize),
     ) -> Result<(), LocalTransposeError> {
         let mut guard = array.begin_in_place_write()?;
         let storage = guard.storage_mut();
-        self.plan.copy(staged, storage, required);
+        copy(&self.plan, staged, storage, required);
         guard.commit(destination_index)?;
         Ok(())
     }

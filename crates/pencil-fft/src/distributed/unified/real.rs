@@ -458,6 +458,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     intermediate,
                     transpose,
                     Some(0),
+                    engine,
                 )?;
             }
             Orientation::R2c => {}
@@ -491,6 +492,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                                 intermediate,
                                 transpose,
                                 Some(index),
+                                engine,
                             )?;
                         }
                     }
@@ -501,6 +503,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         intermediate,
                         transpose,
                         None,
+                        engine,
                     )?;
                 }
             }
@@ -553,6 +556,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     dst,
                     &mut staging.transpose,
                     None,
+                    engine,
                 )?;
             }
         }

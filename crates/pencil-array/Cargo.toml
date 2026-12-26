@@ -24,6 +24,7 @@ system = ["mpi/mpi-sys-backend"]
 [dependencies]
 mpi = { workspace = true, features = ["complex"] }
 num-complex = "0.4.6"
+threadteam.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

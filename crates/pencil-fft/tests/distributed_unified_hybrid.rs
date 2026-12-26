@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use mpi::{Threading, topology::Communicator};
-use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+use pencil_array::{
+    AllToAllvTransposePlan, AxisPermutation, ExtraShape, LocalTransposePlan, ManyPencilArray,
+    MpiTopology, Pencil, PencilArray, PointToPointTransposePlan, TransposeWorkspace,
+};
 use pencil_fft::{
     CollectionError, Complex, CpuEngine, DhtnOptions, DistributedLayout, FftError, FftnOptions,
     MpiFftError, MpiFftPlan, MpiFftRunOptions, R2rnOptions, TransposeMethod,
@@ -241,6 +244,137 @@ fn real_cases(input: Arc<Pencil<2, 1>>, engine: &mut CpuEngine, other: &mut CpuE
     }
 }
 
+const PARITY_SHAPE: [usize; 3] = [65, 65, 67];
+
+fn parity_value(rank: i32, index: usize) -> u64 {
+    (u64::try_from(rank).unwrap() << 32) ^ (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+fn parity_many(
+    source: &Arc<Pencil<3, 1>>,
+    dest: &Arc<Pencil<3, 1>>,
+    extra: &ExtraShape,
+    values: &[u64],
+) -> ManyPencilArray<u64, 3, 1> {
+    let required = source.local_len().max(dest.local_len()) * extra.element_count();
+    let mut storage = values.to_vec();
+    storage.resize(required, u64::MAX);
+    ManyPencilArray::from_vec(
+        vec![Arc::clone(source), Arc::clone(dest)],
+        0,
+        extra.clone(),
+        storage,
+    )
+    .unwrap()
+}
+
+fn local_parity(
+    engine: &mut CpuEngine,
+    source: &Arc<Pencil<3, 1>>,
+    dest: &Arc<Pencil<3, 1>>,
+    extra: &ExtraShape,
+    values: &[u64],
+) {
+    let plan = LocalTransposePlan::new(Arc::clone(source), Arc::clone(dest)).unwrap();
+    let src = PencilArray::from_vec(Arc::clone(source), extra.clone(), values.to_vec()).unwrap();
+    let mut reference = PencilArray::from_elem(Arc::clone(dest), extra.clone(), 0u64).unwrap();
+    plan.execute_views(src.view(), reference.view_mut())
+        .unwrap();
+    let mut actual = PencilArray::from_elem(Arc::clone(dest), extra.clone(), u64::MAX).unwrap();
+    let exec = engine.exec().unwrap().into_token();
+    plan.execute_views_with_exec(src.view(), actual.view_mut(), exec)
+        .unwrap();
+    assert_eq!(actual.as_slice(), reference.as_slice());
+
+    let required = source.local_len() * extra.element_count();
+    let mut expected = parity_many(source, dest, extra, values);
+    let mut ws = TransposeWorkspace::from_vecs(vec![0u64; required], Vec::new());
+    plan.execute_in_place_with_transpose_workspace(&mut expected, &mut ws)
+        .unwrap();
+    let expected = expected.active_view().unwrap();
+    let mut actual_many = parity_many(source, dest, extra, values);
+    let mut ws = TransposeWorkspace::from_vecs(vec![0u64; required], Vec::new());
+    let exec = engine.exec().unwrap().into_token();
+    plan.execute_in_place_with_exec(&mut actual_many, &mut ws, exec)
+        .unwrap();
+    assert_eq!(
+        actual_many.active_view().unwrap().as_slice(),
+        expected.as_slice()
+    );
+}
+
+macro_rules! distributed_parity {
+    ($engine:expr, $plan:expr, $source:expr, $dest:expr, $extra:expr, $values:expr) => {{
+        let plan = $plan;
+        let (source, dest, extra, values) = ($source, $dest, $extra, $values);
+        let src =
+            PencilArray::from_vec(Arc::clone(source), extra.clone(), values.to_vec()).unwrap();
+        let req = plan.workspace_requirements(extra).unwrap();
+        let ws =
+            || TransposeWorkspace::from_vecs(vec![0u64; req.send_len], vec![0u64; req.receive_len]);
+        let mut expected = PencilArray::from_elem(Arc::clone(dest), extra.clone(), 0u64).unwrap();
+        plan.execute_views(src.view(), expected.view_mut(), &mut ws())
+            .unwrap();
+        let mut actual = PencilArray::from_elem(Arc::clone(dest), extra.clone(), u64::MAX).unwrap();
+        let exec = $engine.exec().unwrap().into_token();
+        plan.execute_views_with_exec(src.view(), actual.view_mut(), &mut ws(), exec)
+            .unwrap();
+        assert_eq!(actual.as_slice(), expected.as_slice());
+        let mut timed = PencilArray::from_elem(Arc::clone(dest), extra.clone(), u64::MAX).unwrap();
+        let exec = $engine.exec().unwrap().into_token();
+        plan.execute_views_with_timing_and_exec(src.view(), timed.view_mut(), &mut ws(), exec)
+            .unwrap();
+        assert_eq!(timed.as_slice(), expected.as_slice());
+
+        let mut expected_many = parity_many(source, dest, extra, values);
+        plan.execute_in_place(&mut expected_many, &mut ws())
+            .unwrap();
+        let expected = expected_many.active_view().unwrap();
+        let mut actual_many = parity_many(source, dest, extra, values);
+        let exec = $engine.exec().unwrap().into_token();
+        plan.execute_in_place_with_exec(&mut actual_many, &mut ws(), exec)
+            .unwrap();
+        assert_eq!(
+            actual_many.active_view().unwrap().as_slice(),
+            expected.as_slice()
+        );
+        let mut timed_many = parity_many(source, dest, extra, values);
+        let exec = $engine.exec().unwrap().into_token();
+        plan.execute_in_place_with_timing_and_exec(&mut timed_many, &mut ws(), exec)
+            .unwrap();
+        assert_eq!(
+            timed_many.active_view().unwrap().as_slice(),
+            expected.as_slice()
+        );
+    }};
+}
+
+fn transpose_parity(engine: &mut CpuEngine, world: &mpi::topology::SimpleCommunicator) {
+    let topology = MpiTopology::<1>::new(world, [2]).unwrap();
+    let rank = world.rank();
+    let source = Pencil::<3, 1>::new_default(Arc::clone(&topology), PARITY_SHAPE).unwrap();
+    for (axes, extra) in [
+        ([2, 0, 1], ExtraShape::scalar()),
+        ([1, 2, 0], ExtraShape::scalar()),
+        ([1, 0, 2], ExtraShape::scalar()),
+        ([2, 0, 1], ExtraShape::new([2, 3]).unwrap()),
+    ] {
+        let perm = AxisPermutation::new(axes).unwrap();
+        let local_dest = source.with_permutation(perm.clone()).unwrap();
+        let dist_dest =
+            Pencil::new_permuted(Arc::clone(&topology), PARITY_SHAPE, [0], perm).unwrap();
+        let values: Vec<u64> = (0..source.local_len() * extra.element_count())
+            .map(|i| parity_value(rank, i))
+            .collect();
+        local_parity(engine, &source, &local_dest, &extra, &values);
+        let all = AllToAllvTransposePlan::new(Arc::clone(&source), Arc::clone(&dist_dest)).unwrap();
+        distributed_parity!(engine, &all, &source, &dist_dest, &extra, &values);
+        let p2p =
+            PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&dist_dest)).unwrap();
+        distributed_parity!(engine, &p2p, &source, &dist_dest, &extra, &values);
+    }
+}
+
 #[test]
 fn distributed_unified_hybrid_one_mpi_binary() {
     let (universe, provided) = mpi::initialize_with_threading(Threading::Funneled).unwrap();
@@ -254,11 +388,24 @@ fn distributed_unified_hybrid_one_mpi_binary() {
     assert!(team.has_team());
     assert_eq!(team.num_threads(), 2);
     let mut serial = CpuEngine::serial();
+    let rank = world.rank();
+    if std::env::var_os("PENCIL_FFT_HYBRID_WIDE_TEAM").is_some() {
+        for (rank0, rank1) in [(3usize, 4usize), (4, 3)] {
+            let width = if rank == 0 { rank0 } else { rank1 };
+            let pool = Pool::builder().threads(width).build().unwrap();
+            let mut wide = CpuEngine::try_new(pool).unwrap();
+            assert!(wide.has_team());
+            assert_eq!(wide.num_threads(), width);
+            transpose_parity(&mut wide, &world);
+        }
+    }
     let (engine, other) = if world.rank() == 0 {
         (&mut serial, &mut team)
     } else {
         (&mut team, &mut serial)
     };
+    transpose_parity(engine, &world);
+    transpose_parity(other, &world);
     engine.set_buffer_pool_limit_bytes(42 << 20);
     complex_cases(world.rank(), Arc::clone(&input), engine, other);
     real_cases(input, engine, other);

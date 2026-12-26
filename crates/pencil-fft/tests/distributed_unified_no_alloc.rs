@@ -186,7 +186,7 @@ fn hybrid_counts(world: &mpi::topology::SimpleCommunicator) {
     assert!(engine.has_team(), "hybrid test requires a reserved team");
     assert_eq!(engine.num_threads(), width);
     let topology = MpiTopology::<1>::new(world, [2]).expect("two-rank grid");
-    let input = Pencil::new_default(topology, [256, 256]).expect("input pencil");
+    let input = Pencil::new_default(Arc::clone(&topology), [256, 256]).expect("input pencil");
     let extra = ExtraShape::scalar();
     let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
         input,
@@ -198,6 +198,19 @@ fn hybrid_counts(world: &mpi::topology::SimpleCommunicator) {
     .expect("hybrid plan");
     let [first, steady] = alloc_harness::measure_forwards::<_, 2, 2, 1>(&plan, &mut engine);
     assert_eq!([first, steady], [0, 0], "warmed hybrid FFT allocations");
+    for extra in [ExtraShape::scalar(), ExtraShape::new([3]).unwrap()] {
+        let input = Pencil::new_default(Arc::clone(&topology), [64; 3]).unwrap();
+        let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+            input,
+            extra,
+            &FftnOptions::default(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+        )
+        .unwrap();
+        let counts = alloc_harness::measure_forwards::<_, 2, 3, 1>(&plan, &mut engine);
+        assert_eq!(counts, [0, 0], "warmed 3D hybrid FFT allocations");
+    }
     let leader = std::thread::current().id();
     let exec = engine.exec().unwrap().into_token();
     let allocations = measure(|| {

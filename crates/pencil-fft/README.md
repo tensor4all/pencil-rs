@@ -82,7 +82,10 @@ rank. For hybrid runs call `mpi::initialize_with_threading(Threading::Funneled)`
 and check the provided level before starting workers. Keep MPI calls and drops
 on the initializing thread. All local workers join before control returns to MPI.
 Ranks may use different CPU widths. The plan retains the FFT executor and the
-agreed backend, not the engine or a pool.
+agreed backend, not the engine or a pool. Add `tenferro-cpu` 0.17.0 directly
+if your application builds a `Pool`. Non-overlapped transitions borrow the
+same team for large local permutations and distributed unpacking. No worker
+calls MPI. Packing and unpacking in overlap callbacks remain serial.
 
 Construction warms both directions. Local stages need no new scratch on the
 first execution with the warmed engine while the plans and buffers remain
