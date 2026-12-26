@@ -574,8 +574,8 @@ approvals are 0. `ci.yml` defines all six required checks. Separately,
 [Formal Spec](.github/workflows/formal-spec.yml) runs the non-required
 `lean-proofs` check when `spec/**`, a registered Aeneas kernel source listed in
 [`spec/aeneas_kernels.tsv`](spec/aeneas_kernels.tsv), or the workflow
-itself changes, and on manual dispatch. `lean-proofs-macos` runs daily on `dev`
-and on manual dispatch only. The required `rust` check runs
+itself changes, and on manual dispatch. `lean-proofs-macos` runs only on
+manual dispatch and, once the workflow is on `main`, daily on `dev`. The required `rust` check runs
 `./spec/check_aeneas_manifests.sh`, which needs no Lean toolchain. The
 [Lean proofs](spec/README.md) add no Rust build prerequisites.
 
