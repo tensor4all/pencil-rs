@@ -73,7 +73,7 @@ def finColDecode : (n : ℕ) → (Fin n → ℕ) → ℕ → (Fin n → ℕ)
   | 0, _, _ => fun i => i.elim0
   | _ + 1, d, m => Fin.cons (m % d 0) (finColDecode _ (fun i => d i.succ) (m / d 0))
 
-private lemma ofFn_finColDecode (n : ℕ) (d : Fin n → ℕ) (m : ℕ) :
+lemma ofFn_finColDecode (n : ℕ) (d : Fin n → ℕ) (m : ℕ) :
     List.ofFn (finColDecode n d m) = colMajorDecode (List.ofFn d) m := by
   induction n generalizing m with
   | zero => rfl

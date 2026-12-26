@@ -1,19 +1,17 @@
 import Aeneas
-import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+import Mathlib.Tactic.Linarith
 
 /-!
-# Shared WP, scalar-width, slice, and list helpers for `Impl/*Refinement.lean`
+# Shared WP, scalar-width, slice, and list helpers for the refinement modules
 
 Collects platform-width bounds (`usize`, `isize`, `u64`, `i32`, `i64`), Aeneas `WP`
-combinators, slice-length comparisons, and list/column-major-offset lemmas reused across
-the `Impl/*Refinement.lean` modules.
+combinators, slice contents and length comparisons, and list lemmas reused across the
+refinement modules. It depends on `Aeneas` and `Mathlib` only.
 -/
 
 namespace PencilSpec.Impl.RefinementCommon
 
 open Aeneas Aeneas.Std Result ControlFlow
-open PencilSpec.Algorithm.Array.ArrayLayout
 
 /-! ## WP and control-flow combinators -/
 
@@ -167,6 +165,26 @@ lemma u64_val_le_max (x : Std.U64) : x.val ≤ U64.max := by
 lemma usize_val_le_u64_max (x : Std.Usize) : x.val ≤ U64.max := by
   rw [u64_max_eq]; have := usize_lt_two_pow_64 x; omega
 
+lemma usize_val_le_u128_max (x : Std.Usize) : x.val ≤ UScalar.max .U128 := by
+  have h := usize_val_le_u64_max x
+  simp only [UScalar.max, U64.max, U64.numBits, UScalarTy.U64_numBits_eq,
+    UScalarTy.U128_numBits_eq] at h ⊢
+  omega
+
+lemma usize_val_le_i128_max (x : Std.Usize) : (x.val : ℤ) ≤ IScalar.max .I128 := by
+  have h := usize_val_le_u64_max x
+  simp only [IScalar.max, U64.max, U64.numBits, UScalarTy.U64_numBits_eq,
+    IScalarTy.I128_numBits_eq] at h ⊢
+  omega
+
+lemma usize_mul_le_u128_max (a b : ℕ) (ha : a ≤ U64.max) (hb : b ≤ U64.max) :
+    a * b ≤ U128.max := by
+  have hmul : a * b ≤ U64.max * U64.max := Nat.mul_le_mul ha hb
+  have hbound : U64.max * U64.max ≤ U128.max := by
+    simp only [U64.max, U128.max, U64.numBits, U128.numBits]
+    norm_num
+  exact le_trans hmul hbound
+
 lemma cast_u64_val (x : Std.Usize) : (UScalar.cast .U64 x).val = x.val := by
   rw [UScalar.cast_val_eq]
   exact Nat.mod_eq_of_lt (by simpa using usize_lt_two_pow_64 x)
@@ -313,7 +331,7 @@ lemma slice_update_ok {α : Type} (v : Slice α) (i : Std.Usize) (x : α) (h : i
   obtain ⟨y, hy, rfl⟩ := wp_spec_to_exists (Slice.update_spec v i x h)
   exact hy
 
-/-! ## List and `colMajorOffset` helpers -/
+/-! ## List helpers -/
 
 lemma getElem!_set_eq {α : Type} [Inhabited α] (l : List α) (i j : ℕ) (x : α)
     (hi : i < l.length) : (l.set i x)[j]! = if i = j then x else l[j]! := by
@@ -363,54 +381,58 @@ lemma slice_map_set {α β : Type} (s : Slice α) (f : α → β) (j : Std.Usize
     (s.set j x).val.map f = (s.val.map f).set j.val (f x) := by
   simp [List.map_set]
 
-lemma cmo_ofFn (n : ℕ) (d v : Fin n → ℕ) :
-    colMajorOffset (List.ofFn d) (List.ofFn v) =
-      PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColOff n d v := by
-  induction n with
-  | zero => simp [colMajorOffset, PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColOff]
-  | succ n ih =>
-    simp [List.ofFn_succ, colMajorOffset, PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColOff, ih]
+lemma slice_map_take_succ {α β : Type} (s : Slice α) (f : α → β) (j : ℕ) (hj : j < s.length) :
+    (s.val.map f).take (j + 1) = (s.val.map f).take j ++ [f (s.val[j]'hj)] := by
+  rw [List.take_add_one, List.getElem?_eq_getElem (by simpa [Slice.length] using hj),
+    List.getElem_map]; rfl
 
-lemma decode_ofFn (n : ℕ) (d : Fin n → ℕ) (m : ℕ) :
-    colMajorDecode (List.ofFn d) m =
-      List.ofFn (PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColDecode n d m) := by
-  induction n generalizing m with
-  | zero => simp [colMajorDecode]
-  | succ n ih =>
-    simp [List.ofFn_succ, colMajorDecode, PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.finColDecode, ih]
+lemma slice_take_eq_self {α : Type} (s : Slice α) {n : ℕ} (h : s.length ≤ n) :
+    s.val.take n = s.val := List.take_of_length_le h
 
-lemma forall₂_lt_ofFn (n : ℕ) (v d : Fin n → ℕ) (h : ∀ i, v i < d i) :
-    List.Forall₂ (· < ·) (List.ofFn v) (List.ofFn d) := by
-  induction n with
-  | zero => simp
-  | succ n ih =>
-    rw [List.ofFn_succ, List.ofFn_succ, List.forall₂_cons]
-    exact ⟨h 0, ih _ _ fun i => h i.succ⟩
+lemma slice_map_take_eq_self {α β : Type} (s : Slice α) (f : α → β) {n : ℕ} (h : s.length ≤ n) :
+    (s.val.map f).take n = s.val.map f := List.take_of_length_le (by simpa [Slice.length] using h)
 
-lemma cmo_append (s c : List ℕ) (d i : ℕ) (h : s.length = c.length) :
-    colMajorOffset (s ++ [d]) (c ++ [i]) = colMajorOffset s c + i * s.prod := by
-  induction s generalizing c with
-  | nil => cases c with | nil => simp [colMajorOffset] | cons _ _ => simp at h
-  | cons d' s ih =>
-    cases c with
-    | nil => simp at h
-    | cons i' c =>
-      simp only [List.cons_append, colMajorOffset, List.prod_cons]
-      rw [ih c (by simpa using h)]; ring
+/-! ## Slice contents as lists of numbers -/
 
-lemma cmo_take_le (s c : List ℕ) (k : ℕ) :
-    colMajorOffset (s.take k) (c.take k) ≤ colMajorOffset s c := by
-  induction s generalizing c k with
-  | nil => cases c <;> cases k <;> simp [colMajorOffset]
-  | cons d s ih =>
-    cases c with
-    | nil => cases k <;> simp [colMajorOffset]
-    | cons i c =>
-      cases k with
-      | zero => simp [colMajorOffset]
-      | succ k =>
-        simp only [List.take_succ_cons, colMajorOffset]
-        exact Nat.add_le_add_left (Nat.mul_le_mul_left d (ih c k)) i
+/-- The natural-number contents of a `usize` slice. -/
+def vals (s : Slice Std.Usize) : List ℕ := s.val.map (·.val)
+
+/-- The integer contents of an `i32` slice. -/
+def ivals (s : Slice Std.I32) : List ℤ := s.val.map (·.val)
+
+@[simp] lemma vals_length (s : Slice Std.Usize) : (vals s).length = s.length := by simp [vals]
+
+@[simp] lemma ivals_length (s : Slice Std.I32) : (ivals s).length = s.length := by simp [ivals]
+
+lemma vals_get (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
+    (vals s)[i]! = (s.val[i]'hi).val := slice_map_get! s (·.val) i hi
+
+lemma vals_getElem (s : Slice Std.Usize) (i : ℕ) (hi : i < (vals s).length) :
+    (vals s)[i] = (s.val[i]'(by simpa using hi)).val := by simp [vals]
+
+lemma vals_getD (s : Slice Std.Usize) (i : ℕ) (hi : i < s.length) :
+    (vals s).getD i 0 = (s.val[i]'hi).val := by simp [vals, hi]
+
+lemma ivals_get (s : Slice Std.I32) (i : ℕ) (hi : i < s.length) :
+    (ivals s)[i]! = (s.val[i]'hi).val := slice_map_get! s (·.val) i hi
+
+lemma vals_drop (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
+    (vals s).drop j = (s.val[j]'hj).val :: (vals s).drop (j + 1) := slice_map_drop s (·.val) j hj
+
+lemma vals_take_succ (s : Slice Std.Usize) (j : ℕ) (hj : j < s.length) :
+    (vals s).take (j + 1) = (vals s).take j ++ [(s.val[j]'hj).val] :=
+  slice_map_take_succ s (·.val) j hj
+
+lemma vals_take_eq_self (s : Slice Std.Usize) {n : ℕ} (h : s.length ≤ n) :
+    (vals s).take n = vals s := slice_map_take_eq_self s (·.val) h
+
+lemma vals_set (s : Slice Std.Usize) (j x : Std.Usize) :
+    vals (s.set j x) = (vals s).set j.val x.val := slice_map_set s (·.val) j x
+
+lemma ivals_set (s : Slice Std.I32) (j : Std.Usize) (x : Std.I32) :
+    ivals (s.set j x) = (ivals s).set j.val x.val := slice_map_set s (·.val) j x
+
+/-! ## Tactics for extracted loops -/
 
 scoped macro "wp_bind" h:term "as" p:(colGt rintroPat)* : tactic =>
   `(tactic| (apply WP.spec_bind $h; rintro $p*))
@@ -483,17 +505,6 @@ lemma set_append_drop {α : Type} (acc l : List α) (x : α) (h : acc.length < l
     (acc ++ l.drop acc.length).set acc.length x = acc ++ x :: l.drop (acc.length + 1) := by
   rw [List.set_append_right _ _ (le_refl _), Nat.sub_self, List.drop_eq_getElem_cons h]; rfl
 
-lemma slice_map_take_succ {α β : Type} (s : Slice α) (f : α → β) (j : ℕ) (hj : j < s.length) :
-    (s.val.map f).take (j + 1) = (s.val.map f).take j ++ [f (s.val[j]'hj)] := by
-  rw [List.take_add_one, List.getElem?_eq_getElem (by simpa [Slice.length] using hj),
-    List.getElem_map]; rfl
-
-lemma slice_take_eq_self {α : Type} (s : Slice α) {n : ℕ} (h : s.length ≤ n) :
-    s.val.take n = s.val := List.take_of_length_le h
-
-lemma slice_map_take_eq_self {α β : Type} (s : Slice α) (f : α → β) {n : ℕ} (h : s.length ≤ n) :
-    (s.val.map f).take n = s.val.map f := List.take_of_length_le (by simpa [Slice.length] using h)
-
 lemma slice_map_drop_eq_nil {α β : Type} (s : Slice α) (f : α → β) {n : ℕ} (h : s.length ≤ n) :
     (s.val.map f).drop n = [] := List.drop_of_length_le (by simpa [Slice.length] using h)
 
@@ -550,11 +561,14 @@ scoped macro "wp_if_lt" hlt:ident "|" hge:ident : tactic =>
 scoped macro "wp_if_ult" hlt:ident "|" hge:ident : tactic =>
   `(tactic| refine wp_if_usize_lt (fun _ $hlt => ?_) (fun _ $hge => ?_))
 
-scoped macro "wp_idx" s:term:max i:term:max "as" x:ident hx:ident : tactic =>
-  `(tactic| wp_bind (Slice.index_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) => $x $hx)
+scoped macro "wp_idx" s:term:max i:term:max "as" x:rintroPat hx:rintroPat : tactic =>
+  `(tactic| wp_bind (Slice.index_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) as $x $hx)
 
-scoped macro "wp_upd" s:term:max i:term:max v:term:max "as" y:ident hy:ident : tactic =>
-  `(tactic| wp_bind (Slice.update_spec $s $i $v (by first | assumption | (simp only [Slice.length] at *; omega))) => $y $hy)
+scoped macro "wp_idx_mut" s:term:max i:term:max "as" x:rintroPat hx:rintroPat : tactic =>
+  `(tactic| wp_bind (Slice.index_mut_usize_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) as $x $hx)
+
+scoped macro "wp_upd" s:term:max i:term:max v:term:max "as" y:rintroPat hy:rintroPat : tactic =>
+  `(tactic| wp_bind (Slice.update_spec $s $i $v (by first | assumption | (simp only [Slice.length] at *; omega))) as $y $hy)
 
 scoped macro "wp_step_i" s:term:max i:term:max "as" j:ident hj:ident : tactic =>
   `(tactic| wp_bind (add_one_spec $s $i (by first | assumption | (simp only [Slice.length] at *; omega))) => $j $hj)
@@ -564,6 +578,12 @@ scoped macro "wp_slice_loop'" ids:ident+ "body" bodyId:ident
   `(tactic| (
     wp_loop $ids* measure $m inv $iv
     on_goal 1 => (rintro $p*; (try dsimp only at *); unfold $bodyId; wp_if_lt $hlt | $hge)))
+
+scoped macro "wp_usize_loop" ids:ident+ "body" bodyId:ident
+    "measure" m:term:max "inv" iv:term:max "as" p:rintroPat+ "if" hlt:ident "|" hge:ident : tactic =>
+  `(tactic| (
+    wp_loop $ids* measure $m inv $iv
+    on_goal 1 => (rintro $p*; (try dsimp only at *); unfold $bodyId; wp_if_ult $hlt | $hge)))
 
 scoped macro "wp_slice_loop" ids:ident+ "body" bodyId:ident
     "measure" m:term:max "inv" iv:term:max "as" p:rintroPat+ "if" hlt:ident "|" hge:ident : tactic =>

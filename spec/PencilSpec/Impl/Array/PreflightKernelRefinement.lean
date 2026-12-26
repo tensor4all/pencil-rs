@@ -104,12 +104,12 @@ private lemma expand_for_max_loop_spec (values paired : Slice Std.U64) (len : St
     simp only [Slice.length] at hlen hpaired hp hpre ⊢
     unfold expand_for_max_loop.body
     wp_if_ult hlt hkv | hge
-    · wp_bind (Slice.index_usize_spec values k (by simp only [Slice.length]; omega)) => v hv
-      wp_bind (Slice.update_spec p k v (by simp only [Slice.length]; omega)) => p1 hp1
+    · wp_idx values k as v hv
+      wp_upd p k v as p1 hp1
       wp_bind (Usize.add_spec (x := len) (y := k) (by omega)) => k2 hk2
       wp_bind (UScalar.not_spec v) => nv hnv
       have hp1len : p1.val.length = paired.val.length := by rw [hp1]; simpa using hp
-      wp_bind (Slice.update_spec p1 k2 nv (by simp only [Slice.length]; omega)) => p2 hp2
+      wp_upd p1 k2 nv as p2 hp2
       wp_add_one k as k3 hk3v
       wp_ok
       have hb1 : k.val < p.length := by simp only [Slice.length]; omega
@@ -176,12 +176,12 @@ private lemma split_min_max_loop_spec (reduced minimum maximum : Slice Std.U64) 
     simp only [Slice.length] at hlen hmax hreduced hmn hmx hpre ⊢
     unfold split_min_max_loop.body
     wp_if_ult hlt hkv | hge
-    · wp_bind (Slice.index_usize_spec reduced k (by simp only [Slice.length]; omega)) => v hv
-      wp_bind (Slice.update_spec mx k v (by simp only [Slice.length]; omega)) => mx1 hmx1
+    · wp_idx reduced k as v hv
+      wp_upd mx k v as mx1 hmx1
       wp_bind (Usize.add_spec (x := len) (y := k) (by omega)) => k2 hk2
-      wp_bind (Slice.index_usize_spec reduced k2 (by simp only [Slice.length]; omega)) => w hw
+      wp_idx reduced k2 as w hw
       wp_bind (UScalar.not_spec w) => nw hnw
-      wp_bind (Slice.update_spec mn k nw (by simp only [Slice.length]; omega)) => mn1 hmn1
+      wp_upd mn k nw as mn1 hmn1
       wp_add_one k as k3 hk3v
       wp_ok
       have hbmx : k.val < mx.length := by simp only [Slice.length]; omega

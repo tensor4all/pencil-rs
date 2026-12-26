@@ -1,6 +1,6 @@
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
-/-! The ten protocol mutations of #339 and #358. -/
+/-! The nine protocol mutations of #339 and #358. -/
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution PencilSpec.Spec.Protocol
