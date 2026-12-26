@@ -347,6 +347,10 @@ includes all primary fields for this operation. -/
 def Agrees (values : Fin ranks → α) : Prop :=
   Collectives.CollectiveAgree Finset.univ values true
 
+theorem agrees_iff_pairwise (values : Fin ranks → α) :
+    Agrees values ↔ ∀ r s, values r = values s := by
+  simp [Agrees, Collectives.CollectiveAgree]
+
 def DescriptorAgreement (access : Access) (descriptor : Fin ranks → α)
     (result : Fin ranks → Gate) : Prop :=
   (Agrees descriptor → ∀ r, result r = .proceed) ∧
@@ -389,26 +393,26 @@ words are constants; invalid local descriptors report length zero. -/
 def PrimaryDescriptorInput.header (input : PrimaryDescriptorInput α) : ℕ × ℕ × Bool :=
   (input.operation, if input.localError.isSome then 0 else input.byteLen, input.localError.isNone)
 
+/-- The size, allocation and payload checks that follow agreement on the length. -/
+@[simp] noncomputable def payloadGate (boundary : Boundary) (byteLen : ℕ)
+    (gatherAllocOk : Fin ranks → Bool) (payload : Fin ranks → α) (r : Fin ranks) :
+    PreAgreementGate := by
+  classical
+  exact if PublicTotalDescriptorMax < ranks * byteLen then .rejectBefore boundary .sizeLimit
+    else if gatherAllocOk r = false then .rejectBefore boundary .allocationFailed
+    else if ∀ i, gatherAllocOk i = true then
+      if Agrees payload then .proceed else .rejectBefore boundary .collectiveDescriptorMismatch
+    else .rejectBefore boundary .collectivePrecondition
+
 noncomputable def fullDescriptorGate (access : Access)
     (input : Fin ranks → PrimaryDescriptorInput α) (r : Fin ranks) : PreAgreementGate := by
   classical
-  let localError := (input r).localError
-  if headerAgree : Agrees (fun i => (input i).header) then
-    match localError with
-    | some error => exact .rejectBefore access.boundary error
-    | none =>
-      if PublicTotalDescriptorMax < ranks * (input r).byteLen then
-        exact .rejectBefore access.boundary .sizeLimit
-      else if (input r).gatherAllocOk = false then
-        exact .rejectBefore access.boundary .allocationFailed
-      else if allocationAgree : ∀ i, (input i).gatherAllocOk = true then
-        if payloadAgree : Agrees (fun i => (input i).payload) then exact .proceed
-        else exact .rejectBefore access.boundary .collectiveDescriptorMismatch
-      else exact .rejectBefore access.boundary .collectivePrecondition
-  else
-    match localError with
-    | some error => exact .rejectBefore access.boundary error
-    | none => exact .rejectBefore access.boundary .collectiveDescriptorMismatch
+  exact if Agrees (fun i => (input i).header) then
+      match (input r).localError with
+      | some error => .rejectBefore access.boundary error
+      | none => payloadGate access.boundary (input r).byteLen (fun i => (input i).gatherAllocOk)
+          (fun i => (input i).payload) r
+    else .rejectBefore access.boundary ((input r).localError.getD .collectiveDescriptorMismatch)
 
 def FullDescriptorAgreementContract (access : Access)
     (input : Fin ranks → PrimaryDescriptorInput α) (result : Fin ranks → PreAgreementGate) : Prop :=
@@ -434,58 +438,26 @@ theorem fullDescriptorAgreement_reduces_to_descriptorAgreement [NeZero ranks]
     intro r
     simp [PrimaryDescriptorInput.localError, (hValid r).1, (hValid r).2,
       not_lt.mpr (hLen.2 r)]
-  have headerAgree : Agrees (fun r => (input r).header) := by
-    apply (show Agrees (fun r => (input r).header) ↔ ∀ r s, (input r).header = (input s).header from by
-      simp [Agrees, Collectives.CollectiveAgree]).2
-    intro r s
-    have hops := (show Agrees (fun i => (input i).operation) from hOp)
-    have hlens := (show Agrees (fun i => (input i).byteLen) from hLen.1)
-    have ho := (hops.mp rfl) r (Finset.mem_univ _) s (Finset.mem_univ _)
-    have hl := (hlens.mp rfl) r (Finset.mem_univ _) s (Finset.mem_univ _)
-    simp [PrimaryDescriptorInput.header, localNone, ho, hl]
-  have hTotalR (r : Fin ranks) : ranks * (input r).byteLen ≤ PublicTotalDescriptorMax := by
-    have sameLen := (hLen.1.mp rfl) r (Finset.mem_univ _) 0 (Finset.mem_univ _)
-    change (input r).byteLen = (input 0).byteLen at sameLen
-    rw [sameLen]
-    exact hTotal
+  have headerAgree : Agrees (fun r => (input r).header) :=
+    (agrees_iff_pairwise _).2 fun r s => by
+      simp [PrimaryDescriptorInput.header, localNone, (agrees_iff_pairwise _).1 hOp r s,
+        (agrees_iff_pairwise _).1 hLen.1 r s]
   have full_eq : ∀ r, fullDescriptorGate access input r = expected r := by
     intro r
-    have totalBound := hTotalR r
-    have notTooLarge : ¬ PublicTotalDescriptorMax < ranks * (input r).byteLen := by omega
+    have notTooLarge : ¬ PublicTotalDescriptorMax < ranks * (input r).byteLen := by
+      rw [(agrees_iff_pairwise _).1 hLen.1 r 0]; omega
     simp [fullDescriptorGate, headerAgree, localNone, notTooLarge, hAlloc, expected]
-  constructor
-  · rintro ⟨out, hContract, hMap⟩
-    have outEq : out = expected := by
-      funext r
-      rw [hContract r, full_eq]
-    have mapExpected : ∀ r, (result r).toPreAgreement = some (expected r) := by
-      simpa [outEq] using hMap
-    constructor
-    · intro hAgree r
-      have mapped := mapExpected r
-      cases hResult : result r with
-      | proceed => simp [Gate.toPreAgreement, hResult] at mapped ⊢
-      | rejectBefore boundary error =>
-        cases error <;> simp [Gate.toPreAgreement, hResult, expected, hAgree] at mapped ⊢
-    · intro hDisagree r
-      have mapped := mapExpected r
-      cases hResult : result r with
-      | proceed => simp [Gate.toPreAgreement, hResult, expected, hDisagree] at mapped ⊢
-      | rejectBefore boundary error =>
-        cases error <;> simp [Gate.toPreAgreement, hResult, expected, hDisagree] at mapped
-        cases mapped
-        rfl
-  · intro hDescriptor
-    refine ⟨expected, ?_, ?_⟩
-    · intro r
-      rw [full_eq]
-    · rcases hDescriptor with ⟨agree, disagree⟩
-      intro r
-      by_cases h : Agrees (fun i => (input i).payload)
-      · have gate := agree h r
-        simp [expected, h, gate, Gate.toPreAgreement]
-      · have gate := disagree h r
-        simp [expected, h, gate, Gate.toPreAgreement]
+  have contract_iff : (∃ out, FullDescriptorAgreementContract access input out ∧
+      ∀ r, (result r).toPreAgreement = some (out r)) ↔
+      ∀ r, (result r).toPreAgreement = some (expected r) :=
+    ⟨fun ⟨_, hContract, hMap⟩ r => by rw [hMap, hContract r, full_eq],
+      fun h => ⟨expected, fun r => (full_eq r).symm, h⟩⟩
+  rw [contract_iff]
+  by_cases hAgree : Agrees (fun i => (input i).payload) <;>
+    simp only [DescriptorAgreement, hAgree, expected, not_true_eq_false, not_false_eq_true,
+      ↓reduceIte, true_implies, false_implies, and_true, true_and] <;>
+    refine forall_congr' fun r => ?_ <;>
+    rcases result r with _ | ⟨_, _ | _ | _ | _ | _ | _ | _ | _⟩ <;> simp [Gate.toPreAgreement]
 
 structure OptionsControlInput (α : Type) where
   sizeBytes : Option ℕ
@@ -504,22 +476,12 @@ def OptionsControlInput.localError (input : OptionsControlInput α) : Option Pre
 noncomputable def optionsControlGate (input : Fin ranks → OptionsControlInput α)
     (r : Fin ranks) : PreAgreementGate := by
   classical
-  let localError := (input r).localError
-  if localValid : ∀ i, (input i).localError.isNone then
-    if lengthsAgree : Agrees (fun i => (input i).sizeBytes) then
-      if PublicTotalDescriptorMax < ranks * ((input r).sizeBytes.getD 0) then
-        exact .rejectBefore .fileOpen .sizeLimit
-      else if (input r).gatherAllocOk = false then
-        exact .rejectBefore .fileOpen .allocationFailed
-      else if allocationAgree : ∀ i, (input i).gatherAllocOk = true then
-        if payloadAgree : Agrees (fun i => (input i).payload) then exact .proceed
-        else exact .rejectBefore .fileOpen .collectiveDescriptorMismatch
-      else exact .rejectBefore .fileOpen .collectivePrecondition
-    else exact .rejectBefore .fileOpen .collectiveDescriptorMismatch
-  else
-    match localError with
-    | some error => exact .rejectBefore .fileOpen error
-    | none => exact .rejectBefore .fileOpen .collectivePrecondition
+  exact if ∀ i, (input i).localError.isNone then
+      if Agrees (fun i => (input i).sizeBytes) then
+        payloadGate .fileOpen ((input r).sizeBytes.getD 0) (fun i => (input i).gatherAllocOk)
+          (fun i => (input i).payload) r
+      else .rejectBefore .fileOpen .collectiveDescriptorMismatch
+    else .rejectBefore .fileOpen ((input r).localError.getD .collectivePrecondition)
 
 def OptionsControlAgreementContract (input : Fin ranks → OptionsControlInput α)
     (result : Fin ranks → PreAgreementGate) : Prop :=
@@ -545,50 +507,19 @@ def ChunkedByteAgreement (bytes : Fin ranks → List UInt8) : Prop :=
   ∀ chunk, Agrees (fun r =>
     ((bytes r).drop (chunk * PublicAgreementChunkBytes)).take PublicAgreementChunkBytes)
 
-private theorem agrees_iff_pairwise {α : Type} (values : Fin ranks → α) :
-    Agrees values ↔ ∀ r s, values r = values s := by
-  simp [Agrees, Collectives.CollectiveAgree]
-
 theorem chunkedByteAgrees_iff_agrees (bytes : Fin ranks → List UInt8) :
     ChunkedByteAgreement bytes ↔ Agrees bytes := by
-  constructor
-  · rintro ⟨lengths, chunks⟩
-    apply (agrees_iff_pairwise bytes).2
-    intro r s
-    have sameLength := (agrees_iff_pairwise (fun x => (bytes x).length)).1 lengths r s
-    apply List.ext_getElem sameLength
-    intro i hiR hiS
-    let chunk := i / PublicAgreementChunkBytes
-    let offset := i % PublicAgreementChunkBytes
-    have offsetLt : offset < PublicAgreementChunkBytes :=
-      Nat.mod_lt _ (by decide)
-    have indexEq : chunk * PublicAgreementChunkBytes + offset = i := by
-      dsimp [chunk, offset]
-      have := Nat.div_add_mod i PublicAgreementChunkBytes
-      nlinarith [this]
-    have getChunk (rank : Fin ranks) (bound : i < (bytes rank).length) :
-        (((bytes rank).drop (chunk * PublicAgreementChunkBytes)).take PublicAgreementChunkBytes)[offset]? =
-          some (bytes rank)[i] := by
-      simp only [List.getElem?_take, offsetLt, ↓reduceIte, List.getElem?_drop, indexEq,
-        List.getElem?_eq_getElem bound]
-    have sameChunk := (agrees_iff_pairwise
-      (fun x => ((bytes x).drop (chunk * PublicAgreementChunkBytes)).take PublicAgreementChunkBytes)).1
-      (chunks chunk) r s
-    have sameAt := congrArg (fun part : List UInt8 => part[offset]?) sameChunk
-    rw [getChunk r hiR, getChunk s hiS] at sameAt
-    exact Option.some.inj sameAt
-  · intro agree
-    constructor
-    · apply (agrees_iff_pairwise (fun x => (bytes x).length)).2
-      intro r s
-      exact congrArg List.length ((agrees_iff_pairwise bytes).1 agree r s)
-    · intro chunk
-      apply (agrees_iff_pairwise
-        (fun x => ((bytes x).drop (chunk * PublicAgreementChunkBytes)).take PublicAgreementChunkBytes)).2
-      intro r s
-      exact congrArg (fun xs : List UInt8 =>
-        (xs.drop (chunk * PublicAgreementChunkBytes)).take PublicAgreementChunkBytes)
-        ((agrees_iff_pairwise bytes).1 agree r s)
+  simp only [ChunkedByteAgreement, agrees_iff_pairwise]
+  refine ⟨fun ⟨lengths, chunks⟩ r s => List.ext_getElem (lengths r s) fun i hiR hiS => ?_,
+    fun agree => ⟨fun r s => by rw [agree r s], fun chunk r s => by rw [agree r s]⟩⟩
+  have indexEq : i / PublicAgreementChunkBytes * PublicAgreementChunkBytes +
+      i % PublicAgreementChunkBytes = i := Nat.div_add_mod' i _
+  have getChunk (rank : Fin ranks) (bound : i < (bytes rank).length) :
+      (((bytes rank).drop (i / PublicAgreementChunkBytes * PublicAgreementChunkBytes)).take
+        PublicAgreementChunkBytes)[i % PublicAgreementChunkBytes]? = some (bytes rank)[i] := by
+    simp only [List.getElem?_take, Nat.mod_lt i (by decide : 0 < PublicAgreementChunkBytes),
+      ↓reduceIte, List.getElem?_drop, indexEq, List.getElem?_eq_getElem bound]
+  exact Option.some.inj (by rw [← getChunk r hiR, ← getChunk s hiS, chunks _ r s])
 
 noncomputable def catalogPathGate (input : Fin ranks → CatalogPathInput)
     (r : Fin ranks) : PreAgreementGate := by

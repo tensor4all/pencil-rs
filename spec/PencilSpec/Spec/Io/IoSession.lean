@@ -218,6 +218,10 @@ def appendRecord (s : MpiNamedStore) (key : String) (r : Rec) : MpiNamedStore :=
 def UncertainAppend (s : MpiNamedStore) (key : String) (r : Rec) (t : MpiNamedStore) : Prop :=
   t = s ∨ t = { s with incompleteTail := true } ∨ t = appendRecord s key r
 
+theorem UncertainAppend.isPrefix {s t : MpiNamedStore} {key : String} {r : Rec}
+    (h : UncertainAppend s key r t) : s.committed <+: t.committed := by
+  rcases h with rfl | rfl | rfl <;> simp [appendRecord]
+
 inductive MpiOp where
   | read (key : String) (destination : ℕ)
   | write (key : String) (record : Rec)
@@ -274,13 +278,10 @@ theorem mpi_committed_monotone (limit : ℕ) {p q a b}
     (fun x y => x.trans y) _ path hp hq
   intro op out m s t s' step ht
   cases step <;> simp only [contents, Option.some.injEq] at ht <;> subst s'
-  all_goals try exact List.prefix_refl _
-  all_goals try exact List.prefix_append _ _
-  case writeFailure =>
-    rcases ‹UncertainAppend _ _ _ _› with rfl | rfl | rfl
-    · exact List.prefix_refl _
-    · exact List.prefix_refl _
-    · exact List.prefix_append _ _
+  all_goals first
+    | exact List.prefix_refl _
+    | exact List.prefix_append _ _
+    | exact UncertainAppend.isPrefix ‹_›
 
 /-! ## HDF5 namespace and catalog -/
 
@@ -403,6 +404,10 @@ def UncertainInsert (s : Hdf5Store) (l : Link) (t : Hdf5Store) : Prop :=
   t = s ∨ t = s.insert l ∨ ∃ id r, l.target = .committedDataset id r ∧
     t = s.insert ⟨l.path, .incompleteDatasetLeaf id⟩
 
+theorem UncertainInsert.isPrefix {s t : Hdf5Store} {l : Link} (h : UncertainInsert s l t) :
+    s.root = t.root ∧ s.links <+: t.links := by
+  rcases h with rfl | rfl | ⟨_, _, _, rfl⟩ <;> simp [Hdf5Store.insert]
+
 inductive Hdf5Effect (paths : PathLimits) (limits : TreeLimits) (opening : Options) :
     Hdf5Op → Hdf5Result → OpenMode → Hdf5Store → SessionPhase Hdf5Store → Prop where
   | preMutationErr {op m s} : Hdf5Effect paths limits opening op .preMutationErr m s (.open_ m s)
@@ -436,13 +441,10 @@ theorem hdf5_committed_monotone (paths limits opts) {p q a b}
     (fun _ => ⟨rfl, List.prefix_refl _⟩) (fun x y => ⟨x.1.trans y.1, x.2.trans y.2⟩) _ path hp hq
   intro op out m s t s' step ht
   cases step <;> simp only [contents, Option.some.injEq] at ht <;> subst s'
-  all_goals try exact ⟨rfl, List.prefix_refl _⟩
-  all_goals try exact ⟨rfl, List.prefix_append _ _⟩
-  case postMutationErr =>
-    rcases ‹UncertainInsert _ _ _› with rfl | rfl | ⟨_, _, _, rfl⟩
-    · exact ⟨rfl, List.prefix_refl _⟩
-    · exact ⟨rfl, List.prefix_append _ _⟩
-    · exact ⟨rfl, List.prefix_append _ _⟩
+  all_goals first
+    | exact ⟨rfl, List.prefix_refl _⟩
+    | exact ⟨rfl, List.prefix_append _ _⟩
+    | exact UncertainInsert.isPrefix ‹_›
 
 /-! ## Collections after agreement on operation and member count -/
 

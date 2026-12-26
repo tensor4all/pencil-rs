@@ -20,10 +20,6 @@ noncomputable def r2c (n : ℕ) (x : ℕ → ℝ) (k : ℕ) : ℂ :=
 noncomputable def c2rExtend (n : ℕ) (X : ℕ → ℂ) (k : ℕ) : ℂ :=
   if k < n / 2 + 1 then X k else starRingEnd ℂ (X (n - k))
 
-/-- Backward (unnormalized inverse) transform kernel `exp(+2πi j k / n)`. -/
-private noncomputable def c2rKernel (n j k : ℕ) : ℂ :=
-  Complex.exp (((2 * Real.pi * (j * k : ℝ) / (n : ℝ) : ℝ) : ℂ) * Complex.I)
-
 /-- Unnormalized complex-to-real transform: the real part of the inverse DFT of the Hermitian
 extension of a reduced half-spectrum. -/
 noncomputable def c2r (n : ℕ) (X : ℕ → ℂ) (j : ℕ) : ℝ :=
@@ -91,58 +87,6 @@ theorem dft_real_nyquist_im_zero (n : ℕ) (x : ℕ → ℝ) (heven : 2 ∣ n) :
 
 /-! #### Exact inversion of the real transform pair -/
 
-/-- `n` divides the difference of two coefficients in `[0, n)` only when they coincide. -/
-private lemma dvd_iff_eq_of_lt {n j p : ℕ} (hj : j < n) (hp : p < n) :
-    ((n : ℤ) ∣ ((j : ℤ) - (p : ℤ))) ↔ j = p := by
-  constructor
-  · rintro ⟨q, hq⟩
-    have hq0 : q = 0 := by nlinarith
-    subst hq0
-    simp at hq
-    omega
-  · rintro rfl
-    simp
-
-/-- Combining a forward kernel with a backward kernel gives the backward kernel of the difference
-frequency. -/
-private lemma dftKernel_mul_c2rKernel (n p j k : ℕ) (hn : 0 < n) :
-    dftKernel n p k * c2rKernel n j k =
-      Complex.exp
-        (((2 * Real.pi * (((j : ℤ) - (p : ℤ) : ℤ) : ℝ) * (k : ℝ) / (n : ℝ) : ℝ) : ℂ) *
-          Complex.I) := by
-  rw [dftKernel, c2rKernel, ← Complex.exp_add]
-  congr 1
-  have hn0 : (n : ℂ) ≠ 0 := Nat.cast_ne_zero.mpr (Nat.ne_of_gt hn)
-  push_cast
-  field_simp [hn0]
-  ring
-
-/-- The backward transform inverts the unnormalized forward DFT up to the factor `n`. -/
-private lemma dft_backward (n : ℕ) (hn : 0 < n) (e : ℕ → ℂ) (j : ℕ) (hj : j < n) :
-    ∑ k ∈ Finset.range n, dft n e k * c2rKernel n j k = (n : ℂ) * e j := by
-  calc ∑ k ∈ Finset.range n, dft n e k * c2rKernel n j k
-      = ∑ k ∈ Finset.range n,
-          (∑ p ∈ Finset.range n, e p * dftKernel n p k) * c2rKernel n j k := rfl
-    _ = ∑ k ∈ Finset.range n, ∑ p ∈ Finset.range n,
-          e p * (dftKernel n p k * c2rKernel n j k) := by
-        refine Finset.sum_congr rfl fun k _ => ?_
-        rw [Finset.sum_mul]
-        exact Finset.sum_congr rfl fun p _ => by ring
-    _ = ∑ p ∈ Finset.range n, ∑ k ∈ Finset.range n,
-          e p * (dftKernel n p k * c2rKernel n j k) := Finset.sum_comm
-    _ = ∑ p ∈ Finset.range n, e p * (if j = p then (n : ℂ) else 0) := by
-        refine Finset.sum_congr rfl fun p hp => ?_
-        rw [← Finset.mul_sum]
-        congr 1
-        simp_rw [dftKernel_mul_c2rKernel n p j _ hn]
-        rw [sum_exp_two_pi_div n hn ((j : ℤ) - (p : ℤ))]
-        exact if_congr (dvd_iff_eq_of_lt (n := n) hj (Finset.mem_range.mp hp)) rfl rfl
-    _ = (n : ℂ) * e j := by
-        simp only [mul_ite, mul_zero]
-        rw [Finset.sum_ite_eq]
-        simp [hj]
-        ring
-
 /-- The Hermitian extension of the reduced spectrum of a real sequence reproduces the full forward
 spectrum. -/
 private lemma c2rExtend_r2c (n : ℕ) (x : ℕ → ℝ) (hn : 0 < n) {k : ℕ} (hk : k < n) :
@@ -160,10 +104,8 @@ every in-range output index. -/
 theorem c2r_r2c (n : ℕ) (x : ℕ → ℝ) (j : ℕ) (hn : 0 < n) (hj : j < n) :
     c2r n (r2c n x) j = (n : ℝ) * x j := by
   unfold c2r
-  show (∑ k ∈ Finset.range n, c2rExtend n (r2c n x) k * c2rKernel n j k).re = (n : ℝ) * x j
   rw [Finset.sum_congr rfl fun k hk => by
-    rw [c2rExtend_r2c n x hn (Finset.mem_range.mp hk)]]
-  rw [dft_backward n hn (fun p => (x p : ℂ)) j hj]
+    rw [c2rExtend_r2c n x hn (Finset.mem_range.mp hk)], dft_backward n _ j hj]
   simp only [Complex.mul_re, Complex.natCast_re, Complex.natCast_im, Complex.ofReal_re,
     Complex.ofReal_im, mul_zero, sub_zero]
 

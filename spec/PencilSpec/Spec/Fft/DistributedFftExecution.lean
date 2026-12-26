@@ -216,34 +216,23 @@ private theorem standalonePreflightErrors_apply {run : Run} {kind : Execution}
       simpa [hall] using h
     exact (congrFun hfun r).symm
 
-private theorem resourceError_none_implies_nonstatic {run : Run} {sameType : Bool}
-    {x : Member α} {ws : Workspace} {structural : Option Error} {descriptorReady : Bool}
-    (h : resourceError run sameType x ws structural descriptorReady = none) :
-    (run.inPlace && !sameType) = false := by
-  unfold resourceError at h
-  split_ifs at h with hstatic <;> simp_all
-
-private theorem resourceError_unready_exact {run : Run} {sameType : Bool}
-    {x : Member α} {ws : Workspace} {structural : Option Error}
-    (h : (run.inPlace && !sameType) = false) :
-    resourceError run sameType x ws structural false = some .otherPreflight := by
-  unfold resourceError
-  split_ifs <;> simp_all
-
-private theorem resourceError_structural_isSome {run : Run} {sameType : Bool}
-    {x : Member α} {ws : Workspace} {e : Error} {ready : Bool} :
-    (resourceError run sameType x ws (some e) ready).isSome = true := by
-  unfold resourceError
-  split_ifs <;> simp_all
-
-private theorem resourceError_structural_subsumed_ready {run : Run} {sameType : Bool}
-    {x : Member α} {ws : Workspace} {e : Error} {ready : Bool}
-    (h : resourceError run sameType x ws (some .otherPreflight) ready = some e) :
-    resourceError run sameType x ws = some e ∨
-      resourceError run sameType x ws none false = some e := by
-  cases ready with
-  | false => cases hip : run.inPlace <;> cases hsk : sameType <;> simp_all [resourceError]
-  | true => exact resource_structural_subsumed h
+/-- `RunContract` admits every error that the agreed preflight reports, including the fallback. -/
+private theorem resourceError_getD_subsumed {run : Run} {sameType : Bool} {x : Member α}
+    {ws : Workspace} {structural : Option Error} {ready : Bool}
+    (hstructural : structural = none ∨ structural = some .otherPreflight) :
+    let e := (resourceError run sameType x ws structural ready).getD .otherPreflight
+    resourceError run sameType x ws = some e ∨ resourceError run sameType x ws none false = some e := by
+  cases hr : resourceError run sameType x ws structural ready with
+  | some e =>
+    rcases hstructural with rfl | rfl <;> cases ready
+    · exact .inr hr
+    · exact .inl hr
+    · exact .inr (by simpa [resourceError] using hr)
+    · exact resource_structural_subsumed hr
+  | none =>
+    right
+    unfold resourceError at hr ⊢
+    split_ifs at hr ⊢ <;> simp_all
 
 theorem checkedStandaloneRun_refines_runContract [NeZero n]
     (run : Run) (kind : Execution) (expected : Fin n → α)
@@ -258,64 +247,25 @@ theorem checkedStandaloneRun_refines_runContract [NeZero n]
       RunContract run kind (expected origin) .ipPanic (x origin) (y origin) (ws origin) (next origin)) ∧
     (∀ out, outcome = .completed out →
       ∀ r, RunContract run kind (expected r) out (x r) (y r) (ws r) (next r)) := by
-  revert h
-  cases outcome with
-  | preflightRejected actual =>
-    intro h
-    simp [CheckedStandaloneRun] at h
-    rcases h with ⟨husable, hstructural, hcontract⟩
-    refine ⟨?_, fun _ heq => (by cases heq), fun _ heq => (by cases heq)⟩
-    rintro errors ⟨⟩
-    cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
-    | none => simp only [hpre] at hcontract
-    | some errs =>
-      simp only [hpre] at hcontract
-      rcases hcontract with ⟨herrors, hpersistent⟩
-      intro r
-      rw [herrors]
+  obtain ⟨husable, hstructural, hcontract⟩ := h
+  refine ⟨?_, ?_, ?_⟩
+  · rintro errors rfl r
+    dsimp only at hcontract
+    split at hcontract
+    · next errs hpre =>
+      obtain ⟨rfl, hpersistent⟩ := hcontract
       refine ⟨husable r, ?_, hpersistent r⟩
-      have hvalue := standalonePreflightErrors_apply hpre r
-      cases herror : resourceError run (kind == .sameType) (x r) (ws r)
-          (structural r) descriptorReady with
-      | some e =>
-        have hreported : resourceError run (kind == .sameType) (x r) (ws r)
-            (structural r) descriptorReady = some (errs r) := by
-          simpa [show errs r = e by simpa [herror] using hvalue] using herror
-        rcases hstructural r with hnone | hother
-        · cases descriptorReady
-          · right; simpa [hnone] using hreported
-          · left; simpa [hnone] using hreported
-        · simpa only [runPreflightError_serial] using
-            (resourceError_structural_subsumed_ready (by simpa [hother] using hreported))
-      | none =>
-        have hcode : errs r = .otherPreflight := by simpa [herror] using hvalue
-        rcases hstructural r with hnone | hother
-        · right
-          have hstatic := resourceError_none_implies_nonstatic (by simpa [hnone] using herror)
-          simpa [hcode] using (resourceError_unready_exact (run := run)
-            (sameType := kind == .sameType) (x := x r) (ws := ws r) (structural := none) hstatic)
-        · have hsome := resourceError_structural_isSome (run := run)
-            (sameType := kind == .sameType) (x := x r) (ws := ws r) (e := .otherPreflight)
-            (ready := descriptorReady)
-          rw [hother] at herror; rw [herror] at hsome; cases hsome
-  | unwound origin =>
-    intro h
-    simp [CheckedStandaloneRun] at h
-    rcases h with ⟨_, _, hcontract⟩
-    refine ⟨fun _ heq => (by cases heq), ?_, fun _ heq => (by cases heq)⟩
-    rintro o ⟨⟩
-    cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
-    | none => simp only [hpre] at hcontract; exact hcontract
-    | some _ => simp only [hpre] at hcontract
-  | completed result =>
-    intro h
-    simp [CheckedStandaloneRun] at h
-    rcases h with ⟨_, _, hcontract⟩
-    refine ⟨fun _ heq => (by cases heq), fun _ heq => (by cases heq), ?_⟩
-    rintro out ⟨⟩
-    cases hpre : standalonePreflightErrors run kind x ws structural descriptorReady with
-    | none => simp only [hpre] at hcontract; exact hcontract.2.2
-    | some _ => simp only [hpre] at hcontract
+      simpa only [runPreflightError_serial, standalonePreflightErrors_apply hpre r] using
+        resourceError_getD_subsumed (hstructural r)
+    · exact hcontract.elim
+  · rintro origin rfl
+    dsimp only at hcontract
+    split at hcontract
+    exacts [hcontract, hcontract.elim]
+  · rintro out rfl
+    dsimp only at hcontract
+    split at hcontract
+    exacts [hcontract.2.2, hcontract.elim]
 
 theorem checkedStandaloneRun_unusable_rejected [NeZero n]
     (run : Run) (kind : Execution) (expected : Fin n → α)
@@ -369,17 +319,9 @@ theorem checkedStandaloneRun_pins_structural_before_inPlaceOnly
       (hloc : resourceError run' (kind == .sameType) (x r) (ws r) (structural r) true = some e) :
       (standalonePreflightErrors run' kind x ws structural true).map
         (fun errs => errs r) = some e := by
-    have hnot : ¬ ∀ s, resourceError run' (kind == .sameType) (x s) (ws s)
-        (structural s) true = none := by
-      intro hall
-      have h := hall r
-      rw [hloc] at h
-      cases h
-    unfold standalonePreflightErrors
-    by_cases hall : ∀ s, resourceError run' (kind == .sameType) (x s) (ws s)
-        (structural s) true = none
-    · exact (hnot hall).elim
-    · simp [hall, hloc]
+    simp only [standalonePreflightErrors, runPreflightError_serial]
+    rw [ite_eq_right fun hall => by simp [hall r] at hloc]
+    simp [hloc]
   exact ⟨hMap run .otherPreflight hLocal, hLate,
     hMap overlapRun .unsupported hOverlapLocal⟩
 
