@@ -11,9 +11,9 @@ transform kernel nor a native FFTW binding of its own.
 - Default features: no MPI. Exposes `FftReal` and `R2rScalar`. Local C2C, R2C,
   C2R, DCT/DST-I..IV, and DHT transforms live in `tenferro-fft`.
 - `system`: selects `rsmpi-rt` 0.9.0's system backend and implies `distributed`
-  (adding MPI, `pencil-array`, and `tenferro-fft`/`tenferro-cpu`/`tenferro-tensor`
-  pinned at git revision `094f1b9`). Requires native MPI headers, `mpicc`, and
-  libclang built and run against one MPI implementation. See
+  (adding MPI, `pencil-array`, and exact crates.io pins of `tenferro-fft` 0.18.0,
+  `tenferro-cpu` 0.17.0, and `tenferro-tensor` 0.17.0). Requires native MPI
+  headers, `mpicc`, and libclang built and run against one MPI implementation. See
   [Choosing the MPI backend](https://github.com/tensor4all/pencil-rs#choosing-the-mpi-backend).
   No `runtime` backend is offered.
 - `distributed`: enables the MPI API without selecting an `rsmpi-rt` backend.
@@ -27,10 +27,9 @@ transform kernel nor a native FFTW binding of its own.
   missing runtimes or thread libraries rather than falling back to CPU; stage
   planning failures likewise error during plan construction.
 
-The git pin carries [the length-one scratch reuse fix](https://github.com/tensor4all/tenferro-rs/pull/3122)
-absent from `tenferro-fft` 0.14.0 on crates.io. Replace the pin with a
-compatible crates.io release before publishing, following
-[RELEASING.md](../../RELEASING.md).
+The collective descriptor records all three tenferro versions. Ranks built
+with different pins reject each other's plans. See [RELEASING.md](../../RELEASING.md)
+for the checks required when updating the pins.
 
 ## Distributed transforms
 

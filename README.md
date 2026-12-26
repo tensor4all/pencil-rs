@@ -56,9 +56,9 @@ Each local stage folds buffers into column-major `[leading, line, trailing]`
 views warmed in both directions at construction (length-one real stages warm
 reusable pool scratch so steady-state execution stays allocation-free, verified
 against zero-extent controls up to logical rank 9). The distributed backend pins
-`tenferro-fft`, `tenferro-cpu`, and `tenferro-tensor` at git revision `094f1b9`
-for [the length-one scratch reuse fix](https://github.com/tensor4all/tenferro-rs/pull/3122)
-missing from `0.14.0` (replace before release per [RELEASING.md](RELEASING.md)).
+three crates.io releases: `tenferro-fft` 0.18.0, `tenferro-cpu` 0.17.0, and
+`tenferro-tensor` 0.17.0. The collective descriptor includes all three versions
+so ranks with different backends reject the plan before execution.
 The `local-fft` CI job verifies that `--no-default-features` and the weak
 `--features fftw` pull in neither `tenferro-*` nor MPI, while
 `--features system,fftw` enables `tenferro-fft/fftw`.

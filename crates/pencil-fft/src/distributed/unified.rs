@@ -61,11 +61,9 @@ fn norm_word(norm: FftNorm) -> u64 {
     }
 }
 
-/// First 16 hexadecimal digits of the pinned tenferro-rs revision.
-///
-/// The pin is part of the collective descriptor, so ranks that resolve
-/// different tenferro revisions reject each other instead of mixing plans.
-const TENFERRO_REVISION_TAG: u64 = 0x094f_1b9b_f8bd_72d4;
+/// Two reserved bytes, then the minor and patch bytes of the pinned `0.x.y`
+/// releases of `tenferro-fft`, `tenferro-cpu`, and `tenferro-tensor`, in order.
+const TENFERRO_REVISION_TAG: u64 = u64::from_be_bytes([0, 0, 18, 0, 17, 0, 17, 0]);
 
 /// Per-call execution options, agreed with the plan descriptor before payload communication.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
