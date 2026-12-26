@@ -1616,8 +1616,8 @@ fn begin_run<const N: usize, const M: usize>(
         &core.descriptor,
         || run.validate(in_place, core.layout.transpose_method),
         || {
-            check_execution_engine(engine, core.backend)?;
-            preflight()
+            preflight()?;
+            check_execution_engine(engine, core.backend)
         },
     )
 }

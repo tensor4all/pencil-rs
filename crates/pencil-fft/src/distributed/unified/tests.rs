@@ -256,15 +256,17 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         let mut in_place_only = plan
             .allocate_in_place_workspace()
             .expect("in-place workspace");
-        match plan.forward_into(
-            &source,
-            &mut destination,
-            &mut in_place_only,
-            &MpiFftRunOptions::default(),
-            &mut engine,
-        ) {
-            Err(MpiFftError::Fft(FftError::WorkspaceMismatch)) => {}
-            other => panic!("an intermediate-free workspace was not rejected: {other:?}"),
+        for candidate in [&mut engine, &mut other] {
+            match plan.forward_into(
+                &source,
+                &mut destination,
+                &mut in_place_only,
+                &run,
+                candidate,
+            ) {
+                Err(MpiFftError::Fft(FftError::WorkspaceMismatch)) => {}
+                other => panic!("workspace mismatch must precede engine rejection: {other:?}"),
+            }
         }
 
         // A fresh carrier still round-trips, so poisoning is per carrier.
