@@ -1,5 +1,5 @@
-import PencilSpec.Algorithm.Array.RegionWalk
-import PencilSpec.Algorithm.Array.SpatialRemap
+import PencilSpec.Algorithm.Array.RegionWalk.Core
+import PencilSpec.Algorithm.Array.SpatialRemap.Routing
 import PencilSpec.Spec.Array.Collectives
 
 /-! `gather_layout` in `crates/pencil-array/src/collectives.rs`. `advance_coordinates` visits the
@@ -7,11 +7,12 @@ last grid axis fastest. -/
 
 namespace PencilSpec.Algorithm.Array.Collectives
 
-open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Array.Transpose PencilSpec.Algorithm.Array.TransposeBuffer PencilSpec.Algorithm.Array.TransposeDistributed PencilSpec.Algorithm.Array.TransposeExchange PencilSpec.Algorithm.Array.RegionWalk PencilSpec.Algorithm.Array.SpatialRemap
+open ArrayLayout Transpose.LayoutAndLocal Transpose.FusedPlan TransposeBuffer TransposeDistributed
+  TransposeExchange RegionWalk.Core SpatialRemap.Routing
 
 namespace Gather
 
-open Finset SpatialRemapRouting
+open Finset
 
 section Grid
 
@@ -33,7 +34,7 @@ def ordinal (g c : Fin M → ℕ) : ℕ := finColOff M (lastFirst g) (lastFirst 
 /-- Reverse the axes to reuse the first-axis-fastest carry in `advanceOuter`. The offset component
 is unused. -/
 def advance (g c : Fin M → ℕ) : Fin M → ℕ :=
-  lastFirst (RegionWalk.advanceOuter M (lastFirst g) (fun _ => 0) ⟨lastFirst c, 0⟩).counter
+  lastFirst (RegionWalk.Core.advanceOuter M (lastFirst g) (fun _ => 0) ⟨lastFirst c, 0⟩).counter
 
 def coordsAt (g : Fin M → ℕ) : ℕ → (Fin M → ℕ)
   | 0 => fun _ => 0
@@ -42,27 +43,27 @@ def coordsAt (g : Fin M → ℕ) : ℕ → (Fin M → ℕ)
 theorem coordsAt_spec (g : Fin M → ℕ) (hpos : ∀ a, 0 < g a) (k : ℕ)
     (hk : k < gridSize g) : (∀ a, coordsAt g k a < g a) ∧ ordinal g (coordsAt g k) = k := by
   induction k with
-  | zero => exact ⟨hpos, RegionWalk.finColOff_zero M (lastFirst g)⟩
+  | zero => exact ⟨hpos, RegionWalk.Core.finColOff_zero M (lastFirst g)⟩
   | succ k ih =>
     obtain ⟨hb, hr⟩ := ih (by omega)
     have hnext : finColOff M (lastFirst g) (lastFirst (coordsAt g k)) + 1 < ∏ j, lastFirst g j := by
       rw [prod_lastFirst, ← ordinal, hr]; exact hk
-    obtain ⟨h, hoff, -⟩ := RegionWalk.advanceOuter_spec M (lastFirst g) (fun _ => 0)
+    obtain ⟨h, hoff, -⟩ := RegionWalk.Core.advanceOuter_spec M (lastFirst g) (fun _ => 0)
       ⟨lastFirst (coordsAt g k), 0⟩ 0 (fun i => hb i.rev) hnext (by simp)
     refine ⟨fun a => ?_, ?_⟩
     · simpa [coordsAt, advance, lastFirst] using h a.rev
     · simp only [coordsAt, ordinal, advance, reverse_twice]
       exact hoff.trans (congrArg Nat.succ hr)
 
-private theorem carry_wrap : (n : ℕ) → (ext : Fin n → ℕ) → (cur : RegionWalk.Cursor n) →
+private theorem carry_wrap : (n : ℕ) → (ext : Fin n → ℕ) → (cur : RegionWalk.Core.Cursor n) →
     (∀ j, cur.counter j + 1 = ext j) →
-      (RegionWalk.advanceOuter n ext (fun _ => 0) cur).counter = fun _ => 0
+      (RegionWalk.Core.advanceOuter n ext (fun _ => 0) cur).counter = fun _ => 0
   | 0, _, _, _ => by funext j; exact j.elim0
   | n + 1, ext, cur, hc => by
     have noNext : ¬ (cur.counter 0 + 1 < ext 0) := by rw [hc]; exact Nat.lt_irrefl _
     have ih := carry_wrap n (fun i => ext i.succ)
       ⟨fun i => cur.counter i.succ, cur.offset - cur.counter 0 * 0⟩ (fun i => hc i.succ)
-    simp only [RegionWalk.advanceOuter, noNext, ↓reduceIte, ih]
+    simp only [RegionWalk.Core.advanceOuter, noNext, ↓reduceIte, ih]
     funext i
     refine Fin.cases ?_ (fun j => ?_) i <;> rfl
 
@@ -576,8 +577,6 @@ end Reduction
 /-! ## Gather refinement to `PencilSpec.Spec.Array.Collectives` -/
 
 namespace Gather
-
-open SpatialRemapRouting
 
 /-- Source storage adapter for `Gather.gather_refines_spec`. -/
 noncomputable def gatherSrcBuf {N M R : ℕ} {α : Type}

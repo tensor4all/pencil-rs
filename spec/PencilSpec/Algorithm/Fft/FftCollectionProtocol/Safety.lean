@@ -1,4 +1,7 @@
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 
 /-! The concrete protocol refines `Spec.Fft.DistributedFftExecution`: every single call meets `RunContract`, an
 in-flight carrier stutters on its snapshot, and the collection machine refines
@@ -6,7 +9,8 @@ in-flight carrier stutters on its snapshot, and the collection machine refines
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution PencilSpec.Spec.Protocol
-open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model
+open FftCollectionProtocol.WireEntry FftCollectionProtocol.RouteWalk FftCollectionProtocol.SingleRun
+  FftCollectionProtocol.Collection
 
 variable {n m : ℕ} {α : Type}
 

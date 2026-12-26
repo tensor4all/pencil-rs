@@ -1,20 +1,23 @@
 import PencilSpec.Spec.Fft.Dft
 import PencilSpec.Spec.Fft.FftApi
 import PencilSpec.Spec.Fft.DistributedFft
-import PencilSpec.Algorithm.Fft.DistributedFftRoute
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageTransitions
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
 
 /-! R2R and DHT request validation of `pencil-fft`. An R2R plan validates its options in two
 stages: - `r2rRequestValidate` is `r2r_request` (`real_same.rs`): a given shape is
 `Unsupported`, the signed axes resolve through `Spec.Fft.FftApi.resolveAxes`
 (`InvalidAxes`/`DuplicateAxes`, both `Error.invalidAxes`), the kind count is one or one per
 listed axis (`InvalidKinds`), and kinds bind to axes in listed order
-(`Algorithm.Fft.DistributedFftRoute.bindKinds`). -/
+(`Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds`). -/
 
 namespace PencilSpec.Algorithm.Fft.R2rRequest
 
 open PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.FftApi
 open PencilSpec.Spec.Fft.DistributedFft (Error Coord r2rError r2rErrorBounded)
-open PencilSpec.Algorithm.Fft.DistributedFftRoute (bindKinds)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution (bindKinds)
 
 variable {N : ℕ}
 
@@ -269,13 +272,13 @@ theorem r2rPrepareValidate_fold_failure_precedes_later_invalid_shape :
 
 /-- Same-type plans route over a permutation of the resolved axes. -/
 theorem sameType_stage_axes_perm {M : ℕ} [NeZero N] (hMN : M < N)
-    (input : DistributedFftRoute.StageLayout N M) (hcan : DistributedFftRoute.Canonical input)
+    (input : DistributedFftRoute.StageRoute.StageLayout N M) (hcan : DistributedFftRoute.StageRoute.Canonical input)
     (resolved : List (Fin N)) (hnd : resolved.Nodup) (hne : resolved ≠ []) (n : ℕ) (pd : Bool) :
-    ∃ parts, DistributedFftRoute.unifiedBuildRoute input resolved hne none n pd = some parts ∧
-      (parts.stages.map DistributedFftRoute.RouteStage.axis).Perm resolved := by
+    ∃ parts, DistributedFftRoute.UnifiedBuildRoute.unifiedBuildRoute input resolved hne none n pd = some parts ∧
+      (parts.stages.map DistributedFftRoute.StageRoute.RouteStage.axis).Perm resolved := by
   obtain ⟨parts, hp, hmap, -⟩ :=
-    DistributedFftRoute.unifiedBuildRoute_sameType hMN input hcan resolved hne n pd
-  exact ⟨parts, hp, hmap ▸ DistributedFftRoute.transverse_perm_none resolved hnd⟩
+    DistributedFftRoute.UnifiedBuildRoute.unifiedBuildRoute_sameType hMN input hcan resolved hne n pd
+  exact ⟨parts, hp, hmap ▸ DistributedFftRoute.RouteExecution.transverse_perm_none resolved hnd⟩
 
 /-- The hypotheses are satisfiable: listed axes `[1, 0]` route ascending, DCT-I on the three-point
 axis and DCT-II on the two-point axis are accepted. -/

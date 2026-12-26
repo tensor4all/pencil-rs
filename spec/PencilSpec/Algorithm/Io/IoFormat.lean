@@ -2,7 +2,8 @@ import PencilSpec.Spec.Array.Distribution
 import PencilSpec.Spec.Array.ArrayOps
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.Transpose
+import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+import PencilSpec.Algorithm.Array.Transpose.FusedPlan
 import PencilSpec.Algorithm.Array.TransposeDistributed
 import PencilSpec.Algorithm.Array.Preflight
 
@@ -407,7 +408,7 @@ variable {M : ℕ} (P : PencilDist N M) (perm : Equiv.Perm (Fin N)) (extra : Lis
 
 /-- Use the actual interval for each decomposed axis, without assuming the floor partition rule.
 This also covers the singleton serial distribution. -/
-noncomputable def rankLayout (c : Fin M → ℕ) : Transpose.Layout N := by
+noncomputable def rankLayout (c : Fin M → ℕ) : Transpose.LayoutAndLocal.Layout N := by
   classical
   exact ⟨fun a => if h : ∃ t, P.decomp t = a then (P.axisPart h.choose).lo (c h.choose) else 0,
     fun a => if h : ∃ t, P.decomp t = a then (P.axisPart h.choose).hi (c h.choose) else P.globalShape a,
@@ -423,7 +424,7 @@ private theorem relative_spec {c : Fin M → ℕ} {g : Fin N → ℕ} (h : P.Own
     relative P perm c g a < (rankLayout P perm c).ext a ∧
     (rankLayout P perm c).lo a + relative P perm c g a = g a := by
   classical
-  simp only [relative, Transpose.Layout.ext, rankLayout]
+  simp only [relative, Transpose.LayoutAndLocal.Layout.ext, rankLayout]
   split
   · rename_i ha
     have b := h.2.2 ha.choose

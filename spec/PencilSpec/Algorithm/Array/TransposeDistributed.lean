@@ -2,7 +2,8 @@ import Mathlib.Algebra.BigOperators.Fin
 import Mathlib.Algebra.Order.BigOperators.GroupWithZero.Finset
 import Mathlib.Data.Fintype.Card
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.Transpose
+import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+import PencilSpec.Algorithm.Array.Transpose.FusedPlan
 import PencilSpec.Algorithm.Array.TransposeBuffer
 import PencilSpec.Spec.Array.Distribution
 
@@ -12,7 +13,7 @@ proves end-to-end value preservation across ranks. -/
 
 namespace PencilSpec.Algorithm.Array.TransposeDistributed
 
-open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Array.Transpose PencilSpec.Algorithm.Array.TransposeBuffer
+open ArrayLayout Transpose.LayoutAndLocal Transpose.FusedPlan TransposeBuffer
 
 open Finset
 
