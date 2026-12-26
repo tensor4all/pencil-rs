@@ -146,6 +146,33 @@ def successors : Machine n → List (Action n × Machine n)
   | .done cb => [(.terminated, .done cb)]
   | .rejected => [(.terminated, .rejected)]
 
+theorem mem_visit_cases {left : Finset (Fin n)} {ready : Fin n → Bool}
+    {label : Option (Fin n) → Action n} {stay : Finset (Fin n) → Phase n}
+    {advance : Phase n} {pick : left.Nonempty → Fin n} {e : Action n} {t : Phase n}
+    (h : (e, t) ∈ visit left ready label stay advance pick) :
+    (∃ hn : left.Nonempty, t = stay (left.erase (pick hn))) ∨
+      (left = ∅ ∧ t = advance) := by
+  unfold visit at h
+  split at h
+  · next hn =>
+    dsimp only at h
+    split at h
+    · exact Or.inl ⟨hn, (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
+    · cases h
+  · next hn =>
+    exact Or.inr ⟨Finset.not_nonempty_iff_eq_empty.mp hn,
+      (Prod.mk.inj (List.mem_singleton.mp h)).2⟩
+
+theorem mem_active_successors {a : Ranks n} {e : Action n} {s : Machine n}
+    (hall : ¬ ∀ r, atBarrier (a r) = true) (h : (e, s) ∈ successors p (.active a)) :
+    ∃ r q, (e, q) ∈ choices p a r (a r) ∧ s = .active (Function.update a r q) := by
+  simp only [successors, ite_eq_right hall, List.mem_flatMap, List.mem_map,
+    Prod.exists, Prod.mk.injEq] at h
+  obtain ⟨r, _, _, q, hq, he, hs⟩ := h
+  subst e
+  subst s
+  exact ⟨r, q, hq, rfl⟩
+
 def protocol : System (Machine n) where
   init := (· = .enter)
   next s t := ∃ event, (event, t) ∈ successors p s

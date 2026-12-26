@@ -187,21 +187,6 @@ theorem gather_safety (hr : (protocol p).Reachable s) :
 omit [NeZero n] in
 theorem matched (x : Data n) (a b : Message n) (h : rendezvous p x = some (a,b)) : a = b := by
   unfold rendezvous at h
-  split at h
-  · contradiction
-  split at h
-  · rename_i cond
-    simp at cond
-    simp [send, receive, cond.1, cond.2] at h
-    exact h.1.symm.trans h.2
-  · rename_i cond
-    split at h
-    · dsimp only at h
-      split at h
-      · contradiction
-      simp [send, receive] at h
-      simp at cond
-      grind
-    · contradiction
+  split_ifs at h <;> simp_all [send, receive] <;> grind
 
 end PencilSpec.Algorithm.Array.CollectiveProtocol.Safety
