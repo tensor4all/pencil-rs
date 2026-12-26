@@ -24,15 +24,15 @@ order through source checks, compiled imports and negative tests.
 
 | Path | Covers |
 |---|---|
-| [`PencilSpec/Spec/Fft.lean`](PencilSpec/Spec/Fft.lean) | Unnormalized DFT, DHT, and 8 R2R (DCT/DST-I..IV) definitions and inversion theorems |
-| [`PencilSpec/Spec/R2cNd.lean`](PencilSpec/Spec/R2cNd.lean) | Exact Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
-| [`PencilSpec/Spec/Distribution.lean`](PencilSpec/Spec/Distribution.lean) | Abstract `Partition1D` (bounds + unique owner, derived `sum_lengths`, optional `Balanced`), `PencilDist`, `LocalStorageLayout`, kept distinct from concrete `PublicFloorRule` and `PublicColMajorContract` |
-| [`PencilSpec/Spec/Remap.lean`](PencilSpec/Spec/Remap.lean) | Periodic affine `destination -> source` bijection, value preservation, and `SameAffineMap` vs `RawOffsetAgreement` |
-| [`PencilSpec/Spec/Transpose.lean`](PencilSpec/Spec/Transpose.lean) | Local/distributed value preservation, `UniqueValueOrigin`, API state and pre-callback boundaries, transport-specific MPI count and displacement limits, conditional `WellFormedPlanPeers` post-count discharge, initialized workspace requirements, execution preflight, and timing observations with inactive-field constraints |
-| [`PencilSpec/Spec/Collectives.lean`](PencilSpec/Spec/Collectives.lean) | `CollectiveAgree` vs `CollectiveAllValid`, four-stage collective and five-stage P2P preflight contracts, asymmetric local errors, exact monoid partition invariance, `CheckedSumExactOnSuccess`, and `GatherPreservesValues` |
-| [`PencilSpec/Spec/ArrayOps.lean`](PencilSpec/Spec/ArrayOps.lean) | Local array access, pointwise validation, uniform and asymmetric collective norm and map-reduce contracts |
-| [`PencilSpec/Spec/ArrayConstruction.lean`](PencilSpec/Spec/ArrayConstruction.lean) | Axis and decomposition validation, computable permutations, zero-first extra shapes, six-stage topology construction preflight, topology queries, pencil construction order, and arbitrary-coordinate floor ranges |
-| [`PencilSpec/Spec/FftApi.lean`](PencilSpec/Spec/FftApi.lean) | `pencil-fft` public API contracts: axis resolution, real-axis-last / half-spectrum parity ambiguity, `FftNorm`/`R2rNorm`, DCT-I length-1 rejection, and tolerance-bounded endpoint acceptance separated from exact Hermitian symmetry |
+| [`PencilSpec/Spec/Fft/Dft.lean`](PencilSpec/Spec/Fft/Dft.lean) | Unnormalized DFT, DHT, and 8 R2R (DCT/DST-I..IV) definitions and inversion theorems |
+| [`PencilSpec/Spec/Fft/R2cNd.lean`](PencilSpec/Spec/Fft/R2cNd.lean) | Exact Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
+| [`PencilSpec/Spec/Array/Distribution.lean`](PencilSpec/Spec/Array/Distribution.lean) | Abstract `Partition1D` (bounds + unique owner, derived `sum_lengths`, optional `Balanced`), `PencilDist`, `LocalStorageLayout`, kept distinct from concrete `PublicFloorRule` and `PublicColMajorContract` |
+| [`PencilSpec/Spec/Array/Remap.lean`](PencilSpec/Spec/Array/Remap.lean) | Periodic affine `destination -> source` bijection, value preservation, and `SameAffineMap` vs `RawOffsetAgreement` |
+| [`PencilSpec/Spec/Array/Transpose.lean`](PencilSpec/Spec/Array/Transpose.lean) | Local/distributed value preservation, `UniqueValueOrigin`, API state and pre-callback boundaries, transport-specific MPI count and displacement limits, conditional `WellFormedPlanPeers` post-count discharge, initialized workspace requirements, execution preflight, and timing observations with inactive-field constraints |
+| [`PencilSpec/Spec/Array/Collectives.lean`](PencilSpec/Spec/Array/Collectives.lean) | `CollectiveAgree` vs `CollectiveAllValid`, four-stage collective and five-stage P2P preflight contracts, asymmetric local errors, exact monoid partition invariance, `CheckedSumExactOnSuccess`, and `GatherPreservesValues` |
+| [`PencilSpec/Spec/Array/ArrayOps.lean`](PencilSpec/Spec/Array/ArrayOps.lean) | Local array access, pointwise validation, uniform and asymmetric collective norm and map-reduce contracts |
+| [`PencilSpec/Spec/Array/ArrayConstruction.lean`](PencilSpec/Spec/Array/ArrayConstruction.lean) | Axis and decomposition validation, computable permutations, zero-first extra shapes, six-stage topology construction preflight, topology queries, pencil construction order, and arbitrary-coordinate floor ranges |
+| [`PencilSpec/Spec/Fft/FftApi.lean`](PencilSpec/Spec/Fft/FftApi.lean) | `pencil-fft` public API contracts: axis resolution, real-axis-last / half-spectrum parity ambiguity, `FftNorm`/`R2rNorm`, DCT-I length-1 rejection, and tolerance-bounded endpoint acceptance separated from exact Hermitian symmetry |
 
 ### Public API coverage
 
@@ -41,8 +41,8 @@ Lean extracted the Rust implementation or proved that it satisfies the contract.
 
 | `pencil-array` API | Spec module and contract |
 |---|---|
-| `SpatialAxis`, `AxisPermutation`, `Decomposition`, `ExtraShape`, `MpiTopology`, and `Pencil` constructors | [`ArrayConstruction`](PencilSpec/Spec/ArrayConstruction.lean) specifies validation and error precedence, a computable permutation inverse, topology preflight and queries, including the raw rank-coordinate kernel's output-buffer length check, default decomposition, reconfiguration, and ranges at arbitrary coordinates. Native MPI calls remain outside `Spec`. |
-| `Pencil`, `partition_range`, local storage | `Distribution` defines unique ownership and the public floor and column-major rules. [`ArrayOps`](PencilSpec/Spec/ArrayOps.lean) maps `ValidExtra` indices bijectively to flat slots, first axis fastest. |
+| `SpatialAxis`, `AxisPermutation`, `Decomposition`, `ExtraShape`, `MpiTopology`, and `Pencil` constructors | [`ArrayConstruction`](PencilSpec/Spec/Array/ArrayConstruction.lean) specifies validation and error precedence, a computable permutation inverse, topology preflight and queries, including the raw rank-coordinate kernel's output-buffer length check, default decomposition, reconfiguration, and ranges at arbitrary coordinates. Native MPI calls remain outside `Spec`. |
+| `Pencil`, `partition_range`, local storage | `Distribution` defines unique ownership and the public floor and column-major rules. [`ArrayOps`](PencilSpec/Spec/Array/ArrayOps.lean) maps `ValidExtra` indices bijectively to flat slots, first axis fastest. |
 | `get_global`, `local_grid`, external views | `ArrayOps.PublicLocalAccess` ties lookup and grid iteration to one spatial order, independent of empty extra axes. `mutableView_readback` proves lookup sees a write to the corresponding backing slot. |
 | `ManyPencilArray` | `ArrayOps.ManyStep` distinguishes valid, writing and poisoned storage. A complete overwrite can recover a poisoned buffer. Successful writes preserve the inactive tail. |
 | `pointwise2`, `pointwise3`, `pointwise_many`, including views and in-place forms | `ArrayOps` specifies validation order, input indices, atomic validation failure and pure callback results. Only RHS operands may broadcast in place. |
@@ -61,7 +61,7 @@ preflight state preservation, and zeroed inactive transport fields.
 
 ### `pencil-io` persistence
 
-[`IoPersistence`](PencilSpec/Spec/IoPersistence.lean) specifies single
+[`IoPersistence`](PencilSpec/Spec/Io/IoPersistence.lean) specifies single
 operations (assuming prior checks passed without promising later transfer or
 close success):
 
@@ -90,7 +90,7 @@ handle lifetimes).
 
 ### `pencil-io` sessions, catalogs and collections
 
-[`IoSession`](PencilSpec/Spec/IoSession.lean) models MPI and HDF5 stores
+[`IoSession`](PencilSpec/Spec/Io/IoSession.lean) models MPI and HDF5 stores
 with labelled operations (`Step` covers close, drop, and fail-stop cleanup;
 `Protocol.System` erases labels; `aborted` is terminal; a poisoned handle
 permits only close or drop; and the committed prefix survives every non-aborted
@@ -111,7 +111,7 @@ collective progress; fail-stop is terminal).
 
 ### `pencil-fft` distributed transforms
 
-[`DistributedFft`](PencilSpec/Spec/DistributedFft.lean) separates exact
+[`DistributedFft`](PencilSpec/Spec/Fft/DistributedFft.lean) separates exact
 transforms from resource state (standalone `irfftn` runs backward C2R in
 `forward_into` and forward R2C in `inverse_into`):
 
@@ -142,7 +142,7 @@ on usable same-plan objects are omitted). Per-rank `RunContract` keeps
 `descriptorReady = false`, while `CheckedStandaloneRun` and
 `CheckedStandaloneCall` add multi-rank `otherPreflight` mapping, uniform
 unready-descriptor rejection past the static in-place gate, and injective
-header agreement (`Spec.DistributedFft.Error` documents the Rust mapping;
+header agreement (`Spec.Fft.DistributedFft.Error` documents the Rust mapping;
 timing magnitudes, IEEE rounding, allocations, MPI progress, and non-returning
 local in-place panics are unmodeled).
 
@@ -150,34 +150,34 @@ local in-place panics are unmodeled).
 
 | Path | Covers |
 |---|---|
-| [`PencilSpec/Algorithm/ArrayLayout.lean`](PencilSpec/Algorithm/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
-| [`PencilSpec/Algorithm/ArrayOps.lean`](PencilSpec/Algorithm/ArrayOps.lean) | Pointwise strides and validation, the local grid odometer, `ManyPencilArray` write guards, and scaled and streaming norms |
-| [`PencilSpec/Algorithm/IoFormat.lean`](PencilSpec/Algorithm/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, `checkedPrefix` to `checkedPrefixProduct`, scalar classification into `CatalogScalarContract`, HDF5 metadata agreement and collection preflight |
-| [`PencilSpec/Algorithm/IoChunkedRaw.lean`](PencilSpec/Algorithm/IoChunkedRaw.lean) | Chunked MPI (`PNCHUNK4`) header size, rank counts and offsets, the scan and read model refining `ChunkedFileContract` and `ChunkedReadContract`, and raw MPI bounds, big-endian component reversal and decoding refining `RawReadContract` |
-| [`PencilSpec/Algorithm/IoControls.lean`](PencilSpec/Algorithm/IoControls.lean) | Serial HDF5 layout error order, HDF5 chunk/filter acceptance (`hdf5ControlsValid`) and its injective control words, HDF5 session paths on bytes refining `Hdf5TreeWalk.validPathImpl` on UTF-8, MPI-IO descriptor size mapped into `OptionsControlInput`, strictly ordered hints, named catalog lengths against `NamedScan.encodeCatalog`, and named failure status decoding with its projection to `NamedScan.ScanStatus` |
-| [`PencilSpec/Algorithm/IoSession/NamedScan.lean`](PencilSpec/Algorithm/IoSession/NamedScan.lean) | Named MPI record acceptance, the `Decision.toCatalogScalarOutcome` projection, bounded container scan, catalog encoding and the broadcast scan trace. `inspect_refines_namedCatalogRecordContract` maps decisions after successful header, body and marker reads to `NamedCatalogRecordContract`. |
-| [`PencilSpec/Algorithm/IoSession/Hdf5TreeWalk.lean`](PencilSpec/Algorithm/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
-| [`PencilSpec/Algorithm/IoSession/Protocol.lean`](PencilSpec/Algorithm/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.IoSession` |
-| [`PencilSpec/Algorithm/IoSession/Mutations.lean`](PencilSpec/Algorithm/IoSession/Mutations.lean) | Five session mutations and three positive witnesses |
-| [`PencilSpec/Algorithm/SpatialRemap.lean`](PencilSpec/Algorithm/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Remap` |
-| [`PencilSpec/Algorithm/Transpose.lean`](PencilSpec/Algorithm/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) and axis-fused plan (`FusedPlan`: `fuseAxes`, `fuseAxes_offsetPairs_eq`, `fuseAxes_offsetPairs_getElem`, `fuseAxes_head_dstStride_one`, `fuseAxes_exists_srcStride_one`, `fusedSrcUnitAxis_isSome`) refining `Spec.Transpose` |
-| [`PencilSpec/Algorithm/TransposeBuffer.lean`](PencilSpec/Algorithm/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
-| [`PencilSpec/Algorithm/TransposeDistributed.lean`](PencilSpec/Algorithm/TransposeDistributed.lean) | Distributed transpose region agreement, `Pencil.toPencilDist`, and unique destination writers |
-| [`PencilSpec/Algorithm/TransposeExchange.lean`](PencilSpec/Algorithm/TransposeExchange.lean) | Flat send/exchange/unpack and `skip_self` value preservation (covering both out-of-place `AllToAllvTransposePlan` with zeroed self MPI counts and `PointToPointTransposePlan`) refining `Spec.Transpose` |
-| [`PencilSpec/Algorithm/RegionWalk.lean`](PencilSpec/Algorithm/RegionWalk.lean) | Contiguous/strided loop cursor, lane-to-storage correspondence, cache-oblivious 2D divide-and-conquer (`copy_2d_oblivious_with`) recursive `List.Perm` visitation completeness (`obliviousVisit_perm`, `obliviousVisit_nodup`, `obliviousVisit_mem_iff`), all six 3D `copy_region_between` `Strided2d` paths (`oblivious_between_3d_strided2d_offsets`), and wire-axis permutation invariance (`permuteLayout_off`, `permuteLayout_self_stride_zero`, `permuteRegion_size`, `permuted_pack_unpack_roundtrip`, `permuted_pack_unpack_exchange_loop`, `permuted_packed_self_loop`) |
-| [`PencilSpec/Algorithm/Reductions/DhtViaC2c.lean`](PencilSpec/Algorithm/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
-| [`PencilSpec/Algorithm/Reductions/R2rViaC2c.lean`](PencilSpec/Algorithm/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
-| [`PencilSpec/Algorithm/Preflight.lean`](PencilSpec/Algorithm/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Collectives` |
-| [`PencilSpec/Algorithm/Collectives.lean`](PencilSpec/Algorithm/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Collectives` |
-| [`PencilSpec/Algorithm/FloatCollectives.lean`](PencilSpec/Algorithm/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Collectives` excludes float sums |
-| [`PencilSpec/Algorithm/DistributedFftRoute.lean`](PencilSpec/Algorithm/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.DistributedFft.globalTransform` |
-| [`PencilSpec/Algorithm/SpectrumValidation.lean`](PencilSpec/Algorithm/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.DistributedFft.SpectrumAccepted` |
-| [`PencilSpec/Algorithm/R2rRequest.lean`](PencilSpec/Algorithm/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
-| [`PencilSpec/Algorithm/FftCollectionProtocol/`](PencilSpec/Algorithm/FftCollectionProtocol/) | Header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`, single-run transactions refining `CheckedStandaloneRun`, the collection protocol, progress, ten mutations and two witnesses |
+| [`PencilSpec/Algorithm/Array/ArrayLayout.lean`](PencilSpec/Algorithm/Array/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
+| [`PencilSpec/Algorithm/Array/ArrayOps.lean`](PencilSpec/Algorithm/Array/ArrayOps.lean) | Pointwise strides and validation, the local grid odometer, `ManyPencilArray` write guards, and scaled and streaming norms |
+| [`PencilSpec/Algorithm/Io/IoFormat.lean`](PencilSpec/Algorithm/Io/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, `checkedPrefix` to `checkedPrefixProduct`, scalar classification into `CatalogScalarContract`, HDF5 metadata agreement and collection preflight |
+| [`PencilSpec/Algorithm/Io/IoChunkedRaw.lean`](PencilSpec/Algorithm/Io/IoChunkedRaw.lean) | Chunked MPI (`PNCHUNK4`) header size, rank counts and offsets, the scan and read model refining `ChunkedFileContract` and `ChunkedReadContract`, and raw MPI bounds, big-endian component reversal and decoding refining `RawReadContract` |
+| [`PencilSpec/Algorithm/Io/IoControls.lean`](PencilSpec/Algorithm/Io/IoControls.lean) | Serial HDF5 layout error order, HDF5 chunk/filter acceptance (`hdf5ControlsValid`) and its injective control words, HDF5 session paths on bytes refining `Hdf5TreeWalk.validPathImpl` on UTF-8, MPI-IO descriptor size mapped into `OptionsControlInput`, strictly ordered hints, named catalog lengths against `NamedScan.encodeCatalog`, and named failure status decoding with its projection to `NamedScan.ScanStatus` |
+| [`PencilSpec/Algorithm/Io/IoSession/NamedScan.lean`](PencilSpec/Algorithm/Io/IoSession/NamedScan.lean) | Named MPI record acceptance, the `Decision.toCatalogScalarOutcome` projection, bounded container scan, catalog encoding and the broadcast scan trace. `inspect_refines_namedCatalogRecordContract` maps decisions after successful header, body and marker reads to `NamedCatalogRecordContract`. |
+| [`PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean`](PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
+| [`PencilSpec/Algorithm/Io/IoSession/Protocol.lean`](PencilSpec/Algorithm/Io/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.Io.IoSession` |
+| [`PencilSpec/Algorithm/Io/IoSession/Mutations.lean`](PencilSpec/Algorithm/Io/IoSession/Mutations.lean) | Five session mutations and three positive witnesses |
+| [`PencilSpec/Algorithm/Array/SpatialRemap.lean`](PencilSpec/Algorithm/Array/SpatialRemap.lean) | Affine remap (`i128` bounds, residue reduction), binary-search ownership, checked peer slots, and value preservation refining `Spec.Array.Remap` |
+| [`PencilSpec/Algorithm/Array/Transpose.lean`](PencilSpec/Algorithm/Array/Transpose.lean) | Local transpose value-level correctness (`LocalTransposePlan::execute_views`) and axis-fused plan (`FusedPlan`: `fuseAxes`, `fuseAxes_offsetPairs_eq`, `fuseAxes_offsetPairs_getElem`, `fuseAxes_head_dstStride_one`, `fuseAxes_exists_srcStride_one`, `fusedSrcUnitAxis_isSome`) refining `Spec.Array.Transpose` |
+| [`PencilSpec/Algorithm/Array/TransposeBuffer.lean`](PencilSpec/Algorithm/Array/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
+| [`PencilSpec/Algorithm/Array/TransposeDistributed.lean`](PencilSpec/Algorithm/Array/TransposeDistributed.lean) | Distributed transpose region agreement, `Pencil.toPencilDist`, and unique destination writers |
+| [`PencilSpec/Algorithm/Array/TransposeExchange.lean`](PencilSpec/Algorithm/Array/TransposeExchange.lean) | Flat send/exchange/unpack and `skip_self` value preservation (covering both out-of-place `AllToAllvTransposePlan` with zeroed self MPI counts and `PointToPointTransposePlan`) refining `Spec.Array.Transpose` |
+| [`PencilSpec/Algorithm/Array/RegionWalk.lean`](PencilSpec/Algorithm/Array/RegionWalk.lean) | Contiguous/strided loop cursor, lane-to-storage correspondence, cache-oblivious 2D divide-and-conquer (`copy_2d_oblivious_with`) recursive `List.Perm` visitation completeness (`obliviousVisit_perm`, `obliviousVisit_nodup`, `obliviousVisit_mem_iff`), all six 3D `copy_region_between` `Strided2d` paths (`oblivious_between_3d_strided2d_offsets`), and wire-axis permutation invariance (`permuteLayout_off`, `permuteLayout_self_stride_zero`, `permuteRegion_size`, `permuted_pack_unpack_roundtrip`, `permuted_pack_unpack_exchange_loop`, `permuted_packed_self_loop`) |
+| [`PencilSpec/Algorithm/Fft/Reductions/DhtViaC2c.lean`](PencilSpec/Algorithm/Fft/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
+| [`PencilSpec/Algorithm/Fft/Reductions/R2rViaC2c.lean`](PencilSpec/Algorithm/Fft/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
+| [`PencilSpec/Algorithm/Array/Preflight.lean`](PencilSpec/Algorithm/Array/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Array.Collectives` |
+| [`PencilSpec/Algorithm/Array/Collectives.lean`](PencilSpec/Algorithm/Array/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Array.Collectives` |
+| [`PencilSpec/Algorithm/Array/FloatCollectives.lean`](PencilSpec/Algorithm/Array/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Array.Collectives` excludes float sums |
+| [`PencilSpec/Algorithm/Fft/DistributedFftRoute.lean`](PencilSpec/Algorithm/Fft/DistributedFftRoute.lean) | Route planner (`moveToFrontPerm`, `buildRouteOrdered`), identity/local/distributed transitions, the R2C and C2R real-boundary split, the folded local view, and route execution refining `Spec.Fft.DistributedFft.globalTransform` |
+| [`PencilSpec/Algorithm/Fft/SpectrumValidation.lean`](PencilSpec/Algorithm/Fft/SpectrumValidation.lean) | C2R endpoint layout and walk, the chunked two-pass MAX/SUM reduction and its collective trace, and acceptance refining `Spec.Fft.DistributedFft.SpectrumAccepted` |
+| [`PencilSpec/Algorithm/Fft/R2rRequest.lean`](PencilSpec/Algorithm/Fft/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
+| [`PencilSpec/Algorithm/Fft/FftCollectionProtocol/`](PencilSpec/Algorithm/Fft/FftCollectionProtocol/) | Header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`, single-run transactions refining `CheckedStandaloneRun`, the collection protocol, progress, ten mutations and two witnesses |
 
 ### Array operation refinements
 
-`Algorithm.ArrayOps` proves that stride-based broadcast indexing matches logical
+`Algorithm.Array.ArrayOps` proves that stride-based broadcast indexing matches logical
 column-major broadcast slots (including singleton axes; zero extra extents skip
 stride construction, and zero spatial length returns after planning), and uses
 `advanceOuter` with the inverse permutation to tie `local_grid` steps to the
@@ -188,7 +188,7 @@ guard invariants, labelled transitions, and state simulation (guard targets and
 snapshots are proof ghost state, assuming target-prefix writes, in-range
 commits, and promised writer values; `activateOnStageError` activates the FFT
 layout without promising valid prefix data). `exactL2Norm_eq_finiteNorm` matches
-`Spec.ArrayOps.finiteNorm` using 1, 2, or 3 reduction-body collectives for NaN,
+`Spec.Array.ArrayOps.finiteNorm` using 1, 2, or 3 reduction-body collectives for NaN,
 infinity/zero, or finite positive results (`+5` for single-view preflight, `+8`
 for `zip_norm_by` totals of 9, 10, or 11; `norm_many_by`'s variable-arity
 preflight is separate, and IEEE rounding or `f64::MAX` square overflow are
@@ -201,7 +201,7 @@ stage-error activation from complete overwrite. The separate Spec-only suite has
 
 ### I/O format refinements
 
-`Algorithm.IoFormat` assumes a fixed-width invertible scalar byte codec
+`Algorithm.Io.IoFormat` assumes a fixed-width invertible scalar byte codec
 (modeling IEEE bit patterns including NaN payloads rather than native float
 conversions). `packView_at_logical_coord` and `decodeInto_inverts_packView`
 prove byte and logical-value round trips across independent memory permutations
@@ -218,7 +218,7 @@ scalar lookups, v4 retirement, named retired widths, collection ordering, limit
 scope, and below-limit acceptance), an empty-before-key rejection theorem, and 0
 Spec-only checks.
 
-`Algorithm.IoChunkedRaw` models `chunked.rs` and `raw.rs`:
+`Algorithm.Io.IoChunkedRaw` models `chunked.rs` and `raw.rs`:
 `chunked_offsets_disjoint_and_cover` proves rank intervals over a bijective
 Cartesian rank map start after the header, stay pairwise disjoint, hold
 `global.prod * extra.prod` elements, and end at payload end;
@@ -231,17 +231,17 @@ faithful MPI subarray transfer.
 
 ### I/O session refinements
 
-- `Algorithm.IoSession.NamedScan` separates native read failures from malformed
+- `Algorithm.Io.IoSession.NamedScan` separates native read failures from malformed
   metadata, checks the 65,536-record bound before the tail and the commit marker
   before scalar support (treating uncommitted retired records as tail bytes),
   inverts `encodeCatalog` via `decodeCatalog`, and proves `7 + 2 * chunks`
   collectives on every rank in `scanFileBounded_collective_count`.
-- `Algorithm.IoSession.Hdf5TreeWalk` runs depth-first over rank-local object
+- `Algorithm.Io.IoSession.Hdf5TreeWalk` runs depth-first over rank-local object
   identities, returning ok, an ordinary error, or fail-stop (failed ancestor or
   leaf close is fail-stop). `inspectTree_refines_spec` projects valid walks to
-  `Spec.IoSession`, rejecting aliases while `Directory` assumes unique paths
+  `Spec.Io.IoSession`, rejecting aliases while `Directory` assumes unique paths
   separately and native enumeration lists each child after its parent group.
-- `Algorithm.IoSession.Protocol` takes per-call native faults as inputs, fixes
+- `Algorithm.Io.IoSession.Protocol` takes per-call native faults as inputs, fixes
   fail-stop vs unanimous-open error rules, feeds UTF-8-checked `Index` scan
   results into the MPI store, and simulates `mpiSystem` and `hdf5System` with
   primary-before-cleanup error priority, lock-step rank phases (only native
@@ -261,7 +261,7 @@ faithful MPI subarray transfer.
 
 ### Distributed FFT refinements
 
-`Algorithm.DistributedFftRoute` models `build_route_ordered`: each stage swaps
+`Algorithm.Fft.DistributedFftRoute` models `build_route_ordered`: each stage swaps
 its axis's decomposition slot with the previous axis and optionally moves it to
 memory slot 0, using identity, local-box, or single-slot `DecompChange`
 transitions. `planRoute_exact`, `stageFold_line_exact`, and
@@ -275,7 +275,7 @@ logical fields (no folded kernel execution or storage-form
 only `StageOrder` and stage locality, and free-axis selection is pinned only by
 a concrete witness.
 
-`Algorithm.SpectrumValidation` visits each owned constrained endpoint once per
+`Algorithm.Fft.SpectrumValidation` visits each owned constrained endpoint once per
 transverse coordinate and batch in MAX and SUM passes at its exact offset,
 running `2 * ceil(B / 1024) + 1` collectives on every rank (empty shards
 included). `rankWalks_cover_plane` and `rankWalks_boundaryStatistics` match
@@ -285,7 +285,7 @@ hypotheses (partitioning is derived only when splitting the reduced axis), and
 exact reals with finite flags omit IEEE rounding, scaled-sum overflow, Rust's
 zero-scale guard, and per-rank `check_spectrum` error variants.
 
-`Algorithm.FftCollectionProtocol` links the 5-word header to
+`Algorithm.Fft.FftCollectionProtocol` links the 5-word header to
 `Preflight.agreeHeader_complement_iff`, bridges `RankCall.standaloneHeader`,
 chunked descriptors, and `fusedDescriptorAndPreflight` over `RankCall.desc.words`
 to `(Job.withEntry j calls).invoke` (`fusedDescriptorAndPreflight_eq_withEntry_invoke`)
@@ -345,14 +345,14 @@ mutating later members, and `m_fused_without_descriptor_check`), and 2 witnesses
 
 [`Spec/Protocol.lean`](PencilSpec/Spec/Protocol.lean) proves termination
 under weak fairness with finite delays, and the
-[P2P](PencilSpec/Spec/P2pTransposeContract.lean) and
-[collective](PencilSpec/Spec/CollectiveOperationContract.lean) safety
+[P2P](PencilSpec/Spec/Array/P2pTransposeContract.lean) and
+[collective](PencilSpec/Spec/Array/CollectiveOperationContract.lean) safety
 contracts stay scheduler-, peer-order-, and wire-agnostic.
-[`Algorithm/P2pOverlap/`](PencilSpec/Algorithm/P2pOverlap/) covers arbitrary
+[`Algorithm/Array/P2pOverlap/`](PencilSpec/Algorithm/Array/P2pOverlap/) covers arbitrary
 positive rank counts and directed peer graphs (receive/send order, callbacks,
 synchronous send completion, and final status reduction assuming terminating
 callbacks and faithful transport).
-[`Algorithm/CollectiveProtocol/`](PencilSpec/Algorithm/CollectiveProtocol/)
+[`Algorithm/Array/CollectiveProtocol/`](PencilSpec/Algorithm/Array/CollectiveProtocol/)
 models blocking collectives as joint actions across nonempty finite rank sets
 (`preflight.rs` header/chunks, `spatial_remap.rs` request/reply counts, and
 `collectives.rs` seed, rank-ordered gather blocks, and integer-sum retry,
@@ -378,17 +378,17 @@ exact `Ok`/`Err` and slice post-states, and refinement into `Algorithm/` and `Sp
 
 | Extracted kernel & manifest | Rust source | Refinement module & scope |
 |---|---|---|
-| [`ScalarKernel.lean`](PencilSpec/Impl/ScalarKernel.lean) ([`.sha256`](PencilSpec/Impl/ScalarKernel.sha256)) | [`scalar_kernel.rs`](../crates/pencil-array/src/scalar_kernel.rs) | [`ScalarKernelRefinement.lean`](PencilSpec/Impl/ScalarKernelRefinement.lean): `partition_range_bounds`, `rem_euclid_pos`, `affine_coordinate_axis`, `partition_owner` -> `Algorithm.{ArrayLayout,SpatialRemap}`, `Spec.{Distribution,Remap}` |
-| [`PreflightKernel.lean`](PencilSpec/Impl/PreflightKernel.lean) ([`.sha256`](PencilSpec/Impl/PreflightKernel.sha256)) | [`preflight_kernel.rs`](../crates/pencil-array/src/preflight_kernel.rs) | [`PreflightKernelRefinement.lean`](PencilSpec/Impl/PreflightKernelRefinement.lean): `expand_for_max`, `split_min_max`, `agree_header` path -> `Algorithm.Preflight`, `Spec.Collectives.CollectiveAgree` |
-| [`ScalarCodeKernel.lean`](PencilSpec/Impl/ScalarCodeKernel.lean) ([`.sha256`](PencilSpec/Impl/ScalarCodeKernel.sha256)), [`FormatKernel.lean`](PencilSpec/Impl/FormatKernel.lean) ([`.sha256`](PencilSpec/Impl/FormatKernel.sha256)), [`IndexDecodeKernel.lean`](PencilSpec/Impl/IndexDecodeKernel.lean) ([`.sha256`](PencilSpec/Impl/IndexDecodeKernel.sha256)) | [`scalar_code_kernel.rs`](../crates/pencil-io/src/scalar_code_kernel.rs), [`format_kernel.rs`](../crates/pencil-io/src/format_kernel.rs), [`index_decode_kernel.rs`](../crates/pencil-io/src/index_decode_kernel.rs) | [`FormatKernelRefinement.lean`](PencilSpec/Impl/FormatKernelRefinement.lean): `scalar_width`, `element_count`, `element_count_u64_two`, `valid_shape`, `is_permutation`, `retired_scalar_width`, `set_indices_column_major` -> `Algorithm.{IoFormat,ArrayLayout}`, `Spec.IoPersistence` (`scalar_tables_refine_catalog_contract`) |
-| [`LayoutKernel.lean`](PencilSpec/Impl/LayoutKernel.lean) ([`.sha256`](PencilSpec/Impl/LayoutKernel.sha256)) | [`layout_kernel.rs`](../crates/pencil-array/src/layout_kernel.rs) | [`LayoutKernelRefinement.lean`](PencilSpec/Impl/LayoutKernelRefinement.lean): `checked_product`, `column_major_offset`, `write_strides`, `validate_extents`, `broadcast_linear_index`, `advance_memory_indices` -> `Algorithm.{ArrayLayout,ArrayOps,RegionWalk}`, `Spec.ArrayConstruction.validateExtraShape` |
-| [`FftRouteKernel.lean`](PencilSpec/Impl/FftRouteKernel.lean) ([`.sha256`](PencilSpec/Impl/FftRouteKernel.sha256)) | [`route_kernel.rs`](../crates/pencil-fft/src/route_kernel.rs) | [`FftRouteKernelRefinement.lean`](PencilSpec/Impl/FftRouteKernelRefinement.lean): axis resolution, `half_spectrum_len`, `operation_word`, `move_to_front_perm`, `route_step_decomp`, `fold_*`, endpoint chunks/layout, R2R/DHT axis assignment -> `Spec.FftApi`, `Algorithm.{DistributedFftRoute,SpectrumValidation,R2rRequest,Preflight,FftCollectionProtocol}` |
-| [`SchemaKernel.lean`](PencilSpec/Impl/SchemaKernel.lean) ([`.sha256`](PencilSpec/Impl/SchemaKernel.sha256)) | [`schema_kernel.rs`](../crates/pencil-io/src/schema_kernel.rs) | [`SchemaKernelRefinement.lean`](PencilSpec/Impl/SchemaKernelRefinement.lean): `commit_state`, `rank_in_range`, `combined_rank_in_range`, `same_extents`, `check_writer_grid`, `native_axis_slot` -> `Spec.IoPersistence`, `Algorithm.IoFormat` |
-| [`TransposeKernel.lean`](PencilSpec/Impl/TransposeKernel.lean) ([`.sha256`](PencilSpec/Impl/TransposeKernel.sha256)) | [`transpose_kernel.rs`](../crates/pencil-array/src/transpose_kernel.rs) | [`TransposeKernelRefinement.lean`](PencilSpec/Impl/TransposeKernelRefinement.lean): axis/permutation/decomp checks, `intersect_ranges`, `region_spatial_len`, `peer_scaled`, MPI/partition counts, descriptor len, region walks, `local_transpose_offsets`, `build_fused_transpose_plan` -> `Algorithm.{TransposeDistributed,RegionWalk,Transpose}`, `Spec.{IoPersistence,Transpose,ArrayConstruction}` (`build_peer_metadata` itself is unproved) |
-| [`SpatialRemapKernel.lean`](PencilSpec/Impl/SpatialRemapKernel.lean) ([`.sha256`](PencilSpec/Impl/SpatialRemapKernel.sha256)) | [`spatial_remap_kernel.rs`](../crates/pencil-array/src/spatial_remap_kernel.rs) | [`SpatialRemapKernelRefinement.lean`](PencilSpec/Impl/SpatialRemapKernelRefinement.lean): `sign_word`, local/global coordinate decode, `local_source_offset`, `prefix_displacements`, partition/payload layout checks -> `Algorithm.{ArrayLayout,Transpose,SpatialRemap}` |
-| [`MpiProtocolKernel.lean`](PencilSpec/Impl/MpiProtocolKernel.lean) ([`.sha256`](PencilSpec/Impl/MpiProtocolKernel.sha256)) | [`mpi_protocol_kernel.rs`](../crates/pencil-io/src/mpi_protocol_kernel.rs) | [`MpiProtocolKernelRefinement.lean`](PencilSpec/Impl/MpiProtocolKernelRefinement.lean) (`u64`/report/container headers, MPI v1 & named records on 32/64-bit `usize`, subarray & collection limits) and [`ChunkedRawRefinement.lean`](PencilSpec/Impl/ChunkedRawRefinement.lean) (`PNCHUNK4` header/offsets, raw bounds/file-size/width/BE swap -> `Algorithm.IoChunkedRaw`, `Spec.IoPersistence`) |
-| [`ArrayControlKernel.lean`](PencilSpec/Impl/ArrayControlKernel.lean) ([`.sha256`](PencilSpec/Impl/ArrayControlKernel.sha256)) | [`array_control_kernel.rs`](../crates/pencil-array/src/array_control_kernel.rs) | [`ArrayControlKernelRefinement.lean`](PencilSpec/Impl/ArrayControlKernelRefinement.lean): `validate_grid` + `checked_product`, `validate_rank_coords`, `validate_subcomm_axis`, non-finite flag merge and sum resolution -> `Spec.ArrayConstruction`, `Algorithm.{ArrayOps,FloatCollectives}` |
-| [`SerialLayoutKernel.lean`](PencilSpec/Impl/SerialLayoutKernel.lean) ([`.sha256`](PencilSpec/Impl/SerialLayoutKernel.sha256)), [`Hdf5ControlKernel.lean`](PencilSpec/Impl/Hdf5ControlKernel.lean) ([`.sha256`](PencilSpec/Impl/Hdf5ControlKernel.sha256)) | [`serial_layout_kernel.rs`](../crates/pencil-io/src/serial_layout_kernel.rs), [`hdf5_control_kernel.rs`](../crates/pencil-io/src/hdf5_control_kernel.rs) | [`IoControlsRefinement.lean`](PencilSpec/Impl/IoControlsRefinement.lean): serial HDF5 layout + `element_count`, `hdf5ControlsValid` + control words, HDF5 session UTF-8 paths, and `MpiProtocolKernel` options descriptor size, ordered hints, named key/catalog length/status codecs -> `Algorithm.IoControls`, `Spec.IoSession` |
+| [`ScalarKernel.lean`](PencilSpec/Impl/ScalarKernel.lean) ([`.sha256`](PencilSpec/Impl/ScalarKernel.sha256)) | [`scalar_kernel.rs`](../crates/pencil-array/src/scalar_kernel.rs) | [`ScalarKernelRefinement.lean`](PencilSpec/Impl/Array/ScalarKernelRefinement.lean): `partition_range_bounds`, `rem_euclid_pos`, `affine_coordinate_axis`, `partition_owner` -> `Algorithm.Array.ArrayLayout`, `Algorithm.Array.SpatialRemap`, `Spec.Array.Distribution`, `Spec.Array.Remap` |
+| [`PreflightKernel.lean`](PencilSpec/Impl/PreflightKernel.lean) ([`.sha256`](PencilSpec/Impl/PreflightKernel.sha256)) | [`preflight_kernel.rs`](../crates/pencil-array/src/preflight_kernel.rs) | [`PreflightKernelRefinement.lean`](PencilSpec/Impl/Array/PreflightKernelRefinement.lean): `expand_for_max`, `split_min_max`, `agree_header` path -> `Algorithm.Array.Preflight`, `Spec.Array.Collectives.CollectiveAgree` |
+| [`ScalarCodeKernel.lean`](PencilSpec/Impl/ScalarCodeKernel.lean) ([`.sha256`](PencilSpec/Impl/ScalarCodeKernel.sha256)), [`FormatKernel.lean`](PencilSpec/Impl/FormatKernel.lean) ([`.sha256`](PencilSpec/Impl/FormatKernel.sha256)), [`IndexDecodeKernel.lean`](PencilSpec/Impl/IndexDecodeKernel.lean) ([`.sha256`](PencilSpec/Impl/IndexDecodeKernel.sha256)) | [`scalar_code_kernel.rs`](../crates/pencil-io/src/scalar_code_kernel.rs), [`format_kernel.rs`](../crates/pencil-io/src/format_kernel.rs), [`index_decode_kernel.rs`](../crates/pencil-io/src/index_decode_kernel.rs) | [`FormatKernelRefinement.lean`](PencilSpec/Impl/Io/FormatKernelRefinement.lean): `scalar_width`, `element_count`, `element_count_u64_two`, `valid_shape`, `is_permutation`, `retired_scalar_width`, `set_indices_column_major` -> `Algorithm.Io.IoFormat`, `Algorithm.Array.ArrayLayout`, `Spec.Io.IoPersistence` (`scalar_tables_refine_catalog_contract`) |
+| [`LayoutKernel.lean`](PencilSpec/Impl/LayoutKernel.lean) ([`.sha256`](PencilSpec/Impl/LayoutKernel.sha256)) | [`layout_kernel.rs`](../crates/pencil-array/src/layout_kernel.rs) | [`LayoutKernelRefinement.lean`](PencilSpec/Impl/Array/LayoutKernelRefinement.lean): `checked_product`, `column_major_offset`, `write_strides`, `validate_extents`, `broadcast_linear_index`, `advance_memory_indices` -> `Algorithm.Array.ArrayLayout`, `Algorithm.Array.ArrayOps`, `Algorithm.Array.RegionWalk`, `Spec.Array.ArrayConstruction.validateExtraShape` |
+| [`FftRouteKernel.lean`](PencilSpec/Impl/FftRouteKernel.lean) ([`.sha256`](PencilSpec/Impl/FftRouteKernel.sha256)) | [`route_kernel.rs`](../crates/pencil-fft/src/route_kernel.rs) | [`FftRouteKernelRefinement.lean`](PencilSpec/Impl/Fft/FftRouteKernelRefinement.lean): axis resolution, `half_spectrum_len`, `operation_word`, `move_to_front_perm`, `route_step_decomp`, `fold_*`, endpoint chunks/layout, R2R/DHT axis assignment -> `Spec.Fft.FftApi`, `Algorithm.Fft.DistributedFftRoute`, `Algorithm.Fft.SpectrumValidation`, `Algorithm.Fft.R2rRequest`, `Algorithm.Array.Preflight`, `Algorithm.Fft.FftCollectionProtocol` |
+| [`SchemaKernel.lean`](PencilSpec/Impl/SchemaKernel.lean) ([`.sha256`](PencilSpec/Impl/SchemaKernel.sha256)) | [`schema_kernel.rs`](../crates/pencil-io/src/schema_kernel.rs) | [`SchemaKernelRefinement.lean`](PencilSpec/Impl/Io/SchemaKernelRefinement.lean): `commit_state`, `rank_in_range`, `combined_rank_in_range`, `same_extents`, `check_writer_grid`, `native_axis_slot` -> `Spec.Io.IoPersistence`, `Algorithm.Io.IoFormat` |
+| [`TransposeKernel.lean`](PencilSpec/Impl/TransposeKernel.lean) ([`.sha256`](PencilSpec/Impl/TransposeKernel.sha256)) | [`transpose_kernel.rs`](../crates/pencil-array/src/transpose_kernel.rs) | [`TransposeKernelRefinement.lean`](PencilSpec/Impl/Array/TransposeKernelRefinement.lean): axis/permutation/decomp checks, `intersect_ranges`, `region_spatial_len`, `peer_scaled`, MPI/partition counts, descriptor len, region walks, `local_transpose_offsets`, `build_fused_transpose_plan` -> `Algorithm.Array.TransposeDistributed`, `Algorithm.Array.RegionWalk`, `Algorithm.Array.Transpose`, `Spec.Io.IoPersistence`, `Spec.Array.Transpose`, `Spec.Array.ArrayConstruction` (`build_peer_metadata` itself is unproved) |
+| [`SpatialRemapKernel.lean`](PencilSpec/Impl/SpatialRemapKernel.lean) ([`.sha256`](PencilSpec/Impl/SpatialRemapKernel.sha256)) | [`spatial_remap_kernel.rs`](../crates/pencil-array/src/spatial_remap_kernel.rs) | [`SpatialRemapKernelRefinement.lean`](PencilSpec/Impl/Array/SpatialRemapKernelRefinement.lean): `sign_word`, local/global coordinate decode, `local_source_offset`, `prefix_displacements`, partition/payload layout checks -> `Algorithm.Array.ArrayLayout`, `Algorithm.Array.Transpose`, `Algorithm.Array.SpatialRemap` |
+| [`MpiProtocolKernel.lean`](PencilSpec/Impl/MpiProtocolKernel.lean) ([`.sha256`](PencilSpec/Impl/MpiProtocolKernel.sha256)) | [`mpi_protocol_kernel.rs`](../crates/pencil-io/src/mpi_protocol_kernel.rs) | [`MpiProtocolKernelRefinement.lean`](PencilSpec/Impl/Io/MpiProtocolKernelRefinement.lean) (`u64`/report/container headers, MPI v1 & named records on 32/64-bit `usize`, subarray & collection limits) and [`ChunkedRawRefinement.lean`](PencilSpec/Impl/Io/ChunkedRawRefinement.lean) (`PNCHUNK4` header/offsets, raw bounds/file-size/width/BE swap -> `Algorithm.Io.IoChunkedRaw`, `Spec.Io.IoPersistence`) |
+| [`ArrayControlKernel.lean`](PencilSpec/Impl/ArrayControlKernel.lean) ([`.sha256`](PencilSpec/Impl/ArrayControlKernel.sha256)) | [`array_control_kernel.rs`](../crates/pencil-array/src/array_control_kernel.rs) | [`ArrayControlKernelRefinement.lean`](PencilSpec/Impl/Array/ArrayControlKernelRefinement.lean): `validate_grid` + `checked_product`, `validate_rank_coords`, `validate_subcomm_axis`, non-finite flag merge and sum resolution -> `Spec.Array.ArrayConstruction`, `Algorithm.Array.ArrayOps`, `Algorithm.Array.FloatCollectives` |
+| [`SerialLayoutKernel.lean`](PencilSpec/Impl/SerialLayoutKernel.lean) ([`.sha256`](PencilSpec/Impl/SerialLayoutKernel.sha256)), [`Hdf5ControlKernel.lean`](PencilSpec/Impl/Hdf5ControlKernel.lean) ([`.sha256`](PencilSpec/Impl/Hdf5ControlKernel.sha256)) | [`serial_layout_kernel.rs`](../crates/pencil-io/src/serial_layout_kernel.rs), [`hdf5_control_kernel.rs`](../crates/pencil-io/src/hdf5_control_kernel.rs) | [`IoControlsRefinement.lean`](PencilSpec/Impl/Io/IoControlsRefinement.lean): serial HDF5 layout + `element_count`, `hdf5ControlsValid` + control words, HDF5 session UTF-8 paths, and `MpiProtocolKernel` options descriptor size, ordered hints, named key/catalog length/status codecs -> `Algorithm.Io.IoControls`, `Spec.Io.IoSession` |
 
 ## Trust Boundaries and Unverified Assumptions
 
@@ -420,12 +420,12 @@ Formal proofs cover `Spec/`, `Algorithm/`, and the kernels in
 - **`pencil-fft` wrappers and `tenferro`**: `route_kernel.rs` is extracted and
   refined in `Impl/`, while `distributed.rs` and `distributed/unified*.rs`
   error mapping, `Pencil` reconfiguration, `agree_header`, FFT orchestration,
-  and hand-restated `Algorithm.R2rRequest.checkedLogicalDftLen` (from
+  and hand-restated `Algorithm.Fft.R2rRequest.checkedLogicalDftLen` (from
   `tenferro-fft@094f1b9b`'s `checked_logical_dft_len`) are reviewed and tested.
 - **Translation, MPI, IEEE-754, and runtime**: `Impl/` trusts Charon MIR
   extraction and Aeneas Lean 4 semantics (`Aeneas.Std`). Protocol models assume
   exact collectives, faithful ordered transport, and shared gather block counts
-  (`Algorithm.Collectives` checks layout counts separately; MPI error codes,
+  (`Algorithm.Array.Collectives` checks layout counts separately; MPI error codes,
   async progress, and rank crashes are unmodeled). FFT/R2R/DHT proofs use exact
   `ℝ`/`ℂ` rather than IEEE-754 rounding, NaNs, or signed zeros (covered by Rust
   direct-sum and FFTW test tolerances). Allocator failures beyond modeled

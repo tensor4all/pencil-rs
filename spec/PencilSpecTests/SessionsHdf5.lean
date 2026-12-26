@@ -2,19 +2,19 @@ import PencilSpecTests.Fixtures
 
 namespace PencilSpecTests.SessionsHdf5
 
-open PencilSpec.Spec.Distribution
-open PencilSpec.Spec.Remap
-open PencilSpec.Spec.Transpose
-open PencilSpec.Spec.Collectives
-open PencilSpec.Spec.ArrayOps
-open PencilSpec.Spec.ArrayConstruction
-open PencilSpec.Spec.FftApi
+open PencilSpec.Spec.Array.Distribution
+open PencilSpec.Spec.Array.Remap
+open PencilSpec.Spec.Array.Transpose
+open PencilSpec.Spec.Array.Collectives
+open PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Spec.Array.ArrayConstruction
+open PencilSpec.Spec.Fft.FftApi
 open PencilSpecTests.Fixtures
 
 section Sessions
-open PencilSpec.Spec.IoSession
-private def collective : PencilSpec.Spec.IoSession.Options := ⟨.collective, [("k", "v")]⟩
-private def independent : PencilSpec.Spec.IoSession.Options := ⟨.independent, []⟩
+open PencilSpec.Spec.Io.IoSession
+private def collective : PencilSpec.Spec.Io.IoSession.Options := ⟨.collective, [("k", "v")]⟩
+private def independent : PencilSpec.Spec.Io.IoSession.Options := ⟨.independent, []⟩
 private def emptyTree : Hdf5Store := ⟨0, []⟩
 private def groupA : Link := ⟨["a"], .group 1⟩
 private def treeA := emptyTree.insert groupA
@@ -232,7 +232,7 @@ theorem collection_shape :
     CollectionCheck (N := 2) (M := 1) (count := 0) (fun _ : Fin 1 => 3)
       (fun _ => Fin.elim0) .empty ∧
     ¬ CollectionCheck (fun _ : Fin 1 => 4) (fun _ (_ : Fin 1) => member) (.combined [2, 1]) := by
-  simp [CollectionCheck, Compatible, member, PencilSpec.Spec.ArrayOps.SameLayout]
+  simp [CollectionCheck, Compatible, member, PencilSpec.Spec.Array.ArrayOps.SameLayout]
 
 theorem collection_atomic :
     let before := fun i : Fin 2 => [i.val]
