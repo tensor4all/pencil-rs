@@ -2,14 +2,8 @@ import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Spec.Io.IoSession
 import PencilSpec.Algorithm.Io.IoControls
-import PencilSpec.Algorithm.Io.IoSession.Hdf5TreeWalk
-import PencilSpec.Algorithm.Io.IoSession.NamedScan
-import PencilSpec.Impl.SerialLayoutKernel
-import PencilSpec.Impl.Hdf5ControlKernel
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.Io.IoCommon
-import PencilSpec.Impl.FormatKernel
-import PencilSpec.Impl.Io.FormatKernelRefinement
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.Hdf5ControlsRefinement
 
@@ -21,7 +15,7 @@ namespace PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Io.IoSession
 open PencilSpec.Algorithm.Io.IoControls PencilSpec.Algorithm.Io.IoSession PencilSpec.Algorithm.Io.IoFormat
-open PencilSpec.Impl.SerialLayoutKernel PencilSpec.Impl.Hdf5ControlKernel
+
 open PencilSpec.Impl.MpiProtocolKernel
 open PencilSpec.Impl.RefinementCommon PencilSpec.Impl.Io.IoCommon
 open PencilSpec.Impl.Io.Hdf5ControlsRefinement

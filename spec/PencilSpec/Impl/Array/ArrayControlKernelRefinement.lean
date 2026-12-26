@@ -1,8 +1,5 @@
 import Aeneas
-import PencilSpec.Spec.Array.Collectives
 import PencilSpec.Spec.Array.ArrayConstruction
-import PencilSpec.Algorithm.Array.Collectives
-import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
 import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Impl.ArrayControlKernel

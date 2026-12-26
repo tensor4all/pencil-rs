@@ -35,7 +35,6 @@ namespace PencilSpec.Impl.Array.ScalarKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.Array.ArrayLayout
 open PencilSpec.Algorithm.Array.SpatialRemap.AffineAndOwner
-  PencilSpec.Algorithm.Array.SpatialRemap.Routing
 open PencilSpec.Impl.ScalarKernel
 open PencilSpec.Impl.RefinementCommon
 

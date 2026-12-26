@@ -1,5 +1,4 @@
 import Aeneas
-import PencilSpec.Spec.Array.ArrayOps
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Io.IoFormat

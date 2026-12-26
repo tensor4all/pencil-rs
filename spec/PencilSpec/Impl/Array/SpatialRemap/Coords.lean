@@ -1,5 +1,4 @@
 import Aeneas
-import PencilSpec.Spec.Array.Remap
 import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Array.SpatialRemap.Routing
 import PencilSpec.Impl.RefinementCommon
@@ -16,7 +15,7 @@ namespace PencilSpec.Impl.Array.SpatialRemap.Coords
 
 open Aeneas Aeneas.Std Result
 open PencilSpec.Algorithm.Array.ArrayLayout
-open PencilSpec.Algorithm.Array.SpatialRemap.Routing PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.SpatialRemapKernel
 

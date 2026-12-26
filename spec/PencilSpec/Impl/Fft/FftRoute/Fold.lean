@@ -1,15 +1,5 @@
 import Aeneas
-import PencilSpec.Spec.Fft.FftApi
-import PencilSpec.Spec.Fft.DistributedFft
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageTransitions
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 import PencilSpec.Algorithm.Fft.R2rRequest
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.RefinementCommon

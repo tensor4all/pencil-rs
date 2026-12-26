@@ -1,6 +1,4 @@
 import Aeneas
-import PencilSpec.Spec.Array.Remap
-import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Array.SpatialRemap.Routing
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.SpatialRemapKernel
@@ -11,8 +9,8 @@ the exact scaled `ValidPartition`s of the payload send and receive buffers. -/
 namespace PencilSpec.Impl.Array.SpatialRemap.PayloadLayout
 
 open Aeneas Aeneas.Std Result
-open PencilSpec.Algorithm.Array.ArrayLayout
-open PencilSpec.Algorithm.Array.SpatialRemap.Routing PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+
+open PencilSpec.Algorithm.Array.SpatialRemap.Routing
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.SpatialRemapKernel
 open SpatialRemap.Partition

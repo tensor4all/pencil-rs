@@ -375,7 +375,6 @@ theorem parse_named_record_header_spec (rh : Array Std.U8 72#usize) (cursor file
     split_ifs <;> simp_all [headerTuple, -UScalar.cast_val_eq] <;>
       (try simp (disch := omega) only [cast_to_usize_val]) <;> omega
 
-
 /-- With the stored header words as the candidate's fields, `parse_named_record_header`
 accepts exactly `NamedScan.validHeader` and returns its lengths and end offset. -/
 theorem parse_named_record_header_refines_validHeader (rh : Array Std.U8 72#usize)
@@ -761,7 +760,6 @@ theorem valid_named_catalog_report_spec (fields : Array Std.U64 5#usize)
     Nat.le_div_iff_mul_le (by decide : 0 < 48)]
   split_ifs <;> simp_all
   omega
-
 
 /-- The file defect a payload tail check reports. -/
 def tailDefect (payloadOffset payloadBytes fileSize : ℕ) : Option FileDefect :=

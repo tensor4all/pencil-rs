@@ -1,12 +1,8 @@
 import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
-import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Spec.Array.Transpose
-import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
-import PencilSpec.Algorithm.Array.Transpose.FusedPlan
 import PencilSpec.Algorithm.Array.TransposeDistributed
-import PencilSpec.Algorithm.Array.TransposeExchange
 import PencilSpec.Algorithm.Array.RegionWalk.Core
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.TransposeKernel
@@ -19,7 +15,7 @@ namespace PencilSpec.Impl.Array.Transpose.RegionBounds
 
 open Aeneas Aeneas.Std Result
 open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
-  PencilSpec.Algorithm.Array.Transpose.FusedPlan PencilSpec.Algorithm.Array.TransposeDistributed
+  PencilSpec.Algorithm.Array.TransposeDistributed
 open PencilSpec.Algorithm.Array.RegionWalk.Core
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.TransposeKernel

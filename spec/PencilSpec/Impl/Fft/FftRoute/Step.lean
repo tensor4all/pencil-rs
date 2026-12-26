@@ -1,16 +1,5 @@
 import Aeneas
-import PencilSpec.Spec.Fft.FftApi
-import PencilSpec.Spec.Fft.DistributedFft
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageTransitions
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
-import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
-import PencilSpec.Algorithm.Fft.R2rRequest
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Fft.FftRoute.Axis
@@ -21,7 +10,6 @@ namespace PencilSpec.Impl.Fft.FftRoute.Step
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.FftRouteKernel
 open PencilSpec.Impl.RefinementCommon
-open FftRoute.Axis
 
 /-! ## Route step -/
 
@@ -364,11 +352,7 @@ private lemma ofFn_update {N M : ℕ} (f : Fin M → Fin N) (s : Fin M) (c : Fin
   simp only [List.getElem_ofFn, List.getElem_set, Function.update_apply, Fin.ext_iff, eq_comm]
   split_ifs <;> rfl
 
-open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute
-  PencilSpec.Algorithm.Fft.DistributedFftRoute.StageTransitions
-  PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
-  PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold
-  PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution in
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute in
 private lemma stepDecomp_routeStep {N M : ℕ} [NeZero N] (pd : Bool) (prev : Option (Fin N))
     (cur : StageLayout N M) (a : Fin N) (stage pv : ℕ)
     (hstage : stage = 0 ↔ prev = none) (hpv : ∀ p ∈ prev, pv = p.val) :

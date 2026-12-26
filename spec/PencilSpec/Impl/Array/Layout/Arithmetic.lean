@@ -1,12 +1,7 @@
 import Aeneas
-import PencilSpec.Spec.Array.Distribution
-import PencilSpec.Spec.Array.ArrayOps
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Algorithm.Array.ArrayLayout
-import PencilSpec.Algorithm.Array.RegionWalk.Core
 import PencilSpec.Algorithm.Array.ArrayOps.Pointwise
-import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
-import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Impl.LayoutKernel
 import PencilSpec.Impl.RefinementCommon
 

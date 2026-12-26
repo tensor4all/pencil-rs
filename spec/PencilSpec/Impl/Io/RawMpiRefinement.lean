@@ -2,7 +2,6 @@ import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Io.IoChunkedRaw
 import PencilSpec.Impl.MpiProtocolKernel
-import PencilSpec.Impl.Io.FormatKernelRefinement
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.RefinementCommon
 
@@ -12,7 +11,7 @@ big-endian component swap. Every kernel returns an outer `ok`. -/
 namespace PencilSpec.Impl.Io.RawMpiRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
-open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.IoChunkedRaw PencilSpec.Algorithm.Io.IoFormat
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.IoChunkedRaw
 open PencilSpec.Impl.MpiProtocolKernel PencilSpec.Impl.Io.IoCommon
 open PencilSpec.Impl.RefinementCommon
 
