@@ -47,40 +47,8 @@ theorem firstAxisErrorAux_none_iff (dimensions : Nat) (seen axes : List Nat) :
   induction axes generalizing seen with
   | nil => simp [firstAxisErrorAux]
   | cons axis rest ih =>
-    simp only [firstAxisErrorAux]
-    by_cases hbound : dimensions ≤ axis
-    · simp [hbound]
-    · by_cases hseen : axis ∈ seen
-      · simp [hbound, hseen]
-      · rw [ite_eq_right hbound, ite_eq_right hseen, ih]
-        constructor
-        · rintro ⟨hboundRest, hdisjoint, hnodup⟩
-          refine ⟨?_, ?_, ?_⟩
-          · intro x hx
-            rcases List.mem_cons.mp hx with rfl | hx
-            · exact Nat.lt_of_not_ge hbound
-            · exact hboundRest x hx
-          · intro x hx
-            rcases List.mem_cons.mp hx with rfl | hx
-            · exact hseen
-            · intro hxSeen
-              exact hdisjoint x hx (List.mem_cons.mpr (Or.inr hxSeen))
-          · apply List.nodup_cons.mpr
-            constructor
-            · intro hmem
-              exact (hdisjoint axis hmem) (by simp)
-            · exact hnodup
-        · rintro ⟨hboundAll, hdisjointAll, hnodup⟩
-          refine ⟨?_, ?_, ?_⟩
-          · intro x hx
-            exact hboundAll x (List.mem_cons.mpr (Or.inr hx))
-          · intro x hx hxSeen
-            rcases List.mem_cons.mp hxSeen with heq | hxSeen
-            · subst x
-              exact (List.nodup_cons.mp hnodup).1 hx
-            · have hxNotSeen := hdisjointAll x (List.mem_cons.mpr (Or.inr hx))
-              exact hxNotSeen hxSeen
-          · exact (List.nodup_cons.mp hnodup).2
+    simp only [firstAxisErrorAux, List.forall_mem_cons, List.nodup_cons]
+    split_ifs <;> grind
 
 theorem firstAxisError_none_iff (dimensions : Nat) (axes : List Nat) :
     firstAxisError dimensions axes = none ↔
@@ -160,22 +128,12 @@ theorem permutationForward_injective {N : Nat} (axes : List Nat) (hLen : axes.le
   apply Fin.ext
   exact (List.Nodup.getElem_inj_iff hNodup).1 (congrArg Fin.val h)
 
-private theorem permutationAxes_cover {N : Nat} (axes : List Nat) (hLen : axes.length = N)
-    (hBound : ∀ axis ∈ axes, axis < N) (hNodup : axes.Nodup) :
-    axes.toFinset = Finset.range N := by
-  apply Finset.eq_of_subset_of_card_le
-  · intro axis hmem
-    exact Finset.mem_range.mpr (hBound axis (List.mem_toFinset.mp hmem))
-  · rw [Finset.card_range, List.toFinset_card_of_nodup hNodup, hLen]
-
 private theorem permutationForward_surjective {N : Nat} (axes : List Nat)
     (hLen : axes.length = N) (hBound : ∀ axis ∈ axes, axis < N) (hNodup : axes.Nodup) :
     Function.Surjective (permutationForward axes hLen hBound) := by
   intro axis
-  have hmem : axis.val ∈ axes.toFinset := by
-    rw [permutationAxes_cover axes hLen hBound hNodup]
-    exact Finset.mem_range.mpr axis.isLt
-  obtain ⟨i, hi, hval⟩ := List.mem_iff_getElem.mp (List.mem_toFinset.mp hmem)
+  obtain ⟨i, hi, hval⟩ :=
+    List.mem_iff_getElem.mp (mem_of_nodup_of_bounded hLen hNodup hBound axis.isLt)
   have hi' : i < N := by rw [← hLen]; exact hi
   refine ⟨⟨i, hi'⟩, ?_⟩
   apply Fin.ext
@@ -186,37 +144,26 @@ private def inversePositionBySearch {N : Nat} (forward : Fin N → Fin N) (axis 
   | some position => position
   | none => axis
 
-private theorem finRange_find_eq_some {N : Nat} (forward : Fin N → Fin N)
-    (hinjective : Function.Injective forward) (axis : Fin N) (position : Fin N)
-    (hposition : forward position = axis) :
-    (List.finRange N).find? (fun candidate => decide (forward candidate = axis)) =
+private theorem finRange_find_eq_some {N : Nat} {β : Type} [DecidableEq β] (forward : Fin N → β)
+    (hinjective : Function.Injective forward) (position : Fin N) :
+    (List.finRange N).find? (fun candidate => decide (forward candidate = forward position)) =
       some position := by
-  change List.find? (fun candidate => decide (forward candidate = axis))
-    (List.ofFn (fun candidate : Fin N => candidate)) = some position
-  rw [List.find?_ofFn_eq_some_of_injective
-    (f := fun candidate : Fin N => candidate)
-    (p := fun candidate => decide (forward candidate = axis))
-    (i := position) (by intro x y h; exact h)]
-  constructor
-  · simp [hposition]
-  · intro earlier hearlier hmatch
-    have heq : forward earlier = forward position :=
-      (of_decide_eq_true hmatch).trans hposition.symm
-    exact (Fin.ne_of_lt hearlier) (hinjective heq)
+  change (List.ofFn id).find? _ = some (id position)
+  rw [List.find?_ofFn_eq_some_of_injective Function.injective_id]
+  exact ⟨by simp, fun earlier hearlier hmatch =>
+    hearlier.ne (hinjective (of_decide_eq_true hmatch))⟩
 
 private theorem inversePositionBySearch_left {N : Nat} (forward : Fin N → Fin N)
     (hinjective : Function.Injective forward) (position : Fin N) :
     inversePositionBySearch forward (forward position) = position := by
   unfold inversePositionBySearch
-  rw [finRange_find_eq_some forward hinjective (forward position) position rfl]
+  rw [finRange_find_eq_some forward hinjective]
 
 private theorem inversePositionBySearch_right {N : Nat} (forward : Fin N → Fin N)
     (hinjective : Function.Injective forward) (hsurjective : Function.Surjective forward)
     (axis : Fin N) : forward (inversePositionBySearch forward axis) = axis := by
-  obtain ⟨position, hposition⟩ := hsurjective axis
-  unfold inversePositionBySearch
-  rw [finRange_find_eq_some forward hinjective axis position hposition]
-  exact hposition
+  obtain ⟨position, rfl⟩ := hsurjective axis
+  rw [inversePositionBySearch_left forward hinjective]
 
 def validatePermutation (N : Nat) (axes : List Nat) (hLen : axes.length = N) :
     Except AxisValidationError (Equiv.Perm (Fin N)) :=
@@ -290,19 +237,7 @@ theorem completeProcessCoords_on_decomposed_axis {N M : Nat}
     (processCoords : Fin M → Nat) (topologyAxis : Fin M) :
     completeProcessCoords decomp processCoords (decomp topologyAxis) = processCoords topologyAxis := by
   unfold completeProcessCoords
-  have hfind : (List.finRange M).find?
-      (fun candidate => decide (decomp candidate = decomp topologyAxis)) = some topologyAxis := by
-    change List.find? (fun candidate => decide (decomp candidate = decomp topologyAxis))
-      (List.ofFn (fun candidate : Fin M => candidate)) = some topologyAxis
-    rw [List.find?_ofFn_eq_some_of_injective
-      (f := fun candidate : Fin M => candidate)
-      (p := fun candidate => decide (decomp candidate = decomp topologyAxis))
-      (i := topologyAxis) (by intro a b h; exact h)]
-    constructor
-    · simp
-    · intro earlier hearlier hmatch
-      exact (Fin.ne_of_lt hearlier) (hInjective (of_decide_eq_true hmatch))
-  rw [hfind]
+  rw [finRange_find_eq_some decomp hInjective]
 
 def validateExtraShape (usizeMax : Nat) (dimensions : List Nat) : Option Nat :=
   if 0 ∈ dimensions then some 0
@@ -545,6 +480,15 @@ def validatePencilNew (usizeMax N M : Nat) (globalShape decompAxes : List Nat)
         | .error error => some (.invalidDecomposition error)
         | .ok _ => none
 
+private theorem validatePencilNew_none_iff (usizeMax N M : Nat) (globalShape decompAxes : List Nat)
+    (hShape : globalShape.length = N) (hDecomp : decompAxes.length = M) :
+    validatePencilNew usizeMax N M globalShape decompAxes hShape hDecomp = none ↔
+      ¬(M = 0 ∨ N < M) ∧ firstZeroAxis globalShape = none ∧ globalShape.prod ≤ usizeMax ∧
+        ∃ decomp, validateDecomposition N M decompAxes hDecomp = .ok decomp := by
+  unfold validatePencilNew
+  repeat' split
+  all_goals simp_all
+
 def defaultDecomposition (N M : Nat) : List Nat :=
   (List.range M).map (fun axis => N - M + axis)
 
@@ -680,16 +624,8 @@ theorem pencilNew_post_checks_infallible (usizeMax countMax N M : Nat)
         Finset.univ.prod (fun axis : Fin N => globalFn axis) ∧
       Finset.univ.prod (fun axis : Fin N => globalFn axis) ≤ usizeMax := by
   classical
-  have hRankBad : ¬ (M = 0 ∨ N < M) := fun hbad => by simp [validatePencilNew, hbad] at hPencilOk
-  have hFirstZero : firstZeroAxis globalShape = none := by
-    cases hzero : firstZeroAxis globalShape <;> [rfl; simp [validatePencilNew, hRankBad, hzero] at hPencilOk]
-  have hGlobalFits : globalShape.prod ≤ usizeMax := by
-    by_contra hlarge; simp [validatePencilNew, hRankBad, hFirstZero, Nat.lt_of_not_ge hlarge] at hPencilOk
-  obtain ⟨decomposition, hDecomposition⟩ : ∃ decomposition,
-      validateDecomposition N M decompAxes hDecompLen = .ok decomposition := by
-    cases h : validateDecomposition N M decompAxes hDecompLen with
-    | error _ => simp [validatePencilNew, hRankBad, hFirstZero, Nat.not_lt.mpr hGlobalFits, h] at hPencilOk
-    | ok d => exact ⟨d, rfl⟩
+  obtain ⟨-, -, hGlobalFits, decomposition, hDecomposition⟩ :=
+    (validatePencilNew_none_iff ..).mp hPencilOk
   have hCoordsValid := validateRankCoords_none_of_bounds countMax processGrid coordinates
     (hCoordinates.trans hGrid.symm) fun i hi => by
       obtain ⟨_, hlt, hle⟩ := hTopology i (hGrid ▸ hi)

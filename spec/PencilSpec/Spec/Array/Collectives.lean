@@ -20,16 +20,18 @@ def CollectiveAgree {ι α : Type} (R : Finset ι) (f : ι → α) (res : Bool) 
 def CollectiveAllValid {ι : Type} (R : Finset ι) (ok : ι → Bool) (res : Bool) : Prop :=
   res = true ↔ ∀ r ∈ R, ok r = true
 
+/-- Validity is `false` exactly when some rank supplied `false`. -/
+theorem collectiveAllValid_false_iff {ι : Type} {R : Finset ι} {ok : ι → Bool} :
+    CollectiveAllValid R ok false ↔ ∃ r ∈ R, ok r = false := by
+  simp [CollectiveAllValid]
+
 /-- Any single `false` rank forces `CollectiveAllValid` to `false`. -/
 theorem allValid_false_of_mem_false {ι : Type} {R : Finset ι} {ok : ι → Bool} {res : Bool}
     (h : CollectiveAllValid R ok res) {r : ι} (hr : r ∈ R) (hf : ok r = false) :
     res = false := by
-  cases hres : res with
+  cases res with
   | false => rfl
-  | true =>
-      have hall := h.mp hres r hr
-      rw [hf] at hall
-      cases hall
+  | true => simpa [hf] using h.mp rfl r hr
 
 /-- Agreement and validity are distinct contracts: when every rank supplies `false` on a nonempty
 communicator, all ranks agree (`true`), yet collective validity is `false`. -/
@@ -199,9 +201,7 @@ theorem agreePreflightWithPeer_at (ι Err alpha : Type) [DecidableEq ι] (R : Fi
     (peerError : Err) (localRes : ι → Except Err alpha) (r : ι) (_hr : r ∈ R)
     (hvalid : CollectiveAllValid R (fun s => (localRes s).isOk) true) :
     agreePreflightWithPeer R peerError localRes r = localRes r := by
-  have hall : ∀ s ∈ R, (localRes s).isOk = true := hvalid.mp rfl
-  unfold agreePreflightWithPeer
-  rw [ite_eq_left hall]
+  rw [agreePreflightWithPeer, ite_eq_left (hvalid.mp rfl)]
 
 theorem agreePreflightWithPeer_at_failure (ι Err alpha : Type) [DecidableEq ι]
     (R : Finset ι) (peerError : Err) (localRes : ι → Except Err alpha) (r : ι) (_hr : r ∈ R)
@@ -210,11 +210,7 @@ theorem agreePreflightWithPeer_at_failure (ι Err alpha : Type) [DecidableEq ι]
       match localRes r with
       | .error e => .error e
       | .ok _ => .error peerError := by
-  have hnot : ¬ ∀ s ∈ R, (localRes s).isOk = true := by
-    intro hall
-    exact Bool.noConfusion (hinvalid.mpr hall)
-  unfold agreePreflightWithPeer
-  rw [ite_eq_right hnot]
+  rw [agreePreflightWithPeer, ite_eq_right (mt hinvalid.mpr Bool.false_ne_true)]
 
 theorem agreePreflightWithPeer_satisfies_contract {k : Nat} {Err alpha : Type}
     [DecidableEq (Fin k)] (peerError : Err) (localRes : Fin k → Except Err alpha) :

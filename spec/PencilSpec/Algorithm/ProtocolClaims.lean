@@ -444,7 +444,8 @@ theorem mutations (opts : Options) :
 
 end IoSession
 namespace Fft
-open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Protocol
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution
+open PencilSpec.Spec.Protocol
 open PencilSpec.Algorithm.Fft.FftCollectionProtocol.Model PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 
 variable {n m : ℕ} {α : Type}
