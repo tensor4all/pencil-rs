@@ -54,7 +54,7 @@ can also pass `engine.exec()?.into_token()` directly to the
 [`pencil-array` transpose methods](crates/pencil-array/README.md#caller-owned-transpose-workers).
 Packing and overlapped exchanges keep their serial copy paths.
 Axis resolution, real-axis-last and `irfftn` `shape` rules, `FftNorm` and
-`R2rNorm` scaling, DC/Nyquist `InvalidSpectrum` checks, in-place
+`R2rNorm` scaling, local-matching DC/Nyquist imaginary handling, in-place
 `MpiFftInPlaceArray` carriers, `MpiFftRunOptions` (`timing` and `overlap`), and
 FFTW provider agreement are documented in the
 [`pencil-fft` README](crates/pencil-fft/README.md#distributed-transforms) and

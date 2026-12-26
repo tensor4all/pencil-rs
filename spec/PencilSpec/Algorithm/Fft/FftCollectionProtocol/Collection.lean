@@ -88,7 +88,6 @@ def memberResult (index : ℕ) (preflight : Bool) (results : Fin n → Option Er
 
 def outcomeError : RunOutcome → Error
   | .preflightErr e => e
-  | .invalidSpectrum => .invalidSpectrum
   | _ => .stage
 
 /-- The local result an execute callback hands to `member_result`. -/

@@ -68,11 +68,6 @@ theorem zero_sign_not_injective :
   have h : (⟨0, by decide⟩ : Fin 2) = ⟨1, by decide⟩ := hinj (by decide)
   cases h
 
-/-- Exceeding both absolute and relative tolerances violates `SpectrumPlaneAccepted`. -/
-theorem bad_spectrum_rejected :
-    ¬ SpectrumPlaneAccepted (1 / 1000000 : ℝ) (1 / 10000 : ℝ) (1 / 1000 : ℝ) 1 (1 / 100 : ℝ) := by
-  rintro ⟨_, _, _, _, _, h | h⟩ <;> linarith
-
 /-- Duplicate negative-resolved axis and out-of-range axis are rejected by `resolveAxes`. -/
 theorem resolveAxes_rejects_dup_and_oob :
     resolveAxes 3 [0, -3] = none ∧ resolveAxes 3 [3] = none := by

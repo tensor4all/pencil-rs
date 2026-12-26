@@ -29,7 +29,7 @@ theorem runValidate_uniform_after_begin [NeZero n] {calls : Fin n → RankCall}
 
 theorem done_shape {j : Job n α} {x : Fin n → Member α} {ws : Fin n → Ws} {out failure y next}
     (h : j.invoke x ws = .done out failure y next) :
-    (next = ws ∧ (out = .success ∨ out = .invalidSpectrum ∨ out = j.failedOutcome)) ∨
+    (next = ws ∧ (out = .success ∨ out = j.failedOutcome)) ∨
       out = .oopOverlapPanic := by
   unfold Job.invoke at h; split_ifs at h; split at h
   · cases h
@@ -51,7 +51,6 @@ theorem contract_carrier {run : Run} {kind : Execution} {expected : α} {out : R
     cases ip : run.inPlace
     · exact .inr (by simp [Completed, ip])
     · exact .inl ⟨run.dir, active err ip, .inl (by simp [Completed, ip])⟩
-  | invalidSpectrum => obtain ⟨-, -, -, -, -, -, rfl, -⟩ := h; exact .inr rfl
   | oopStageErr => obtain ⟨-, -, -, -, -, -, kept, -⟩ := h; exact .inr kept.symm
   | oopOverlapPanic => obtain ⟨-, -, -, -, -, -, -, kept, -⟩ := h; exact .inr kept.symm
   | ipExecErr =>
@@ -228,8 +227,7 @@ def Inv : Machine n m α → Prop
   | .executing b0 b k => Prepared s.spec b0.abs ∧ (∀ r, (b0.work r).poisoned = false) ∧ k ≤ m ∧
       b.work = b0.work ∧
       (∀ r (j : Fin m), j.val < k →
-        b.member r j = Completed s.run (b0.member r j) (s.expected r j) ∧
-          s.kind j ≠ .complexToReal false) ∧
+        b.member r j = Completed s.run (b0.member r j) (s.expected r j)) ∧
       ∀ r (j : Fin m), k ≤ j.val → b.member r j = b0.member r j
   | .returned _ (.rejected errors) => ∀ r i, errors r ≠ .peerExecution i
   | .returned .. | .aborted => True
@@ -413,27 +411,21 @@ theorem fftCollection_perRank_labelled_refines {l : Label n m} {a b : Machine n 
       simp only [CBatch.abs, CBatch.update, ne, ite_false]; exact after r i hi.le
     · have rc := c.2.1 r
       rw [column, work] at rc; simp only [CBatch.abs, CBatch.update, ite_true, eq]
-      rcases done_shape ran with ⟨-, o | o | o⟩ | o
+      rcases done_shape ran with ⟨-, o | o⟩ | o
       · exact absurd o ne
-      · subst o
-        have kind := rc.2.2.2.2.2.2.1
-        have op : s.run.inPlace = false := by
-          cases ip : s.run.inPlace <;> [rfl; (have := ((resource_none (runPreflightError_none_resource rc.2.1)).2.1 ip).1; simp_all [Setup.job])]
-        exact .inr ⟨op, .inl ⟨rfl, rc⟩⟩
       · subst o; unfold Job.failedOutcome at rc ⊢
         cases ip : s.run.inPlace <;> simp only [Setup.job, ip] at rc ⊢
-        · exact .inr ⟨ip, .inr (.inl ⟨rfl, rc⟩)⟩
+        · exact .inr ⟨ip, .inl ⟨rfl, rc⟩⟩
         · exact .inl ⟨ip, ⟨_, rfl⟩, rc⟩
       · exact absurd o calm
   | panic h ran =>
-    obtain ⟨prep, -, -, -, before, -⟩ := inv
-    exact CollectionStep.panic (k := ⟨_, h⟩) prep fun r i hi => (before r i hi).2
+    exact CollectionStep.panic (k := ⟨_, h⟩) inv.1
   | finish =>
     obtain ⟨prep, usable, -, work, before, -⟩ := inv
     refine .success prep fun r i => ?_
-    obtain ⟨eq, kind⟩ := before r i i.isLt
+    obtain eq := before r i i.isLt
     simp only [CBatch.abs, work, eq]
-    refine ⟨Ws.abs_usable (usable r), ?_, rfl, rfl, rfl, rfl, kind, rfl, Ws.abs_usable (usable r)⟩
+    refine ⟨Ws.abs_usable (usable r), ?_, rfl, rfl, rfl, rfl, trivial, rfl, Ws.abs_usable (usable r)⟩
     rw [runPreflightError_serial]
     exact prepared_err s prep r i
 

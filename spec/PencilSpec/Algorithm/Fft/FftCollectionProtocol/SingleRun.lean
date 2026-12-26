@@ -101,13 +101,7 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
       generalize hh : j.halt = h
       cases h with
       | success =>
-        refine ⟨by simp, fun r => ⟨st r, err r, rfl, rfl, rfl, rfl, fun hk => ?_, rfl, st r⟩,
-          by simp⟩
-        have rej := walk_success hh (check_mem_route j ⟨false, hk⟩)
-        simp [hk] at rej
-      | invalidSpectrum =>
-        have rej : decide (j.kind = .complexToReal false) = true := walk_invalid hh
-        refine ⟨by simp, fun r => ⟨st r, err r, rfl, rfl, rfl, rfl, by simpa using rej, rfl, st r⟩,
+        refine ⟨by simp, fun r => ⟨st r, err r, rfl, rfl, rfl, rfl, trivial, rfl, st r⟩,
           by simp⟩
       | failed codes written | desync written =>
         have each (r : Fin n) : RunContract j.run j.kind (j.expected r) j.failedOutcome (x r)

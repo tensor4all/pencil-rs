@@ -71,8 +71,8 @@ fn measure_three<E: std::fmt::Debug>(
 /// fresh plan.
 ///
 /// `real_shape` and `axes` fix the route. The zero-extent control keeps the
-/// descriptor size and transport but skips local FFTs and per-batch spectrum
-/// reductions. Compare tracked allocations of the whole call.
+/// descriptor size and transport but skips local FFTs. Compare tracked
+/// allocations of the whole call.
 fn real_counts(
     world: &mpi::topology::SimpleCommunicator,
     run: RealRun,

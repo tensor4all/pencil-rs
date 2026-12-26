@@ -52,7 +52,13 @@ Array logical shapes are `[spatial..., extra...]`; physical memory shapes are
 For each extra index, its spatial block is contiguous; extra indices themselves
 use column-major order and are not permuted or distributed. `pencil.permutation()`
 only permutes spatial axes. `Pencil::new_default` distributes the trailing `M`
-spatial axes while preserving the topology grid and rank order.
+spatial axes while preserving the topology grid and rank order: Cartesian
+ranks are numbered with the last topology grid axis fastest, so a caller whose
+partition numbers ranks differently must not assume the default layout. Call
+`Pencil::check_local_ranges(expected)` collectively with this rank's expected
+`[Range<usize>; N]` before filling an array; it returns
+`PencilError::LocalRangesMismatch` on every rank when any rank's block differs,
+including equal-length blocks in the wrong rank order.
 
 `from_vec`, `as_slice`, external views, `ManyPencilArray`, transpose payloads,
 and `gather` use this compact column-major contract. This is a breaking layout

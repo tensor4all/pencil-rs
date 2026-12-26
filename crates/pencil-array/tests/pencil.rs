@@ -179,4 +179,33 @@ fn immutable_pencils_define_and_derive_row_major_layouts() {
             topology: 3,
         }
     );
+
+    // A caller-owned grid partition must match the pencil's ranges on every
+    // rank. Equal block sizes hide a rank-order mistake unless this check
+    // compares the actual ranges.
+    let partition_shape = [4, 4];
+    let partition_pencil =
+        Pencil::<2, 2>::new_default(Arc::clone(&topology), partition_shape).unwrap();
+    let matching = [
+        expected_range(partition_shape[0], c0, grid[0]),
+        expected_range(partition_shape[1], c1, grid[1]),
+    ];
+    assert_eq!(partition_pencil.check_local_ranges(matching), Ok(()));
+    if grid == [2, 2] {
+        // Numbering ranks with the first grid axis fastest swaps the
+        // coordinates; only some ranks differ, but every rank must report it.
+        let first_axis_fastest = [
+            expected_range(partition_shape[0], c1, grid[1]),
+            expected_range(partition_shape[1], c0, grid[0]),
+        ];
+        assert_eq!(
+            partition_pencil.check_local_ranges(first_axis_fastest),
+            Err(PencilError::LocalRangesMismatch)
+        );
+    } else {
+        assert_eq!(
+            partition_pencil.check_local_ranges([0..2, 0..4]),
+            Err(PencilError::LocalRangesMismatch)
+        );
+    }
 }

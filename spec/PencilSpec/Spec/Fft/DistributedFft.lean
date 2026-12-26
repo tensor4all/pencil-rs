@@ -4,8 +4,8 @@ import PencilSpec.Spec.Fft.Dft
 import PencilSpec.Spec.Fft.R2cNd
 import PencilSpec.Spec.Fft.FftApi
 
-/-! Exact transforms, distributed value preservation, planning errors and the C2R acceptance
-boundary. `DistributedFftExecution` specifies the observable state of calls. -/
+/-! Exact transforms, distributed value preservation and planning errors.
+`DistributedFftExecution` specifies the observable state of calls. -/
 namespace PencilSpec.Spec.Fft.DistributedFft
 
 open PencilSpec.Spec.Array
@@ -149,7 +149,7 @@ engine admissibility, or plan `r2rError`), static in-place gates fail at Rust ty
 peer `CollectivePreconditionFailed`, layout/extra/buffer-length, and array errors. -/
 inductive Error where
   | invalidDimensions | zeroGlobalExtent | invalidInputLayout | invalidAxes | invalidShape
-  | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState | invalidSpectrum
+  | invalidKinds | unsupported | workspaceMismatch | invalidCarrierState
   | stage | peerPanicked | otherPreflight
   deriving DecidableEq
 
@@ -340,38 +340,5 @@ def TimingContract (timing success : Bool) (localTimes : Fin n → ℕ)
     (report : Fin n → Option ℕ) (actual expected : α) : Prop :=
   (success = true → actual = expected) ∧
   ∀ r, report r = if timing && success then some (localTimes r) else none
-
-/-- Exact finite statistics of one endpoint plane. `finite` records the runtime checks on
-components, tolerances and reduction results separately. -/
-structure Plane where
-  finite : Bool
-  maxIm : ℝ
-  normRe : ℝ
-  normIm : ℝ
-
-def SpectrumAccepted (realLen batches : ℕ) (absTol relTol : ℝ)
-    (planes : Fin batches → ℕ → Plane) : Prop :=
-  ∀ b k, IsConstrainedEndpoint realLen k →
-    let stats := planes b k
-    stats.finite = true ∧ SpectrumPlaneAccepted absTol relTol stats.maxIm stats.normRe stats.normIm
-
-/-- Logical values on the complex side of the boundary, after the normalized transverse inverse
-stages but before the real-axis projection. -/
-noncomputable def boundaryValues (p : Plan N) (norm : FftNorm) (x : Field N) (g : Coord N) : ℂ :=
-  ↑(norm.backwardScale (p.axes.dropLast.map p.full).prod) * transverseInverse p x g
-
-/-- The flags refer to the post-transverse values and their reductions. Only DC and a present even
-Nyquist plane are inspected in each extra batch. -/
-def BoundaryStatistics (p : Plan N) (a : Fin N) (norm : FftNorm)
-    (input : Fin p.extra.prod → Field N) (planes : Fin p.extra.prod → ℕ → Plane) : Prop :=
-  ∀ b k, IsConstrainedEndpoint (p.full a) k → (planes b k).finite = true →
-    ∃ points : Finset (Coord N),
-      (∀ g, g ∈ points ↔ g a = k ∧ ∀ i, g i < p.full i) ∧
-      let z := boundaryValues p norm (input b)
-      let stats := planes b k
-      (∀ g ∈ points, |(z g).im| ≤ stats.maxIm) ∧
-      (∃ g ∈ points, |(z g).im| = stats.maxIm) ∧
-      stats.normRe = Real.sqrt (∑ g ∈ points, (z g).re ^ 2) ∧
-      stats.normIm = Real.sqrt (∑ g ∈ points, (z g).im ^ 2)
 
 end PencilSpec.Spec.Fft.DistributedFft

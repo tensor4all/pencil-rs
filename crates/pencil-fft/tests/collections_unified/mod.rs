@@ -320,31 +320,23 @@ fn real_families(topology: &Arc<MpiTopology<1>>, engine: &mut CpuEngine) {
     assert_same(&complex_many, &complex_singles);
     assert_eq!(inputs, snapshot(&spectra), "C2R spectra stay unchanged");
 
-    // A non-real constrained bin is rejected at its own index on every rank,
-    // before that member's real output is written.
+    // A large imaginary DC part is ignored on every rank, matching local
+    // tenferro-fft, so the collection result is unchanged.
     let mut bad = arrays(c2r.input_pencil(), Complex::new(0.0, 0.0));
     for (member, spectrum) in bad.iter_mut().enumerate() {
         spectrum
             .as_mut_slice()
             .copy_from_slice(spectra[member].as_slice());
     }
-    // The DC bin belongs to one rank only; the spectrum check agrees it across
-    // all of them, so this rejection reaches every rank at the same index.
     if let Some(dc) = bad[1].get_global_mut(&[], [0, 0]) {
-        *dc = Complex::new(1.0, 1.0e6);
+        dc.im = 1.0e6;
     }
-    let written = snapshot(&real_many);
-    assert!(matches!(
-        c2r.forward_many_into(&bad, &mut real_many, &mut c2r_workspace, &run, engine),
-        Err(CollectionError::Member {
-            index: 1,
-            error: MpiFftError::InvalidSpectrum
-        })
-    ));
-    assert_eq!(
-        written[..1],
-        snapshot(&real_many)[..1],
-        "members before the rejected index keep their output"
+    c2r.forward_many_into(&bad, &mut real_many, &mut c2r_workspace, &run, engine)
+        .expect("an arbitrary spectrum is accepted");
+    assert_close(
+        &real_many,
+        &snapshot(&real_singles),
+        "C2R with imaginary DC",
     );
 }
 

@@ -94,7 +94,7 @@ theorem reject_two {n : ℕ} [NeZero n] {α : Type} {c : Collection n 2 α} {B B
     exact notDone eq
   · fin_cases k
     · exact first errors bad
-    · exact notDone ((bad.2.1 ρ).1 0 (by decide)).1
+    · exact notDone ((bad.2.1 ρ).1 0 (by decide))
 
 /-! ## Collection mutations -/
 
@@ -195,7 +195,7 @@ theorem m_generic_execute_member_skip_agreement :
 theorem failedMember_usable {α : Type} {run : Run} {kind : Execution} {expected : α} {index : ℕ}
     {x y : Member α} {ws next : Workspace} {error : CollectionError}
     (h : FailedMember run kind expected index x y ws next error) : next.state = .usable := by
-  rcases h with ⟨-, -, rc⟩ | ⟨-, ⟨-, rc⟩ | ⟨-, rc⟩ | ⟨-, rc⟩⟩ <;>
+  rcases h with ⟨-, -, rc⟩ | ⟨-, ⟨-, rc⟩ | ⟨-, rc⟩⟩ <;>
     exact rc.2.2.2.2.2.2.2.2
 
 def s4 : Setup 2 2 ℕ := uniform false true accept fun i => if i = 0 then overlapFault else quiet
@@ -267,20 +267,6 @@ theorem m_early_carrier_commit :
   refine ⟨idle_reachable _ rfl, _, _, rfl, fun r => by fin_cases r <;> rfl, fun r h => ?_⟩
   obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := h
   cases carrier
-
-def c2rJob : Job 2 ℕ := single false false (.complexToReal false) quiet
-
-/-- A rejected spectrum returns before `dst` is written. -/
-theorem m_invalid_spectrum_publishes_dst :
-    (runner (n := 2) (α := ℕ)).Reachable (.idle (fun _ => member) fun _ => oopWs) ∧
-    ∃ f, c2rJob.invoke (fun _ => member) (fun _ => oopWs) =
-        .done .invalidSpectrum f (fun _ => member) (fun _ => oopWs) ∧
-      ∀ r, ¬ RunContract c2rJob.run c2rJob.kind (c2rJob.expected r) .invalidSpectrum member
-        { member with dst := c2rJob.faults.leftover r } oopWs.abs oopWs.abs := by
-  refine ⟨idle_reachable _ rfl, _, rfl, fun r h => ?_⟩
-  obtain ⟨-, -, -, -, -, -, -, eq, -⟩ := h
-  have dst := congrArg Member.dst eq
-  fin_cases r <;> exact absurd dst (by decide)
 
 def overlapJob : Job 2 ℕ := single false true .sameType overlapFault
 
