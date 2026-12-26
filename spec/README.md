@@ -493,6 +493,14 @@ pinned Charon `f981ec14` and Aeneas `b89ab1eb` (`--target` selects one
 ```
 
 [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml) runs
-`lean-proofs` and `lean-proofs-macos` (tested on macOS system bash 3.2 and BSD
-tools with `shasum -a 256` fallback) on `spec/**`, registered `rust_rel` paths,
-workflow edits, and manual dispatch.
+`lean-proofs` on `spec/**`, registered `rust_rel` paths, workflow edits, and
+manual dispatch. `lean-proofs-macos` checks the scripts with macOS system bash
+3.2 and BSD tools (`shasum -a 256` fallback). It runs daily on `dev`, not on
+pushes or pull requests, because tensor4all shares five concurrent macOS jobs.
+A failing scheduled run files a `ci-nightly` issue. The schedule is active only
+once the workflow is on `main`. After changing a script in `spec/`, check the
+branch by hand:
+
+```sh
+gh workflow run formal-spec.yml --ref <branch>
+```
