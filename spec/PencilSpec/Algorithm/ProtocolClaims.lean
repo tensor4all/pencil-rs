@@ -13,6 +13,10 @@ import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions
 import PencilSpec.Algorithm.Fft.PlanBuild
+import PencilSpec.Algorithm.Array.Reductions
+import PencilSpec.Algorithm.Array.MapReduce
+import PencilSpec.Algorithm.Array.TransposeExecution
+import PencilSpec.Algorithm.Array.SpatialRemap.Agreement
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -846,6 +850,253 @@ theorem timedInvoke_timingContract [NeZero n] (j : Job n α) (calls : Fin n → 
       x ws
 
 end FftPlans
+
+namespace ArrayReductions
+open PencilSpec.Spec.Array.Collectives PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Algorithm.Array.LayoutPreflight PencilSpec.Algorithm.Array.Reductions
+open PencilSpec.Algorithm.Array.ArrayOps.Norms (NormScalar edgeInput)
+open PencilSpec.Algorithm.Array.MapReduce
+open Finset
+
+section Layout
+variable {k : ℕ} [NeZero k]
+
+theorem prepareLayout_contract (calls : Fin k → Call) (m : Machine k)
+    (bounded : ∀ r, (calls r).Bounded) :
+    CollectivePreflightContract .descriptorMismatch .preparationFailed .preconditionFailed
+      (fun r => (calls r).header m.usizeMax)
+      (fun r => (calls r).ready m.usizeMax (m.allocates r)) (fun r => (calls r).payload)
+      (fun r => (calls r).count m.usizeMax) (prepareLayout calls m) :=
+  PencilSpec.Algorithm.Array.LayoutPreflight.prepareLayout_contract calls m bounded
+
+theorem prepareLayout_same (calls : Fin k → Call) (m : Machine k)
+    (bounded : ∀ r, (calls r).Bounded)
+    (square : ∀ r, (calls r).perm.length = (calls r).shape.length) (r s : Fin k) :
+    prepareLayout calls m r = prepareLayout calls m s :=
+  PencilSpec.Algorithm.Array.Reductions.prepareLayout_same calls m bounded square r s
+
+end Layout
+
+section Norm
+variable (shards : List (List NormScalar)) [NeZero shards.length]
+  (calls : Fin shards.length → Call) (m : Machine shards.length)
+
+theorem norm_contract (valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid)
+    (bounded : ∀ r, (calls r).Bounded)
+    (total : ∀ r, (calls r).extra.prod * (calls r).shape.prod = ∑ s, (shards.get s).length) :
+    ∀ result ∈ [l2Norm shards calls m, normBy shards calls m],
+      AsymmetricNormContract (edgeInput univ shards.get) (fun x => x.mag.value ^ 2) shards
+        (agreed calls m) result :=
+  PencilSpec.Algorithm.Array.Reductions.norm_contract shards calls m valid bounded total
+
+theorem norm_contract_uniform (valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid)
+    (bounded : ∀ r, (calls r).Bounded)
+    (square : ∀ r, (calls r).perm.length = (calls r).shape.length)
+    (total : ∀ r, (calls r).extra.prod * (calls r).shape.prod = ∑ s, (shards.get s).length) :
+    ∀ result ∈ [l2Norm shards calls m, normBy shards calls m],
+      NormContract (agreed calls m 0) (edgeInput univ shards.get) (fun x => x.mag.value ^ 2) shards
+        result :=
+  PencilSpec.Algorithm.Array.Reductions.norm_contract_uniform shards calls m valid bounded square
+    total
+
+end Norm
+
+section MapReduce
+variable {k : ℕ} {α β : Type}
+
+theorem prepareFixed_sound [NeZero k] {bits : β → List ℕ} (faithful : Function.Injective bits)
+    (width : ∀ a b, (bits a).length = (bits b).length) (ranks : Fin k → Rank α β)
+    (m : Resources k) (bounded : ∀ s, (ranks s).Bounded) (common : Bool) :
+    Prepared (prepareFixed bits ranks m common) ranks :=
+  PencilSpec.Algorithm.Array.MapReduce.prepareFixed_sound faithful width ranks m bounded common
+
+theorem prepareMany_sound [NeZero k] {bits : β → List ℕ} (faithful : Function.Injective bits)
+    (width : ∀ a b, (bits a).length = (bits b).length) (ranks : Fin k → Rank α β)
+    (m : Resources k) (bounded : ∀ s, (ranks s).Bounded) :
+    Prepared (prepareMany bits ranks m) ranks :=
+  PencilSpec.Algorithm.Array.MapReduce.prepareMany_sound faithful width ranks m bounded
+
+theorem mapReduce_contract [NeZero k] {prepare : Fin k → Except Error Unit}
+    {ranks : Fin k → Rank α β} (prepared : Prepared prepare ranks) (f : List α → β)
+    (op : β → β → β) :
+    AsymmetricMapReduceContract f op (ranks 0).neutral (List.ofFn fun s => specVisits (ranks s))
+      (fun r => prepare (r.cast List.length_ofFn))
+      (fun r => mapReduce prepare ranks f op (r.cast List.length_ofFn)) :=
+  PencilSpec.Algorithm.Array.MapReduce.mapReduce_contract prepared f op
+
+theorem mapReduce_contract_uniform [NeZero k] {prepare : Fin k → Except Error Unit}
+    {ranks : Fin k → Rank α β} (prepared : Prepared prepare ranks) (f : List α → β)
+    (op : β → β → β) (preflight : Except Error Unit) (uniform : ∀ r, prepare r = preflight) :
+    MapReduceContract preflight f op (ranks 0).neutral
+      (List.ofFn fun s => specVisits (ranks s))
+      (fun r => mapReduce prepare ranks f op (r.cast List.length_ofFn)) :=
+  PencilSpec.Algorithm.Array.MapReduce.mapReduce_contract_uniform prepared f op preflight uniform
+
+theorem visits_eq (c : Rank α β) (ok : c.shape?.isSome) : visits c = specVisits c :=
+  PencilSpec.Algorithm.Array.MapReduce.visits_eq c ok
+
+end MapReduce
+
+end ArrayReductions
+
+namespace ArrayTransposes
+open PencilSpec.Spec.Array.Collectives PencilSpec.Spec.Array.Transpose PencilSpec.Spec.Array.Remap
+open PencilSpec.Algorithm.Array.TransposePreflight PencilSpec.Algorithm.Array.TransposeExecution
+open PencilSpec.Algorithm.Array.TransposeDistributed
+    PencilSpec.Algorithm.Array.SpatialRemap.Agreement
+open Finset
+
+section Preflight
+variable {k : ℕ} {γ σ : Type} [NeZero k]
+
+theorem allToAllPreflight_contract (calls : Fin k → ExecCall)
+    (bounded : ∀ r, (calls r).Bounded) (localRes : Fin k → Except TransposePreflightError γ) :
+    AllToAllvExecutionPreflightContract (fun s => (calls s).header) (fun s => (calls s).words)
+      localRes (allToAllPreflight calls localRes) :=
+  PencilSpec.Algorithm.Array.TransposePreflight.allToAllPreflight_contract calls bounded localRes
+
+theorem pointToPointPreflight_contract (calls : Fin k → ExecCall)
+    (bounded : ∀ r, (calls r).Bounded) (localRes : Fin k → Except TransposePreflightError γ)
+    (reserved : Fin k → Bool) :
+    PointToPointExecutionPreflightContract (fun s => (calls s).header) (fun s => (calls s).words)
+      localRes reserved (pointToPointPreflight calls localRes reserved) :=
+  PencilSpec.Algorithm.Array.TransposePreflight.pointToPointPreflight_contract calls bounded
+      localRes reserved
+
+theorem pointToPointPreflight_result (calls : Fin k → ExecCall)
+    (bounded : ∀ r, (calls r).Bounded) (localRes : Fin k → Except TransposePreflightError γ)
+    (reserved : Fin k → Bool) (same : CollectiveAgree univ (fun s => (calls s).header) true)
+    (eq : CollectiveAgree univ (fun s => (calls s).words) true) :
+    pointToPointPreflight calls localRes reserved = p2pExecutionPreflightResult localRes reserved :=
+  PencilSpec.Algorithm.Array.TransposePreflight.pointToPointPreflight_result calls bounded localRes
+      reserved same eq
+
+theorem pointToPointPreflight_failure (calls : Fin k → ExecCall)
+    (bounded : ∀ r, (calls r).Bounded) (localRes : Fin k → Except TransposePreflightError γ)
+    (reserved : Fin k → Bool) (same : CollectiveAgree univ (fun s => (calls s).header) true)
+    (eq : CollectiveAgree univ (fun s => (calls s).words) true)
+    (c : PencilSpec.Spec.Array.P2pTransposeContract.Input k)
+    (preflight : ∀ r, c.preflight r = (localRes r).isOk)
+    (reserve : ∀ r, c.reserve r = ((localRes r).isOk && reserved r))
+    (bad : ¬ PencilSpec.Spec.Array.P2pTransposeContract.Admitted c) (r : Fin k) :
+    (match pointToPointPreflight calls localRes reserved r with
+      | .error e => some e
+      | .ok _ => none) = p2pOutcomeToError
+        (match localRes r with | .error e => e | .ok _ => .preparationFailed)
+        (PencilSpec.Spec.Array.P2pTransposeContract.failure c r) :=
+  PencilSpec.Algorithm.Array.TransposePreflight.pointToPointPreflight_failure calls bounded localRes
+    reserved same eq c preflight reserve bad r
+
+theorem observe_timingContract {N M : ℕ} {α : Type} (T : Setting N M k)
+    (calls : Fin k → TimedCall) (alike : ∀ r s, (calls r).call = (calls s).call)
+    (bounded : ∀ r, ((calls r).exec T.mode T.inPlace).Bounded) (before : Fin k → RankState α)
+    (encode : Buffers α → ℕ) :
+    TransposeTimingContract T.mode (operations T.mode T.inPlace).1 (operations T.mode T.inPlace).2
+      (observe T calls before encode) :=
+  PencilSpec.Algorithm.Array.TransposeExecution.observe_timingContract T calls alike bounded before
+      encode
+
+theorem agreePlan_offsets {N M : ℕ} (calls : Fin k → RemapCall N M) (allocates : Fin k → Bool)
+    (range : ∀ r, (calls r).InRange) (r : Fin k) (ok : agreePlan calls allocates r = .ok ())
+    (s t : Fin k) : RawOffsetAgreement (calls s).offsets (calls t).offsets :=
+  PencilSpec.Algorithm.Array.SpatialRemap.Agreement.agreePlan_offsets calls allocates range r ok s t
+
+end Preflight
+
+section Local
+
+theorem requirements_eq_spec (usizeMax countMax : ℕ) (mode : TransportMode)
+    (peers : List PeerSpatialSegment) (batch : ℕ) :
+    requirements usizeMax countMax mode peers batch =
+      workspaceRequirementsSpec usizeMax countMax mode peers batch :=
+  PencilSpec.Algorithm.Array.TransposePreflight.requirements_eq_spec usizeMax countMax mode peers
+      batch
+
+theorem prepareCommon_eq_spec (c : Common) (wf : c.WellFormed) :
+    prepareCommon c = workspaceAndCountsPreflight c.usizeMax c.countMax c.mode c.peers c.batch
+      c.workspace
+      (c.allocates || decide (c.cached = some (c.batch, c.sourceLen, c.destinationLen))) :=
+  PencilSpec.Algorithm.Array.TransposePreflight.prepareCommon_eq_spec c wf
+
+theorem prepareViews_eq_spec (c : Common) (wf : c.WellFormed)
+    (planSource planDestination source destination : ℕ) (srcExtra dstExtra : List ℕ) :
+    prepareViews c planSource planDestination source destination srcExtra dstExtra =
+      transposeViewsLocalPreflight c.usizeMax c.countMax c.mode c.peers planSource planDestination
+        source destination srcExtra dstExtra c.batch c.workspace
+        (c.allocates || decide (c.cached = some (c.batch, c.sourceLen, c.destinationLen))) :=
+  PencilSpec.Algorithm.Array.TransposePreflight.prepareViews_eq_spec c wf planSource planDestination
+      source destination
+    srcExtra dstExtra
+
+theorem prepareInPlace_eq_spec (c : Common) (wf : c.WellFormed) (planSource source : ℕ)
+    (poisoned registered : Bool) :
+    prepareInPlace c planSource (if poisoned then none else some source) registered =
+      transposeInPlaceLocalPreflight c.usizeMax c.countMax c.mode c.peers planSource source poisoned
+        registered c.batch c.workspace
+        (c.allocates || decide (c.cached = some (c.batch, c.sourceLen, c.destinationLen))) :=
+  PencilSpec.Algorithm.Array.TransposePreflight.prepareInPlace_eq_spec c wf planSource source
+      poisoned registered
+
+end Local
+
+section Values
+variable {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (h : DecompChange PS PD t)
+  (extra : ℕ) (src : (Fin M → ℕ) → ℕ → α)
+open PencilSpec.Algorithm.Array.TransposeExchange (valid_of_change)
+open PencilSpec.Algorithm.Array
+
+theorem callback_boundary (c : Fin M → ℕ) (hc : PD.Valid c) {expected : ℕ → α}
+    (spec : Expected PS PD extra src c expected) (preflight reserved : Fin (PS.parts t) → Bool)
+    (ranks : P2pOverlap.Model.Ranks (PS.parts t)) (inPlace : Bool)
+    (running : ranks ⟨c t, valid_of_change h hc t⟩ = .run)
+    (stale : Fin (recvLen PS PD t c extra) → α) (before : ℕ → α) :
+    PreCallbackValueBoundary ((PD.layout c).localLen * extra)
+      (unpackFrom PS PD t h extra c hc
+        (if inPlace then selfPacked PS PD t extra src c (valid_of_change h hc t)
+          else selfCopy PS src c)
+        (received PS PD t extra src c (valid_of_change h hc t)
+          (P2pOverlap.Model.requests (plan PS PD t extra c preflight reserved)
+            ⟨c t, valid_of_change h hc t⟩ (ranks ⟨c t, valid_of_change h hc t⟩)).completedRecv
+          stale)
+        before) expected :=
+  PencilSpec.Algorithm.Array.TransposeExecution.callback_boundary PS PD t h extra src c hc spec
+      preflight reserved
+    ranks inPlace running stale before
+
+end Values
+
+section Call
+variable {N M k : ℕ} {α : Type} (T : Setting N M k)
+
+theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.cache) :
+    (T.common r s).WellFormed :=
+  T.common_wellFormed r s cache
+
+theorem cached_ok (before : Fin k → RankState α) (r : Fin k) (ok : T.CacheOk r (before r).cache) :
+    T.CacheOk r (T.cached before r) :=
+  T.cached_ok before r ok
+
+theorem run_preserves_on_error [NeZero k] (calls : Fin k → ExecCall)
+    (before : Fin k → RankState α) :
+    PreflightPreservesStateOnError (T.agreed calls before) (fun r => (before r).data)
+      fun r => (T.run calls before r).2.data :=
+  T.run_preserves_on_error calls before
+
+theorem run_values [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (ok : (T.run calls before r).1 = .ok ()) {expected : ℕ → α}
+    (spec : Expected T.source T.destination T.extra (T.sources before) (T.coords r) expected)
+    (cap : ℕ) :
+    let after := (T.run calls before r).2.data
+    InPlaceSuccessPreservesTail ((T.destination.layout (T.coords r)).localLen * T.extra) cap
+      (before r).data.storage after.storage expected ∧
+    after.source = (before r).data.source ∧
+    after.active = if T.inPlace then some (T.locals r).planDestination
+      else (before r).data.active :=
+  T.run_values calls before r ok spec cap
+
+end Call
+
+end ArrayTransposes
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution

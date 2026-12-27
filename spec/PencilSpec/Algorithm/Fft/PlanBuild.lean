@@ -75,7 +75,7 @@ def descriptor (c : Call N M) (q : Request N) (b : Provider) : DescriptorFields 
   method := c.method
   permute := c.permuteDims
   backend := backendWords b
-  tag := 0
+  tag := 0x0000120011001100
 
 /-! ## Agreements -/
 
@@ -88,8 +88,10 @@ noncomputable def agreeResult {α : Type} (results : Fin n → Except Error α) 
     | .error e => .error e
     | .ok _ => .error .otherPreflight
 
-/-- What the model does not compute: allocations, the warm-up of the local backend and the
-construction of the transposes. Each field says whether that step fails on a rank. -/
+/-- What the model does not compute: whether a rank can build its descriptor, the allocations of its
+route, the boundary preparation and warm-up of the local backend, and the construction of the
+transposes. A failing step may carry any error. Rust agrees each transpose in turn; `transitions`
+holds what the ranks have at the first of these agreements that fails. -/
 structure Resources (n : ℕ) where
   usizeMax : ℕ
   descriptor : Fin n → Bool
