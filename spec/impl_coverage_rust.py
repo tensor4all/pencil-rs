@@ -395,11 +395,15 @@ def activate(cfg: tuple[str, frozenset[str]] | None) -> None:
         _code, _invocations, _arms, _expansions, _contexts, _reverse = _saved.get(cfg) or ({}, {}, {}, {}, {}, {})
 
 
+def active_feats(rel: str) -> frozenset[str] | None:
+    """The active features of the crate owning `rel` (None: unknown)."""
+    return _active[1] if _active and rel.split("/")[1:2] == [_active[0]] else None
+
+
 def code(rel: str) -> str | None:
     """Production text of a Rust file under the active configuration (None if missing or test code)."""
     if rel not in _code:
-        text = masked(rel)
-        feats = _active[1] if _active and rel.split("/")[1:2] == [_active[0]] else None
+        text, feats = masked(rel), active_feats(rel)
         _code[rel] = None if text is None or rel not in walk(feats)[0] else strip_cfg(text, False, feats, raw_text(rel))
     return _code[rel]
 
@@ -483,7 +487,9 @@ def owners(text: str) -> list[tuple[str, str | None, int, int]]:
 
 
 def crate_files(rel: str) -> list[str]:
-    return sorted(f for f in walk()[0] if f.split("/")[1] == rel.split("/")[1])
+    """Production files of the crate owning `rel`, under the same features as `code()`."""
+    crate = rel.split("/")[1]
+    return sorted(f for f in walk(active_feats(rel))[0] if f.split("/")[1] == crate)
 
 
 def macros(text: str) -> list[tuple[str, int, int]]:
@@ -1003,14 +1009,16 @@ def test_error(test: str, entry: str, kernels: dict[str, str]) -> str | None:
     path, name = split_item(test)
     text = masked(path) if path else None
     found = [(s, e) for k, s, e in defs(text, name) if k == "fn"] if text and name else []
-    if found and path in walk()[2]:
+    feats = active_feats(path) if path else None
+    production, test_only, untested = walk(feats)
+    if found and path in untested:
         return f"test {test!r} is removed from test builds by a cfg on its file or module"
-    if not found or path not in walk()[0] | walk()[1]:
+    if not found or path not in production | test_only:
         return f"test {test!r} does not exist in a module file of its crate"
     tests = [(s, e) for s, e in found if any(TEST_ATTR.match(a) for a in attrs_before(text, s))]
     if not tests:
         return f"test {test!r} is not a registered test (no #[test]-like attribute on the fn)"
-    text = strip_cfg(text, test=True, raw=raw_text(path))
+    text = strip_cfg(text, True, feats, raw_text(path))
     tests = [(s, e) for s, e in tests if text[s:s + 2] == "fn"]
     if not tests:
         return f"test {test!r} is removed from test builds by a cfg (or a cfg_attr it cannot evaluate)"

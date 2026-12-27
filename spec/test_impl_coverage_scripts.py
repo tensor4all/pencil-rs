@@ -879,6 +879,30 @@ class RustAuditTest(Fixture):
         self.repo.write("crates/demo/tests/t/helper.rs", "#[test]\nfn calls_entry() { demo::entry(1); }\n")
         self.assert_fails(self.audit(features="demo:x", test="crates/demo/tests/t/helper.rs::calls_entry"), "t requires y")
 
+    def test_macro_entry_with_disabled_sibling_module(self):
+        # sol-6 finding 1: a module gated off under the recorded features must not break macro lookup
+        self.repo.write("crates/demo/Cargo.toml", self.FEATURES)
+        self.repo.write("crates/demo/src/lib.rs", "mod caller;\nmod demo_kernel;\n#[cfg(feature = \"y\")]\nmod glue;\n")
+        self.repo.write(CALLER, "pub struct Plan;\nmacro_rules! api {\n    ($p:ident) => {\n        impl $p {\n"
+                                "            pub fn entry(&self, x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n        }\n"
+                                "    };\n}\napi!(Plan);\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::Plan.entry(1); }\n")
+        self.assert_passes(self.audit(entry="demo::Plan::entry", chain=f"{CALLER}::Plan::entry -> {KERNEL}::kfn",
+                                      features="demo:x"))
+
+    def test_test_call_gated_under_recorded_features(self):
+        # sol-6 finding 2: the test is ungated, its only call to the entry is gated on `y`
+        self.repo.write("crates/demo/Cargo.toml", self.FEATURES)
+        self.repo.write(TEST, "#[test]\nfn calls_entry() {\n    #[cfg(feature = \"y\")]\n"
+                              "    assert_eq!(demo::entry(1), 1);\n}\n")
+        self.assert_fails(self.audit(features="demo:x"), "does not call the entry demo::entry", "(features demo:x)")
+        self.assert_passes(self.audit(features="demo:y"))
+        # the same through a helper of the test file
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { helper(); }\n"
+                              "fn helper() {\n    #[cfg(feature = \"y\")]\n    demo::entry(1);\n}\n")
+        self.assert_fails(self.audit(features="demo:x"), "does not call the entry demo::entry")
+        self.assert_passes(self.audit(features="demo:y"))
+
     def test_inline_module_entry(self):
         self.repo.write(CALLER, "pub mod public {\n    pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n}\n")
         self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::caller::public::entry(1); }\n")
