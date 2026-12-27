@@ -10,6 +10,8 @@ the same line (`def foo := bar where bar := 1`); a `where` right after the type
 (`def x : S where field := ..`) is structure-instance notation and introduces none.
 
 Usage (from spec/): python3 -B impl_coverage_count.py  -> prints the count for PencilSpec/Algorithm
+       python3 -B impl_coverage_count.py --private  -> lists `private` def/abbrev/structure/
+       inductive/class/opaque headers there (outside comments and strings); exits 1 if any
 """
 
 from __future__ import annotations
@@ -98,11 +100,26 @@ def count(text: str) -> int:
     return n
 
 
-def main() -> int:
-    root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("PencilSpec/Algorithm")
-    print(sum(count(p.read_text(encoding="utf-8")) for p in sorted(root.rglob("*.lean"))))
+def privates(text: str) -> list[tuple[int, str]]:
+    """(line number, header) of every `private` counted-kind declaration header."""
+    return [(i, s.strip()) for i, s in enumerate(blank(text).split("\n"), 1)
+            if (m := HEADER.match(s.strip())) and m.group(2) in COUNTED and "private" in m.group(1).split()]
+
+
+def main(argv: list[str]) -> int:
+    private = "--private" in argv
+    args = [a for a in argv if a != "--private"]
+    root = Path(args[0]) if args else Path("PencilSpec/Algorithm")
+    files = sorted(root.rglob("*.lean"))
+    if not private:
+        print(sum(count(p.read_text(encoding="utf-8")) for p in files))
+        return 0
+    found = [f"{p}:{i}: {h}" for p in files for i, h in privates(p.read_text(encoding="utf-8"))]
+    if found:
+        print("error: private definitions in Algorithm (#445 section 4.2 check 2):", *found, sep="\n  ", file=sys.stderr)
+        return 1
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

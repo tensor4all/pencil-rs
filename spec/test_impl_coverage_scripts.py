@@ -15,7 +15,7 @@ from pathlib import Path
 
 SPEC = Path(__file__).resolve().parent
 sys.path.insert(0, str(SPEC))
-from impl_coverage_count import count  # noqa: E402
+from impl_coverage_count import count, privates  # noqa: E402
 SCRIPTS = ["ledger_ratchet.py", "impl_coverage_rust.py", "aeneas_registry.py"]
 LEDGER_HEADER = ("decl\tclass\tstatus\tentry\tobservation\tdomain\tkernels\tchain\tfeatures\tfinal\t"
                  "support\thypotheses\tpremises\ttest\tglue_item\ttarget\tnote")
@@ -443,9 +443,12 @@ class RustAuditTest(Fixture):
         self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { x }\n#[cfg(all(test, feature = \"mpi\"))]\n"
                                 "mod tests {\n    fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n}\n")
         self.assert_fails(self.audit(), "does not reference")
-        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { x }\n#[cfg(any(test, feature = \"mpi\"))]\n"
-                                "fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.repo.write(CALLER, "#[cfg(any(test, feature = \"mpi\"))]\n"
+                                "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
         self.assert_passes(self.audit())
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { x }\n#[cfg(feature = \"mpi\")]\n"
+                                "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.assert_fails(self.audit(), "is ambiguous among candidate item(s) in crates/demo/src/caller.rs")
 
     def test_test_gated_module_file_is_test_code(self):
         self.repo.write("crates/demo/src/lib.rs", "mod demo_kernel;\nmod glue;\n"
@@ -495,13 +498,57 @@ class RustAuditTest(Fixture):
         self.assert_fails(self.audit(status=" refined", test=f"{TEST}::missing"), "surrounding whitespace")
 
     def test_glue_cross_file_needs_chain(self):
-        self.assert_fails(self.glue(), "outside the entry's file; record the chain")
+        self.assert_fails(self.glue(), "is not the entry item; record the chain")
         self.assert_passes(self.glue(chain=f"{CALLER}::entry -> {GLUE}::flags"))
         self.assert_fails(self.glue(chain=f"{CALLER}::entry -> {KERNEL}::kfn"), "not the glue item")
 
     def trusted(self, chain: str) -> subprocess.CompletedProcess:
         return self.run_rows(row("T", status="trusted:program-order", entry="demo::entry",
                                  test=f"{TEST}::calls_entry", chain=chain))
+
+    def test_same_file_glue_needs_chain_and_owner(self):
+        # carbon-3 finding 2.1: an uncalled same-file glue item under a bogus owner
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { x + 1 }\npub fn uncalled_glue(x: u32) -> u32 { x + 2 }\n")
+        glue = dict(glue_item=f"{CALLER}::Nonexistent::uncalled_glue=PencilSpec.Impl.X")
+        proc = self.run_rows(row("Glue", status="glue:flag-selection", entry="demo::entry", final="PencilSpec.Impl.G",
+                                 hypotheses="flag-selection", test=f"{TEST}::calls_entry", **glue))
+        self.assert_fails(proc, "is not exactly one item", "is not the entry item; record the chain")
+        same = dict(status="glue:flag-selection", entry="demo::entry", final="PencilSpec.Impl.G",
+                    hypotheses="flag-selection", test=f"{TEST}::calls_entry")
+        self.assert_fails(self.run_rows(row("Glue", **same, glue_item=f"{CALLER}::uncalled_glue=I.g")),
+                          "is not the entry item; record the chain")
+        self.assert_fails(self.run_rows(row("Glue", **same, glue_item=f"{CALLER}::uncalled_glue=I.g",
+                                            chain=f"{CALLER}::entry -> {CALLER}::uncalled_glue")), "does not reference")
+        self.assert_passes(self.run_rows(row("Glue", **same, glue_item=f"{CALLER}::entry=I.g")))
+
+    def test_bogus_owner_on_final_hop(self):
+        # carbon-3 finding 2.2: `BogusType::flags` must not fall back to `Real::flags`, nor degrade to a bare name
+        self.repo.write(GLUE, "pub struct Real;\nimpl Real {\n    pub fn flags() -> u32 { 1 }\n}\n")
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { let flags = x; flags }\n")
+        proc = self.run_rows(row("Glue", status="glue:flag-selection", entry="demo::entry", final="PencilSpec.Impl.G",
+                                 hypotheses="flag-selection", test=f"{TEST}::calls_entry",
+                                 glue_item=f"{GLUE}::BogusType::flags=I.f", chain=f"{CALLER}::entry -> {GLUE}::BogusType::flags"))
+        self.assert_fails(proc, "chain hop crates/demo/src/glue.rs::BogusType::flags is not defined",
+                          "does not reference crates/demo/src/glue.rs::BogusType::flags", "is not exactly one item")
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { let flags = x; flags }\n")
+        self.assertIn("does not reference", self.trusted(f"{CALLER}::entry -> {GLUE}::Real::flags").stderr)
+        self.repo.write(CALLER, "pub fn entry() -> u32 { crate::glue::Real::flags() }\n")
+        self.assert_passes(self.trusted(f"{CALLER}::entry -> {GLUE}::Real::flags"))
+        self.repo.write(CALLER, "pub fn entry() -> usize { std::mem::size_of::<crate::glue::Real>() }\n")
+        self.assert_passes(self.trusted(f"{CALLER}::entry -> {GLUE}::Real"))
+        self.assertIn("is not defined", self.trusted(f"{CALLER}::entry -> {GLUE}::Bogus::Real").stderr)
+
+    def test_macro_trait_impl_methods_are_not_free(self):
+        self.repo.write(CALLER, "pub trait Scalar { fn sum(self) -> u32; }\n"
+                                "macro_rules! scalar {\n    ($ty:ty) => {\n        impl Scalar for $ty {\n"
+                                "            fn sum(self) -> u32 { crate::demo_kernel::kfn(self as u32) }\n        }\n    };\n}\n"
+                                "scalar!(u8);\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { 1u8.sum(); }\n")
+        self.assert_fails(self.audit(entry="demo::sum", chain=f"{CALLER}::sum -> {KERNEL}::kfn"), "entry demo::sum is not defined")
+        q = "<u8 as Scalar>::sum"
+        self.assert_passes(self.audit(entry=f"demo::{q}", chain=f"{CALLER}::{q} -> {KERNEL}::kfn"))
+        self.assert_fails(self.audit(entry="demo::<u16 as Scalar>::sum", chain=f"{CALLER}::<u16 as Scalar>::sum -> {KERNEL}::kfn"),
+                          "is not defined")
 
     def test_trusted_chain_to_external_constant(self):
         self.repo.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n\n[features]\nnonexistent = []\n\n"
@@ -544,12 +591,12 @@ class RustAuditTest(Fixture):
 
     def test_ambiguous_entry(self):
         self.repo.write(GLUE, "pub fn flags() -> u32 { 1 }\npub fn entry(x: u32) -> u32 { x }\n")
-        self.assert_fails(self.audit(), "entry demo::entry is ambiguous among candidate file(s) "
+        self.assert_fails(self.audit(), "entry demo::entry is ambiguous among candidate item(s) in "
                                         "crates/demo/src/caller.rs, crates/demo/src/glue.rs")
         self.assert_passes(self.audit(entry="demo::caller::entry"))
 
     def test_nonexistent_qualified_entry(self):
-        self.assert_fails(self.audit(entry="demo::missing_type::entry"), "matches no candidate file(s) crates/demo/src/caller.rs")
+        self.assert_fails(self.audit(entry="demo::missing_type::entry"), "matches no candidate item(s) in crates/demo/src/caller.rs")
         self.assert_fails(self.audit(entry="demo::MissingType::entry"), "entry demo::MissingType::entry is not defined")
 
     def test_orphan_caller_file(self):
@@ -606,6 +653,102 @@ class RustAuditTest(Fixture):
         self.assert_passes(self.audit(entry="demo::Plan::new", chain=chain))
         self.assert_fails(self.audit(entry="demo::Plan::new", chain=chain, test=f"{TEST}::other"), "does not call the entry")
 
+    def test_statically_disabled_test(self):
+        for gate in ("#[cfg(any())]\n", "#[cfg(not(all()))]\n", "#[cfg(all(feature = \"x\", not(test)))]\n",
+                     "#[cfg_attr(feature = \"x\", cfg(feature = \"y\"))]\n"):
+            self.repo.write(TEST, f"{gate}#[test]\nfn calls_entry() {{ demo::entry(1); }}\n")
+            self.assert_fails(self.audit(), "is removed from test builds")
+        self.repo.write(TEST, "#[cfg(any())]\nmod inner {\n    #[test]\n    fn calls_entry() { demo::entry(1); }\n}\n")
+        self.assert_fails(self.audit(), "is removed from test builds")
+        self.repo.write(TEST, "#![cfg(not(any(test, all())))]\n#[test]\nfn calls_entry() { demo::entry(1); }\n")
+        self.assert_fails(self.audit(), "is removed from test builds")
+        self.repo.write(TEST, "#[cfg(all(feature = \"mpi\", not(any())))]\n#[cfg_attr(test, cfg(all()))]\n#[test]\n"
+                              "fn calls_entry() { demo::entry(1); }\n")
+        self.assert_passes(self.audit())
+
+    def test_statically_disabled_production_items(self):
+        for gate in ("#[cfg(any())]", "#[cfg(not(all()))]", "#[cfg(all(feature = \"x\", any()))]",
+                     "#[cfg_attr(not(test), cfg_attr(all(), cfg(any())))]",
+                     "#[cfg_attr(unix, cfg_attr(windows, cfg(any())))]"):
+            self.repo.write(CALLER, f"{gate}\npub fn entry(x: u32) -> u32 {{ crate::demo_kernel::kfn(x) }}\n")
+            self.assert_fails(self.audit(), "entry demo::entry is not defined")
+        self.repo.write("crates/demo/src/lib.rs", "#[cfg_attr(test, cfg(any()))]\nmod caller;\nmod demo_kernel;\n")
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.assert_passes(self.audit())
+        self.repo.write("crates/demo/src/lib.rs", "#[cfg(not(any(all())))]\nmod caller;\nmod demo_kernel;\n")
+        self.assert_fails(self.audit(), "entry demo::entry is not defined", "is not a production module")
+        self.repo.write("crates/demo/src/lib.rs", "mod caller;\nmod demo_kernel;\n")
+        self.repo.write(CALLER, "#![cfg_attr(feature = \"x\", cfg(feature = \"y\"))]\n"
+                                "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.assert_fails(self.audit(), "is not a production module")
+
+    def test_inherent_and_trait_method_in_one_file(self):
+        self.repo.write(CALLER, "pub struct Wanted;\npub trait Other { fn entry(&self, x: u32) -> u32; }\n"
+                                "impl Wanted {\n    pub fn entry(&self, x: u32) -> u32 { x }\n}\n"
+                                "impl Other for Wanted {\n    fn entry(&self, x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n}\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::Wanted.entry(1); }\n")
+        self.assert_fails(self.audit(entry="demo::Wanted::entry", chain=f"{CALLER}::Wanted::entry -> {KERNEL}::kfn"),
+                          "chain hop crates/demo/src/caller.rs::Wanted::entry does not reference")
+        qualified = "<Wanted as Other>::entry"
+        self.assert_passes(self.audit(entry=f"demo::{qualified}", chain=f"{CALLER}::{qualified} -> {KERNEL}::kfn"))
+        self.repo.write(CALLER, self.repo.root.joinpath(CALLER).read_text()
+                        + "pub trait Third { fn entry(&self, x: u32) -> u32; }\n"
+                          "impl Third for Wanted {\n    fn entry(&self, x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n}\n")
+        self.repo.write(CALLER, self.repo.root.joinpath(CALLER).read_text().replace(
+            "impl Wanted {\n    pub fn entry(&self, x: u32) -> u32 { x }\n}\n", ""))
+        self.assert_fails(self.audit(entry="demo::Wanted::entry", chain=f"{CALLER}::Wanted::entry -> {KERNEL}::kfn"),
+                          "is ambiguous among candidate item(s)", "matches 2 items; qualify it")
+        self.assert_passes(self.audit(entry=f"demo::{qualified}", chain=f"{CALLER}::{qualified} -> {KERNEL}::kfn"))
+
+    def test_two_inherent_impls_in_one_file(self):
+        self.repo.write(CALLER, "pub struct W<T>(T);\nimpl W<u8> {\n    pub fn entry(&self) -> u32 { crate::demo_kernel::kfn(1) }\n}\n"
+                                "impl W<u16> {\n    pub fn entry(&self) -> u32 { 2 }\n}\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::W(1u8).entry(); }\n")
+        self.assert_fails(self.audit(entry="demo::W::entry", chain=f"{CALLER}::W::entry -> {KERNEL}::kfn"),
+                          "is ambiguous among candidate item(s)")
+
+    def test_macro_generated_methods(self):
+        self.repo.write(CALLER, "pub struct Plan;\npub struct Other;\npub enum Mode { A }\n"
+                                "macro_rules! shared {\n    () => {\n        pub fn entry(&self, x: u32) -> u32 "
+                                "{ crate::demo_kernel::kfn(x) }\n    };\n}\n"
+                                "macro_rules! plan_api {\n    ($plan:ident, $mode:expr) => {\n"
+                                "        impl $plan {\n            pub fn run(&self, x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n"
+                                "            shared!();\n        }\n    };\n}\n"
+                                "plan_api!(Plan, Mode::A);\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::Plan.entry(1); demo::Plan.run(1); }\n")
+        for method in ("run", "entry"):
+            self.assert_passes(self.audit(entry=f"demo::Plan::{method}", chain=f"{CALLER}::Plan::{method} -> {KERNEL}::kfn"))
+        self.assert_fails(self.audit(entry="demo::Other::run", chain=f"{CALLER}::Other::run -> {KERNEL}::kfn"),
+                          "entry demo::Other::run is not defined")
+        self.assert_fails(self.audit(entry="demo::Mode::run", chain=f"{CALLER}::Mode::run -> {KERNEL}::kfn"),
+                          "entry demo::Mode::run is not defined")
+        self.assert_fails(self.audit(entry="demo::entry", chain=f"{CALLER}::entry -> {KERNEL}::kfn"),
+                          "entry demo::entry is not defined")
+        self.repo.write(GLUE, "pub fn flags() -> u32 { 1 }\ncrate::caller::plan_api!(Plan, Mode::A);\n")
+        self.repo.write(CALLER, self.repo.root.joinpath(CALLER).read_text().replace("plan_api!(Plan, Mode::A);\n",
+                                                                                    "pub(crate) use plan_api;\n"))
+        self.assert_passes(self.audit(entry="demo::Plan::run", chain=f"{CALLER}::Plan::run -> {KERNEL}::kfn"))
+        self.repo.write(GLUE, "pub fn flags() -> u32 { 1 }\n")
+        self.assert_fails(self.audit(entry="demo::Plan::run", chain=f"{CALLER}::Plan::run -> {KERNEL}::kfn"),
+                          "entry demo::Plan::run is not defined")
+
+    def test_local_module_named_like_dependency(self):
+        self.repo.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n\n[dependencies]\nmpi = \"0.8\"\n")
+        endpoint = "mpi::ffi::MPI_MODE_EXCL"
+        for src in ("mod ffi { pub const MPI_MODE_EXCL: i32 = 1; }\npub fn entry() -> i32 { ffi::MPI_MODE_EXCL }\n",
+                    "mod mpi { pub mod ffi { pub const MPI_MODE_EXCL: i32 = 1; } }\n"
+                    "pub fn entry() -> i32 { crate::mpi::ffi::MPI_MODE_EXCL }\n",
+                    "use crate::ffi;\npub fn entry() -> i32 { ffi::MPI_MODE_EXCL }\n",
+                    "use mpi::ffi;\npub fn entry() -> i32 { other::ffi::MPI_MODE_EXCL }\n"):
+            self.repo.write(CALLER, src)
+            self.assert_fails(self.trusted(f"{CALLER}::entry -> {endpoint}"), "does not reference " + endpoint)
+        for src in ("use mpi::ffi;\npub fn entry() -> i32 { ffi::MPI_MODE_EXCL }\n",
+                    "use mpi::{ffi::{self as raw}, Threading};\npub fn entry() -> i32 { raw::MPI_MODE_EXCL }\n",
+                    "pub fn entry() -> i32 { ::mpi::ffi::MPI_MODE_EXCL }\n",
+                    "pub fn entry() -> i32 {\n    use mpi::ffi::*;\n    MPI_MODE_EXCL\n}\n"):
+            self.repo.write(CALLER, src)
+            self.assert_passes(self.trusted(f"{CALLER}::entry -> {endpoint}"))
+
     def test_cfg_attr_caller_is_not_production(self):
         self.repo.write(CALLER, "#[cfg_attr(not(test), cfg(any()))]\n"
                                 "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
@@ -621,6 +764,23 @@ class RustAuditTest(Fixture):
     def test_missing_ledger(self):
         self.assert_fails(self.repo.run("impl_coverage_rust.py"), "missing spec/impl_coverage.tsv")
         self.assert_passes(self.repo.run("impl_coverage_rust.py", IMPL_COVERAGE_ALLOW_MISSING="1"))
+
+
+class RealTreeTest(unittest.TestCase):
+    """The seeded entries generated by `impl_transpose_plan_api!` and `impl_view_shared!`."""
+
+    def test_macro_generated_seeded_entries_resolve(self):
+        import aeneas_registry
+        import impl_coverage_rust as audit
+        kernels = {rel: name for name, rel, *_ in aeneas_registry.load()}
+        cases = {f"{plan}::{m}{t}": "crates/pencil-array/src/transpose.rs"
+                 for plan in ("AllToAllvTransposePlan", "PointToPointTransposePlan")
+                 for m in ("execute_views", "execute_in_place") for t in ("", "_with_timing")}
+        cases |= {f"PencilArrayView::{m}": "crates/pencil-array/src/view.rs" for m in ("get_global", "get_local", "local_grid")}
+        cases["PencilArrayViewMut::get_global_mut"] = "crates/pencil-array/src/view.rs"
+        for item, path in cases.items():
+            self.assertEqual(audit.resolve_entry(f"pencil_array::{item}", kernels), (path, item))
+        self.assertIsInstance(audit.resolve_entry("pencil_array::CommunicationMode::execute_views", kernels), str)
 
 
 class CountTest(unittest.TestCase):
@@ -662,6 +822,27 @@ class CountTest(unittest.TestCase):
         self.assertEqual(count("theorem t : True := x where\n  x : True := trivial\nlemma l : True := trivial\n"
                                "instance : Inhabited Nat where\n  default := 0\nexample : 1 = 1 := rfl\n"
                                "private def hidden := 1\n"), 0)
+
+    def test_private_headers(self):
+        src = ("private def match_123 : Nat := 7\n@[simp] private abbrev a := 1\nprivate theorem t : True := trivial\n"
+               "/- private def hidden := 1 -/\n-- private def comment := 1\ndef s := \"private def str := 1\"\n"
+               "  private structure S where\n    x : Nat\nprivate instance : Inhabited Nat := ⟨0⟩\n")
+        self.assertEqual([i for i, _ in privates(src)], [1, 2, 7])
+        self.assertEqual(count(src), 1)
+
+    def test_private_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Algorithm"
+            root.mkdir()
+            (root / "A.lean").write_text("def ok := 1\n")
+            run = lambda: subprocess.run(["python3", "-B", str(SPEC / "impl_coverage_count.py"), "--private", str(root)],
+                                         capture_output=True, text=True)  # noqa: E731
+            self.assertEqual(run().returncode, 0)
+            (root / "B.lean").write_text("namespace X\nprivate def match_123 : Nat := 7\nend X\n")
+            proc = run()
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("private definitions in Algorithm", proc.stderr)
+            self.assertIn("B.lean:2: private def match_123", proc.stderr)
 
     def test_counted_kinds(self):
         self.assertEqual(count("@[simp] noncomputable def a := 1\nprotected abbrev b := 2\nstructure S where\n"

@@ -31,8 +31,7 @@ PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.memIdxAt	vocab	-	-	result	all	
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.projectLabel	vocab	-	-	result	all			-								proof vocabulary: closed form or abstraction of grid / ManyPencilArray state
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.projectRaw	vocab	-	-	result	all			-								proof vocabulary: closed form or abstraction of grid / ManyPencilArray state
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::ManyPencilArray::begin_in_place_write	state	all			-							7b	F12 integer state transition
-PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::ManyPencilArray::overwrite_with	state	all			-							7b	F12 integer state transition
-PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	native	pending	pencil_array::ManyPencilArray::overwrite_with	state	unwind			-							7b	expected trusted:unwind: an unwinding writer leaves the array poisoned because no commit runs (many.rs:183-185); there is no Drop impl
+PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::ManyPencilArray::overwrite_with	state	all			-				an unwinding writer skips commit, so the array stays poisoned (many.rs:183-185); unwinding itself is outside the model			7b	F12 integer state transition
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::many::LayoutWriteGuard::commit	state	all			-							7b	F12 integer state transition
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.samplePencil	vocab	-	-	result	all			-								test fixture
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.spatialOrder	vocab	-	-	result	all			-								proof vocabulary: closed form or abstraction of grid / ManyPencilArray state
@@ -299,16 +298,13 @@ PencilSpec.Algorithm.Array.P2pOverlap.Model.Plan	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Ranks	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Requests	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
-PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.allDone	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.atBarrier	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.callback	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.choices	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
-PencilSpec.Algorithm.Array.P2pOverlap.Model.choices	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.choices	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.first	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
-PencilSpec.Algorithm.Array.P2pOverlap.Model.first	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.first	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.incoming	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.incoming	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	post orders precomputed in the plan
@@ -322,17 +318,14 @@ PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::Po
 PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	admission
 PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	admission
 PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
-PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.requests	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.successors	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
-PencilSpec.Algorithm.Array.P2pOverlap.Model.successors	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.successors	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.visit	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
-PencilSpec.Algorithm.Array.P2pOverlap.Model.visit	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.visit	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Mutations.Edge	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Mutations.Fault	vocab	-	-	result	all			-
@@ -850,7 +843,7 @@ PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Reply.toStandalone	voca
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Site	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Ws	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Ws.abs	vocab	-	-	result	all			-								abstraction function: workspace state
-PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Ws.poison	native	pending	-	result	all			-							11a	expected trusted:unwind (LayoutWriteGuard::drop); target by area
+PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Ws.poison	native	pending	-	result	all			-							11a	expected trusted:unwind: a panicking FFT stage leaves the workspace poisoned; target by area
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.Ws.poisoned	vocab	-	-	result	all			-								proof vocabulary: workspace state projection
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.failedMember	vocab	-	-	result	all			-								proof vocabulary: member state after a failure
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.route	rust	pending	-	result	all			-							11a	target by area: gate schedule of execute_into/run_forward_tail/run_in_place/execute_real

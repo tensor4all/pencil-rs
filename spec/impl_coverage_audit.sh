@@ -25,6 +25,9 @@ fi
 dirs="$(printf '%s\n' "$@")"
 
 kernel_map="$(python3 -B aeneas_registry.py rows | awk -F '\t' '{print $2 "\tPencilSpec.Impl." $3}')"
+# A private Algorithm definition cannot be named by an Impl theorem; the source scan rejects every
+# explicit private header, including names that look like Lean's generated auxiliaries.
+python3 -B impl_coverage_count.py --private
 src_count="$(python3 -B impl_coverage_count.py)"
 
 { cat <<'LEAN'
@@ -293,9 +296,11 @@ def PencilSpec.Impl.ScalarKernel.squatter : Nat := 0
     | [r, ns] => kmap := kmap.insert r ns
     | _ => pure ()
   let dirs := ((← IO.getEnv "LEDGER_DIRS").getD ".").splitOn "\n" |>.filter (!·.isEmpty)
+  if ← System.FilePath.pathExists "./expect" then
+    throwError "a stray ./expect file: the production ledger never takes a fixture expectation"
   for dir in dirs do
     let expect ← (do
-      if dir != "." && (← System.FilePath.pathExists (dir ++ "/expect")) then
+      if ← System.FilePath.pathExists (dir ++ "/expect") then
         return some ((← IO.FS.readFile (dir ++ "/expect")).trimAscii.toString)
       else return none)
     if expect == some "accept-roundtrip" then
