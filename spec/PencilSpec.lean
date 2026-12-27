@@ -66,6 +66,13 @@ import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions
 import PencilSpec.Algorithm.Array.Collectives
+import PencilSpec.Algorithm.Array.LayoutPreflight
+import PencilSpec.Algorithm.Array.Reductions
+import PencilSpec.Algorithm.Array.MapReduce
+import PencilSpec.Algorithm.Array.TransposePreflight
+import PencilSpec.Algorithm.Array.TransposeExecution
+import PencilSpec.Algorithm.Array.SpatialRemap.Agreement
+import PencilSpec.Algorithm.Array.PreflightWitness
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Algorithm.Array.P2pOverlap.Observation
 import PencilSpec.Algorithm.Array.P2pOverlap.Progress

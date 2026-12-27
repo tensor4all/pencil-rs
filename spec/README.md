@@ -162,7 +162,7 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean`](PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
 | [`PencilSpec/Algorithm/Io/IoSession/Protocol.lean`](PencilSpec/Algorithm/Io/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.Io.IoSession` |
 | [`PencilSpec/Algorithm/Io/IoSession/Mutations.lean`](PencilSpec/Algorithm/Io/IoSession/Mutations.lean) | Five session mutations and three positive witnesses |
-| [`PencilSpec/Algorithm/Array/SpatialRemap/`](PencilSpec/Algorithm/Array/SpatialRemap/) | `AffineAndOwner`: affine remap (`i128` bounds, residue reduction) and binary-search ownership. `Routing`: checked peer slots and value preservation refining `Spec.Array.Remap` |
+| [`PencilSpec/Algorithm/Array/SpatialRemap/`](PencilSpec/Algorithm/Array/SpatialRemap/) | `AffineAndOwner`: affine remap (`i128` bounds, residue reduction) and binary-search ownership. `Routing`: checked peer slots and value preservation refining `Spec.Array.Remap`. `Agreement`: the plan descriptor and its raw offsets |
 | [`PencilSpec/Algorithm/Array/Transpose/`](PencilSpec/Algorithm/Array/Transpose/) | `LayoutAndLocal`: local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Array.Transpose`. `FusedPlan`: the axis-fused plan (`fuseAxes`, `fuseAxes_offsetPairs_eq`, `fuseAxes_offsetPairs_getElem`, `fuseAxes_head_dstStride_one`, `fuseAxes_exists_srcStride_one`, `fusedSrcUnitAxis_isSome`) |
 | [`PencilSpec/Algorithm/Array/TransposeBuffer.lean`](PencilSpec/Algorithm/Array/TransposeBuffer.lean) | Packed peer buffer slot bijection and disjoint segments |
 | [`PencilSpec/Algorithm/Array/TransposeDistributed.lean`](PencilSpec/Algorithm/Array/TransposeDistributed.lean) | Distributed transpose region agreement, `Pencil.toPencilDist`, and unique destination writers |
@@ -171,6 +171,9 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Fft/Reductions/DhtViaC2c.lean`](PencilSpec/Algorithm/Fft/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
 | [`PencilSpec/Algorithm/Fft/Reductions/R2rViaC2c.lean`](PencilSpec/Algorithm/Fft/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`PencilSpec/Algorithm/Array/Preflight.lean`](PencilSpec/Algorithm/Array/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Array.Collectives` |
+| [`PencilSpec/Algorithm/Array/LayoutPreflight.lean`](PencilSpec/Algorithm/Array/LayoutPreflight.lean), [`Reductions.lean`](PencilSpec/Algorithm/Array/Reductions.lean), [`MapReduce.lean`](PencilSpec/Algorithm/Array/MapReduce.lean) | `prepare_layout`, the norms that use it, and `map_reduce2`, `map_reduce3` and `map_reduce_many` with their preparation, broadcast walk and rank-ordered fold |
+| [`PencilSpec/Algorithm/Array/TransposePreflight.lean`](PencilSpec/Algorithm/Array/TransposePreflight.lean), [`TransposeExecution.lean`](PencilSpec/Algorithm/Array/TransposeExecution.lean) | The fused descriptor and failure-bit reduction of both transports, the local checks with their cached path, and a call after its preflight: state, timing, active slots and tail, and the values that an overlap callback sees |
+| [`PencilSpec/Algorithm/Array/PreflightWitness.lean`](PencilSpec/Algorithm/Array/PreflightWitness.lean) | Named calls of these models that succeed or are rejected |
 | [`PencilSpec/Algorithm/Array/Collectives.lean`](PencilSpec/Algorithm/Array/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Array.Collectives` |
 | [`PencilSpec/Algorithm/Array/FloatCollectives.lean`](PencilSpec/Algorithm/Array/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Array.Collectives` excludes float sums |
 | [`PencilSpec/Algorithm/Fft/DistributedFftRoute/`](PencilSpec/Algorithm/Fft/DistributedFftRoute/) | `StageRoute`: route planner (`moveToFrontPerm`, `buildRouteOrdered`). `StageTransitions`: identity/local/distributed transitions. `UnifiedBuildRoute`: the R2C and C2R real-boundary split. `StageFold`: the folded local view. `RouteExecution` and `RouteRefinement`: route execution refining `Spec.Fft.DistributedFft.globalTransform`. `StorageRun` and `StorageRoute`: the same route on rank-local buffers, refining `DistributedFftPreservesGlobal` |
@@ -376,6 +379,21 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `EngineAgreement` | `RunOptions.entryAt_engineAgreement` |
 | `OverlapContract` | `RankCall.validateErr_overlapContract` |
 | `TimingContract` | `RunOptions.timedInvoke_timingContract` |
+| `CollectivePreflightContract` | `LayoutPreflight.prepareLayout_contract` |
+| `AsymmetricNormContract`, `AsymmetricCollectiveResult` | `Reductions.norm_contract` |
+| `NormContract`, `CollectiveResult` | `Reductions.norm_contract_uniform`, when all ranks leave the preflight alike |
+| `AsymmetricMapReduceContract` | `MapReduce.mapReduce_contract` with `prepareFixed_sound` or `prepareMany_sound` |
+| `MapReduceContract` | `MapReduce.mapReduce_contract_uniform`, when all ranks leave the preparation alike |
+| `AllToAllvExecutionPreflightContract` | `TransposePreflight.allToAllPreflight_contract` |
+| `PointToPointExecutionPreflightContract`, `p2pStage4Result`, `p2pExecutionPreflightResult` | `TransposePreflight.pointToPointPreflight_contract`, `pointToPointPreflight_result` |
+| `p2pOutcomeToError` | `TransposePreflight.pointToPointPreflight_failure` |
+| `workspaceRequirementsSpec`, `workspaceRequirementsStep`, `WorkspaceSufficient` | `TransposePreflight.requirements_eq_spec`, `prepareCommon_eq_spec` |
+| `transposeViewsLocalPreflight`, `transposeInPlaceLocalPreflight` | `TransposePreflight.prepareViews_eq_spec`, `prepareInPlace_eq_spec` |
+| `PreflightPreservesStateOnError` | `TransposeExecution.execute_preserves_on_error` |
+| `TransposeTimingContract`, `TransposeTimingObs.validForMode` | `TransposeExecution.observe_timingContract` |
+| `InPlaceSuccessPreservesTail` | `TransposeExecution.inPlace_preservesTail` |
+| `PreCallbackValueBoundary` | `TransposeExecution.callback_boundary` |
+| `RawOffsetAgreement` | `SpatialRemap.Agreement.agreePlan_offsets` |
 
 In `Values`, the execution class and the expected slices are computed by the storage run on the
 members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
@@ -387,13 +405,29 @@ rejected as `.unsupported`.
 
 `PlanBuild.buildCore` is `build_core` on all ranks. It succeeds on one rank exactly when the
 headers and descriptors agree and every rank's own steps succeed (`buildCore_ok_iff`). For each
-step that can fail, a theorem states what every rank reports. Three results are inputs of the
-model: whether an allocation, the warm-up of the local backend, or the construction of a transpose
-fails on a rank. An FFT provider that the build cannot identify is not modeled, because `Provider`
+step that can fail, a theorem states what every rank reports. Four results are inputs of the
+model: whether a rank can build its descriptor, allocate its route, prepare and warm up the local
+backend, and construct the transposes. The error of such a step, and of a failed engine setup, is
+arbitrary. An FFT provider that the build cannot identify is not modeled, because `Provider`
 has only the CPU and FFTW. The descriptor carries the set of transformed axes, so ranks that list
 the same axes in different orders agree. `RunOptions.timedInvoke` adds the clock reads of
 `StageOutcome` to `Job.invoke`: the reply does not depend on them, and only the total time is
 reported because clock values are free.
+
+The array models take these as inputs: whether an allocation succeeds and with which error,
+whether MPI finds the communicators of several inputs congruent, the clocks, and the numbers that
+stand for the layouts compared by `same_layout`. The remaining hypotheses are these:
+
+- Every descriptor word fits in a `u64`. Remap offsets are `i128` values.
+- `norm_contract`: the shards partition the global array, and flags and magnitudes of a scalar are
+  consistent (`NormScalar.Valid`). Values are exact, not rounded.
+- `mapReduce_contract`: `append_le_bits` is injective and has one width per type, which is why
+  agreed descriptors give one neutral value. All ranks pass the same `map` and `reduce`.
+- `prepareCommon_eq_spec`: the plan is a constructed one (`WellFormedPlanPeers`), and a cached key
+  was stored by a call that passed. A cached call allocates nothing. The checked products of
+  `prepare_in_place` for the two storage lengths are not modeled; registered storage already has
+  these lengths.
+- `callback_boundary`: a completed receive has delivered its segment. MPI guarantees this.
 
 ### Transform laws
 
