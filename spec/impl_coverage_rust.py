@@ -39,10 +39,12 @@ plain feature gate keeps its item. Production files are those reachable from
   (in the body, the file, or an enclosing inline module); a snake_case NAME needs a call.
   Reference checks ignore `use` declarations: a fn hop needs a call, others a value or path use.
 - Lowercase leading segments of a hop item are inline `mod x {}` blocks: `ffi.rs::hdf5::file_open`.
-- `features` (`crate:f1,f2` sets, `default` expanded from the crate's `[features]`): for each set
-  of the entry's (test's) crate, the entry (test) and its file must be compiled with exactly
-  those features, cfg evaluated with them (functions with a `#[test]`-like attribute are never
-  production).
+- `features` (`crate:f1,f2` sets, `default` expanded from the crate's `[features]`): every check
+  above runs once per set, reading that crate's source with exactly those features (cfg evaluated
+  with them, so gated-off hops and call sites drop out and mutually exclusive definitions resolve
+  to the survivor; functions with a `#[test]`-like attribute are never production). A cited
+  integration test must belong to a `crates/<crate>/tests` target whose `[[test]]
+  required-features` (target matched by `path` or name) the set contains.
 - `test` is a `fn` carrying a `#[test]`-like attribute in a module file of its crate (or a
   `crates/*/tests/` target) that test builds keep. Its body, expanded through the fns of its file
   that it calls (transitively), calls the entry or a production caller of it: a fn or
@@ -125,7 +127,8 @@ def mask(text: str) -> str:
 
 
 def item_end(text: str, i: int) -> int:
-    """End of the item starting at `i`: a `;` at depth 0, or the `}` closing its body."""
+    """End of the item starting at `i`: a `;` at depth 0, the `}` closing its body, or the bracket
+    closing the enclosing block (a tail expression)."""
     semicolon_only = re.match(r"(?:pub(?:\([^)]*\))?\s+)?(?:const|static|let)\s+(?!fn\b|unsafe\b|async\b|extern\b)", text[i:])
     depth = 0
     for j in range(i, len(text)):
@@ -134,6 +137,8 @@ def item_end(text: str, i: int) -> int:
             depth += 1
         elif c in ")]}":
             depth -= 1
+            if depth < 0:  # a block's tail expression ends at the block's closing bracket
+                return j
             if c == "}" and depth == 0 and not semicolon_only:
                 return j + 1
         elif c == ";" and depth == 0:
@@ -318,16 +323,53 @@ def walk(feats: frozenset[str] | None = None) -> tuple[set[str], set[str], set[s
             if test_gone:
                 untested.add(rel)
             prod, tst = strip_cfg(text, False, feats, raw), strip_cfg(text, True, feats, raw)
-            for m in re.finditer(r"\bmod\s+(\w+)\s*;", text):
-                gone = (prod_gone or "mod" not in prod[m.start():m.end()], test_gone or "mod" not in tst[m.start():m.end()])
-                attrs = attrs_before(raw, m.start())
-                if path := next(filter(None, (re.search(r'path\s*=\s*"([^"]+)"', a) for a in attrs)), None):
-                    todo.append(((Path(rel).parent / path.group(1)).as_posix(), *gone))
-                    continue
-                for child in (f"{module_dir(rel)}/{m.group(1)}.rs", f"{module_dir(rel)}/{m.group(1)}/mod.rs"):
-                    todo.append((child, *gone))
+            for (a, b), children in mod_children(rel):
+                gone = (prod_gone or "mod" not in prod[a:b], test_gone or "mod" not in tst[a:b])
+                todo += [(child, *gone) for child in children]
         _walks[feats] = production, tests, untested
     return _walks[feats]
+
+
+def mod_children(rel: str) -> list[tuple[tuple[int, int], list[str]]]:
+    """((start, end) of each `mod x;` of `rel`, candidate files of `x`), honouring `#[path]`."""
+    text, raw, out = masked(rel), raw_text(rel), []
+    for m in re.finditer(r"\bmod\s+(\w+)\s*;", text or ""):
+        attrs = attrs_before(raw, m.start())
+        if path := next(filter(None, (re.search(r'path\s*=\s*"([^"]+)"', a) for a in attrs)), None):
+            out.append((m.span(), [(Path(rel).parent / path.group(1)).as_posix()]))
+        else:
+            out.append((m.span(), [f"{module_dir(rel)}/{m.group(1)}.rs", f"{module_dir(rel)}/{m.group(1)}/mod.rs"]))
+    return out
+
+
+def target_error(test_rel: str, crate: str, feats: frozenset[str]) -> str | None:
+    """Why no integration test target of `crates/<crate>/tests` that includes `test_rel` is built
+    with `feats` (its `[[test]] required-features`, the target matched by `path` or name)."""
+    prefix = f"crates/{crate}/"
+    if not test_rel.startswith(prefix + "tests/"):
+        return None
+    manifest = ROOT / prefix / "Cargo.toml"
+    import tomllib  # Python 3.11+, needed only for rows citing integration tests
+
+    declared = tomllib.loads(manifest.read_text(encoding="utf-8")).get("test", []) if manifest.is_file() else []
+    missing = []
+    for root in sorted(ROOT.glob(f"{prefix}tests/*.rs")) + sorted(ROOT.glob(f"{prefix}tests/*/main.rs")):
+        local = root.relative_to(ROOT / prefix).as_posix()
+        name = root.parent.name if root.name == "main.rs" else root.stem
+        files, todo = set(), [root.relative_to(ROOT).as_posix()]
+        while todo:
+            if (f := todo.pop()) not in files and (ROOT / f).is_file():
+                files.add(f)
+                todo += [c for _, cs in mod_children(f) for c in cs]
+        if test_rel not in files:
+            continue
+        target = next((t for t in declared if t.get("path") == local), None) or next(
+            (t for t in declared if t.get("name") == name and "path" not in t), None)
+        need = set(target.get("required-features", [])) if target else set()
+        if need <= feats:
+            return None
+        missing.append(f"{target['name']} requires {', '.join(sorted(need - feats))}")
+    return f"no test target including it is built with these features ({'; '.join(missing)})" if missing else None
 
 
 def available(rel: str, start: int, test: bool, feats: frozenset[str] | None) -> bool:
@@ -339,11 +381,26 @@ def available(rel: str, start: int, test: bool, feats: frozenset[str] | None) ->
     return strip_cfg(masked(rel), test, feats, raw_text(rel))[start] != " "
 
 
+_active: tuple[str, frozenset[str]] | None = None
+_saved: dict = {}
+
+
+def activate(cfg: tuple[str, frozenset[str]] | None) -> None:
+    """Read the source of crate `cfg[0]` as built with features `cfg[1]` (None: features unknown,
+    so plain feature gates keep their items). Each configuration keeps its own derived caches."""
+    global _active, _code, _invocations, _arms, _expansions, _contexts, _reverse
+    if cfg != _active:
+        _saved[_active] = _code, _invocations, _arms, _expansions, _contexts, _reverse
+        _active = cfg
+        _code, _invocations, _arms, _expansions, _contexts, _reverse = _saved.get(cfg) or ({}, {}, {}, {}, {}, {})
+
+
 def code(rel: str) -> str | None:
-    """Production text of a Rust file (None if missing or test code)."""
+    """Production text of a Rust file under the active configuration (None if missing or test code)."""
     if rel not in _code:
         text = masked(rel)
-        _code[rel] = None if text is None or rel not in walk()[0] else strip_cfg(text, raw=raw_text(rel))
+        feats = _active[1] if _active and rel.split("/")[1:2] == [_active[0]] else None
+        _code[rel] = None if text is None or rel not in walk(feats)[0] else strip_cfg(text, False, feats, raw_text(rel))
     return _code[rel]
 
 
@@ -765,15 +822,16 @@ def resolve_entry(entry: str, kernels: dict[str, str]) -> tuple[str, str] | str:
                       for m in re.finditer(r"\bmod\s+(\w+)\s*\{", text)]
             for _, s, _ in items(rel, item, scoped=False):
                 found.add(rel)
-                if (file_mods(rel) + [n for n, a, b in inline if a < s < b])[:len(mods)] == mods:
-                    matching.append(rel)
+                inner = [n for n, a, b in inline if a < s < b]
+                if (file_mods(rel) + inner)[:len(mods)] == mods:
+                    matching.append((rel, "::".join([*inner, item])))
     if not found:
         return f"entry {entry} is not defined in a production non-kernel file of its crate"
     if len(matching) != 1:
         what = "matches no" if not matching else "is ambiguous among"
-        return (f"entry {entry} {what} candidate item(s) in {', '.join(sorted(set(matching or found)))}"
+        return (f"entry {entry} {what} candidate item(s) in {', '.join(sorted({m[0] for m in matching} or found))}"
                 " (qualify a trait item as `<Type as Trait>::name`)")
-    return matching[0], item
+    return matching[0]
 
 
 def depends(rel: str, dep: str) -> bool:
@@ -1019,7 +1077,29 @@ def check_row(row: dict[str, str], kernels: dict[str, str], errors: list[str]) -
     test_backed = status == "trusted:program-order" or (status.startswith("trusted:") and row["test"])
     if not (refined or glue or test_backed):
         return
+    found: list[str] = []
+    for cfg in feature_sets(row["features"]) or [None]:
+        activate(cfg)
+        local: list[str] = []
+        check_config(row, kernels, local, where, cfg)
+        found += local if cfg is None else [f"{e} (features {cfg[0]}:{','.join(sorted(cfg[1]))})" for e in local]
+    activate(None)
+    errors += dict.fromkeys(found)
+
+
+def check_config(row: dict[str, str], kernels: dict[str, str], errors: list[str], where: str,
+                 cfg: tuple[str, frozenset[str]] | None) -> None:
+    """check_row under the active feature configuration `cfg`."""
+    status = row["status"]
+    refined, glue = status == "refined", status.startswith("glue:")
+    test_backed = status == "trusted:program-order" or (status.startswith("trusted:") and row["test"])
+    label = f"{cfg[0]}:{','.join(sorted(cfg[1]))}" if cfg else ""
     resolved = resolve_entry(row["entry"], kernels)
+    if isinstance(resolved, str) and cfg:
+        activate(None)
+        if isinstance(resolve_entry(row["entry"], kernels), tuple):
+            resolved = f"entry {row['entry']} is not compiled with features {label}"
+        activate(cfg)
     if isinstance(resolved, str):
         errors.append(f"{where}: {resolved}")
     start = "::".join(resolved) if isinstance(resolved, tuple) else None
@@ -1073,13 +1153,11 @@ def check_row(row: dict[str, str], kernels: dict[str, str], errors: list[str]) -
     test_path, test_name = split_item(row["test"])
     tests = [s for k, s, _ in defs(masked(test_path) or "", test_name)
              if k == "fn" and any(TEST_ATTR.match(a) for a in attrs_before(masked(test_path), s))] if test_path else []
-    for crate, feats in feature_sets(row["features"]):
-        label = f"{crate}:{','.join(sorted(feats))}"
-        if isinstance(resolved, tuple) and resolved[0].split("/")[1] == crate and not any(
-                available(resolved[0], s, False, feats) for _, s, _ in items(*resolved)):
-            errors.append(f"{where}: entry {row['entry']} is not compiled with features {label}")
-        if tests and test_path.split("/")[1] == crate and not any(available(test_path, s, True, feats) for s in tests):
+    if cfg and tests and test_path.split("/")[1] == cfg[0]:
+        if not any(available(test_path, s, True, cfg[1]) for s in tests):
             errors.append(f"{where}: test {row['test']!r} is not compiled in test builds with features {label}")
+        if err := target_error(test_path, *cfg):
+            errors.append(f"{where}: test {row['test']!r}: {err}")
 
 
 def check_dead_code(kernels: dict[str, str], errors: list[str]) -> None:

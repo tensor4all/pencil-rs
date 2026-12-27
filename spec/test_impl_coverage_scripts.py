@@ -840,6 +840,53 @@ class RustAuditTest(Fixture):
         self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::entry(1); }\n")
         self.assert_fails(self.audit(features="demo:x"), "entry demo::entry is not compiled with features demo:x")
 
+    FEATURES = "[package]\nname = \"demo\"\n\n[features]\nx = []\ny = []\n"
+
+    def test_route_disabled_under_recorded_features(self):
+        # sol-5 finding 1: the call and the definition of the middle hop are gated on `y`
+        self.repo.write("crates/demo/Cargo.toml", self.FEATURES)
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 {\n    #[cfg(feature = \"y\")]\n    return via_kernel(x);\n"
+                                "    #[cfg(not(feature = \"y\"))]\n    x\n}\n"
+                                "#[cfg(feature = \"y\")]\nfn via_kernel(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        chain = f"{CALLER}::entry -> {CALLER}::via_kernel -> {KERNEL}::kfn"
+        self.assert_passes(self.audit(chain=chain, features="demo:y"))
+        self.assert_fails(self.audit(chain=chain, features="demo:x"),
+                          "chain hop crates/demo/src/caller.rs::entry does not reference crates/demo/src/caller.rs::via_kernel "
+                          "(features demo:x)", "via_kernel is not defined outside test code (features demo:x)")
+        self.assert_fails(self.audit(chain=chain, features="demo:y demo:x"), "(features demo:x)")
+
+    def test_mutually_exclusive_definitions_resolve_under_features(self):
+        self.repo.write("crates/demo/Cargo.toml", self.FEATURES)
+        self.repo.write(CALLER, "pub fn entry(x: u32) -> u32 { via(x) }\n"
+                                "#[cfg(feature = \"x\")]\nfn via(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n"
+                                "#[cfg(not(feature = \"x\"))]\nfn via(x: u32) -> u32 { x }\n")
+        chain = f"{CALLER}::entry -> {CALLER}::via -> {KERNEL}::kfn"
+        self.assert_passes(self.audit(chain=chain, features="demo:x"))
+        self.assert_fails(self.audit(chain=chain, features="demo:y"), "via does not reference crates/demo/src/demo_kernel.rs::kfn")
+        self.assert_fails(self.audit(chain=chain), "chain hop crates/demo/src/caller.rs::via matches 2 items")
+
+    def test_integration_target_required_features(self):
+        # sol-5 finding 2: no Rust cfg on the test; only the Cargo target is gated
+        self.repo.write("crates/demo/Cargo.toml", self.FEATURES + "\n[[test]]\nname = \"t\"\npath = \"tests/t.rs\"\n"
+                                                                  "required-features = [\"y\"]\n")
+        self.assert_fails(self.audit(features="demo:x"), "no test target including it is built with these features (t requires y)")
+        self.assert_passes(self.audit(features="demo:x,y"))
+        self.assert_passes(self.audit())  # features unknown: not checked
+        self.repo.write("crates/demo/Cargo.toml", self.FEATURES + "\n[[test]]\nname = \"t\"\nrequired-features = [\"y\"]\n")
+        self.assert_fails(self.audit(features="demo:x"), "t requires y")
+        # a module file of the target is covered too
+        self.repo.write(TEST, "mod helper;\n")
+        self.repo.write("crates/demo/tests/t/helper.rs", "#[test]\nfn calls_entry() { demo::entry(1); }\n")
+        self.assert_fails(self.audit(features="demo:x", test="crates/demo/tests/t/helper.rs::calls_entry"), "t requires y")
+
+    def test_inline_module_entry(self):
+        self.repo.write(CALLER, "pub mod public {\n    pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n}\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::caller::public::entry(1); }\n")
+        entry = dict(entry="demo::caller::public::entry")
+        self.assert_passes(self.audit(**entry, chain=f"{CALLER}::public::entry -> {KERNEL}::kfn"))
+        self.assert_fails(self.audit(**entry, chain=f"{CALLER}::entry -> {KERNEL}::kfn"),
+                          "does not start at the entry item crates/demo/src/caller.rs::public::entry")
+
     def test_macro_generated_methods(self):
         self.repo.write(CALLER, "pub struct Plan;\npub struct Other;\npub enum Mode { A }\n"
                                 "macro_rules! shared {\n    () => {\n        pub fn entry(&self, x: u32) -> u32 "
@@ -929,6 +976,30 @@ class RealTreeTest(unittest.TestCase):
             audit.check_chain(chain, kernel_less, errors, "real")
             self.assertEqual(errors, [])
         self.assertEqual(len(audit.items("crates/pencil-io/src/ffi.rs", "file_open")), 1)
+
+    def test_classify_engine_route_under_recorded_features(self):
+        # sol-5: installed_backend has one definition per value of `fftw`
+        import impl_coverage_rust as audit
+        unified = "crates/pencil-fft/src/distributed/unified.rs"
+        chain = [f"{unified}::classify_engine", f"{unified}::installed_backend", "tenferro_fft::Fftw::installed"]
+        try:
+            for features, expect in [(["system", "fftw"], []), (None, ["matches 2 items"]), (["system"], ["does not reference"])]:
+                audit.activate(("pencil-fft", audit.crate_features("pencil-fft", features)) if features else None)
+                errors: list[str] = []
+                audit.check_chain(chain, True, errors, "real")
+                self.assertEqual(len(errors), len(expect), errors)
+                for needle, error in zip(expect, errors):
+                    self.assertIn(needle, error)
+        finally:
+            audit.activate(None)
+
+    def test_fftw_integration_target_requires_system(self):
+        import impl_coverage_rust as audit
+        rel = "crates/pencil-fft/tests/distributed_unified_fftw.rs"
+        self.assertIn("distributed_unified_fftw_one_mpi_binary", (audit.ROOT / rel).read_text())
+        feats = lambda *names: audit.crate_features("pencil-fft", list(names))  # noqa: E731
+        self.assertIn("distributed_unified_fftw requires system", audit.target_error(rel, "pencil-fft", feats("distributed", "fftw")))
+        self.assertIsNone(audit.target_error(rel, "pencil-fft", feats("system", "fftw")))
         self.assertEqual(audit.items("crates/pencil-array/src/collectives.rs", "collective_sum"), [])
 
 
