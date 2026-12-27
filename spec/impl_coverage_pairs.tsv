@@ -1,5 +1,6 @@
 decl	entry	domain
 PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	pencil_array::collectives::prepare_layout	all
+PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	pencil_array::transpose::TransposePlanCore::begin_execute_agreement	all
 PencilSpec.Algorithm.Array.TransposePreflight.allToAllPreflight	pencil_array::AllToAllvTransposePlan::execute_in_place	all
 PencilSpec.Algorithm.Array.TransposePreflight.allToAllPreflight	pencil_array::AllToAllvTransposePlan::execute_views	all
 PencilSpec.Algorithm.Array.TransposePreflight.fusedBits	pencil_array::AllToAllvTransposePlan::execute_in_place	all

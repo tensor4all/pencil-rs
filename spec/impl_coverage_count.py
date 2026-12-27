@@ -5,8 +5,9 @@ Counts `def`/`abbrev`/`structure`/`inductive`/`class`/`opaque` headers (not `pri
 `lemma`, `instance`, `example`) plus the `where` local definitions of a `def`/`abbrev`. Comments
 (nested block comments, doc comments) and string literals are blanked first. Headers may be
 indented (`mutual`) and may put the name on the next line. A `where` that follows the
-declaration's `:=` or a `|` alternative introduces local definitions; a `where` right after the
-type (`def x : S where field := ..`) is structure-instance notation and introduces none.
+declaration's `:=` or a `|` alternative introduces local definitions, on the following lines or on
+the same line (`def foo := bar where bar := 1`); a `where` right after the type
+(`def x : S where field := ..`) is structure-instance notation and introduces none.
 
 Usage (from spec/): python3 -B impl_coverage_count.py  -> prints the count for PencilSpec/Algorithm
 """
@@ -22,7 +23,7 @@ HEADER = re.compile(
     r"(?:@\[[^\]]*\]\s*)*((?:(?:noncomputable|protected|partial|unsafe|private|nonrec|scoped|local)\s+)*)"
     r"(def|abbrev|structure|inductive|class|opaque|theorem|lemma|instance|example)(?=\s|$)")
 LOCAL = re.compile(r"(?:@\[[^\]]*\]\s*)*(?!(?:termination_by|decreasing_by|deriving)\b)[^\W\d][\w'.!?]*")
-WHERE = re.compile(r"(?<![\w.'])where$")
+WHERE = re.compile(r"(?<![\w.'])where(?![\w'])")
 CONTINUES = ("|", "where", "termination_by", "decreasing_by", "deriving")
 
 
@@ -86,9 +87,12 @@ def count(text: str) -> int:
             n += kind in COUNTED and "private" not in m.group(1).split()
         elif indent == 0 and not s.startswith(CONTINUES):
             kind = None
-        before_where = s[:-5] if WHERE.search(s) else s
-        if kind in ("def", "abbrev") and WHERE.search(s) and (assigned or ":=" in before_where):
-            in_where, where_indent = True, None
+        w = WHERE.search(s)
+        if kind in ("def", "abbrev") and w and (assigned or ":=" in s[:w.start()]):
+            rest = s[w.end():].lstrip()
+            # Later locals align with the first one: its column if it shares the `where` line.
+            in_where, where_indent = True, indent + len(s) - len(rest) if rest else None
+            n += bool(rest) and LOCAL.match(rest) is not None
         # shortcut: a `:=` in a binder default before a structure-instance `where` is misread.
         assigned = assigned or ":=" in s or s.startswith("|")
     return n

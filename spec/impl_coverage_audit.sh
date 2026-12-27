@@ -22,7 +22,7 @@ fi
 if [[ $# -eq 0 ]]; then
   set -- .
 fi
-dirs="$*"
+dirs="$(printf '%s\n' "$@")"
 
 kernel_map="$(python3 -B aeneas_registry.py rows | awk -F '\t' '{print $2 "\tPencilSpec.Impl." $3}')"
 src_count="$(python3 -B impl_coverage_count.py)"
@@ -82,10 +82,14 @@ def glueKinds : List String :=
 def reasons : List String :=
   ["tenferro", "ieee754", "mpi-native", "hdf5-native", "program-order", "unwind", "threads"]
 
+def digitTail (s p : String) : Bool :=
+  s.startsWith p && (let t := (s.drop p.length).toString; !t.isEmpty && t.all Char.isDigit)
+
+/-- Names Lean generates for auxiliary definitions (`match_1`, `proof_2`, `eq_3`, ...). -/
 def skipSeg (s : String) : Bool :=
   ["_unary", "_mutual", "_sunfold", "splitter", "eq_def", "congr_simp"].contains s ||
-  ["match_", "proof_", "eq_", "congr_", "_sparseCasesOn_", "below_", "ibelow_", "brecOn_",
-    "binductionOn_"].any (fun p => s.startsWith p)
+  ["match_", "proof_", "eq_", "congr_eq_", "_sparseCasesOn_", "below_", "ibelow_", "brecOn_",
+   "binductionOn_"].any (digitTail s)
 
 def inductChild : List String :=
   ["casesOn", "recOn", "rec", "noConfusion", "noConfusionType", "toCtorIdx", "ctorIdx", "ctorElim",
@@ -107,6 +111,9 @@ def qualifying : MetaM (Std.HashMap String String × Array String) := do
       if isInstanceCore env n then continue
       if env.isProjectionFn n then continue
       let user := privateToUserName n
+      -- A source-declared private definition is rejected before any auxiliary-name filtering.
+      if isPrivateName n && !(match user with | .str _ seg => skipSeg seg | _ => false) then
+        privates := privates.push user.toString
       let mut bad := false
       let mut p := user.getPrefix
       while !p.isAnonymous do
@@ -118,7 +125,6 @@ def qualifying : MetaM (Std.HashMap String String × Array String) := do
         if inductChild.contains seg || seg.startsWith "noConfusion" then
           if let some (.inductInfo _) := env.find? parent then bad := true
       if bad then continue
-      if isPrivateName n then privates := privates.push user.toString
       let sort ← match info with
         | .inductInfo _ => pure "type"
         | _ => forallTelescope info.type fun _ b => do
@@ -237,11 +243,7 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
     else if r.status == "refined" then
       if r.kernels.isEmpty then return .error s!"refined row without kernels: {r.decl}"
       if r.test.isEmpty then return .error s!"refined row without a test: {r.decl}"
-      let some (.thmInfo t) := env.find? r.final.toName | return .error s!"refined final is not a theorem: {r.decl}"
-      unless ownedBy env r.final.toName `PencilSpec.Impl do return .error s!"refined final outside Impl: {r.decl}"
-      unless mentions t.type r.decl.toName do return .error s!"final does not mention the declaration: {r.decl}"
-      if needsMpi r && !mentions t.type `PencilSpec.Algorithm.MpiSemantics then
-        return .error s!"composed protocol final does not mention MpiSemantics: {r.decl}"
+      let mut leans : Array Name := #[]
       for pair in (r.kernels.splitOn " ").filter (!·.isEmpty) do
         let parts := pair.splitOn "="
         if parts.length != 2 then return .error s!"bad kernels pair {pair}: {r.decl}"
@@ -255,6 +257,13 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
           return .error s!"kernel is not an extracted definition: {pair}"
         unless (env.getModuleIdxFor? lean).any (env.header.moduleNames[·]! == ns.toName) do
           return .error s!"kernel is not owned by its registered module: {pair}"
+        leans := leans.push lean
+      let some (.thmInfo t) := env.find? r.final.toName | return .error s!"refined final is not a theorem: {r.decl}"
+      unless ownedBy env r.final.toName `PencilSpec.Impl do return .error s!"refined final outside Impl: {r.decl}"
+      unless mentions t.type r.decl.toName do return .error s!"final does not mention the declaration: {r.decl}"
+      if needsMpi r && !mentions t.type `PencilSpec.Algorithm.MpiSemantics then
+        return .error s!"composed protocol final does not mention MpiSemantics: {r.decl}"
+      for lean in leans do
         unless mentions t.type lean do return .error s!"final does not mention kernel {lean}: {r.decl}"
       finals := finals.insert r.final
     else
@@ -268,6 +277,10 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
     return .error "impl_coverage_finals.tsv does not match the final theorem types; run ./impl_coverage_audit.sh --update-finals"
   return .ok snapshot
 
+/-- Fixture only: a kernel-looking name defined outside the registered module, which the root
+audit would reject in a library module. -/
+def PencilSpec.Impl.ScalarKernel.squatter : Nat := 0
+
 #eval show MetaM Unit from do
   let (qual, privates) ← qualifying
   unless privates.isEmpty do throwError "private definitions in Algorithm (promote or inline): {privates}"
@@ -279,10 +292,10 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
     match l.splitOn "\t" with
     | [r, ns] => kmap := kmap.insert r ns
     | _ => pure ()
-  let dirs := ((← IO.getEnv "LEDGER_DIRS").getD ".").splitOn " " |>.filter (!·.isEmpty)
+  let dirs := ((← IO.getEnv "LEDGER_DIRS").getD ".").splitOn "\n" |>.filter (!·.isEmpty)
   for dir in dirs do
     let expect ← (do
-      if ← System.FilePath.pathExists (dir ++ "/expect") then
+      if dir != "." && (← System.FilePath.pathExists (dir ++ "/expect")) then
         return some ((← IO.FS.readFile (dir ++ "/expect")).trimAscii.toString)
       else return none)
     if expect == some "accept-roundtrip" then
@@ -308,7 +321,7 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
       if (← IO.getEnv "UPDATE_FINALS") == some "1" then IO.FS.writeFile (dir ++ "/impl_coverage_finals.tsv") snap
       let text ← IO.FS.readFile (dir ++ "/impl_coverage.tsv")
       let mut counts : Std.HashMap String Nat := {}
-      for l in ((text.splitOn "\n").drop 1).filter (!·.isEmpty) do
+      for l in (((text.splitOn "\n").filter (fun l => !l.isEmpty && !l.startsWith "#")).drop 1) do
         let c := fields l
         let k := s!"{get c 1}/{get c 2}"
         counts := counts.insert k (counts.getD k 0 + 1)

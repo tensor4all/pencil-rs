@@ -158,6 +158,66 @@ p.write_text(p.read_text().replace(end, "private def hiddenHelper : Nat := 0\n\n
 PY
 check_rejection private_algorithm_def "$case_dir" 'private definitions in Algorithm' '' bash verify_lean.sh
 
+# A same-name theorem change: the audit rejects the stale statement snapshot, and once the snapshot
+# is regenerated the ratchet asks for a statement-changed entry.
+case_dir=$(new_case final_statement_change)
+cp impl_coverage.tsv impl_coverage_pairs.tsv impl_coverage_finals.tsv impl_coverage_changes.tsv \
+  impl_coverage_audit.sh impl_coverage_count.py ledger_ratchet.py "$case_dir/"
+python3 -B - "$case_dir/impl_coverage.tsv" <<'PY'
+import sys
+p = sys.argv[1]
+decl = "PencilSpec.Algorithm.Array.ArrayLayout.floorPartition1D"
+kernel = ("PencilSpec.Impl.ScalarKernel.partition_range_bounds="
+          "crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds")
+final = "PencilSpec.Impl.Array.ScalarKernelRefinement.partition_range_bounds_refines_spec"
+lines = open(p).read().splitlines()
+cols = lines[0].split("\t")
+out = [lines[0]]
+for line in lines[1:]:
+    cells = line.split("\t") + [""] * (len(cols) - len(line.split("\t")))
+    row = dict(zip(cols, cells))
+    if row["decl"] == decl:
+        row.update({"class": "rust", "status": "refined", "entry": "pencil_array::partition_range",
+                    "observation": "result", "domain": "all", "kernels": kernel, "final": final,
+                    "test": "crates/pencil-array/tests/geometry.rs::fixture", "note": "fixture"})
+    out.append("\t".join(row[c] for c in cols))
+open(p, "w").write("\n".join(out) + "\n")
+PY
+(cd "$case_dir" && bash impl_coverage_audit.sh --update-finals >"$tmp/final_statement_change.out" 2>&1) || {
+  echo "final_statement_change: snapshot generation failed" >&2; tail -20 "$tmp/final_statement_change.out" >&2; exit 1; }
+cp "$case_dir/impl_coverage_finals.tsv" "$tmp/finals.before"
+python3 -B - "$case_dir/PencilSpec/Impl/Array/ScalarKernelRefinement.lean" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old = ("theorem partition_range_bounds_refines_spec\n    (length parts coordinate : Std.Usize)\n"
+       "    (hparts : 0 < parts.val) (hcoord : coordinate.val < parts.val) :")
+assert old in p.read_text()
+p.write_text(p.read_text().replace(old, old[:-2] + " (_hfix : True) :"))
+PY
+(cd "$case_dir" && lake build PencilSpec >"$tmp/final_statement_change.build" 2>&1) || {
+  echo "final_statement_change: rebuild failed" >&2; tail -20 "$tmp/final_statement_change.build" >&2; exit 1; }
+if (cd "$case_dir" && bash impl_coverage_audit.sh >"$tmp/final_statement_change.out" 2>&1) ||
+    ! grep -F 'impl_coverage_finals.tsv does not match' "$tmp/final_statement_change.out" >/dev/null; then
+  echo "final_statement_change: the stale snapshot was not rejected" >&2; exit 1
+fi
+(cd "$case_dir" && bash impl_coverage_audit.sh --update-finals >/dev/null 2>&1)
+repo="$tmp/final_statement_repo"
+mkdir -p "$repo/spec"
+cp "$case_dir/impl_coverage.tsv" "$case_dir/impl_coverage_pairs.tsv" "$case_dir/impl_coverage_changes.tsv" \
+  "$case_dir/ledger_ratchet.py" "$repo/spec/"
+cp "$tmp/finals.before" "$repo/spec/impl_coverage_finals.tsv"
+(cd "$repo" && git init -q && git -c user.name=t -c user.email=t@t add -A &&
+  git -c user.name=t -c user.email=t@t commit -qm base)
+cp "$case_dir/impl_coverage_finals.tsv" "$repo/spec/impl_coverage_finals.tsv"
+if (cd "$repo" && env -u GITHUB_BASE_REF -u GITHUB_EVENT_BEFORE -u GITHUB_REF \
+    python3 -B spec/ledger_ratchet.py --base HEAD >"$tmp/final_statement_ratchet.out" 2>&1) ||
+    ! grep -F 'statement-changed' "$tmp/final_statement_ratchet.out" >/dev/null; then
+  echo "final_statement_change: the ratchet accepted a changed statement" >&2
+  cat "$tmp/final_statement_ratchet.out" >&2; exit 1
+fi
+printf 'final_statement_change: stale snapshot rejected, ratchet requires statement-changed\n'
+rm -rf -- "$case_dir" "$repo"
+
 case_dir=$(new_case algorithm_to_impl)
 write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub'
 write_mod "$case_dir" Algorithm/BadAlgo $'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.BadAlgo\nend PencilSpec.Algorithm.BadAlgo'

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write negative (and three positive) fixture ledgers for impl_coverage_audit.sh.
 
-Usage: impl_coverage_fixtures.py <out-dir>; prints the fixture directories, space separated.
+Usage: impl_coverage_fixtures.py <out-dir>; prints the fixture directories, one per line.
 Each fixture is the real ledger with one targeted edit and an `expect` file holding the
 substring of the audit error it must produce (`accept` for the positive cases).
 """
@@ -20,7 +20,7 @@ SERIAL = A + "Io.IoControls.serialHdf5Layout"
 KERNEL = ("PencilSpec.Impl.ScalarKernel.partition_range_bounds="
           "crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds")
 FINAL = "PencilSpec.Impl.Array.ScalarKernelRefinement.partition_range_bounds_spec"
-TEST = "crates/pencil-array/src/geometry.rs::partition_range_matches_floor_rule"
+TEST = "crates/pencil-array/tests/array_access.rs::global_access_and_local_grid_are_local_and_follow_memory_order"
 
 
 def load(name: str) -> tuple[str, list[dict[str, str]]]:
@@ -126,6 +126,9 @@ def main() -> None:
             "PencilSpec.Impl.PreflightKernel.PreflightKernelError="
             "crates/pencil-array/src/preflight_kernel.rs::PreflightKernelError"))), pairs, finals,
                               "not an extracted definition"),
+        "squatter_kernel": (swap(PART_START, dict(refined, kernels=(
+            "PencilSpec.Impl.ScalarKernel.squatter=crates/pencil-array/src/scalar_kernel.rs::squatter"))),
+                            pairs, finals, "kernel is not owned by its registered module"),
         "swapped_symbol": (swap(PART_START, dict(refined, kernels=(
             "PencilSpec.Impl.PreflightKernel.split_min_max="
             "crates/pencil-array/src/preflight_kernel.rs::expand_for_max"))), pairs, finals,
@@ -166,7 +169,7 @@ def main() -> None:
         (d / "impl_coverage_finals.tsv").write_text(fin, encoding="utf-8")
         (d / "expect").write_text(expect, encoding="utf-8")
         dirs.append(str(d))
-    print(" ".join(dirs))
+    print("\n".join(dirs))
 
 
 if __name__ == "__main__":

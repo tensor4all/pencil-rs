@@ -32,8 +32,8 @@ PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.projectLabel	vocab	-	-	result	
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.projectRaw	vocab	-	-	result	all			-								proof vocabulary: closed form or abstraction of grid / ManyPencilArray state
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::ManyPencilArray::begin_in_place_write	state	all			-							7b	F12 integer state transition
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::ManyPencilArray::overwrite_with	state	all			-							7b	F12 integer state transition
+PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	native	pending	pencil_array::ManyPencilArray::overwrite_with	state	unwind			-							7b	expected trusted:unwind: an unwinding writer leaves the array poisoned because no commit runs (many.rs:183-185); there is no Drop impl
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	rust	pending	pencil_array::many::LayoutWriteGuard::commit	state	all			-							7b	F12 integer state transition
-PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.rustMany	native	pending	pencil_array::many::LayoutWriteGuard::drop	state	unwind			-							7b	expected trusted:unwind (LayoutWriteGuard::drop)
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.samplePencil	vocab	-	-	result	all			-								test fixture
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.spatialOrder	vocab	-	-	result	all			-								proof vocabulary: closed form or abstraction of grid / ManyPencilArray state
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.spatialSlot	vocab	-	-	result	all			-								proof vocabulary: closed form or abstraction of grid / ManyPencilArray state
@@ -248,7 +248,9 @@ PencilSpec.Algorithm.Array.LayoutPreflight.collectiveDescriptor	proto	pending	-	
 PencilSpec.Algorithm.Array.LayoutPreflight.descriptorReady	rust	pending	pencil_array::collectives::prepare_layout	result	all			-							7f
 PencilSpec.Algorithm.Array.LayoutPreflight.halves	rust	pending	pencil_array::collectives::prepare_layout	result	all			-							7f
 PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	proto	pending	pencil_array::collectives::prepare_layout	composed	all			-							10a	reduced buffers produced under MpiSemantics
-PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	proto	pending	pencil_array::collectives::prepare_layout	local	all			-							2	F1 paired_max_agrees bridge for given reduced buffers; entries (prepare_layout and transpose headers) fixed in 10a
+PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	proto	pending	pencil_array::collectives::prepare_layout	local	all			-							2	F1 paired_max_agrees bridge for given reduced buffers
+PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	proto	pending	pencil_array::transpose::TransposePlanCore::begin_execute_agreement	composed	all			-							10a	reduced buffers produced under MpiSemantics
+PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	proto	pending	pencil_array::transpose::TransposePlanCore::begin_execute_agreement	local	all			-							2	F1 paired_max_agrees bridge for given reduced buffers
 PencilSpec.Algorithm.Array.LayoutPreflight.prepareLayout	proto	pending	-	result	all			-							10b
 PencilSpec.Algorithm.Array.LayoutPreflight.reductionsEqual	proto	pending	-	result	all			-							10b
 PencilSpec.Algorithm.Array.LocalAccess.OffsetError	vocab	-	-	result	all			-
@@ -296,22 +298,42 @@ PencilSpec.Algorithm.Array.P2pOverlap.Model.Phase	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Plan	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Ranks	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Requests	vocab	-	-	result	all			-
+PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.allDone	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.atBarrier	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.callback	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
+PencilSpec.Algorithm.Array.P2pOverlap.Model.choices	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.choices	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.choices	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.first	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.first	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.first	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.incoming	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.incoming	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	post orders precomputed in the plan
+PencilSpec.Algorithm.Array.P2pOverlap.Model.incoming	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.input	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.outcomes	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
+PencilSpec.Algorithm.Array.P2pOverlap.Model.outgoing	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.outgoing	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	post orders precomputed in the plan
+PencilSpec.Algorithm.Array.P2pOverlap.Model.outgoing	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	post orders precomputed in the plan
+PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	admission
 PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	admission
+PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	admission
+PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.requests	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
+PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	post orders precomputed in the plan
+PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	post orders precomputed in the plan
+PencilSpec.Algorithm.Array.P2pOverlap.Model.successors	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.successors	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.successors	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.visit	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.visit	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.visit	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Mutations.Edge	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Mutations.Fault	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Mutations.Violated	vocab	-	-	result	all			-
@@ -341,10 +363,15 @@ PencilSpec.Algorithm.Array.P2pOverlap.Refinement.ran	vocab	-	-	result	all			-			
 PencilSpec.Algorithm.Array.P2pOverlap.Refinement.ready	vocab	-	-	result	all			-								proof vocabulary: abstraction into the P2P contract
 PencilSpec.Algorithm.Array.P2pOverlap.Refinement.started	vocab	-	-	result	all			-								proof vocabulary: abstraction into the P2P contract
 PencilSpec.Algorithm.Array.P2pOverlap.Refinement.view	vocab	-	-	result	all			-								proof vocabulary: abstraction into the P2P contract
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.abortOutcome	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	admission
 PencilSpec.Algorithm.Array.P2pOverlap.Safety.abortOutcome	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	admission
-PencilSpec.Algorithm.Array.P2pOverlap.Safety.highest	native	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	expected trusted:mpi-native (Allreduce MAX of status)
-PencilSpec.Algorithm.Array.P2pOverlap.Safety.status	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	expected glue:error-mapping
-PencilSpec.Algorithm.Array.P2pOverlap.Safety.statusOutcome	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	expected glue:error-mapping
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.abortOutcome	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	admission
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.highest	native	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	expected trusted:mpi-native (Allreduce MAX of status)
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.highest	native	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	expected trusted:mpi-native (Allreduce MAX of status)
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.status	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	expected glue:error-mapping
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.status	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	expected glue:error-mapping
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.statusOutcome	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	expected glue:error-mapping
+PencilSpec.Algorithm.Array.P2pOverlap.Safety.statusOutcome	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	expected glue:error-mapping
 PencilSpec.Algorithm.Array.P2pOverlap.WellFormed.Safe	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.WellFormed.Valid	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.Layout	vocab	-	-	result	all			-
@@ -590,7 +617,14 @@ PencilSpec.Algorithm.Array.TransposeExecution.Setting.sources	vocab	-	-	result	a
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.unpack	rust	pending	-	state	all			-							6b	state row uses the 7b poison transition
 PencilSpec.Algorithm.Array.TransposeExecution.Step	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.TransposeExecution.TimedCall	vocab	-	-	result	all			-
-PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	-	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::AllToAllvTransposePlan::execute_in_place	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::AllToAllvTransposePlan::execute_in_place_with_timing	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::AllToAllvTransposePlan::execute_views	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::AllToAllvTransposePlan::execute_views_with_timing	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_timing	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
+PencilSpec.Algorithm.Array.TransposeExecution.TimedCall.exec	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_timing	result	all			-							10d	selects the operation word passed by the timed and untimed transpose wrappers (transpose.rs:848-925)
 PencilSpec.Algorithm.Array.TransposeExecution.agreement	proto	pending	pencil_array::AllToAllvTransposePlan::execute_in_place	result	all			-							10d
 PencilSpec.Algorithm.Array.TransposeExecution.agreement	proto	pending	pencil_array::AllToAllvTransposePlan::execute_views	result	all			-							10d
 PencilSpec.Algorithm.Array.TransposeExecution.agreement	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place	result	all			-							10c
@@ -695,9 +729,11 @@ PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.LegChain	vocab	-	-	res
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.LegOk	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.RouteOk	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.forwardActions	vocab	-	-	result	all			-								proof vocabulary: action list of a leg sequence
-PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.forwardInto	rust	pending	pencil_fft::MpiFftPlan::forward_into	result	all			-							9b
+PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.forwardInto	rust	pending	pencil_fft::distributed::unified::real::MpiFftPlan::forward_into	result	all			-							9b
+PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.forwardInto	rust	pending	pencil_fft::distributed::unified::same_type::MpiFftPlan::forward_into	result	all			-							9b
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.inverseActions	vocab	-	-	result	all			-								proof vocabulary: action list of a leg sequence
-PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.inverseInto	rust	pending	pencil_fft::MpiFftPlan::inverse_into	result	all			-							9b
+PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.inverseInto	rust	pending	pencil_fft::distributed::unified::real::MpiFftPlan::inverse_into	result	all			-							9b
+PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.inverseInto	rust	pending	pencil_fft::distributed::unified::same_type::MpiFftPlan::inverse_into	result	all			-							9b
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.lastOutput	vocab	-	-	result	all			-								proof vocabulary: layout after a list of stages
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.layoutOf	vocab	-	-	result	all			-								proof vocabulary: planner view of a pencil
 PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.legsOf	vocab	-	-	result	all			-								proof vocabulary: legs derived from RouteParts
@@ -1338,18 +1374,18 @@ PencilSpec.Algorithm.Io.NamedCollections.checkName	rust	pending	pencil_io::hdf5_
 PencilSpec.Algorithm.Io.NamedCollections.checkName	rust	pending	pencil_io::named_mpi::agree_name	result	all			-							0b
 PencilSpec.Algorithm.Io.NamedCollections.entries	vocab	-	-	result	all			-								proof vocabulary: committed entries projection
 PencilSpec.Algorithm.Io.NamedCollections.findDataset	rust	pending	pencil_io::hdf5_io::read_hdf5_inner	result	all			-							8d
-PencilSpec.Algorithm.Io.NamedCollections.hdf5CreateFlags	rust	pending	pencil_io::ffi::hdf5::file_open	result	all			-							8e1	expected glue:flag-selection
-PencilSpec.Algorithm.Io.NamedCollections.hdf5CreateFlags	rust	pending	pencil_io::serial_hdf5::open_file	result	all			-							8e1	expected glue:flag-selection
+PencilSpec.Algorithm.Io.NamedCollections.hdf5CreateFlags	rust	pending	pencil_io::hdf5_io::open_hdf5_mode	result	all			-							8e1	expected glue:flag-selection; chain runs through the leaf FFI open
+PencilSpec.Algorithm.Io.NamedCollections.hdf5CreateFlags	rust	pending	pencil_io::serial_hdf5::write_hdf5_serial	result	all			-							8e1	expected glue:flag-selection; chain runs through the leaf FFI open
 PencilSpec.Algorithm.Io.NamedCollections.hdf5Read	proto	pending	pencil_io::collections::hdf5_named_read	result	all			-							11f
 PencilSpec.Algorithm.Io.NamedCollections.hdf5Write	proto	pending	pencil_io::collections::hdf5_named_write	result	all			-							11f
 PencilSpec.Algorithm.Io.NamedCollections.hexDigit	rust	pending	pencil_io::hdf5_io::named_link_component	result	all			-							8d
 PencilSpec.Algorithm.Io.NamedCollections.hexLink	rust	pending	pencil_io::hdf5_io::named_link_component	result	all			-							8d
-PencilSpec.Algorithm.Io.NamedCollections.mpiFlags	rust	pending	pencil_io::ffi::file_open	result	all			-							8e1	expected glue:flag-selection
+PencilSpec.Algorithm.Io.NamedCollections.mpiFlags	rust	pending	pencil_io::mpi_io::open_file_collective	result	all			-							8e1	expected glue:flag-selection; chain runs through the leaf FFI open
 PencilSpec.Algorithm.Io.NamedCollections.mpiRead	proto	pending	pencil_io::collections::named_read_collection	result	all			-							11f
 PencilSpec.Algorithm.Io.NamedCollections.mpiWrite	proto	pending	pencil_io::collections::named_write_collection	result	all			-							11f
-PencilSpec.Algorithm.Io.NamedCollections.nativeOpen	native	pending	pencil_io::ffi::file_open	result	all			-							8e1	expected trusted:mpi-native
-PencilSpec.Algorithm.Io.NamedCollections.nativeOpen	native	pending	pencil_io::ffi::hdf5::file_open	result	all			-							8e1	expected trusted:hdf5-native
-PencilSpec.Algorithm.Io.NamedCollections.nativeOpen	native	pending	pencil_io::serial_hdf5::open_file	result	all			-							8e1	expected trusted:hdf5-native
+PencilSpec.Algorithm.Io.NamedCollections.nativeOpen	native	pending	pencil_io::hdf5_io::open_hdf5_mode	result	all			-							8e1	expected trusted:hdf5-native; chain runs through the leaf FFI open
+PencilSpec.Algorithm.Io.NamedCollections.nativeOpen	native	pending	pencil_io::mpi_io::open_file_collective	result	all			-							8e1	expected trusted:mpi-native; chain runs through the leaf FFI open
+PencilSpec.Algorithm.Io.NamedCollections.nativeOpen	native	pending	pencil_io::serial_hdf5::write_hdf5_serial	result	all			-							8e1	expected trusted:hdf5-native; chain runs through the leaf FFI open
 PencilSpec.Algorithm.Io.NamedCollections.openFile	native	pending	-	result	all			-							11f	expected trusted:mpi-native / trusted:hdf5-native (collective open result)
 PencilSpec.Algorithm.Io.NamedCollections.writeDataset	native	pending	-	state	all			-							11f	expected trusted:hdf5-native (file image after a write)
 PencilSpec.Algorithm.Io.SerialPersistence.dims	vocab	-	-	result	all			-								proof vocabulary: dims projection

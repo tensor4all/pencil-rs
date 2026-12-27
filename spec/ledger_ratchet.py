@@ -5,9 +5,10 @@ Usage: python3 -B spec/ledger_ratchet.py [--base <rev>] [--touched]
 
 Compares spec/impl_coverage{,_pairs,_finals,_changes}.tsv in the working tree with the same
 files at <base>. Every regression needs a line in spec/impl_coverage_changes.tsv that is added
-by this change (the full line is absent at <base>, compared as multisets) with the same key and
-`change` and a non-empty `reason` and `pr`. Cells must not carry surrounding whitespace. Without --touched it checks,
-then lists the rows whose dependencies changed (section 4.3); --touched only lists them.
+by this change (the full line is absent at <base>; duplicate lines are rejected) with the same key
+and `change` and a non-empty `reason` and `pr`. Cells must not carry surrounding whitespace. Without --touched it checks,
+then lists the checked rows whose dependencies changed (section 4.3) or that are new or changed
+their status, features, chain, test, kernels or glue_item; --touched only lists them.
 
 <base>: --base; else on pull requests the merge base with origin/$GITHUB_BASE_REF; else on
 pushes to a feature branch ($GITHUB_REF other than refs/heads/dev and refs/heads/main) the merge
@@ -187,6 +188,10 @@ def regressions(old: dict[str, list], new: dict[str, list]) -> list[tuple]:
                     found += transition(n, b, new_rows[n], old_finals, new_finals)
             elif any((n[0], n[1]) not in old_entries for n in same_target):
                 found.append((*k, "entry-changed", "row moved to a new entry"))
+                # The entry-changed line authorizes the move only; compare the moved row too.
+                for n in same_target:
+                    if (n[0], n[1]) not in old_entries:
+                        found += transition(n, b, new_rows[n], old_finals, new_finals)
             else:
                 found.append((*k, "removed", "key removed"))
             continue
@@ -206,7 +211,10 @@ def added_changes(old: dict[str, list], new: dict[str, list]) -> set[tuple]:
     def line(r: dict[str, str]) -> tuple:
         return (*key(r), r["change"], r["reason"], r["pr"])
 
-    added = Counter(map(line, new[CHANGES])) - Counter(map(line, old[CHANGES]))
+    lines = Counter(map(line, new[CHANGES]))
+    if dup := [r for r, n in lines.items() if n > 1]:
+        raise fail(f"{CHANGES}: duplicate change line {dup[0]} (an old approval does not authorize a new change)")
+    added = set(lines) - set(map(line, old[CHANGES]))
     for r in added:
         if r[4] not in CHANGE_KINDS or not r[5] or not r[6]:
             raise fail(f"{CHANGES}: bad change line {r} (change in {sorted(CHANGE_KINDS)}, reason and pr non-empty)")
@@ -273,11 +281,24 @@ def dependencies(row: dict[str, str]) -> set[str]:
     return files
 
 
-def touched(base: str, rows: list[dict[str, str]]) -> list[tuple[dict[str, str], list[str]]]:
+EVIDENCE = ("status", "features", "chain", "test", "kernels", "glue_item")
+
+
+def touched(base: str, rows: list[dict[str, str]], old_rows: list[dict[str, str]]
+            ) -> list[tuple[dict[str, str], list[str]]]:
     changed = set(git("diff", "--name-only", base, "--").stdout.split("\n"))
     changed |= set(git("ls-files", "--others", "--exclude-standard").stdout.split("\n"))
-    return [(row, sorted(dependencies(row) & changed)) for row in rows
-            if is_checked(row) and dependencies(row) & changed]
+    old = {key(r): r for r in old_rows}
+    out = []
+    for row in rows:
+        if not is_checked(row):
+            continue
+        b = old.get(key(row))
+        reasons = sorted(dependencies(row) & changed)
+        reasons += ["<new row>"] if b is None else [f"<{f} changed>" for f in EVIDENCE if b[f] != row[f]]
+        if reasons:
+            out.append((row, reasons))
+    return out
 
 
 def main(argv: list[str]) -> int:
@@ -291,8 +312,8 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"usage: {sys.argv[0]} [--base <rev>] [--touched]")
     base = base_rev(explicit)
     new = {name: read_worktree(name) for name in COLUMNS}
+    old = base_tables(base)
     if not only_touched:
-        old = base_tables(base)
         bad = unauthorized(old, new)
         if bad:
             print(f"error: ledger regressions against {base} without a change entry added by this change:",
@@ -302,7 +323,7 @@ def main(argv: list[str]) -> int:
             print(f"add lines to {CHANGES} (decl entry observation domain change reason pr)", file=sys.stderr)
             return 1
         print(f"ledger ratchet against {base}: ok")
-    rows = touched(base, new[LEDGER])
+    rows = touched(base, new[LEDGER], old[LEDGER])
     print(f"rows whose dependencies changed against {base}: {len(rows)}")
     for row, files in rows:
         print("\t".join([*key(row), row["status"], row["features"], row["test"], " ".join(files)]))

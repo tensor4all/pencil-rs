@@ -257,9 +257,9 @@ if [[ "${SKIP_IMPL_COVERAGE:-0}" != 1 ]]; then
   trap 'rm -rf -- "$BUILD_LOG" "$LEAN_PATHS" "$FIXTURES"' EXIT
   python3 -B impl_coverage_fixtures.py "$FIXTURES" > "$FIXTURES/list"
   fixture_dirs=()
-  for fixture in $(cat "$FIXTURES/list"); do
-    fixture_dirs+=("$fixture")
-  done
+  while IFS= read -r fixture; do
+    [[ -n "$fixture" ]] && fixture_dirs+=("$fixture")
+  done < "$FIXTURES/list"
   if [[ ${#fixture_dirs[@]} -lt 30 ]]; then
     echo "error: impl_coverage_fixtures.py produced ${#fixture_dirs[@]} fixtures" >&2
     exit 1
