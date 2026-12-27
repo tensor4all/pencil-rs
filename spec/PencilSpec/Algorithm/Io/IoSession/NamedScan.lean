@@ -453,7 +453,7 @@ private theorem prefix_error {c : Container} {n p seen status}
     rw [scan, ite_eq_left room, step]
     simp [failed, Except.map]
 
-private theorem prefix_ok {c : Container} {n p seen rs q}
+theorem prefix_ok {c : Container} {n p seen rs q}
     (reach : Prefix c n p seen) (left : ℕ) (ok : scan c left p seen = .ok (rs, q)) :
     ∃ pre, scanRoot c (n + left) = .ok (pre ++ rs, q) := by
   induction reach generalizing left rs with

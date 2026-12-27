@@ -21,6 +21,11 @@ import PencilSpec.Algorithm.Array.LocalAccess
 import PencilSpec.Algorithm.Array.Construction
 import PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed
 import PencilSpec.Algorithm.Io.AgreementEntry
+import PencilSpec.Algorithm.Io.Collections
+import PencilSpec.Algorithm.Io.HeaderDecisions
+import PencilSpec.Algorithm.Io.IoSession.ScanContracts
+import PencilSpec.Algorithm.Io.NamedCollections
+import PencilSpec.Algorithm.Io.SerialPersistence
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -1397,6 +1402,257 @@ theorem gates_uniform (calls : Fin n → Call) (r s : Fin n) (passed : gates cal
   PencilSpec.Algorithm.Io.AgreementEntry.gates_uniform calls r s passed
 
 end IoAgreement
+
+namespace IoHeaders
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.HeaderDecisions
+open PencilSpec.Algorithm.Io.IoChunkedRaw (markerOf)
+open PencilSpec.Algorithm.Io.IoFormat (retired)
+
+variable {n : ℕ}
+
+theorem v1_headerDecision (f : V1File) (view : Requested) (sound : f.defect = none)
+    (asked : PublicScalarCodes .mpiV1 f.code f.width = .supported → f.matchesView view = true) :
+    ∃ o, scalarOutcome (f.read view) = some o ∧
+      PublicHeaderDecision .mpiV1 f.code f.width (commitState f.commit) o :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.V1File.read_headerDecision f view sound asked
+
+theorem v1_fileContract (f : V1File) (view : Requested)
+    (identified : 96 ≤ f.size → f.magicOk = true ∧ f.version = 4)
+    (type : PublicScalarCodes .mpiV1 f.code f.width = .supported)
+    (asked : f.matchesView view = true) :
+    ∃ outcome, failureOutcome (f.read view) = some outcome ∧
+      MpiFileContract f.defect (commitState f.commit) outcome :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.V1File.read_fileContract f view identified type asked
+
+theorem v1_commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
+    (type : PublicScalarCodes .mpiV1 f.code f.width = .supported)
+    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0) :
+    (∃ o, failureOutcome (f.read view) = some o ∧ CommitContract .mpiV1 (commitState f.commit) o) ∧
+    ∃ o, failureOutcome f.catalog = some o ∧
+      CommitContract .mpiV1Catalog (commitState f.commit) o :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.V1File.commitContract f view sound type asked ranks
+
+theorem chunked_headerDecision (f : ChunkedHeader)
+    (sound : (f.magicOk && f.version == 4 && f.lengthsOk && f.ranksOk && f.tableOk) = true) :
+    ∃ o, scalarOutcome f.read = some o ∧
+      PublicHeaderDecision .chunked f.code f.width (markerOf f.marker) o :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.ChunkedHeader.read_headerDecision f sound
+
+theorem serialHdf5_headerDecision (a : Attributes) (view : Requested) (version : a.version = 4)
+    (shapes : a.shapesOk = true) (known : PublicScalarCodes .serialHdf5 view.code view.width =
+      .supported)
+    (asked : PublicScalarCodes .serialHdf5 a.code a.width = .supported →
+      a.matchesView view = true) :
+    ∃ o, scalarOutcome (a.readSerial view) = some o ∧
+      PublicHeaderDecision .serialHdf5 a.code a.width (commitState a.commit) o :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.Attributes.readSerial_headerDecision a view version
+    shapes known asked
+
+theorem parallelHdf5_headerDecision [NeZero n] (a : Attributes) (view : Requested)
+    (bound : view.extra.length ≤ 1024) (version : a.version = 4) (shapes : a.shapesOk = true)
+    (known : PublicScalarCodes .parallelHdf5 view.code view.width = .supported)
+    (asked : PublicScalarCodes .parallelHdf5 a.code a.width = .supported →
+      a.matchesView view = true) (r : Fin n) :
+    ∃ o, scalarOutcome (a.readParallel view r) = some o ∧
+      PublicHeaderDecision .parallelHdf5 a.code a.width (commitState a.commit) o :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.Attributes.readParallel_headerDecision a view bound
+    version shapes known asked r
+
+theorem hdf5_commitContract [NeZero n] (a : Attributes) (view : Requested)
+    (bound : view.extra.length ≤ 1024) (asked : a.matchesView view = true)
+    (fresh : (retired.lookup a.code).isSome = false) (shapes : a.shapesOk = true) (r : Fin n) :
+    ∃ o, failureOutcome (a.readSerial view) = some o ∧
+      failureOutcome (a.readParallel view r) = some o ∧
+      CommitContract .serialHdf5 (commitState a.commit) o ∧
+      CommitContract .parallelHdf5 (commitState a.commit) o :=
+  PencilSpec.Algorithm.Io.HeaderDecisions.Attributes.read_commitContract a view bound asked fresh
+    shapes r
+
+end IoHeaders
+
+namespace IoScans
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Io.IoSession
+open PencilSpec.Algorithm.Io.IoFormat (Bytes)
+open PencilSpec.Algorithm.Io.IoSession.Hdf5TreeWalk (Result)
+open PencilSpec.Algorithm.Io.IoSession.NamedScan PencilSpec.Algorithm.Io.IoSession.Protocol
+open PencilSpec.Algorithm.Io.IoSession.ScanContracts
+
+
+theorem scanLoop_eq_scan (c : Container) (left : ℕ) (accepted : List Record) (p : ℕ) :
+    scanLoop c left accepted p = (scan c left p (accepted.map fun r => r.fields.name).reverse).map
+      fun t => (accepted ++ t.1, t.2) :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.scanLoop_eq_scan c left accepted p
+
+theorem scanStep_contract (c : Container) (accepted : List Record) (p : ℕ)
+    (reads : (c.atOffset p).headerRead = true ∧ (c.atOffset p).bodyRead = true ∧
+      (c.atOffset p).markerRead = true) :
+    ∃ outcome result, visible (scanStep c accepted p) = some result ∧
+      PublicScalarDecoder .namedMpi (c.atOffset p).fields.typ (c.atOffset p).fields.width
+        (recordValid c (accepted.map fun r => r.fields.name).reverse p) outcome ∧
+      NamedScanContract accepted ((c.atOffset p).record p) outcome result :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.scanStep_contract c accepted p reads
+
+theorem scanStep_headerDecision (c : Container) (accepted : List Record) (p : ℕ) (marker : Marker)
+    (reads : (c.atOffset p).headerRead = true ∧ (c.atOffset p).bodyRead = true ∧
+      (c.atOffset p).markerRead = true)
+    (stored : (marker == .committed) = (c.atOffset p).committed)
+    (sound : (c.atOffset p).committed = true →
+      recordValid c (accepted.map fun r => r.fields.name).reverse p = true) :
+    ∃ outcome result, visible (scanStep c accepted p) = some result ∧
+      PublicHeaderDecision .namedMpi (c.atOffset p).fields.typ (c.atOffset p).fields.width marker
+        outcome ∧ NamedScanContract accepted ((c.atOffset p).record p) outcome result :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.scanStep_headerDecision c accepted p marker reads
+    stored sound
+
+theorem checkAppendTarget_reported {c : Container} (i : Index c) (key : String) :
+    checkAppendTarget i.records i.tail c.size key.toUTF8.data.toList (some PublicMpiMaxRecords) =
+      (appendError PublicMpiMaxRecords true i.store key).map reported ∧
+    scanLimitError = reported .catalogDatasetCount :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.checkAppendTarget_reported i key
+
+theorem append_commitContract {c : Container} {k p : ℕ} {seen : List Bytes}
+    (reach : Prefix c k p seen) (limit : ℕ) (room : k < limit) (marker : Marker)
+    (stored : (marker == .committed) = (c.atOffset p).committed) (last : Record)
+    (committed : (c.atOffset p).committed = true → inspect c seen p = .advance last c.size)
+    (uncommitted : (c.atOffset p).committed = false → inspect c seen p = .stop ∧ p < c.size) :
+    ∃ records tail, scanRoot c limit = .ok (records, tail) ∧
+      CommitContract .strictNamedTail marker
+        ((ensureCompleteTail tail c.size).map fun _ => Failure.invalidTail) :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.append_commitContract reach limit room marker
+    stored last committed uncommitted
+
+theorem open_identityCheck {S : Type} (backend : Backend) (counter : ℕ) (opts : Options)
+    (m : OpenMode) (s : S) (native : Result Unit) :
+    IdentityCheck backend (nextSessionId counter).isSome
+      (openingError (openResult backend counter opts m s native)) :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.open_identityCheck backend counter opts m s native
+
+theorem mpiSession_options (n : ℕ) [NeZero n] (opts : Options) {s : MpiSession}
+    (reach : (mpiSessions n opts).Reachable s) :
+    MpiOptions opts s.options ∧ s.fixed = opts ∧ decide (s.options = s.fixed) = true :=
+  PencilSpec.Algorithm.Io.IoSession.ScanContracts.mpiSession_options n opts reach
+
+end IoScans
+
+namespace IoCollections
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Io.IoSession
+open PencilSpec.Algorithm.Io.IoFormat (Bytes PhysicalDecodePlan CodecValid packView collectionPack)
+open PencilSpec.Algorithm.Io.Collections PencilSpec.Algorithm.Io.NamedCollections
+
+variable {N M n count : ℕ} {α E : Type}
+
+theorem prepare_collectionCheck [NeZero n] (calls : Fin n → Call N M count)
+    (words : ∀ [NeZero count] s, Words (calls s).primary) (r : Fin n) (result : CollectionResult)
+    (returned : checkResult (prepare calls r) = some result) :
+    CollectionCheck (fun s => (calls s).communicator) (fun s => (calls s).members) result :=
+  PencilSpec.Algorithm.Io.Collections.prepare_collectionCheck calls words r result returned
+
+theorem readCollection_contract (plan : PhysicalDecodePlan N) (decode : Bytes → α)
+    (width perMember : ℕ) (agreed : Except E Unit) (payload : Except E Bytes)
+    (checked cleanup : Except E Unit) (before : Fin count → List α) :
+    let run :=
+      (readCollection plan decode width perMember agreed payload checked cleanup).run before
+    CollectionRead before run.2 (run.1.bind fun _ => payload.map fun packed =>
+      decodedMember plan decode packed width perMember before) :=
+  PencilSpec.Algorithm.Io.Collections.readCollection_contract plan decode width perMember agreed
+    payload checked cleanup before
+
+theorem readCollection_values [NeZero count] (writer reader : PhysicalDecodePlan N)
+    (shape : writer.spatial = reader.spatial) (extra : writer.extra = reader.extra)
+    (members : ℕ → ℕ → α) {perMember len width cap : ℕ} {encode : α → Bytes} {decode : Bytes → α}
+    {packed : Bytes} (size : perMember = writer.logical.prod) (total : perMember * count = len)
+    (codec : CodecValid width encode decode) (positive : 0 < cap)
+    (written : packView (writer.combined count) encode (collectionPack members perMember) len width
+      cap = some packed) (before : Fin count → List α)
+    (lengths : ∀ i, (before i).length = perMember) (i : Fin count) {x : Fin N → ℕ} {e : List ℕ}
+    (hx : ∀ j, x j < writer.spatial j)
+    (he : PencilSpec.Spec.Array.ArrayOps.ValidExtra writer.extra e) :
+    (decodedMember reader decode packed width perMember before i)[reader.slot x e]? =
+      some (members i.val (writer.slot x e)) :=
+  PencilSpec.Algorithm.Io.Collections.readCollection_values writer reader shape extra members size
+    total codec positive written before lengths i hx he
+
+theorem exclusiveCreate_contract (flags : OpenFlags)
+    (creating : flags = mpiFlags .create ∨ flags = mpiFlags .write ∨ flags = hdf5CreateFlags)
+    (blank : α) (works : Bool) (before : Option α) :
+    ExclusiveCreateContract before (nativeOpen flags blank works before).1
+      (nativeOpen flags blank works before).2 :=
+  PencilSpec.Algorithm.Io.NamedCollections.exclusiveCreate_contract flags creating blank works
+    before
+
+theorem mpiWrite_contract (append : Bool) (key : String) (value : α) (s : Steps)
+    (before after : Option (MpiFile α))
+    (ok : (mpiWrite append key value s).run before = (.ok (), after)) :
+    NamedCollection (if append then .append else .create) key value (before.map MpiFile.entries)
+      (after.map MpiFile.entries) :=
+  PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_contract append key value s before after ok
+
+theorem mpiWrite_refused (append : Bool) (key : String) (value : α) (s : Steps)
+    (before after : Option (MpiFile α)) (e : NamedError)
+    (refused : e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
+    (failed : (mpiWrite append key value s).run before = (.error e, after)) : after = before :=
+  PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_refused append key value s before after e
+    refused failed
+
+theorem mpiRead_contract (key : String) (value : α) (s : Steps) (before after : Option (MpiFile α))
+    (ok : (mpiRead key s).run before = (.ok value, after)) :
+    NamedCollection .read key value (before.map MpiFile.entries) (after.map MpiFile.entries) :=
+  PencilSpec.Algorithm.Io.NamedCollections.mpiRead_contract key value s before after ok
+
+theorem hexLink_injective : Function.Injective hexLink :=
+  PencilSpec.Algorithm.Io.NamedCollections.hexLink_injective
+
+theorem hdf5Write_contract (append : Bool) (key : String) (value : α) (s : Steps)
+    (before after : Option (Hdf5File α)) (linked : ∀ file ∈ before, Linked file)
+    (ok : (hdf5Write append key value s).run before = (.ok (), after)) :
+    NamedCollection (if append then .append else .create) key value (before.map entries)
+      (after.map entries) ∧ ∀ file ∈ after, Linked file :=
+  PencilSpec.Algorithm.Io.NamedCollections.hdf5Write_contract append key value s before after
+    linked ok
+
+theorem hdf5Read_contract (key : String) (value : α) (s : Steps)
+    (before after : Option (Hdf5File α)) (ok : (hdf5Read key s).run before = (.ok value, after)) :
+    NamedCollection .read key value (before.map entries) (after.map entries) :=
+  PencilSpec.Algorithm.Io.NamedCollections.hdf5Read_contract key value s before after ok
+
+end IoCollections
+
+namespace IoSerial
+open PencilSpec.Spec.Array.Distribution PencilSpec.Spec.Array.ArrayOps
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.IoFormat
+open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Io.SerialPersistence
+
+variable {α : Type} {N M width : ℕ} {encode : α → Bytes} {decode : Bytes → α}
+
+theorem serialPack_image (shape : Fin N → ℕ) (extra : List ℕ) (values : ℕ → α)
+    (codec : CodecValid width encode decode) (j : ℕ) (hj : j < width * (dims shape extra).prod) :
+    (serialPack encode values (dims shape extra).prod)[j]? =
+      some (wireByte (serialDist shape) 1 extra (fun _ => values) encode width j) :=
+  PencilSpec.Algorithm.Io.SerialPersistence.serialPack_image shape extra values codec j hj
+
+theorem serial_write_roundTrip (shape : Fin N → ℕ) (extra : List ℕ) (PR : PencilDist N M)
+    (same : shape = PR.globalShape) (perm : Equiv.Perm (Fin N)) (values : ℕ → α)
+    (codec : CodecValid width encode decode) :
+    LogicalPersistenceRoundTrip (serialDist shape) PR extra extra
+      (fun _ g e => values (colMajorOffset (dims shape extra)
+        (List.ofFn g ++ ((extraEquiv extra).symm e).val)))
+      (readFile PR perm extra (wireByte (serialDist shape) 1 extra (fun _ => values) encode width)
+        width decode) :=
+  PencilSpec.Algorithm.Io.SerialPersistence.serial_write_roundTrip shape extra PR same perm values
+    codec
+
+theorem serial_read_roundTrip (PW : PencilDist N M) (perm : Equiv.Perm (Fin N)) (extra : List ℕ)
+    (src : (Fin M → ℕ) → ℕ → α) (codec : CodecValid width encode decode) (packed : Bytes)
+    (payload : ∀ j < width * (dims PW.globalShape extra).prod,
+      packed[j]? = some (wireByte PW perm extra src encode width j)) :
+    LogicalPersistenceRoundTrip PW (serialDist PW.globalShape) extra extra
+      (readPhysical PW perm extra src)
+      (fun _ g e => serialRead decode packed width (colMajorOffset (dims PW.globalShape extra)
+        (List.ofFn g ++ ((extraEquiv extra).symm e).val))) :=
+  PencilSpec.Algorithm.Io.SerialPersistence.serial_read_roundTrip PW perm extra src codec packed
+    payload
+
+end IoSerial
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution

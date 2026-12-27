@@ -325,6 +325,32 @@ theorem validPathBytes_fromUTF8 (b : ByteArray) (h : b.IsValidUTF8) :
       fun x hx => (hc x hx).2.2.1⟩, h32⟩, fun x hx =>
       ⟨(hc x hx).1, (hc x hx).2.1, (hc x hx).2.2.2.1, (hc x hx).2.2.2.2.1⟩⟩⟩
 
+/-- `valid_name_bytes` on the bytes of a Rust string is `ValidKey`. -/
+theorem validName_utf8 (key : String) : NamedScan.validName key.toUTF8.data.toList = true ↔
+    ValidKey PublicNamedKeyMax key := by
+  have text : (String.fromUTF8? ⟨key.toUTF8.data.toList.toArray⟩).isSome = true := by
+    rw [Array.toArray_toList]
+    unfold String.fromUTF8?
+    rw [dite_eq_left (show ByteArray.IsValidUTF8 ⟨key.toUTF8.data⟩ from key.isValidUTF8)]
+    rfl
+  obtain ⟨cs, rfl⟩ := key.exists_eq_ofList
+  have bytes : (ofList cs).toUTF8.data.toList = cs.flatMap utf8EncodeChar := by
+    change (ofList cs).toByteArray.data.toList = _
+    rw [toByteArray_ofList]; exact List.toList_data_toByteArray
+  have size : (ofList cs).utf8ByteSize = (cs.flatMap utf8EncodeChar).length := by
+    rw [← size_toByteArray, ← bytes, Array.length_toList]; rfl
+  have nul : (cs.flatMap utf8EncodeChar).contains 0 = false ↔ '\x00' ∉ cs := by
+    have h0 (c : Char) : (0 : UInt8) ∈ utf8EncodeChar c ↔ c = '\x00' :=
+      paths_mem_encode_iff c '\x00' (by decide)
+    simp only [Bool.eq_false_iff, ne_eq, List.contains_iff_mem, List.mem_flatMap, h0,
+      exists_eq_right]
+  have empty : ofList cs = "" ↔ cs = [] := by rw [← ofList_nil, ofList_inj]
+  unfold NamedScan.validName ValidKey
+  rw [text, bytes, size]
+  simp only [Bool.and_true, Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+    decide_eq_true_eq, nul, toList_ofList, ne_eq, empty, and_assoc,
+    show cs.flatMap utf8EncodeChar = [] ↔ cs = [] by simpa using paths_encode_eq cs []]
+
 end Paths
 
 theorem validPathBytes_fromUTF8_iff (b : ByteArray) (h : b.IsValidUTF8) :

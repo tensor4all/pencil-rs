@@ -80,6 +80,13 @@ import PencilSpec.Algorithm.Array.AccessWitness
 import PencilSpec.Algorithm.Io.Agreement
 import PencilSpec.Algorithm.Io.AgreementEntry
 import PencilSpec.Algorithm.Io.AgreementWitness
+import PencilSpec.Algorithm.Io.HeaderDecisions
+import PencilSpec.Algorithm.Io.IoSession.ScanContracts
+import PencilSpec.Algorithm.Io.Collections
+import PencilSpec.Algorithm.Io.NamedCollections
+import PencilSpec.Algorithm.Io.SerialPersistence
+import PencilSpec.Algorithm.Io.HeaderWitness
+import PencilSpec.Algorithm.Io.CollectionWitness
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Algorithm.Array.P2pOverlap.Observation
 import PencilSpec.Algorithm.Array.P2pOverlap.Progress

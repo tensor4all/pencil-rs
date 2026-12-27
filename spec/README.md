@@ -159,9 +159,13 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Io/IoChunkedRaw.lean`](PencilSpec/Algorithm/Io/IoChunkedRaw.lean) | Chunked MPI (`PNCHUNK4`) header size, rank counts and offsets, the scan and read model refining `ChunkedFileContract` and `ChunkedReadContract`, and raw MPI bounds, big-endian component reversal and decoding refining `RawReadContract` |
 | [`PencilSpec/Algorithm/Io/IoControls.lean`](PencilSpec/Algorithm/Io/IoControls.lean) | Serial HDF5 layout error order, HDF5 chunk/filter acceptance (`hdf5ControlsValid`) and its injective control words, HDF5 session paths on bytes refining `Hdf5TreeWalk.validPathImpl` on UTF-8, MPI-IO descriptor size mapped into `OptionsControlInput`, strictly ordered hints, named catalog lengths against `NamedScan.encodeCatalog`, and named failure status decoding with its projection to `NamedScan.ScanStatus` |
 | [`PencilSpec/Algorithm/Io/Agreement.lean`](PencilSpec/Algorithm/Io/Agreement.lean), [`AgreementEntry.lean`](PencilSpec/Algorithm/Io/AgreementEntry.lean), [`AgreementWitness.lean`](PencilSpec/Algorithm/Io/AgreementWitness.lean) | `descriptor_agreement`, `agree_controls`, `agree_path`, `agree_name` and `agree_session_descriptor` with their serialized bytes, reductions and gathers; `write_mpi` and `read_mpi` up to the open; named calls that succeed or are rejected |
+| [`PencilSpec/Algorithm/Io/HeaderDecisions.lean`](PencilSpec/Algorithm/Io/HeaderDecisions.lean), [`HeaderWitness.lean`](PencilSpec/Algorithm/Io/HeaderWitness.lean) | The order of the marker, type and other header checks in the MPI v1 reader and catalog, the chunked reader, and the serial and parallel HDF5 readers; named files, records and sessions that are accepted or rejected |
+| [`PencilSpec/Algorithm/Io/Collections.lean`](PencilSpec/Algorithm/Io/Collections.lean), [`NamedCollections.lean`](PencilSpec/Algorithm/Io/NamedCollections.lean), [`CollectionWitness.lean`](PencilSpec/Algorithm/Io/CollectionWitness.lean) | The compatibility scan and combined shape of `prepare_metadata`, and a collection read; one-shot named collections on both backends as programs over the file, and exclusive creation; named calls that succeed or are rejected |
+| [`PencilSpec/Algorithm/Io/SerialPersistence.lean`](PencilSpec/Algorithm/Io/SerialPersistence.lean) | The serial HDF5 payload as the file image of `serialDist` |
 | [`PencilSpec/Algorithm/Io/IoSession/NamedScan.lean`](PencilSpec/Algorithm/Io/IoSession/NamedScan.lean) | Named MPI record acceptance, the `Decision.toCatalogScalarOutcome` projection, bounded container scan, catalog encoding and the broadcast scan trace. `inspect_refines_namedCatalogRecordContract` maps decisions after successful header, body and marker reads to `NamedCatalogRecordContract`. |
 | [`PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean`](PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
 | [`PencilSpec/Algorithm/Io/IoSession/Protocol.lean`](PencilSpec/Algorithm/Io/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.Io.IoSession` |
+| [`PencilSpec/Algorithm/Io/IoSession/ScanContracts.lean`](PencilSpec/Algorithm/Io/IoSession/ScanContracts.lean) | One step of the record scan, the check before an append with its error text, and the identity and options of a session |
 | [`PencilSpec/Algorithm/Io/IoSession/Mutations.lean`](PencilSpec/Algorithm/Io/IoSession/Mutations.lean) | Five session mutations and three positive witnesses |
 | [`PencilSpec/Algorithm/Array/SpatialRemap/`](PencilSpec/Algorithm/Array/SpatialRemap/) | `AffineAndOwner`: affine remap (`i128` bounds, residue reduction) and binary-search ownership. `Routing`: checked peer slots and value preservation refining `Spec.Array.Remap`. `Agreement`: the plan descriptor and its raw offsets |
 | [`PencilSpec/Algorithm/Array/Transpose/`](PencilSpec/Algorithm/Array/Transpose/) | `LayoutAndLocal`: local transpose value-level correctness (`LocalTransposePlan::execute_views`) refining `Spec.Array.Transpose`. `FusedPlan`: the axis-fused plan (`fuseAxes`, `fuseAxes_offsetPairs_eq`, `fuseAxes_offsetPairs_getElem`, `fuseAxes_head_dstStride_one`, `fuseAxes_exists_srcStride_one`, `fusedSrcUnitAxis_isSome`) |
@@ -416,6 +420,19 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `ChunkedByteAgreement` | `Agreement.agreeBytes_eq` |
 | `CatalogPathAgreementContract`, `catalogPathGate`, `CatalogPathInput.valid`, `catalogPathValues` | `Agreement.agreePath_contract` |
 | `KeyAgreement` | `Agreement.agreeName_contract`, `agreeSessionKey_contract` |
+| `CollectionCheck`, `Compatible` | `Collections.prepare_collectionCheck` |
+| `CollectionRead` | `Collections.readCollection_contract`; the published values: `readCollection_values` |
+| `NamedCollection` | `NamedCollections.mpiWrite_contract`, `mpiRead_contract`, `hdf5Write_contract`, `hdf5Read_contract` |
+| `ExclusiveCreateContract` | `NamedCollections.exclusiveCreate_contract` |
+| `NamedScanContract` | `ScanContracts.scanStep_contract`, with `scanLoop_eq_scan` |
+| `PublicScalarDecoder`, `ScalarDecoderContract` | `ScanContracts.scanStep_contract` for named records; part of `PublicHeaderDecision` for the other formats |
+| `PublicHeaderDecision` | `HeaderDecisions.V1File.read_headerDecision`, `ChunkedHeader.read_headerDecision`, `Attributes.readSerial_headerDecision`, `Attributes.readParallel_headerDecision`, `ScanContracts.scanStep_headerDecision` |
+| `CommitContract` | `HeaderDecisions.V1File.commitContract`, `Attributes.read_commitContract`, `ScanContracts.append_commitContract` |
+| `MpiFileContract`, `FileDefect` | `HeaderDecisions.V1File.read_fileContract` |
+| `IdentityCheck` | `ScanContracts.open_identityCheck` |
+| `MpiOptions` | `ScanContracts.mpiSession_options` |
+| `ScanError.sizeLimitTag` | `ScanContracts.checkAppendTarget_reported` |
+| `serialDist` | `SerialPersistence.serial_write_roundTrip`, `serial_read_roundTrip` |
 
 In `Values`, the execution class and the expected slices are computed by the storage run on the
 members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
@@ -445,9 +462,9 @@ data and the clocks of that program, and which ranks passed their own checks.
 
 `AgreementEntry.entry` is `write_mpi_inner` or `read_mpi_inner` as a program over the state of the
 file and the caller's array: the descriptor, the local preparation, the options, the decomposition,
-`MPI_Info`, packing or staging, and then `later`, which is arbitrary. A rejected call returns its
-error with the state unchanged (`entry_run`, `entry_rejected`), and if one rank passes the
-agreements, all ranks do (`gates_uniform`). The operation word tells calls with options from calls
+`MPI_Info`, packing or staging, and then `later`, which is arbitrary. A call that an agreement
+rejects returns its error with the state unchanged (`entry_run`, `entry_rejected`), and if one rank
+passes the agreements, all ranks do (`gates_uniform`). The operation word tells calls with options from calls
 without, so all ranks run the same agreements. The other entry points use the same agreements in
 other orders, which are not modeled.
 
@@ -458,6 +475,28 @@ computed from the arguments. `agreeName_contract` assumes valid names, because `
 case for an invalid one, and at most 65536 ranks, because a larger communicator can exceed the
 64 MiB limit first. `agreeSessionKey_contract` assumes at most 64 KiB per descriptor. Hints and
 names are UTF-8 strings in Rust and bytes here.
+
+A reader in `HeaderDecisions` takes the words of a file as they are stored. Three results are inputs:
+whether the magic is right, for the chunked format whether the other bytes equal the table that the
+reader rebuilds, and for HDF5 whether the shape attributes pass `metadata_acceptance`. The decision
+theorems are for a file that is right except for its marker and type, because the specification fixes
+no other order. Failed native reads and allocations are not modeled. `Impl` proves that the
+extracted kernels compute the marker (`commit_state_refines_commitState`) and the MPI v1 prefix checks
+(`v1_kernels_refine_v1File`).
+
+`prepare_collectionCheck` covers the first incompatible index, the empty collection, and the combined
+shape. The combined shape is the same on all ranks only because the descriptor agreement compares
+it, so an error of that agreement is not a result of `CollectionCheck`. The member count already
+agrees, as in the specification, and every descriptor word is a `u64`.
+
+A named collection is a program over the file: its committed records, and for MPI whether bytes
+follow them. The steps between the name and the open, whether the native open works, the transfer
+with what a failed one leaves behind, and the cleanup are inputs. `nativeOpen` states what is assumed
+about `MPI_File_open` and `H5Fcreate`: with the exclusive flag, an existing file is refused and not
+changed. `hdf5Write_contract` assumes that every link is the hexadecimal form of its name, which
+every write keeps.
+
+`mpiSession_options` models the methods of `MpiFileSession` as calls that assign no option field.
 
 The array models take these as inputs: whether an allocation succeeds and with which error,
 whether MPI finds the communicators of several inputs congruent, the clocks, and the numbers that
@@ -478,7 +517,7 @@ stand for the layouts compared by `same_layout`. The remaining hypotheses are th
 - `callback_boundary`: a completed receive has delivered its segment. MPI guarantees this.
 - `fromSlice_contract`, `view_publicLocalAccess`, `view_write`: a slice has at most `usize::MAX`
   elements.
-- `gridError_eq`, `topologyNew_eq`, `pencilNew_eq`, `pencilNew_eq_new`, `pencilNewDefault_eq`:
+- `checkedProduct_eq`, `gridError_eq`, `topologyNew_eq`, `pencilNew_eq`, `pencilNew_eq_new`, `pencilNewDefault_eq`:
   `usize::MAX` is positive.
 - The pointwise contracts exclude allocation failures and callback panics, as the specification does.
   They hold for every spatial offset that maps owned points below the local length.
@@ -599,6 +638,11 @@ Formal proofs cover `Spec/`, `Algorithm/`, and the kernels in
   direct-sum and FFTW test tolerances). Allocator failures beyond modeled
   `try_reserve` gates, FFI memory safety, and panic rollback after destination
   mutation are outside these models.
+- **HDF5 filters and exclusive creation**: `Hdf5FilterInvariance` is an assumption
+  about HDF5: a chunked, shuffled or deflated dataset reads back the values that were
+  written. That `MPI_MODE_EXCL` and `H5F_ACC_EXCL` never change an existing file is an
+  assumption about the native libraries (`NamedCollections.nativeOpen`). Only the flags
+  that the crate passes are checked.
 
 ## Verification
 

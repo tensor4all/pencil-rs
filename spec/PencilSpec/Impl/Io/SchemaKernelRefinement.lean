@@ -1,6 +1,7 @@
 import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Io.IoFormat
+import PencilSpec.Algorithm.Io.HeaderDecisions
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.RefinementCommon
 
@@ -55,6 +56,17 @@ theorem commit_state_exhaustive (value : Std.U64) :
       exact ⟨by simp [hc], by simp [hi], by simp [hi], fun r => ⟨_, rfl, hok _ (by simp [hc]) r⟩⟩
     · simp only [eq_false (fun h : value = INCOMPLETE_MARKER => hi (by rw [h, incomplete_marker_val])), ↓reduceIte]
       exact ⟨by simp [hc], by simp [hi], by simp [hc, hi], fun r => ⟨_, rfl, hok _ (by simp [hc]) r⟩⟩
+
+/-- The marker that the readers of `Algorithm.Io.HeaderDecisions` decide on is the kernel's. -/
+theorem commit_state_refines_commitState (value : Std.U64) :
+    ∃ s, commit_state value = ok s ∧
+      marker s = PencilSpec.Algorithm.Io.HeaderDecisions.commitState value.val := by
+  obtain ⟨complete, incomplete, invalid, _⟩ := commit_state_exhaustive value
+  unfold PencilSpec.Algorithm.Io.HeaderDecisions.commitState
+  split_ifs with h1 h2
+  · exact ⟨_, complete.mpr h1, rfl⟩
+  · exact ⟨_, incomplete.mpr h2, rfl⟩
+  · exact ⟨_, invalid.mpr ⟨h1, h2⟩, rfl⟩
 
 /-! ## Rank bounds -/
 
