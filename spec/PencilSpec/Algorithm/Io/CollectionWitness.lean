@@ -154,8 +154,8 @@ theorem mpi_rejected :
     onMpi (mpiRead "b" {}) one = (.error .notFound, some [("a", 1)]) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
-/-- A read with an empty name, a read of a present record that fails before the open, at the open, in
-the transfer or in the cleanup, and a read without a file. -/
+/-- A read with an empty name, a read of a present record that fails before the open, at the open,
+in the transfer or in the cleanup, and a read without a file. -/
 theorem mpiRead_rejected :
     onMpi (mpiRead "" {}) one = (.error .invalidName, some [("a", 1)]) ∧
     onMpi (mpiRead "a" { prepared := .error .sizeLimit }) one =
