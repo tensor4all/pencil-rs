@@ -6,4 +6,5 @@ import PencilSpecTests.Persistence
 import PencilSpecTests.SessionsMpi
 import PencilSpecTests.SessionsHdf5
 import PencilSpecTests.DistributedFft
+import PencilSpecTests.TransformLaws
 import PencilSpecTests.DistributedIoAndTranspose
