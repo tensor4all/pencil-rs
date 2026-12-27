@@ -1,3 +1,5 @@
+import PencilSpec.Spec.Fft.TransformLaws.Parseval
+import PencilSpec.Spec.Fft.TransformLaws.Convolution
 import PencilSpec.Algorithm.Array.ArrayOps.Pointwise
 import PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards
 import PencilSpec.Algorithm.Array.ArrayOps.Norms
@@ -6,6 +8,7 @@ import PencilSpec.Algorithm.Array.P2pOverlap.Mutations
 import PencilSpec.Algorithm.Array.CollectiveProtocol.Progress
 import PencilSpec.Algorithm.Array.CollectiveProtocol.Mutations
 import PencilSpec.Algorithm.Io.IoSession.Mutations
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteRefinement
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 
 /-! Independently stated protocol obligations. -/
@@ -446,6 +449,142 @@ theorem mutations (opts : Options) :
     Mutations.m_scan_tail_before_limit.1, Mutations.m_scan_tail_before_limit.2.1⟩
 
 end IoSession
+namespace FftLaws
+open Finset PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.FftApi PencilSpec.Spec.Fft.DistributedFft
+open PencilSpec.Spec.Fft.TransformLaws.Inversion PencilSpec.Spec.Fft.TransformLaws.Parseval
+  PencilSpec.Spec.Fft.TransformLaws.Convolution
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
+
+variable {N : ℕ}
+
+theorem globalTransform_linear (p : Plan N) (d : ApiDir) (a b : ℝ) (x y : Field N) :
+    globalTransform p d (fun g => a * x g + b * y g) =
+      fun g => a * globalTransform p d x g + b * globalTransform p d y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Inversion.globalTransform_linear
+    p d a b x y
+
+theorem globalTransform_linear_complex (p : Plan N) (d : ApiDir) (h : p.transform.realAxis = none)
+    (a b : ℂ) (x y : Field N) :
+    globalTransform p d (fun g => a * x g + b * y g) =
+      fun g => a * globalTransform p d x g + b * globalTransform p d y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Inversion.globalTransform_linear_complex
+    p d h a b x y
+
+theorem globalTransform_round_trip (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (x : Field N)
+    (hx : Recoverable p d x) (g : Coord N) (hg : ∀ a, g a < p.endpoint d a) :
+    globalTransform p d.flip (globalTransform p d x) g = roundTripScale p * x g :=
+  PencilSpec.Spec.Fft.TransformLaws.Inversion.globalTransform_round_trip
+    p hp d x hx g hg
+
+theorem recoverable_globalTransform (p : Plan N) (hp : ValidTransform p) (d : ApiDir)
+    (x : Field N) : Recoverable p d.flip (globalTransform p d x) :=
+  PencilSpec.Spec.Fft.TransformLaws.Inversion.recoverable_globalTransform
+    p hp d x
+
+theorem globalTransform_congr (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (x y : Field N)
+    (h : ∀ g, (∀ a, g a < p.endpoint d a) → x g = y g) (g : Coord N)
+    (hg : ∀ a, g a < p.endpoint d.flip a) : globalTransform p d x g = globalTransform p d y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Inversion.globalTransform_congr
+    p hp d x y h g hg
+
+theorem recoverable_congr (p : Plan N) (hp : ValidTransform p) (d : ApiDir)
+    (x y : Field N) (h : ∀ g, (∀ a, g a < p.endpoint d a) → x g = y g) :
+    Recoverable p d x ↔ Recoverable p d y :=
+  PencilSpec.Spec.Fft.TransformLaws.Inversion.recoverable_congr
+    p hp d x y h
+
+theorem circConv_congr (s : Coord N) (l : List (Fin N)) (x x' y y' : Field N)
+    (g : Coord N)
+    (hx : ∀ g', (∀ a ∈ l, g' a < s a) → (∀ a ∉ l, g' a = g a) → x g' = x' g')
+    (hy : ∀ g', (∀ a ∈ l, g' a < s a) → (∀ a ∉ l, g' a = g a) → y g' = y' g') :
+    circConv s l x y g = circConv s l x' y' g :=
+  PencilSpec.Spec.Fft.TransformLaws.Convolution.circConv_congr
+    s l x x' y y' g hx hy
+
+theorem c2c_parseval (p : Plan N) (d : ApiDir) (norm : FftNorm) (ht : p.transform = .c2c norm)
+    (x : Field N) : ∑ g ∈ box p.full, ‖globalTransform p d x g‖ ^ 2 =
+      p.scale d ^ 2 * ((p.axes.map p.factor).prod : ℕ) * ∑ g ∈ box p.full, ‖x g‖ ^ 2 :=
+  PencilSpec.Spec.Fft.TransformLaws.Parseval.c2c_parseval
+    p d norm ht x
+
+theorem dht_parseval (p : Plan N) (d : ApiDir) (norm : R2rNorm) (ht : p.transform = .dht norm)
+    (x : Field N) : ∑ g ∈ box p.full, ‖globalTransform p d x g‖ ^ 2 =
+      p.scale d ^ 2 * ((p.axes.map p.factor).prod : ℕ) * ∑ g ∈ box p.full, ‖x g‖ ^ 2 :=
+  PencilSpec.Spec.Fft.TransformLaws.Parseval.dht_parseval
+    p d norm ht x
+
+theorem r2r_parseval (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (kind : Fin N → R2rKind)
+    (norm : R2rNorm) (ht : p.transform = .r2r kind norm) (x : Field N) :
+    let k := fun a => effectiveKind d (kind a)
+    ∑ g ∈ box p.full, (p.axes.map fun a => r2rInWeight (k a).backwardKind (p.full a) (g a)).prod *
+        ‖globalTransform p d x g‖ ^ 2 =
+      p.scale d ^ 2 * ((p.axes.map p.factor).prod : ℕ) *
+        ∑ g ∈ box p.full, (p.axes.map fun a => r2rInWeight (k a) (p.full a) (g a)).prod *
+          ‖x g‖ ^ 2 :=
+  PencilSpec.Spec.Fft.TransformLaws.Parseval.r2r_parseval
+    p hp d kind norm ht x
+
+theorem r2c_parseval (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (a : Fin N)
+    (hr : p.transform.realAxis = some a) (hd : p.transform.direction d = .forward)
+    (x : Field N) (hx : Recoverable p d x) :
+    ∑ g ∈ box (p.endpoint d.flip), halfWeight (p.full a) (g a) * ‖globalTransform p d x g‖ ^ 2 =
+      p.scale d ^ 2 * ((p.axes.map p.full).prod : ℕ) * ∑ g ∈ box p.full, ‖x g‖ ^ 2 :=
+  PencilSpec.Spec.Fft.TransformLaws.Parseval.r2c_parseval
+    p hp d a hr hd x hx
+
+theorem c2r_parseval (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (a : Fin N)
+    (hr : p.transform.realAxis = some a) (hd : p.transform.direction d = .backward)
+    (x : Field N) (hx : Recoverable p d x) :
+    ∑ g ∈ box p.full, ‖globalTransform p d x g‖ ^ 2 =
+      p.scale d ^ 2 * ((p.axes.map p.full).prod : ℕ) *
+        ∑ g ∈ box (p.endpoint d), halfWeight (p.full a) (g a) * ‖x g‖ ^ 2 :=
+  PencilSpec.Spec.Fft.TransformLaws.Parseval.c2r_parseval
+    p hp d a hr hd x hx
+
+theorem c2c_convolution (p : Plan N) (d : ApiDir) (norm : FftNorm) (ht : p.transform = .c2c norm)
+    (x y : Field N) (g : Coord N) :
+    p.scale d * globalTransform p d (circConv p.full p.axes x y) g =
+      globalTransform p d x g * globalTransform p d y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Convolution.c2c_convolution
+    p d norm ht x y g
+
+theorem r2c_convolution (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (a : Fin N)
+    (hr : p.transform.realAxis = some a) (hd : p.transform.direction d = .forward)
+    (x y : Field N) (hx : Recoverable p d x) (hy : Recoverable p d y) (g : Coord N)
+    (hg : ∀ i, g i < p.endpoint d.flip i) :
+    p.scale d * globalTransform p d (circConv p.full p.axes x y) g =
+      globalTransform p d x g * globalTransform p d y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Convolution.r2c_convolution
+    p hp d a hr hd x y hx hy g hg
+
+theorem c2c_convolution_by_spectrum (p : Plan N) (hp : ValidTransform p) (d : ApiDir)
+    (norm : FftNorm) (ht : p.transform = .c2c norm) (x y : Field N) (g : Coord N)
+    (hg : ∀ a, g a < p.full a) :
+    globalTransform p d.flip (fun k => globalTransform p d x k * globalTransform p d y k) g =
+      p.scale d * circConv p.full p.axes x y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Convolution.c2c_convolution_by_spectrum
+    p hp d norm ht x y g hg
+
+theorem r2c_convolution_by_spectrum (p : Plan N) (hp : ValidTransform p) (d : ApiDir) (a : Fin N)
+    (hr : p.transform.realAxis = some a) (hd : p.transform.direction d = .forward)
+    (x y : Field N) (hx : Recoverable p d x) (hy : Recoverable p d y) (g : Coord N)
+    (hg : ∀ a, g a < p.full a) :
+    globalTransform p d.flip (fun k => globalTransform p d x k * globalTransform p d y k) g =
+      p.scale d * circConv p.full p.axes x y g :=
+  PencilSpec.Spec.Fft.TransformLaws.Convolution.r2c_convolution_by_spectrum
+    p hp d a hr hd x y hx hy g hg
+
+theorem executeRoute_round_trip (p : Plan N) (listed : List ℤ) (shape : Option (List ℕ))
+    (kinds : List R2rKind) (pos : ∀ a, 0 < p.full a) (hreq : ValidRequest p listed shape kinds)
+    (d : ApiDir) (x : Field N) (hx : Recoverable p d x) (g : Coord N)
+    (hg : ∀ a, g a < p.endpoint d a) :
+    executeRoute p (bindKinds p.axes kinds) d.flip
+      (executeRoute p (bindKinds p.axes kinds) d x) g = roundTripScale p * x g :=
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteRefinement.executeRoute_round_trip
+    p listed shape kinds pos hreq d x hx g hg
+
+end FftLaws
+
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution
 open PencilSpec.Spec.Protocol

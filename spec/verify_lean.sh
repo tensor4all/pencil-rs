@@ -208,8 +208,8 @@ open Lean
     throwError "nothing to audit"
 
   if tests then
-    if theorems != 179 then
-      throwError "expected 179 soundness theorems, found {theorems}"
+    if theorems != 192 then
+      throwError "expected 192 soundness theorems, found {theorems}"
     for witness in [`PencilSpecTests.Fixtures.remFirstPartition1D, `PencilSpecTests.Fixtures.allOnRank0,
                     `PencilSpecTests.Fixtures.rowMajor2D] do
       if !env.contains witness then

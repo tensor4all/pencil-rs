@@ -1,3 +1,4 @@
+import PencilSpec.Spec.Fft.TransformLaws.Inversion
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
 
 /-! Route execution computes `Spec.Fft.DistributedFft.globalTransform`. -/
@@ -11,17 +12,8 @@ variable {N M : ℕ}
 open PencilSpec.Spec.Fft.DistributedFft (ApiDir Transform Plan ValidRequest StageOrder)
 open PencilSpec.Spec.Fft.DistributedFft (MathDir Field Coord fourierKernel r2cNd c2rNd
   transverseInverse globalTransform scale_by_axis)
+open PencilSpec.Spec.Fft.TransformLaws.Kernels PencilSpec.Spec.Fft.TransformLaws.Inversion
 open DistributedFftRoute.UnifiedBuildRoute DistributedFftRoute.RouteExecution
-
-private lemma applyAxisList_smul (s : Coord N) (K : Fin N → ℕ → ℕ → ℂ) (z : ℂ) (f : Field N) :
-    ∀ l : List (Fin N), applyAxisList s l K (fun g => z * f g) = fun g => z * applyAxisList s l K f g
-  | [] => rfl
-  | a :: l => by
-    funext g
-    show applyAxis s a (K a) (applyAxisList s l K _) g = z * applyAxis s a (K a) (applyAxisList s l K f) g
-    rw [applyAxisList_smul s K z f l]
-    simp only [applyAxis, Finset.mul_sum]
-    exact Finset.sum_congr rfl fun _ _ => by ring
 
 private lemma applyAxisList_perm (s : Coord N) (K : Fin N → ℕ → ℕ → ℂ) (f : Field N)
     {l₁ l₂ : List (Fin N)} (h : l₁.Perm l₂) : applyAxisList s l₁ K f = applyAxisList s l₂ K f := by
@@ -32,20 +24,13 @@ private lemma applyAxisList_perm (s : Coord N) (K : Fin N → ℕ → ℕ → �
   · funext g
     exact applyAxis_comm s b a hab (K b) (K a) z g
 
-private lemma applyAxisList_congr (s : Coord N) (f : Field N) {K K' : Fin N → ℕ → ℕ → ℂ} :
+private lemma applyAxisList_kernel_congr (s : Coord N) (f : Field N) {K K' : Fin N → ℕ → ℕ → ℂ} :
     ∀ l : List (Fin N), (∀ a ∈ l, K a = K' a) → applyAxisList s l K f = applyAxisList s l K' f
   | [], _ => rfl
   | a :: l, h => by
     show applyAxis s a (K a) (applyAxisList s l K f) = applyAxis s a (K' a) (applyAxisList s l K' f)
-    rw [h a (List.mem_cons_self ..), applyAxisList_congr s f l fun b hb => h b (List.mem_cons_of_mem _ hb)]
-
-private lemma c2r_smul (n : ℕ) (z : ℝ) (X : ℕ → ℂ) (j : ℕ) :
-    c2r n (fun k => (z : ℂ) * X k) j = z * c2r n X j := by
-  have hext : ∀ k, c2rExtend n (fun k => (z : ℂ) * X k) k = (z : ℂ) * c2rExtend n X k := by
-    intro k
-    unfold c2rExtend
-    split_ifs <;> simp [Complex.conj_ofReal]
-  simp only [c2r, hext, mul_assoc, ← Finset.mul_sum, Complex.re_ofReal_mul]
+    rw [h a (List.mem_cons_self ..), applyAxisList_kernel_congr s f l fun b hb =>
+      h b (List.mem_cons_of_mem _ hb)]
 
 /-- Line stages run in order `L` act as `applyAxisList` over `L.reverse`. -/
 private lemma executeStages_lines (s : Coord N) (K : Fin N → ℕ → ℕ → ℂ) (c : Fin N → ℝ)
@@ -112,7 +97,7 @@ private lemma exec_transverse_none (p : Plan N) (d : ApiDir) (st : Fin N → Exe
   have hR := transverse_perm_none p.axes p.distinct
   cases d <;>
     rw [exec_lines p.full p.axes _ (by first | exact (List.reverse_perm _).trans hR | simpa using hR)
-      st K c (fun a _ => hst a), hscale, applyAxisList_congr _ _ _ hK]
+      st K c (fun a _ => hst a), hscale, applyAxisList_kernel_congr _ _ _ hK]
 
 /-- Running one 1-D transform per stage in route order (reverse order for `inverse_into`), with
 the stage's kind, direction and per-axis scale, computes `Spec.Fft.DistributedFft.globalTransform`
@@ -185,5 +170,15 @@ theorem executeRoute_refines_distributedFft (p : Plan N) (listed : List ℤ)
         exec_r2c_first p.full p.axes.dropLast _ ((List.reverse_perm _).trans hD) r _
         (fourierKernel .forward p.full) c (by simp [stageFor, ht, c, Transform.direction])
         (fun a ha => by simp [stageFor, ht, c, hT a ha, Transform.direction]), hprod]; rfl
+
+/-- The planned stages of the two API directions invert each other. -/
+theorem executeRoute_round_trip (p : Plan N) (listed : List ℤ) (shape : Option (List ℕ))
+    (kinds : List R2rKind) (pos : ∀ a, 0 < p.full a) (hreq : ValidRequest p listed shape kinds)
+    (d : ApiDir) (x : Field N) (hx : Recoverable p d x) (g : Coord N)
+    (hg : ∀ a, g a < p.endpoint d a) :
+    executeRoute p (bindKinds p.axes kinds) d.flip
+      (executeRoute p (bindKinds p.axes kinds) d x) g = roundTripScale p * x g := by
+  simp only [executeRoute_refines_distributedFft p listed shape kinds hreq]
+  exact globalTransform_round_trip p ⟨pos, listed, shape, kinds, hreq⟩ d x hx g hg
 
 end PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteRefinement

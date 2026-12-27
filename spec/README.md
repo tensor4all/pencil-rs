@@ -26,6 +26,7 @@ order through source checks, compiled imports and negative tests.
 |---|---|
 | [`PencilSpec/Spec/Fft/Dft.lean`](PencilSpec/Spec/Fft/Dft.lean) | Unnormalized DFT, DHT, and 8 R2R (DCT/DST-I..IV) definitions and inversion theorems |
 | [`PencilSpec/Spec/Fft/R2cNd.lean`](PencilSpec/Spec/Fft/R2cNd.lean) | Exact Hermitian symmetry, R2C/C2R inversion, N-D axis-separable DFT |
+| [`PencilSpec/Spec/Fft/TransformLaws/`](PencilSpec/Spec/Fft/TransformLaws/) | Laws of `globalTransform`. `Kernels`: axis lists and one-dimensional orthogonality. `Inversion`: linearity, locality and round trips. `Parseval`: energy with endpoint weights. `Convolution`: circular convolution (see [Transform laws](#transform-laws)) |
 | [`PencilSpec/Spec/Array/Distribution.lean`](PencilSpec/Spec/Array/Distribution.lean) | Abstract `Partition1D` (bounds + unique owner, derived `sum_lengths`, optional `Balanced`), `PencilDist`, `LocalStorageLayout`, kept distinct from concrete `PublicFloorRule` and `PublicColMajorContract` |
 | [`PencilSpec/Spec/Array/Remap.lean`](PencilSpec/Spec/Array/Remap.lean) | Periodic affine `destination -> source` bijection, value preservation, and `SameAffineMap` vs `RawOffsetAgreement` |
 | [`PencilSpec/Spec/Array/Transpose.lean`](PencilSpec/Spec/Array/Transpose.lean) | Local/distributed value preservation, `UniqueValueOrigin`, API state and pre-callback boundaries, transport-specific MPI count and displacement limits, conditional `WellFormedPlanPeers` post-count discharge, initialized workspace requirements, execution preflight, and timing observations with inactive-field constraints |
@@ -269,12 +270,13 @@ transitions. `planRoute_exact`, `stageFold_line_exact`, and
 `executeRoute_refines_distributedFft` fix axis orders (ascending same-type,
 real-first then ascending R2C with real redistribution only at transition 0,
 descending transverse then real-last C2R copying the final complex layout) and
-prove 1D-per-axis route execution equals `globalTransform`. Limits: values are
-logical fields (no folded kernel execution or storage-form
+prove 1D-per-axis route execution equals `globalTransform`, so the two API
+directions of a planned route invert each other (`executeRoute_round_trip`).
+Limits: values are logical fields (no folded kernel execution or storage-form
 `DistributedFftPreservesGlobal` proof), per-stage scaling follows the
-`stage_options` specification rather than `tenferro` source, `ValidRoute` covers
-only `StageOrder` and stage locality, and free-axis selection is pinned only by
-a concrete witness.
+`stage_options` specification rather than `tenferro` source, `ValidRoute`
+covers only `StageOrder` and stage locality, and free-axis selection is pinned
+only by a concrete witness.
 
 `Algorithm.Fft.FftCollectionProtocol` links the 5-word header to
 `Preflight.agreeHeader_complement_iff`, bridges `RankCall.standaloneHeader`,
@@ -334,6 +336,29 @@ commit, unusable workspace reuse, failure mutating later members, and
 `m_fused_without_descriptor_check`), and 2 witnesses
 (`w_collection_member_descriptor_infallible` and
 `w_standalone_descriptor_preempts_resource`).
+
+### Transform laws
+
+`Spec.Fft.TransformLaws` proves laws of `globalTransform p d` for a
+`ValidTransform` plan, one batch at a time. `L` is the product of `Plan.factor`
+over the transformed axes and `s` is `Plan.scale d`. `ProtocolClaims.FftLaws`
+restates each theorem:
+
+| Law | Statement | Theorems |
+|---|---|---|
+| Linearity | Real scalars for every transform; complex scalars only for C2C, R2R and DHT | `globalTransform_linear`, `globalTransform_linear_complex` |
+| Round trip | The opposite call returns the input times 1 for C2C, R2C and C2R, and times `L` (`R2rNorm.none`) or `1/L` (`.inverse`) for R2R and DHT | `globalTransform_round_trip`, `recoverable_globalTransform`, `executeRoute_round_trip` |
+| Locality | Only values in the stored box matter | `globalTransform_congr`, `recoverable_congr`, `circConv_congr` |
+| Parseval | Output energy is `s^2 * L` times input energy, with weight 2 on interior half-spectrum bins and 1/2 on the R2R endpoint terms that FFTW does not double | `c2c_parseval`, `dht_parseval`, `r2r_parseval`, `r2c_parseval`, `c2r_parseval` |
+| Convolution | For C2C and real input, `s` times the transform of a circular convolution is the product of the transforms, and the opposite call on that product returns `s` times the convolution | `c2c_convolution`, `r2c_convolution`, `c2c_convolution_by_spectrum`, `r2c_convolution_by_spectrum` |
+
+The round trip, R2C/C2R Parseval and R2C convolution assume `Recoverable`: real
+input for a real-to-half call, and a real DC plane (and Nyquist plane for even
+length) after the transverse inverse for a half-to-real call. A C2R call accepts
+other spectra but discards those imaginary parts, so it cannot be inverted
+(`round_trip_needs_recoverable`). Every output is `Recoverable` for the opposite
+call. The laws use exact reals. They do not cover rounding, convolution for DHT
+and R2R, or the dual law for half-to-real calls.
 
 ### Protocol proofs
 
@@ -444,7 +469,7 @@ It then audits each import-only root in a separate Lean process:
 - [`PencilSpec`](PencilSpec.lean) must not import the tests. Its imports must
   respect the `Spec`, `Algorithm`, `Impl` layer order.
 - [`PencilSpecTests`](PencilSpecTests.lean) may depend on `PencilSpec` only
-  through `PencilSpec.Spec.*`. The audit counts exactly 179 source-ranged
+  through `PencilSpec.Spec.*`. The audit counts exactly 192 source-ranged
   theorems, including private ones, and checks the three alternative witnesses
   in [`Fixtures`](PencilSpecTests/Fixtures.lean). Use named theorems instead of
   `example` so the audit can inspect each proof.

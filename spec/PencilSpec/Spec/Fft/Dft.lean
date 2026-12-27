@@ -671,7 +671,8 @@ private lemma r2r_kernel_dstIII_dstII (n j m : ℕ) (hn : 1 ≤ n) (hj : j < n) 
     two_mul_sum_cos_half n (by omega) _ (by omega) (by omega)]
   split_ifs <;> first | omega | (push_cast; ring)
 
-private lemma r2r_kernel_orthogonal (kind : R2rKind) (n j m : ℕ)
+/-- The rows of a kind and the columns of its backward kind are orthogonal. -/
+lemma r2r_kernel_orthogonal (kind : R2rKind) (n j m : ℕ)
     (hn : kind.ValidLen n) (hj : j < n) (hm : m < n) :
     ∑ k ∈ Finset.range n, r2rCoeff kind n j k * r2rCoeff kind.backwardKind n k m =
       if j = m then (kind.normalizationFactor n : ℝ) else 0 := by

@@ -27,6 +27,10 @@ inductive MathDir where
   | forward | backward
   deriving DecidableEq
 
+def MathDir.flip : MathDir → MathDir
+  | .forward => .backward
+  | .backward => .forward
+
 inductive Transform (N : ℕ) where
   | c2c (norm : FftNorm)
   | r2c (axis : Fin N) (norm : FftNorm)
