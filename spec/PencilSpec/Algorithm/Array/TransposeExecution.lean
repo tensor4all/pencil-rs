@@ -434,7 +434,7 @@ def commit (r : Fin k) (d : Buffers α) : Buffers α :=
 /-! ### The call -/
 
 /-- `execute_views_impl` and `execute_in_place_impl` on rank `r`, as a program over the rank's
-state. A header mismatch ends it before the local preflight. That preflight replaces the cached key,
+state. A header mismatch ends it before the local preflight. That preflight may change the cached key,
 also when the agreement after it rejects the call. A rejected call ends before the first write. -/
 noncomputable def program [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α)
     (r : Fin k) : ExceptT TransposePreflightError (StateM (RankState α)) Unit := do

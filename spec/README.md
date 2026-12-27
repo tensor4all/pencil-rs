@@ -158,6 +158,7 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Io/IoFormat.lean`](PencilSpec/Algorithm/Io/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, `checkedPrefixProduct`, scalar classification into `CatalogScalarContract`, HDF5 metadata agreement and collection preflight |
 | [`PencilSpec/Algorithm/Io/IoChunkedRaw.lean`](PencilSpec/Algorithm/Io/IoChunkedRaw.lean) | Chunked MPI (`PNCHUNK4`) header size, rank counts and offsets, the scan and read model refining `ChunkedFileContract` and `ChunkedReadContract`, and raw MPI bounds, big-endian component reversal and decoding refining `RawReadContract` |
 | [`PencilSpec/Algorithm/Io/IoControls.lean`](PencilSpec/Algorithm/Io/IoControls.lean) | Serial HDF5 layout error order, HDF5 chunk/filter acceptance (`hdf5ControlsValid`) and its injective control words, HDF5 session paths on bytes refining `Hdf5TreeWalk.validPathImpl` on UTF-8, MPI-IO descriptor size mapped into `OptionsControlInput`, strictly ordered hints, named catalog lengths against `NamedScan.encodeCatalog`, and named failure status decoding with its projection to `NamedScan.ScanStatus` |
+| [`PencilSpec/Algorithm/Io/Agreement.lean`](PencilSpec/Algorithm/Io/Agreement.lean), [`AgreementEntry.lean`](PencilSpec/Algorithm/Io/AgreementEntry.lean), [`AgreementWitness.lean`](PencilSpec/Algorithm/Io/AgreementWitness.lean) | `descriptor_agreement`, `agree_controls`, `agree_path`, `agree_name` and `agree_session_descriptor` with their serialized bytes, reductions and gathers; `write_mpi` and `read_mpi` up to the open; named calls that succeed or are rejected |
 | [`PencilSpec/Algorithm/Io/IoSession/NamedScan.lean`](PencilSpec/Algorithm/Io/IoSession/NamedScan.lean) | Named MPI record acceptance, the `Decision.toCatalogScalarOutcome` projection, bounded container scan, catalog encoding and the broadcast scan trace. `inspect_refines_namedCatalogRecordContract` maps decisions after successful header, body and marker reads to `NamedCatalogRecordContract`. |
 | [`PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean`](PencilSpec/Algorithm/Io/IoSession/Hdf5TreeWalk.lean) | HDF5 path checks, leaf metadata reads, and the depth-first tree walk with its identity set and limits |
 | [`PencilSpec/Algorithm/Io/IoSession/Protocol.lean`](PencilSpec/Algorithm/Io/IoSession/Protocol.lean) | Session opening, entry gates, operation exits and the in-flight call machine refining `Spec.Io.IoSession` |
@@ -409,6 +410,12 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `pencilNewPermutedOutcome`, `validatePencilNew` | `Construction.pencilNew_eq` |
 | `pencilNewOutcome`, `pencilReconfiguredOutcome` | `Construction.pencilNew_eq_new` |
 | `pencilNewDefaultOutcome`, `defaultDecomposition` | `Construction.pencilNewDefault_eq` |
+| `FullDescriptorAgreementContract`, `fullDescriptorGate`, `Access.boundary` | `Agreement.descriptorAgreement_contract`; when it succeeds: `AgreementEntry.descriptorAgreement_ok` |
+| `DescriptorAgreement`, `Gate.toPreAgreement` | `AgreementEntry.descriptorAgreement_prepared` |
+| `OptionsControlAgreementContract`, `optionsControlGate` | `Agreement.agreeControls_contract`, `Controls.hintsOk_iff`; when it succeeds: `AgreementEntry.agreeControls_ok` |
+| `ChunkedByteAgreement` | `Agreement.agreeBytes_eq` |
+| `CatalogPathAgreementContract`, `catalogPathGate`, `CatalogPathInput.valid`, `catalogPathValues` | `Agreement.agreePath_contract` |
+| `KeyAgreement` | `Agreement.agreeName_contract`, `agreeSessionKey_contract` |
 
 In `Values`, the execution class and the expected slices are computed by the storage run on the
 members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
@@ -436,6 +443,22 @@ after that the program packs, exchanges, unpacks and commits. The peer table com
 pencils and the coordinates of the rank (`planPeers_wellFormed`). `observe` reads the result, the
 data and the clocks of that program, and which ranks passed their own checks.
 
+`AgreementEntry.entry` is `write_mpi_inner` or `read_mpi_inner` as a program over the state of the
+file and the caller's array: the descriptor, the local preparation, the options, the decomposition,
+`MPI_Info`, packing or staging, and then `later`, which is arbitrary. A rejected call returns its
+error with the state unchanged (`entry_run`, `entry_rejected`), and if one rank passes the
+agreements, all ranks do (`gates_uniform`). The operation word tells calls with options from calls
+without, so all ranks run the same agreements. The other entry points use the same agreements in
+other orders, which are not modeled.
+
+The I/O models take these as inputs: whether the path can be read as bytes, whether the options
+descriptor and each gather buffer can be allocated, the MPI limits on hints, and the outcome of the
+local preparation, of `MPI_Info` creation and of packing or staging. The payload and its length are
+computed from the arguments. `agreeName_contract` assumes valid names, because `KeyAgreement` has no
+case for an invalid one, and at most 65536 ranks, because a larger communicator can exceed the
+64 MiB limit first. `agreeSessionKey_contract` assumes at most 64 KiB per descriptor. Hints and
+names are UTF-8 strings in Rust and bytes here.
+
 The array models take these as inputs: whether an allocation succeeds and with which error,
 whether MPI finds the communicators of several inputs congruent, the clocks, and the numbers that
 stand for the layouts compared by `same_layout`. The remaining hypotheses are these:
@@ -453,7 +476,10 @@ stand for the layouts compared by `same_layout`. The remaining hypotheses are th
   every region as in bounds, because each is an intersection with the local box.
 - `agreePlan_offsets`: signs are `i8` values. An overflow of the descriptor length is not modeled.
 - `callback_boundary`: a completed receive has delivered its segment. MPI guarantees this.
-- `view_publicLocalAccess`, `view_write`: a slice has at most `usize::MAX` elements.
+- `fromSlice_contract`, `view_publicLocalAccess`, `view_write`: a slice has at most `usize::MAX`
+  elements.
+- `gridError_eq`, `topologyNew_eq`, `pencilNew_eq`, `pencilNew_eq_new`, `pencilNewDefault_eq`:
+  `usize::MAX` is positive.
 - The pointwise contracts exclude allocation failures and callback panics, as the specification does.
   They hold for every spatial offset that maps owned points below the local length.
 - `topologyNew_eq` ends before `MPI_Cart_create`. That call, the coordinates of a rank and the map

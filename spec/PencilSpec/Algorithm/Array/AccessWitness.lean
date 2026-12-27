@@ -84,13 +84,15 @@ theorem pointwise_rejected :
     twoError (operand 0 [2]) (operand 0 []) (operand 0 [2]) = some (.rank none 1 0) ∧
     twoError (operand 0 [3]) (operand 0 [2]) (operand 0 [2]) = some (.extent none 0 3 2) ∧
     inputError 2 (operand 1 [2]) (operand 0 [2]) = some (.layout (some 2)) ∧
+    inputError 0 (operand 0 []) (operand 0 [2]) = some (.rank (some 0) 1 0) ∧
     inputError 1 (operand 0 [3]) (operand 0 [2]) = some (.extent (some 1) 0 3 2) := by
   unfold twoError inputError
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · exact ite_eq_left (.inr (other _ _))
   · exact ite_eq_right (not_or.mpr ⟨not_not.mpr (same _ _), not_not.mpr (same _ _)⟩)
   · exact ite_eq_right (not_or.mpr ⟨not_not.mpr (same _ _), not_not.mpr (same _ _)⟩)
   · exact ite_eq_left (other _ _)
+  · rw [ite_eq_right (not_not.mpr (same _ _))]; rfl
   · rw [ite_eq_right (not_not.mpr (same _ _))]; rfl
 
 end Pointwise
@@ -133,7 +135,8 @@ theorem topology_rejected :
 theorem rankAt_witness (rankOf : List ℕ → ℤ) :
     rankAt countMax [2, 3] [1, 2] rankOf = .ok (rankOf [1, 2]) ∧
     rankAt countMax [2, 3] [1, 3] rankOf = .error (.coordinateOutOfBounds 1 3 3) ∧
-    rankAt 1 [2, 3] [1, 2] rankOf = .error .countOverflow := ⟨rfl, rfl, rfl⟩
+    rankAt 1 [2, 3] [1, 2] rankOf = .error .countOverflow ∧
+    rankAt countMax [2, 3] [1] rankOf = .error .lengthMismatch := ⟨rfl, rfl, rfl, rfl⟩
 
 /-- Rank 1 of 2 holds columns 1 and 2 of three. -/
 theorem pencil_accepted : pencilNew usizeMax countMax 2 1 [4, 3] [1] [2] [1] = none ∧
@@ -157,7 +160,8 @@ theorem pencil_rejected :
     pencilNew usizeMax countMax 3 2 [4, 3, 2] [1, 1] [2, 2] [0, 0] =
       some (.invalidDecomposition (.duplicate 1)) ∧
     pencilNew usizeMax countMax 2 1 [4, 3] [1] [2] [2] =
-      some (.topology (.coordinateOutOfBounds 0 2 2)) := by
+      some (.topology (.coordinateOutOfBounds 0 2 2)) ∧
+    pencilNew usizeMax 1 2 1 [4, 3] [1] [3] [2] = some (.topology .countOverflow) := by
   decide
 
 /-- Topology axes 0 and 1 cut the spatial axes 2 and 0. -/
@@ -165,6 +169,9 @@ theorem complete_witness :
     scatter (![2, 0] : Fin 2 → Fin 3) ![5, 7] (fun _ => 1) = ![7, 1, 5] ∧
     decompositionNew 3 2 [2, 0] = .ok [2, 0] ∧
     decompositionNew 2 3 [0, 1, 0] = .error (.invalidDecompositionRank 2 3) ∧
+    decompositionNew 3 2 [2, 3] = .error (.outOfBounds 3 3) ∧
+    decompositionNew 3 2 [2, 2] = .error (.duplicate 2) ∧
+    spatialAxisNew 3 2 = .ok 2 ∧
     spatialAxisNew 3 3 = .error (.outOfBounds 3 3) := by
   decide
 

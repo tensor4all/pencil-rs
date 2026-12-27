@@ -9,7 +9,10 @@ open PencilSpec.Algorithm.Array.ArrayOps.Pointwise
 
 variable {N M k : ℕ} {β : Type}
 
-/-! ## Validation -/
+/-! ## Validation
+
+The extents of one input are checked by the specification's `extentError`. The order of the layout
+and extent checks, and the input that an error names, are modeled here. -/
 
 /-- `validate_two_inputs`: the left layout against the right and the output, then both extents. -/
 noncomputable def twoError (left right output : Operand N M) : Option PointwiseError := by
