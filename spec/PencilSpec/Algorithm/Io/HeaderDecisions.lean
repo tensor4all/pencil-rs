@@ -86,7 +86,7 @@ lemma retired_iff (code width : ℕ) : (retired.lookup code).isSome =
 /-! ## MPI v1 -/
 
 /-- The words of an MPI v1 file. `global`, `extra`, `grid` and `perm` are the arrays after the
-prefix. The declared ranks tell the reader how long they are. -/
+prefix. The reader cuts them by the declared ranks, so in a stored file they have these lengths. -/
 structure V1File where
   size : ℕ
   magicOk : Bool
@@ -313,8 +313,9 @@ end V1File
 
 /-! ## Chunked -/
 
-/-- A chunked header. `tableOk` is the comparison of all other bytes with the header that the reader
-rebuilds; `marker` is the commit word. -/
+/-- A chunked header. `lengthsOk` and `ranksOk` are the checks of the length and rank words.
+`tableOk` is the comparison of all other bytes with the header that the reader rebuilds; `marker` is
+the commit word. -/
 structure ChunkedHeader where
   magicOk : Bool
   version : ℕ
@@ -364,8 +365,8 @@ theorem ChunkedHeader.read_headerDecision (f : ChunkedHeader)
 
 /-! ## HDF5 -/
 
-/-- The scalar attributes of a dataset. `shapesOk` is `metadata_acceptance` with the checks on the
-extra-shape attribute before it. -/
+/-- The scalar attributes of a dataset. `shapesOk` covers the shape attributes: their lengths, the
+presence of the extra shape, and `metadata_acceptance`. -/
 structure Attributes where
   version : ℕ
   commit : ℕ

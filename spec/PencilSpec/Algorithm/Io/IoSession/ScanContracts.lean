@@ -272,8 +272,8 @@ structure MpiSession where
 def MpiSession.opened (s : Session MpiNamedStore) : MpiSession :=
   ⟨s.identity, s.options, s.options, s.phase⟩
 
-/-- One method call. The methods assign `resources`, `info` and `poisoned`, which `phase` holds, and
-no other field. -/
+/-- One method call. The methods assign `resources`, `info` and `poisoned`, and no other field. The
+phase stands for them: closed without resources, poisoned, or open. -/
 def MpiSession.call (s : MpiSession) (e : MpiExit) : MpiSession := { s with phase := e.phase }
 
 /-- Sessions on `n` ranks: open with `opts`, then calls that the phase admits. -/

@@ -476,9 +476,12 @@ case for an invalid one, and at most 65536 ranks, because a larger communicator 
 64 MiB limit first. `agreeSessionKey_contract` assumes at most 64 KiB per descriptor. Hints and
 names are UTF-8 strings in Rust and bytes here.
 
-A reader in `HeaderDecisions` takes the words of a file as they are stored. Three results are inputs:
-whether the magic is right, for the chunked format whether the other bytes equal the table that the
-reader rebuilds, and for HDF5 whether the shape attributes pass `metadata_acceptance`. The decision
+A reader in `HeaderDecisions` takes the words of a file as they are stored. These results are inputs:
+whether the magic is right; for MPI v1 whether the reserved word is zero; for the chunked format
+whether the length and rank words are valid and whether the other bytes equal the table that the
+reader rebuilds; and for HDF5 whether the shape attributes exist with the right lengths and pass
+`metadata_acceptance`. The parallel HDF5 reader has already agreed the attributes, so they are equal
+on all ranks. The arrays of an MPI v1 file have the lengths that its rank words state. The decision
 theorems are for a file that is right except for its marker and type, because the specification fixes
 no other order. Failed native reads and allocations are not modeled. `Impl` proves that the
 extracted kernels compute the marker (`commit_state_refines_commitState`) and the MPI v1 prefix checks
@@ -486,14 +489,17 @@ extracted kernels compute the marker (`commit_state_refines_commitState`) and th
 
 `prepare_collectionCheck` covers the first incompatible index, the empty collection, and the combined
 shape. The combined shape is the same on all ranks only because the descriptor agreement compares
-it, so an error of that agreement is not a result of `CollectionCheck`. The member count already
-agrees, as in the specification, and every descriptor word is a `u64`.
+it, so an error of that agreement is not a result of `CollectionCheck`. The five header words, with
+the operation and the member count, already agree, as in the specification; a mismatch there is not
+modeled. Every descriptor word is a `u64`.
 
 A named collection is a program over the file: its committed records, and for MPI whether bytes
 follow them. The steps between the name and the open, whether the native open works, the transfer
 with what a failed one leaves behind, and the cleanup are inputs. `nativeOpen` states what is assumed
 about `MPI_File_open` and `H5Fcreate`: with the exclusive flag, an existing file is refused and not
-changed. `hdf5Write_contract` assumes that every link is the hexadecimal form of its name, which
+changed. An HDF5 append opens the file twice, and one input decides both opens. In an HDF5 read, the
+model reports a type or shape mismatch after the marker, and Rust before it; a successful read passes
+both. `hdf5Write_contract` assumes that every link is the hexadecimal form of its name, which
 every write keeps.
 
 `mpiSession_options` models the methods of `MpiFileSession` as calls that assign no option field.

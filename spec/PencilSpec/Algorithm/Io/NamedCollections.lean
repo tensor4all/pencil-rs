@@ -73,8 +73,8 @@ inductive NamedError where
 /-- The agreed results of the steps that this model does not compute. `prepared` covers all steps
 from the name to the open: options, compatibility, descriptor, staging, path. `transfer` covers the
 steps past the target checks: for a read the comparison of type and shape and the payload, for a
-write the record. `image` is what a failed write leaves behind, and `cleanup` is the gate at the
-end. -/
+write the record. `opens` decides every open of the call. `image` is what a failed write leaves
+behind, and `cleanup` is the gate at the end. -/
 structure Steps where
   prepared : Except Failure Unit := .ok ()
   opens : Bool := true
@@ -465,7 +465,9 @@ def hdf5Write (append : Bool) (key : String) (value : α) (s : Steps) :
   set (some (writeDataset file key value (if s.transfer.isOk then .committed else s.image)))
   check s.finish
 
-/-- The lookup of `read_hdf5_inner`: the link, the original name, then the marker. -/
+/-- The lookup of `read_hdf5_inner`: the link, the original name, then the marker. Rust compares the
+type and the scalar attributes between the last two; here they belong to `Steps.transfer`, so a
+dataset that fails both checks has another error class. -/
 def findDataset (file : Hdf5File α) (key : String) : Except NamedError α :=
   match file.find? fun d => d.link == hexLink key with
   | none => .error .notFound

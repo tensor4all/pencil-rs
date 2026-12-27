@@ -1,7 +1,9 @@
 import PencilSpec.Algorithm.Io.Collections
 import PencilSpec.Algorithm.Io.NamedCollections
+import PencilSpec.Algorithm.Io.SerialPersistence
 
-/-! Named collection calls: one that succeeds and one for each way to be rejected. -/
+/-! Collections, opens and serial payloads: one call that succeeds and one for each way to be
+rejected. -/
 namespace PencilSpec.Algorithm.Io.CollectionWitness
 
 open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Io.IoSession
@@ -109,6 +111,18 @@ end Read
 section Named
 open NamedCollections
 
+/-- A creating open makes a new file and refuses an existing one. An open for update or read needs a
+file and leaves it alone. Another native failure changes nothing. -/
+theorem open_witness :
+    nativeOpen (mpiFlags .write) 0 true none = (some 0, true) ∧
+    nativeOpen (mpiFlags .create) 0 true (some 1) = (some 1, false) ∧
+    nativeOpen hdf5CreateFlags 0 true (some 1) = (some 1, false) ∧
+    nativeOpen (mpiFlags .write) 0 false none = (none, false) ∧
+    nativeOpen (mpiFlags .update) 0 true (some 1) = (some 1, true) ∧
+    nativeOpen (mpiFlags .read) 0 true none = (none, false) ∧
+    nativeOpen (mpiFlags .read) 0 false (some 1) = (some 1, false) := by
+  decide
+
 /-- The result and the committed entries after a call on an MPI container. -/
 def onMpi {β : Type} (program : Program (MpiFile ℕ) β) (before : Option (MpiFile ℕ)) :
     Except NamedError β × Option (List (String × ℕ)) :=
@@ -140,6 +154,21 @@ theorem mpi_rejected :
     onMpi (mpiRead "b" {}) one = (.error .notFound, some [("a", 1)]) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
+/-- A read of a present record that fails before the open, at the open, in the transfer or in the
+cleanup, and a read without a file. -/
+theorem mpiRead_rejected :
+    onMpi (mpiRead "" {}) one = (.error .invalidName, some [("a", 1)]) ∧
+    onMpi (mpiRead "a" { prepared := .error .sizeLimit }) one =
+      (.error (.io .sizeLimit), some [("a", 1)]) ∧
+    onMpi (mpiRead "a" { opens := false }) one =
+      (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
+    onMpi (mpiRead "a" { transfer := .error .metadataMismatch }) one =
+      (.error (.io .metadataMismatch), some [("a", 1)]) ∧
+    onMpi (mpiRead "a" { cleanup := .error .collectivePrecondition }) one =
+      (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
+    onMpi (mpiRead "a" {}) none = (.error (.io .collectivePrecondition), none) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
 /-- The result and the committed datasets after a call on an HDF5 file. -/
 def onHdf5 {β : Type} (program : Program (Hdf5File ℕ) β) (before : Option (Hdf5File ℕ)) :
     Except NamedError β × Option (List (String × ℕ)) :=
@@ -170,6 +199,42 @@ theorem hdf5_rejected :
       (.error (.io .incompleteFile), some []) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
+/-- The steps that `hdf5_rejected` leaves out: an empty name, an append without a file, a failed
+transfer that leaves an uncommitted dataset, a failure after the commit, and a failed read. -/
+theorem hdf5_steps_rejected :
+    onHdf5 (hdf5Write false "" 1 {}) none = (.error .invalidName, none) ∧
+    onHdf5 (hdf5Write true "b" 2 {}) none = (.error (.io .collectivePrecondition), none) ∧
+    onHdf5 (hdf5Write true "b" 2
+      { transfer := .error .collectivePrecondition, image := .incomplete }) (some [dataset]) =
+      (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
+    onHdf5 (hdf5Write true "b" 2 { cleanup := .error .collectivePrecondition }) (some [dataset]) =
+      (.error (.io .collectivePrecondition), some [("a", 1), ("b", 2)]) ∧
+    onHdf5 (hdf5Read "a" { transfer := .error .metadataMismatch }) (some [dataset]) =
+      (.error (.io .metadataMismatch), some [("a", 1)]) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
 end Named
+
+/-! ## Serial payloads -/
+
+section Serial
+open SerialPersistence PencilSpec.Algorithm.Array.ArrayLayout
+
+/-- Two bytes per value. -/
+def twoBytes (value : ℕ) : List UInt8 := [UInt8.ofNat value, 0]
+
+/-- A `2 × 3` slice with the first axis fastest. Index `(1, 0)` is value 1, and `(0, 1)` is value 2.
+Reading with the wrong width gives another value. The model has no rejection: `layout` checks shape
+and length before it. -/
+theorem serial_witness :
+    let packed := serialPack twoBytes (fun k => 10 + k) (dims ![2, 3] []).prod
+    let decode := fun bytes : List UInt8 => (bytes.headD 0).toNat
+    packed = [10, 0, 11, 0, 12, 0, 13, 0, 14, 0, 15, 0] ∧
+    serialRead decode packed 2 (colMajorOffset (dims ![2, 3] []) [1, 0]) = 11 ∧
+    serialRead decode packed 2 (colMajorOffset (dims ![2, 3] []) [0, 1]) = 12 ∧
+    serialRead decode packed 1 (colMajorOffset (dims ![2, 3] []) [1, 0]) = 0 := by
+  decide +kernel
+
+end Serial
 
 end PencilSpec.Algorithm.Io.CollectionWitness
