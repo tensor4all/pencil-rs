@@ -173,7 +173,7 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Array/Preflight.lean`](PencilSpec/Algorithm/Array/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Array.Collectives` |
 | [`PencilSpec/Algorithm/Array/Collectives.lean`](PencilSpec/Algorithm/Array/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Array.Collectives` |
 | [`PencilSpec/Algorithm/Array/FloatCollectives.lean`](PencilSpec/Algorithm/Array/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Array.Collectives` excludes float sums |
-| [`PencilSpec/Algorithm/Fft/DistributedFftRoute/`](PencilSpec/Algorithm/Fft/DistributedFftRoute/) | `StageRoute`: route planner (`moveToFrontPerm`, `buildRouteOrdered`). `StageTransitions`: identity/local/distributed transitions. `UnifiedBuildRoute`: the R2C and C2R real-boundary split. `StageFold`: the folded local view. `RouteExecution` and `RouteRefinement`: route execution refining `Spec.Fft.DistributedFft.globalTransform` |
+| [`PencilSpec/Algorithm/Fft/DistributedFftRoute/`](PencilSpec/Algorithm/Fft/DistributedFftRoute/) | `StageRoute`: route planner (`moveToFrontPerm`, `buildRouteOrdered`). `StageTransitions`: identity/local/distributed transitions. `UnifiedBuildRoute`: the R2C and C2R real-boundary split. `StageFold`: the folded local view. `RouteExecution` and `RouteRefinement`: route execution refining `Spec.Fft.DistributedFft.globalTransform`. `StorageRun` and `StorageRoute`: the same route on rank-local buffers, refining `DistributedFftPreservesGlobal` |
 | [`PencilSpec/Algorithm/Fft/R2rRequest.lean`](PencilSpec/Algorithm/Fft/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
 | [`PencilSpec/Algorithm/Fft/FftCollectionProtocol/`](PencilSpec/Algorithm/Fft/FftCollectionProtocol/) | `WireEntry`: header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`. `RouteWalk` and `SingleRun`: single-run transactions refining `CheckedStandaloneRun`. `Collection`, `Safety` and `Mutations`: the collection protocol, progress, nine mutations and two witnesses |
 
@@ -263,20 +263,36 @@ faithful MPI subarray transfer.
 
 ### Distributed FFT refinements
 
-`Algorithm.Fft.DistributedFftRoute` models `build_route_ordered`: each stage swaps
-its axis's decomposition slot with the previous axis and optionally moves it to
-memory slot 0, using identity, local-box, or single-slot `DecompChange`
+`Algorithm.Fft.DistributedFftRoute` models `build_route_ordered`: each stage
+swaps its axis's decomposition slot with the previous axis and optionally moves
+it to memory slot 0, using identity, local-box, or single-slot `DecompChange`
 transitions. `planRoute_exact`, `stageFold_line_exact`, and
 `executeRoute_refines_distributedFft` fix axis orders (ascending same-type,
 real-first then ascending R2C with real redistribution only at transition 0,
 descending transverse then real-last C2R copying the final complex layout) and
 prove 1D-per-axis route execution equals `globalTransform`, so the two API
 directions of a planned route invert each other (`executeRoute_round_trip`).
-Limits: values are logical fields (no folded kernel execution or storage-form
-`DistributedFftPreservesGlobal` proof), per-stage scaling follows the
-`stage_options` specification rather than `tenferro` source, `ValidRoute`
-covers only `StageOrder` and stage locality, and free-axis selection is pinned
-only by a concrete witness.
+
+`StorageRoute` runs the route on flat rank-local buffers. A stage reads and
+writes slots of the `[leading, line, trailing]` fold, and a transition keeps
+the buffers, reorders one rank's box, or packs, exchanges and unpacks.
+`forwardInto` and `inverseInto` list these steps as `run_forward_tail`,
+`run_reverse_out_of_place`, `run_r2c` and `run_c2r` run them.
+`storageRoute_represents` proves for every valid request that `build_route`
+succeeds with a `ValidRoute` and that both directions take buffers that
+represent `x` to buffers that represent `globalTransform` of `x`.
+`storageRoute_refines_distributedFft` restates this as
+`DistributedFftPreservesGlobal`, and `storageRoute_witness` runs a real plan on
+two ranks through two redistributions per direction and restores its input.
+`ProtocolClaims.FftStorage` restates the first two.
+
+Limits: buffers hold exact complex values, so real arrays are complex buffers
+and rounding is not covered. The staging copies, the choice of writing the last
+step directly into `dst`, `skip_self` and overlap do not change values and are
+not separate steps. The input layout must be canonical
+(`validate_route_input`), rejected requests are not modelled here, per-stage
+scaling follows the `stage_options` specification rather than `tenferro`
+source, and free-axis selection is pinned only by a concrete witness.
 
 `Algorithm.Fft.FftCollectionProtocol` links the 5-word header to
 `Preflight.agreeHeader_complement_iff`, bridges `RankCall.standaloneHeader`,
@@ -469,7 +485,7 @@ It then audits each import-only root in a separate Lean process:
 - [`PencilSpec`](PencilSpec.lean) must not import the tests. Its imports must
   respect the `Spec`, `Algorithm`, `Impl` layer order.
 - [`PencilSpecTests`](PencilSpecTests.lean) may depend on `PencilSpec` only
-  through `PencilSpec.Spec.*`. The audit counts exactly 192 source-ranged
+  through `PencilSpec.Spec.*`. The audit counts exactly 195 source-ranged
   theorems, including private ones, and checks the three alternative witnesses
   in [`Fixtures`](PencilSpecTests/Fixtures.lean). Use named theorems instead of
   `example` so the audit can inspect each proof.

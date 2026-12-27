@@ -8,7 +8,7 @@ import PencilSpec.Algorithm.Array.P2pOverlap.Mutations
 import PencilSpec.Algorithm.Array.CollectiveProtocol.Progress
 import PencilSpec.Algorithm.Array.CollectiveProtocol.Mutations
 import PencilSpec.Algorithm.Io.IoSession.Mutations
-import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteRefinement
+import PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 
 /-! Independently stated protocol obligations. -/
@@ -584,6 +584,59 @@ theorem executeRoute_round_trip (p : Plan N) (listed : List ℤ) (shape : Option
     p listed shape kinds pos hreq d x hx g hg
 
 end FftLaws
+
+namespace FftStorage
+open PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.DistributedFft
+open PencilSpec.Algorithm.Array.TransposeDistributed (Pencil)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute (Canonical)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRun
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
+
+variable {N M : ℕ}
+
+theorem storageRoute_represents [NeZero N] (p : Plan N) (listed : List ℤ)
+    (shape : Option (List ℕ)) (kinds : List R2rKind) (pos : ∀ a, 0 < p.full a)
+    (hreq : ValidRequest p listed shape kinds) (hM : 0 < M) (hMN : M < N) (P : Pencil N M)
+    (can : Canonical (layoutOf P)) (hs : P.globalShape = p.endpoint .forward) (pd : Bool)
+    (topo : ℕ) :
+    ∃ parts, unifiedBuildRoute (layoutOf P) p.axes p.nonempty (orientationOf p.transform)
+        (p.full (p.axes.getLast p.nonempty)) pd = some parts ∧
+      let Q := outputPencil p P parts
+      ValidRoute p (specLayout topo P) (specLayout topo Q) (specStages topo P parts) ∧
+      (∀ b x, Represents (storageOf P p.extra b) x →
+        Represents (storageOf Q p.extra (forwardInto p kinds P parts b))
+          fun e => globalTransform p .forward (x e)) ∧
+      ∀ b x, Represents (storageOf Q p.extra b) x →
+        Represents (storageOf P p.extra (inverseInto p kinds P Q parts b))
+          fun e => globalTransform p .inverse (x e) :=
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.storageRoute_represents
+    p listed shape kinds pos hreq hM hMN P can hs pd topo
+
+theorem storageRoute_refines_distributedFft [NeZero N] (p : Plan N) (listed : List ℤ)
+    (shape : Option (List ℕ)) (kinds : List R2rKind) (pos : ∀ a, 0 < p.full a)
+    (hreq : ValidRequest p listed shape kinds) (hM : 0 < M) (hMN : M < N) (P : Pencil N M)
+    (can : Canonical (layoutOf P)) (hs : P.globalShape = p.endpoint .forward) (pd : Bool)
+    (topo : ℕ) :
+    ∃ parts, unifiedBuildRoute (layoutOf P) p.axes p.nonempty (orientationOf p.transform)
+        (p.full (p.axes.getLast p.nonempty)) pd = some parts ∧
+      let Q := outputPencil p P parts
+      let real (d : ApiDir) (x : Fin p.extra.prod → Field N) :=
+        p.transform.realAxis ≠ none → p.transform.direction d = .forward →
+          ∀ e g, (∀ a, g a < p.full a) → (x e g).im = 0
+      (∀ b x, Represents (storageOf P p.extra b) x → real .forward x →
+        DistributedFftPreservesGlobal p (specLayout topo P) (specLayout topo Q)
+          (specStages topo P parts) .forward (storageOf P p.extra b)
+          (storageOf Q p.extra (forwardInto p kinds P parts b))) ∧
+      ∀ b x, Represents (storageOf Q p.extra b) x → real .inverse x →
+        DistributedFftPreservesGlobal p (specLayout topo P) (specLayout topo Q)
+          (specStages topo P parts) .inverse (storageOf Q p.extra b)
+          (storageOf P p.extra (inverseInto p kinds P Q parts b)) :=
+  PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute.storageRoute_refines_distributedFft
+    p listed shape kinds pos hreq hM hMN P can hs pd topo
+
+end FftStorage
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution

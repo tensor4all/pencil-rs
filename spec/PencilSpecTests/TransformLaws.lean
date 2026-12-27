@@ -77,6 +77,31 @@ theorem dht_round_trip_scale :
     roundTripScale (p .none) = 3 ∧ roundTripScale (p .inverse) = 3⁻¹ := by
   simp [roundTripScale, Plan.factor]
 
+private def sine : Plan 2 :=
+  ⟨![2, 3], [1, 0], by decide, by decide, .r2r (fun _ => .dstIII) .inverse, []⟩
+
+/-- DST-III runs back as DST-II. `.inverse` scales both calls by `1 / 24`, so the pair leaves
+`1 / 24`. -/
+theorem r2r_round_trip (x : Field 2) (g : Coord 2) (hg : ∀ a, g a < sine.full a) :
+    globalTransform sine .inverse (globalTransform sine .forward x) g = (24 : ℂ)⁻¹ * x g := by
+  have valid : ValidTransform sine :=
+    ⟨fun a => by fin_cases a <;> decide, [1, 0], none, [.dstIII], by decide, rfl, .inl rfl,
+      fun i => by simp, fun a _ => by fin_cases a <;> simp [sine, R2rKind.ValidLen]⟩
+  have h := globalTransform_round_trip sine valid .forward x trivial g hg
+  have scale : roundTripScale sine = 24⁻¹ := by
+    norm_num [roundTripScale, sine, Plan.factor, R2rKind.normalizationFactor]
+  rw [scale] at h
+  push_cast at h
+  exact h
+
+theorem dht_parseval_instance (x : Field 1) :
+    let p : Plan 1 := ⟨fun _ => 3, [0], by decide, by decide, .dht .none, []⟩
+    ∑ g ∈ box p.full, ‖globalTransform p .inverse x g‖ ^ 2 = 3 * ∑ g ∈ box p.full, ‖x g‖ ^ 2 := by
+  intro p
+  have h := dht_parseval p .inverse .none rfl x
+  norm_num [p, Plan.scale, Plan.factor, R2rNorm.scale] at h ⊢
+  exact h
+
 /-! ## A transverse axis, an untransformed axis and two batches -/
 
 private def mixed : Plan 3 :=
@@ -103,6 +128,20 @@ theorem mixed_parseval (x : Fin mixed.extra.prod → Coord 3 → ℝ) (e : Fin m
   have half : mixed.endpoint ApiDir.forward.flip = ![2, 3, 3] := by decide
   have scale : mixed.scale .forward ^ 2 * ((mixed.axes.map mixed.full).prod : ℕ) = 1 := by
     norm_num [Plan.scale, mixed, Transform.direction, FftNorm.forwardScale, Plan.factor]
+  rw [half, scale, one_mul] at h
+  simpa [mixed] using h
+
+/-- The half-to-real direction, on the spectrum of a real field. -/
+theorem mixed_half_to_real_parseval (y : Coord 3 → ℝ) :
+    let X := globalTransform mixed .forward fun i => y i
+    ∑ g ∈ box ![2, 3, 4], ‖globalTransform mixed .inverse X g‖ ^ 2 =
+      ∑ g ∈ box ![2, 3, 3], halfWeight 4 (g 2) * ‖X g‖ ^ 2 := by
+  intro X
+  have h := c2r_parseval mixed valid_mixed .inverse 2 rfl rfl X
+    (recoverable_globalTransform mixed valid_mixed .forward _)
+  have half : mixed.endpoint .inverse = ![2, 3, 3] := by decide
+  have scale : mixed.scale .inverse ^ 2 * ((mixed.axes.map mixed.full).prod : ℕ) = 1 := by
+    norm_num [Plan.scale, mixed, Transform.direction, FftNorm.backwardScale, Plan.factor]
   rw [half, scale, one_mul] at h
   simpa [mixed] using h
 
