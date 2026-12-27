@@ -30,7 +30,7 @@ noncomputable def c2r (n : ℕ) (X : ℕ → ℂ) (j : ℕ) : ℝ :=
 /-! #### Hermitian structure of the real-input spectrum -/
 
 /-- Conjugating the forward kernel is the same as replacing the frequency `k` by `n - k`. -/
-private lemma dftKernel_conj (n p k : ℕ) (hn : 0 < n) (hk : k ≤ n) :
+lemma dftKernel_conj (n p k : ℕ) (hn : 0 < n) (hk : k ≤ n) :
     dftKernel n p (n - k) = starRingEnd ℂ (dftKernel n p k) := by
   rw [dftKernel_eq_cos_sub_sin, dftKernel_eq_cos_sub_sin, (dftMirror_trig n p k hn hk).1,
     (dftMirror_trig n p k hn hk).2]
@@ -171,7 +171,7 @@ noncomputable def applyAxisList {N : ℕ} (s : Fin N → ℕ) (axes : List (Fin 
   axes.foldr (fun a g => applyAxis s a (K a) g) f
 
 /-- Unfold one axis of a per-axis transform list. -/
-private lemma applyAxisList_cons {N : ℕ} (s : Fin N → ℕ) (a : Fin N) (rest : List (Fin N))
+lemma applyAxisList_cons {N : ℕ} (s : Fin N → ℕ) (a : Fin N) (rest : List (Fin N))
     (K : Fin N → ℕ → ℕ → ℂ) (g : (Fin N → ℕ) → ℂ) :
     applyAxisList s (a :: rest) K g = applyAxis s a (K a) (applyAxisList s rest K g) := rfl
 

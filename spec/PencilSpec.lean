@@ -11,6 +11,10 @@ import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Spec.Io.IoSession
 import PencilSpec.Spec.Fft.FftApi
 import PencilSpec.Spec.Fft.DistributedFft
+import PencilSpec.Spec.Fft.TransformLaws.Kernels
+import PencilSpec.Spec.Fft.TransformLaws.Inversion
+import PencilSpec.Spec.Fft.TransformLaws.Parseval
+import PencilSpec.Spec.Fft.TransformLaws.Convolution
 import PencilSpec.Spec.Fft.DistributedFftExecution
 import PencilSpec.Spec.Array.P2pTransposeContract
 import PencilSpec.Spec.Array.CollectiveOperationContract
