@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """Lean-free Rust audit of spec/impl_coverage.tsv (#445 section 4.3). Bookkeeping, not name
-resolution: test code is removed (`#[cfg(test)]` items, `crates/*/tests/`, `crates/*/src/**/tests*`),
-comments and literals are blanked, and items are located by text.
+resolution: test code is removed (items under a `#[cfg(..)]` that implies `test`, such as
+`cfg(test)` or `cfg(all(test, feature = "mpi"))`; files of modules declared under such a gate;
+files with `#![cfg(test)]`; `crates/*/tests/`, `crates/*/src/**/tests*`), comments and literals are
+blanked, and items are located by text.
 
-- refined rows: each `kernels` pair `Lean=path.rs::fn` names a registered kernel file that defines
-  `fn`/`const`, and `Lean` is the Aeneas name `PencilSpec.Impl.<CamelCase(crate_name)>.<fn>`;
-  every kernel is the last hop of a chain; `test` exists.
-- refined, glue:* and test-backed trusted:* rows: every chain hop is defined outside test code and
-  references the next hop (`name(`/`name::<` for functions, a bare identifier for consts); the
-  last hop of a kernel-less row may be a native item that is only referenced.
-- glue:* rows: `entry`, the `glue_item` Rust item and `test` exist. Test-backed trusted rows
-  (`trusted:program-order` or a non-empty `test`): `entry` and `test` exist.
+- `entry` (`crate::path::name`) exists: a production file of the crate that is not a registered
+  kernel file defines `name`. Required for refined, glue:* and test-backed trusted:* rows.
+- Every chain starts in such a file at a hop named `name`; every hop is defined outside test code
+  and references the next hop (`name(`/`name::<` for functions, a bare identifier otherwise).
+- refined rows: non-empty chains of length >= 2 ending in a listed kernel; each `kernels` pair
+  `Lean=path.rs::fn` names a registered kernel file that defines `fn`/`const`, `Lean` is the Aeneas
+  name `PencilSpec.Impl.<CamelCase(crate_name)>.<fn>`, and the kernel is the last hop of a chain.
+- glue:* rows: the `glue_item` Rust item exists; every chain ends at it; the chain is required when
+  the item is outside the entry's files. Test-backed trusted rows (`trusted:program-order` or a
+  non-empty `test`): the last hop may be a native item outside `crates/`, referenced bare.
+- `test` is test code (a `#[test]`-like attribute, a test file, or a test-gated region) whose body
+  mentions the entry's last segment.
 - No `allow`/`expect` of `dead_code`/`unused*` on `mod *_kernel`, in kernel files, on chain
-  functions, or crate-wide in lib.rs; no `pub mod *_kernel`.
+  functions, crate-wide in lib.rs, or in a `[lints]` table of the root or a crate `Cargo.toml`;
+  no `pub mod *_kernel`.
 
 A missing ledger fails unless IMPL_COVERAGE_ALLOW_MISSING=1.
 """
@@ -101,13 +108,46 @@ def item_end(text: str, i: int) -> int:
     return len(text)
 
 
+def split_args(args: str) -> list[str]:
+    out, depth, cur = [], 0, ""
+    for c in args:
+        if c == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+            continue
+        depth += (c == "(") - (c == ")")
+        cur += c
+    return [a for a in [*out, cur.strip()] if a]
+
+
+def implies_test(pred: str) -> bool:
+    """Whether a cfg predicate can only hold in test builds."""
+    pred = pred.strip()
+    if pred == "test":
+        return True
+    if m := re.fullmatch(r"(all|any)\s*\((.*)\)", pred, re.S):
+        args = split_args(m.group(2))
+        return any(map(implies_test, args)) if m.group(1) == "all" else bool(args) and all(map(implies_test, args))
+    return False
+
+
+def test_cfgs(text: str, inner: bool = False):
+    """(start, end) of every `#[cfg(..)]` (`#![cfg(..)]` if inner) whose predicate implies test."""
+    for m in re.finditer(r"#!\[\s*cfg\s*\(" if inner else r"#\[\s*cfg\s*\(", text):
+        depth, j = 1, m.end()
+        while j < len(text) and depth:
+            depth += (text[j] == "(") - (text[j] == ")")
+            j += 1
+        if (close := re.compile(r"\s*\]").match(text, j)) and implies_test(text[m.end():j - 1]):
+            yield m.start(), close.end()
+
+
 def strip_cfg_test(text: str) -> str:
     out = list(text)
-    for m in re.finditer(r"#\[\s*cfg\s*\(\s*test\s*\)\s*\]", text):
-        i = m.end()
+    for start, i in test_cfgs(text):
         while a := re.compile(r"\s*" + ATTR).match(text, i):
             i = a.end()
-        for j in range(m.start(), item_end(text, i)):
+        for j in range(start, item_end(text, i)):
             if out[j] != "\n":
                 out[j] = " "
     return "".join(out)
@@ -130,11 +170,50 @@ def masked(rel: str) -> str | None:
     return _masked[rel]
 
 
+def module_dir(rel: str) -> str:
+    path = Path(rel)
+    return (path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.parent / path.stem).as_posix()
+
+
+_test_files: set[str] | None = None
+
+
+def test_files() -> set[str]:
+    """Files whose module is declared under a test gate, transitively from the crate roots.
+    shortcut: `#[path]` and `mod` inside inline modules are not followed; add them when used."""
+    global _test_files
+    if _test_files is None:
+        _test_files = set()
+        todo = [(p.relative_to(ROOT).as_posix(), False) for p in sorted(ROOT.glob("crates/*/src/*.rs"))
+                if p.name in ("lib.rs", "main.rs")]
+        seen = set()
+        while todo:
+            rel, gated = todo.pop()
+            text = masked(rel)
+            if rel in seen or text is None:
+                continue
+            seen.add(rel)
+            gated = gated or any(test_cfgs(text, inner=True))
+            if gated:
+                _test_files.add(rel)
+            production = strip_cfg_test(text)
+            for m in re.finditer(r"\bmod\s+(\w+)\s*;", text):
+                child_gated = gated or "mod" not in production[m.start():m.end()]
+                for child in (f"{module_dir(rel)}/{m.group(1)}.rs", f"{module_dir(rel)}/{m.group(1)}/mod.rs"):
+                    todo.append((child, child_gated))
+    return _test_files
+
+
+def is_test_file(rel: str) -> bool:
+    text = masked(rel)
+    return is_test_path(rel) or rel in test_files() or (text is not None and any(test_cfgs(text, inner=True)))
+
+
 def code(rel: str) -> str | None:
     """Production text of a Rust file (None if missing or test code)."""
     if rel not in _code:
         text = masked(rel)
-        _code[rel] = None if text is None or is_test_path(rel) else strip_cfg_test(text)
+        _code[rel] = None if text is None or is_test_file(rel) else strip_cfg_test(text)
     return _code[rel]
 
 
@@ -173,22 +252,46 @@ def split_item(path_item: str) -> tuple[str, str]:
     return path, item
 
 
-def entry_exists(entry: str) -> bool:
+ITEM = r"\b(?:fn|const|static|struct|enum|type|trait)\s+{}\b"
+TEST_ATTR = re.compile(r"#\[\s*(?:\w+\s*::\s*)*(?:test|rstest)\b")
+
+
+def item_defined(path: str, name: str) -> bool:
+    text = code(path)
+    return text is not None and re.search(ITEM.format(re.escape(name)), text) is not None
+
+
+def entry_files(entry: str, kernels: dict[str, str]) -> set[str]:
+    """Production files of the entry's crate, other than kernel files, that define its last segment."""
     segs = entry.split("::")
-    src = ROOT / "crates" / segs[0].replace("_", "-") / "src"
-    if len(segs) < 2 or not src.is_dir():
-        return False
-    for p in src.rglob("*.rs"):
-        text = code(p.relative_to(ROOT).as_posix())
-        if text and defs(text, segs[-1]):
-            return True
-    return False
+    if len(segs) < 2:
+        return set()
+    found = set()
+    for crate in {segs[0], segs[0].replace("_", "-")}:
+        src = ROOT / "crates" / crate / "src"
+        for p in sorted(src.rglob("*.rs")) if src.is_dir() else []:
+            rel = p.relative_to(ROOT).as_posix()
+            if rel not in kernels and (text := code(rel)) and defs(text, segs[-1]):
+                found.add(rel)
+    return found
 
 
-def test_exists(test: str) -> bool:
+def test_error(test: str, entry: str) -> str | None:
+    """Why `test` is not test code mentioning the entry's last segment, or None."""
     path, name = split_item(test)
-    text = masked(path)
-    return bool(name) and text is not None and re.search(rf"\bfn\s+{re.escape(name)}\b", text) is not None
+    text = masked(path) if path else None
+    found = [(s, e) for k, s, e in defs(text, name) if k == "fn"] if text and name else []
+    if not found:
+        return f"test {test!r} does not exist"
+    production = None if is_test_file(path) else strip_cfg_test(text)
+    tests = [(s, e) for s, e in found if production is None or "fn" not in production[s:s + 2]
+             or any(TEST_ATTR.match(a) for a in attrs_before(text, s))]
+    if not tests:
+        return f"test {test!r} is not test code (no #[test]-like attribute, test file or cfg(test) region)"
+    last = entry.split("::")[-1]
+    if not any(references(text[s:e], last, "const") for s, e in tests):
+        return f"test {test!r} does not mention the entry {entry}"
+    return None
 
 
 def check_chain(chain: list[str], kernel_less: bool, errors: list[str], where: str) -> None:
@@ -199,7 +302,8 @@ def check_chain(chain: list[str], kernel_less: bool, errors: list[str], where: s
         found = defs(text, name) if text else []
         last = i == len(chain) - 1
         if not found:
-            if not (last and kernel_less and i > 0):
+            external = not path.startswith("crates/")
+            if not (last and kernel_less and i > 0 and (external or item_defined(path, name))):
                 errors.append(f"{where}: chain hop {hop} is not defined outside test code")
             continue
         for _, start, _ in found:
@@ -211,7 +315,8 @@ def check_chain(chain: list[str], kernel_less: bool, errors: list[str], where: s
         nxt = nxt_item.split("::")[-1]
         nxt_text = code(nxt_path)
         nxt_defs = defs(nxt_text, nxt) if nxt_text else []
-        kind = "const" if nxt_defs and all(k != "fn" for k, _, _ in nxt_defs) else "fn"
+        # An undefined next hop (external native item, glue type) is referenced bare.
+        kind = "fn" if any(k == "fn" for k, _, _ in nxt_defs) else "const"
         if not any(references(text[s:e], nxt, kind) for _, s, e in found):
             errors.append(f"{where}: chain hop {hop} does not reference {chain[i + 1]}")
 
@@ -223,13 +328,26 @@ def check_row(row: dict[str, str], kernels: dict[str, str], errors: list[str]) -
     test_backed = status == "trusted:program-order" or (status.startswith("trusted:") and row["test"])
     if not (refined or glue or test_backed):
         return
+    entry_paths = entry_files(row["entry"], kernels)
+    if not entry_paths:
+        errors.append(f"{where}: entry {row['entry']} is not defined in a production non-kernel file of its crate")
+    last = row["entry"].split("::")[-1]
     chains = chain_hops(row["chain"])
     for chain in chains:
+        path, item = split_item(chain[0])
+        if path not in entry_paths or item.split("::")[-1] != last:
+            errors.append(f"{where}: chain {' -> '.join(chain)} does not start at the entry {row['entry']}")
         check_chain(chain, not refined, errors, where)
     if refined:
         pairs = row["kernels"].split()
         if not pairs:
             errors.append(f"{where}: refined row without kernels")
+        if not chains or any(len(c) < 2 for c in chains):
+            errors.append(f"{where}: refined row needs chains entry -> ... -> kernel of at least two hops")
+        kernel_paths = {pair.partition("=")[2] for pair in pairs}
+        for chain in chains:
+            if chain[-1] not in kernel_paths:
+                errors.append(f"{where}: chain ends at {chain[-1]}, not a listed kernel")
         last_hops = {c[-1] for c in chains}
         for pair in pairs:
             lean, _, rust = pair.partition("=")
@@ -249,15 +367,17 @@ def check_row(row: dict[str, str], kernels: dict[str, str], errors: list[str]) -
             if rust not in last_hops:
                 errors.append(f"{where}: kernel {rust} is not the last hop of any chain")
     if glue:
-        path, item = split_item(row["glue_item"].partition("=")[0])
-        text = code(path) if path else None
-        if not item or not text or not re.search(
-                rf"\b(?:fn|const|static|struct|enum|type|trait)\s+{re.escape(item.split('::')[-1])}\b", text):
+        rust = row["glue_item"].partition("=")[0]
+        path, item = split_item(rust)
+        if not item or not item_defined(path, item.split("::")[-1]):
             errors.append(f"{where}: glue_item {row['glue_item']!r} does not exist outside test code")
-    if (glue or test_backed) and not entry_exists(row["entry"]):
-        errors.append(f"{where}: entry {row['entry']} does not exist outside test code")
-    if (refined or glue or test_backed) and not test_exists(row["test"]):
-        errors.append(f"{where}: test {row['test']!r} does not exist")
+        for chain in chains:
+            if chain[-1] != rust:
+                errors.append(f"{where}: chain ends at {chain[-1]}, not the glue item {rust}")
+        if not chains and path not in entry_paths:
+            errors.append(f"{where}: glue item {rust} is outside the entry's file; record the chain")
+    if err := test_error(row["test"], row["entry"]):
+        errors.append(f"{where}: {err}")
 
 
 def check_dead_code(kernels: dict[str, str], errors: list[str]) -> None:
@@ -273,6 +393,15 @@ def check_dead_code(kernels: dict[str, str], errors: list[str]) -> None:
                 errors.append(f"{rel}: pub mod {module}")
             if LINT.search(m.group(1)) and module not in DEAD_CODE_EXEMPT:
                 errors.append(f"{rel}: dead_code/unused allowed on mod {module}")
+    for manifest in [ROOT / "Cargo.toml", *sorted(ROOT.glob("crates/*/Cargo.toml"))]:
+        table = ""
+        for line in manifest.read_text(encoding="utf-8").splitlines() if manifest.is_file() else []:
+            line = line.split("#", 1)[0].strip()  # shortcut: no `#` inside lint values
+            if h := re.fullmatch(r"\[+\s*([^\]]*?)\s*\]+", line):
+                table = h.group(1)
+            elif (re.fullmatch(r"(?:workspace\.)?lints(?:\..*)?", table) or table == "workspace") and re.match(
+                    r"(?:[\w\"-]+\.)*\"?(?:dead_code|unused\w*)\"?\s*=.*\b(?:allow|expect)\b", line):
+                errors.append(f"{manifest.relative_to(ROOT).as_posix()}: [{table}] {line}")
     for path, crate_name in kernels.items():
         if crate_name in DEAD_CODE_EXEMPT or (text := masked(path)) is None:
             continue

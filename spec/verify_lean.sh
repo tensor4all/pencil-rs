@@ -255,5 +255,14 @@ audit_root PencilSpecTests "$EXPECTED_TEST_PATHS"
 if [[ "${SKIP_IMPL_COVERAGE:-0}" != 1 ]]; then
   FIXTURES="$(mktemp -d "${TMPDIR:-/tmp}/pencil-impl-coverage.XXXXXX")"
   trap 'rm -rf -- "$BUILD_LOG" "$LEAN_PATHS" "$FIXTURES"' EXIT
-  bash impl_coverage_audit.sh . $(python3 -B impl_coverage_fixtures.py "$FIXTURES")
+  python3 -B impl_coverage_fixtures.py "$FIXTURES" > "$FIXTURES/list"
+  fixture_dirs=()
+  for fixture in $(cat "$FIXTURES/list"); do
+    fixture_dirs+=("$fixture")
+  done
+  if [[ ${#fixture_dirs[@]} -lt 30 ]]; then
+    echo "error: impl_coverage_fixtures.py produced ${#fixture_dirs[@]} fixtures" >&2
+    exit 1
+  fi
+  bash impl_coverage_audit.sh . "${fixture_dirs[@]}"
 fi

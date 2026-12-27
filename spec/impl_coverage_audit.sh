@@ -19,32 +19,13 @@ if [[ "${1:-}" == "--update-finals" ]]; then
   UPDATE=1
   shift
 fi
-dirs="$*"
-if [[ -z "$dirs" ]]; then
-  dirs="."
+if [[ $# -eq 0 ]]; then
+  set -- .
 fi
+dirs="$*"
 
 kernel_map="$(python3 -B aeneas_registry.py rows | awk -F '\t' '{print $2 "\tPencilSpec.Impl." $3}')"
-src_count="$(python3 -B - <<'PY'
-import pathlib, re
-head = re.compile(r'^\s*(?:@\[[^\]]*\]\s*)?(?:noncomputable\s+|protected\s+|partial\s+|unsafe\s+)*(def|abbrev|structure|inductive|class|opaque)\s')
-n = 0
-for p in sorted(pathlib.Path('PencilSpec/Algorithm').rglob('*.lean')):
-    enclosing, in_where = None, False
-    for line in p.read_text(encoding='utf-8').splitlines():
-        m = head.match(line)
-        if m:
-            n, enclosing, in_where = n + 1, m.group(1), False
-        elif line and not line[0].isspace():
-            if line.strip() == 'where':
-                in_where = enclosing in ('def', 'abbrev')
-            elif not line.startswith(('/-', '--', '@[')):
-                enclosing, in_where = None, False
-        elif in_where and re.match(r"^  [A-Za-z_][A-Za-z0-9_']*\b", line):
-            n += 1  # a `where` local definition of a def or abbrev
-print(n)
-PY
-)"
+src_count="$(python3 -B impl_coverage_count.py)"
 
 { cat <<'LEAN'
 import PencilSpec
@@ -75,13 +56,17 @@ def parseTsv (text : String) (header : String) : Except String (Array (Array Str
   match lines with
   | [] => throw "empty file"
   | h :: rest =>
-    if h.trimAsciiEnd.toString != header then throw s!"bad header: {h}"
-    return (rest.map fun l => fields l.trimAsciiEnd.toString).toArray
+    if h != header then throw s!"bad header: {h}"
+    let rows := (rest.map fields).toArray
+    for r in rows do
+      for c in r do
+        if c.trimAscii.toString != c then throw s!"cell with surrounding whitespace: '{c}'"
+    return rows
 
 def ledgerHeader :=
   "decl\tclass\tstatus\tentry\tobservation\tdomain\tkernels\tchain\tfeatures\tfinal\tsupport\thypotheses\tpremises\ttest\tglue_item\ttarget\tnote"
 
-def get (a : Array String) (i : Nat) : String := (a[i]?.getD "").trimAscii.toString
+def get (a : Array String) (i : Nat) : String := a[i]?.getD ""
 
 def toRow (a : Array String) : Row :=
   { decl := get a 0, cls := get a 1, status := get a 2, entry := get a 3, obs := get a 4,
@@ -154,22 +139,38 @@ def finalType (n : Name) : MetaM String := do
 
 def mentions (e : Expr) (c : Name) : Bool := (e.find? fun x => x.isConstOf c).isSome
 
+def ownedBy (env : Environment) (n : Name) (p : Name) : Bool :=
+  match env.getModuleIdxFor? n with
+  | some idx => p.isPrefixOf env.header.moduleNames[idx]!
+  | none => false
+
+def needsMpi (r : Row) : Bool := (r.cls == "proto" && r.obs != "local") || r.obs == "composed"
+
 /-- Returns the first error of one ledger directory, or the finals text when it is consistent. -/
 def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashMap String String)
-    (checkFinals : Bool := true) : MetaM (Except String String) := do
+    (checkFinals : Bool := true) (finalsOverride : Option String := none) :
+    MetaM (Except String String) := do
   let env ← getEnv
   let read (f : String) : IO String := IO.FS.readFile (dir ++ "/" ++ f)
   let ledgerText ← read "impl_coverage.tsv"
   let pairsText ← read "impl_coverage_pairs.tsv"
-  let finalsText ← read "impl_coverage_finals.tsv"
-  let .ok raw := parseTsv ledgerText ledgerHeader | return .error "ledger: bad header"
-  let .ok pairsRaw := parseTsv pairsText "decl\tentry\tdomain" | return .error "pairs: bad header"
+  let finalsText ← match finalsOverride with
+    | some t => pure t
+    | none => read "impl_coverage_finals.tsv"
+  let raw ← match parseTsv ledgerText ledgerHeader with
+    | .ok r => pure r
+    | .error e => return .error s!"ledger: {e}"
+  let pairsRaw ← match parseTsv pairsText "decl\tentry\tdomain" with
+    | .ok r => pure r
+    | .error e => return .error s!"pairs: {e}"
   let rows := raw.map toRow
   -- check 3: decl set and key uniqueness
   let mut seenDecl : Std.HashSet String := {}
   let mut keys : Std.HashSet String := {}
   for r in rows do
-    unless qual.contains r.decl do return .error s!"ledger row for a non-qualifying declaration: {r.decl}"
+    unless qual.contains r.decl do
+      let known := if env.contains r.decl.toName then "exists in the environment" else "unknown constant"
+      return .error s!"ledger row for a non-qualifying declaration ({known}): {r.decl}"
     let key := s!"{r.decl}|{r.entry}|{r.obs}|{r.domain}"
     if keys.contains key then return .error s!"duplicate key: {key}"
     keys := keys.insert key
@@ -200,6 +201,13 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
       if sort == "data" && r.note.isEmpty then return .error s!"vocab data definition without a note: {r.decl}"
       continue
     if r.status == "-" then return .error s!"non-vocab row without a status: {r.decl}"
+    if r.obs.isEmpty || r.obs == "-" || r.domain.isEmpty || r.domain == "-" then
+      return .error s!"non-vocab row without an observation or domain: {r.decl}"
+    if (r.status == "refined" || r.status.startsWith "glue:") && (r.entry.isEmpty || r.entry == "-") then
+      return .error s!"closed row without an entry: {r.decl}"
+    if r.status == "refined" || r.status.startsWith "glue:" then
+      for h in (r.hyps.splitOn " ").filter (!·.isEmpty) do
+        unless glueKinds.contains h do return .error s!"unknown hypothesis kind {h}: {r.decl}"
     if r.status == "pending" then
       unless targets.contains r.target do return .error s!"pending row without a valid target: {r.decl}"
     else if r.status.startsWith "trusted:" then
@@ -210,28 +218,29 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
       if r.note.isEmpty then return .error s!"glue row without a note: {r.decl}"
       if r.glue.isEmpty || r.hyps.isEmpty || r.test.isEmpty then
         return .error s!"glue row without glue_item, hypotheses or test: {r.decl}"
-      let some (_, leanConst) := (r.glue.splitOn "=").head? |>.map (fun x => (x, (r.glue.splitOn "=").getLast!)) |
-        return .error s!"bad glue_item: {r.decl}"
-      let lc := leanConst.toName
+      let lc ← match r.glue.splitOn "=" with
+        | [rustItem, leanConst] =>
+          if rustItem.isEmpty || leanConst.isEmpty then return .error s!"bad glue_item: {r.decl}"
+          pure leanConst.toName
+        | _ => return .error s!"bad glue_item: {r.decl}"
       if lc == r.decl.toName then return .error s!"glue transcription is the declaration itself: {r.decl}"
-      match env.find? lc, env.getModuleIdxFor? lc with
-      | some (.defnInfo _), some idx =>
-        unless (`PencilSpec.Impl).isPrefixOf env.header.moduleNames[idx]! do
-          return .error s!"glue transcription outside Impl: {r.decl}"
-      | _, _ => return .error s!"glue transcription is not an Impl definition: {r.decl}"
+      unless (env.find? lc).any (fun i => i matches .defnInfo _) do
+        return .error s!"glue transcription is not an Impl definition: {r.decl}"
+      unless ownedBy env lc `PencilSpec.Impl do return .error s!"glue transcription outside Impl: {r.decl}"
       let some (.thmInfo t) := env.find? r.final.toName | return .error s!"glue final is not a theorem: {r.decl}"
+      unless ownedBy env r.final.toName `PencilSpec.Impl do return .error s!"glue final outside Impl: {r.decl}"
       unless mentions t.type r.decl.toName && mentions t.type lc do
         return .error s!"glue final does not mention the declaration and its transcription: {r.decl}"
+      if needsMpi r && !mentions t.type `PencilSpec.Algorithm.MpiSemantics then
+        return .error s!"composed protocol final does not mention MpiSemantics: {r.decl}"
       finals := finals.insert r.final
     else if r.status == "refined" then
       if r.kernels.isEmpty then return .error s!"refined row without kernels: {r.decl}"
       if r.test.isEmpty then return .error s!"refined row without a test: {r.decl}"
       let some (.thmInfo t) := env.find? r.final.toName | return .error s!"refined final is not a theorem: {r.decl}"
-      let some fidx := env.getModuleIdxFor? r.final.toName | return .error s!"final has no module: {r.decl}"
-      unless (`PencilSpec.Impl).isPrefixOf env.header.moduleNames[fidx]! do
-        return .error s!"refined final outside Impl: {r.decl}"
+      unless ownedBy env r.final.toName `PencilSpec.Impl do return .error s!"refined final outside Impl: {r.decl}"
       unless mentions t.type r.decl.toName do return .error s!"final does not mention the declaration: {r.decl}"
-      if r.cls == "proto" && r.obs != "local" && !mentions t.type `PencilSpec.Algorithm.MpiSemantics then
+      if needsMpi r && !mentions t.type `PencilSpec.Algorithm.MpiSemantics then
         return .error s!"composed protocol final does not mention MpiSemantics: {r.decl}"
       for pair in (r.kernels.splitOn " ").filter (!·.isEmpty) do
         let parts := pair.splitOn "="
@@ -244,6 +253,8 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
           return .error s!"kernel Lean name does not match its Rust function: {pair}"
         unless (env.find? lean).any (fun i => i matches .defnInfo _) do
           return .error s!"kernel is not an extracted definition: {pair}"
+        unless (env.getModuleIdxFor? lean).any (env.header.moduleNames[·]! == ns.toName) do
+          return .error s!"kernel is not owned by its registered module: {pair}"
         unless mentions t.type lean do return .error s!"final does not mention kernel {lean}: {r.decl}"
       finals := finals.insert r.final
     else
@@ -274,10 +285,35 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
       if ← System.FilePath.pathExists (dir ++ "/expect") then
         return some ((← IO.FS.readFile (dir ++ "/expect")).trimAscii.toString)
       else return none)
+    if expect == some "accept-roundtrip" then
+      -- The snapshot the audit computes is accepted, and the same snapshot with one premise added
+      -- to an unchanged final name is rejected.
+      let .ok snap ← auditDir dir qual kmap (checkFinals := false)
+        | throwError "fixture {dir} was rejected before the snapshot round trip"
+      if !(snap.splitOn "\n").any (·.contains '\t') || (snap.splitOn "\n").length < 3 then
+        throwError "fixture {dir}: the snapshot holds no final theorem"
+      let .ok _ ← auditDir dir qual kmap (finalsOverride := some snap)
+        | throwError "fixture {dir}: the computed snapshot was rejected"
+      let lines := snap.splitOn "\n"
+      let stale := "\n".intercalate (lines.map fun l =>
+        if l.startsWith "final\t" || l.isEmpty then l else l ++ " ∧ True")
+      match ← auditDir dir qual kmap (finalsOverride := some stale) with
+      | .ok _ => throwError "fixture {dir}: a changed statement under the same final name was accepted"
+      | .error e =>
+        unless (e.splitOn "does not match").length > 1 do throwError "fixture {dir}: unexpected error {e}"
+      IO.println s!"fixture {dir}: snapshot round trip accepted, changed statement rejected"
+      continue
     match ← auditDir dir qual kmap (checkFinals := expect != some "accept"), expect with
     | .ok snap, none =>
       if (← IO.getEnv "UPDATE_FINALS") == some "1" then IO.FS.writeFile (dir ++ "/impl_coverage_finals.tsv") snap
-      IO.println s!"impl coverage ledger {dir}: consistent ({qual.size} qualifying declarations)"
+      let text ← IO.FS.readFile (dir ++ "/impl_coverage.tsv")
+      let mut counts : Std.HashMap String Nat := {}
+      for l in ((text.splitOn "\n").drop 1).filter (!·.isEmpty) do
+        let c := fields l
+        let k := s!"{get c 1}/{get c 2}"
+        counts := counts.insert k (counts.getD k 0 + 1)
+      let summary := ", ".intercalate ((counts.toList.map fun (k, v) => s!"{k} {v}").toArray.qsort (· < ·)).toList
+      IO.println s!"impl coverage ledger {dir}: consistent ({qual.size} qualifying declarations; {summary})"
     | .error e, none => throwError "impl coverage ledger {dir}: {e}"
     | .ok _, some "accept" => IO.println s!"fixture {dir}: accepted as expected"
     | .error e, some "accept" => throwError "fixture {dir} was rejected: {e}"

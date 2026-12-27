@@ -146,6 +146,18 @@ fi
 reject_ns spec_to_algorithm Spec/BadSpec 'transitive reverse layer dependency:' \
   'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.Array.ArrayLayout' 'import PencilSpec.Algorithm.Array.ArrayLayout' ''
 
+# A private Algorithm definition cannot be named by an Impl theorem, so the coverage audit rejects it.
+case_dir=$(new_case private_algorithm_def)
+cp impl_coverage.tsv impl_coverage_pairs.tsv impl_coverage_finals.tsv impl_coverage_audit.sh \
+  impl_coverage_count.py impl_coverage_fixtures.py "$case_dir/"
+python3 -B - "$case_dir/PencilSpec/Algorithm/Array/ArrayLayout.lean" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+end = "end PencilSpec.Algorithm.Array.ArrayLayout"
+p.write_text(p.read_text().replace(end, "private def hiddenHelper : Nat := 0\n\n" + end))
+PY
+check_rejection private_algorithm_def "$case_dir" 'private definitions in Algorithm' '' bash verify_lean.sh
+
 case_dir=$(new_case algorithm_to_impl)
 write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub'
 write_mod "$case_dir" Algorithm/BadAlgo $'import PencilSpec.Impl.Stub\nnamespace PencilSpec.Algorithm.BadAlgo\nend PencilSpec.Algorithm.BadAlgo'

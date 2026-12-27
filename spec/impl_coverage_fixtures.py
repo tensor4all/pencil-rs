@@ -64,22 +64,36 @@ def main() -> None:
     def swap(decl: str, new: dict[str, str]) -> list[dict[str, str]]:
         return [new if r["decl"] == decl else r for r in ledger]
 
-    def pair_rows(cls: str, final: str) -> list[dict[str, str]]:
+    def pair_rows(cls: str, composed_refined: bool) -> list[dict[str, str]]:
+        """partStart as a designated pair: a refined local row and a composed row."""
         base = [r for r in ledger if r["decl"] != PART_START]
-        local = dict(refined, observation="local", status="pending", target="2", kernels="", final="", test="")
+        local = dict(refined, observation="local")
         composed = dict(refined, observation="composed")
+        if not composed_refined:
+            composed.update(status="pending", target="10a", kernels="", final="", test="")
         local["class"] = composed["class"] = cls
-        composed["final"] = final
         return base + [local, composed]
 
-    pair_designation = pairs + [{"decl": PART_START, "entry": "pencil_array::partition_range", "domain": "all"}]
+    designation = pairs + [{"decl": PART_START, "entry": "pencil_array::partition_range", "domain": "all"}]
+    second_kernel = KERNEL + (" PencilSpec.Impl.PreflightKernel.split_min_max="
+                              "crates/pencil-array/src/preflight_kernel.rs::split_min_max")
+    real_helper = A + "Io.IoControls.SerialLayoutError.ctorElim"
+    real_deriving = A + "Array.P2pOverlap.Model.instDecidableEqAction.decEq"
+    out_of_impl = A + "Array.ArrayLayout.partStart_le_partEnd"
     cases: dict[str, tuple[list[dict[str, str]], list[dict[str, str]], str, str]] = {
-        "refined_ok": (swap(PART_START, refined), pairs, finals, "accept"),
-        "glue_ok": (swap(SERIAL, glue), pairs, finals, "accept"),
-        "pair_ok": (pair_rows("rust", FINAL), pair_designation, finals, "accept"),
+        "refined_ok": (swap(PART_START, refined), pairs, finals, "accept-roundtrip"),
+        "glue_ok": (swap(SERIAL, glue), pairs, finals, "accept-roundtrip"),
+        "pair_ok": (pair_rows("proto", False), designation, finals, "accept"),
         "missing_row": (ledger[1:], pairs, finals, "missing from the ledger"),
-        "extra_row": (ledger + [dict(ledger[0], decl=A + "NoSuch.decl")], pairs, finals, "non-qualifying"),
+        "extra_row": (ledger + [dict(ledger[0], decl=A + "NoSuch.decl")], pairs, finals,
+                      "non-qualifying declaration (unknown constant)"),
+        "extra_ctor_elim": (ledger + [dict(ledger[0], decl=real_helper)], pairs, finals,
+                            "non-qualifying declaration (exists in the environment)"),
+        "extra_deriving": (ledger + [dict(ledger[0], decl=real_deriving)], pairs, finals,
+                           "non-qualifying declaration (exists in the environment)"),
         "duplicate_key": (ledger + [ledger[0]], pairs, finals, "duplicate key"),
+        "whitespace_cell": (swap(PART_START, dict(refined, status=" refined")), pairs, finals,
+                            "surrounding whitespace"),
         "bad_class": (swap(pending["decl"], dict(pending, **{"class": "kernel"})), pairs, finals, "bad class"),
         "bad_status": (swap(pending["decl"], dict(pending, status="done")), pairs, finals, "bad status"),
         "bad_reason": (swap(pending["decl"], dict(pending, status="trusted:review", note="x")), pairs, finals,
@@ -88,18 +102,26 @@ def main() -> None:
                           finals, "unknown glue kind"),
         "pending_no_target": (swap(pending["decl"], dict(pending, target="")), pairs, finals,
                               "without a valid target"),
+        "no_observation": (swap(pending["decl"], dict(pending, observation="")), pairs, finals,
+                           "without an observation or domain"),
         "vocab_no_note": (swap(vocab_data["decl"], dict(vocab_data, note="")), pairs, finals,
                           "without a note"),
         "type_not_vocab": (swap(typed["decl"], dict(typed, **{"class": "rust", "status": "pending",
                                                                "target": "1"})), pairs, finals,
                            "must be vocab"),
+        "closed_no_entry": (swap(PART_START, dict(refined, entry="-")), pairs, finals,
+                            "closed row without an entry"),
+        "bad_hypothesis": (swap(SERIAL, dict(glue, hypotheses="element-copy")), pairs, finals,
+                           "unknown hypothesis kind"),
         "final_not_theorem": (swap(PART_START, dict(refined, final=PART_START)), pairs, finals,
                               "not a theorem"),
-        "final_outside_impl": (swap(PART_START, dict(refined, final=(
-            A + "Array.ArrayLayout.partStart_le_partEnd"))), pairs, finals, ""),
+        "final_outside_impl": (swap(PART_START, dict(refined, final=out_of_impl)), pairs, finals,
+                               "refined final outside Impl"),
         "final_missing_decl": (swap(SERIAL, dict(glue, status="refined", kernels=KERNEL, final=FINAL,
-                                                 glue_item="")), pairs, finals,
+                                                 glue_item="", hypotheses="")), pairs, finals,
                                "does not mention the declaration"),
+        "final_missing_kernel": (swap(PART_START, dict(refined, kernels=second_kernel)), pairs, finals,
+                                 "does not mention kernel PencilSpec.Impl.PreflightKernel.split_min_max"),
         "error_enum_kernel": (swap(PART_START, dict(refined, kernels=(
             "PencilSpec.Impl.PreflightKernel.PreflightKernelError="
             "crates/pencil-array/src/preflight_kernel.rs::PreflightKernelError"))), pairs, finals,
@@ -113,17 +135,23 @@ def main() -> None:
         "refined_no_test": (swap(PART_START, dict(refined, test="")), pairs, finals, "without a test"),
         "proto_result_no_mpi": (swap(PART_START, dict(refined, **{"class": "proto"})), pairs, finals,
                                 "does not mention MpiSemantics"),
-        "pair_composed_no_mpi": (pair_rows("proto", FINAL), pair_designation, finals,
+        "pair_composed_no_mpi": (pair_rows("proto", True), designation, finals,
                                  "does not mention MpiSemantics"),
-        "pair_only_result": (ledger, pair_designation, finals, "lacks a local row"),
-        "pair_only_local": ([r for r in pair_rows("rust", FINAL) if r["observation"] != "composed"],
-                            pair_designation, finals, "lacks a composed row"),
-        "local_not_designated": (pair_rows("rust", FINAL), pairs, finals, "non-designated key"),
+        "composed_rust_no_mpi": (pair_rows("rust", True), designation, finals,
+                                 "does not mention MpiSemantics"),
+        "pair_only_result": (ledger, designation, finals, "lacks a local row: " + PART_START),
+        "pair_only_local": ([r for r in pair_rows("proto", False)
+                             if not (r["decl"] == PART_START and r["observation"] == "composed")],
+                            designation, finals, "lacks a composed row: " + PART_START),
+        "local_not_designated": (pair_rows("proto", False), pairs, finals, "non-designated key"),
         "glue_no_item": (swap(SERIAL, dict(glue, glue_item="")), pairs, finals, "without glue_item"),
+        "glue_item_no_eq": (swap(SERIAL, dict(glue, glue_item="x.rs::f")), pairs, finals, "bad glue_item"),
         "glue_item_is_decl": (swap(SERIAL, dict(glue, glue_item="x.rs::f=" + SERIAL)), pairs, finals,
                               "is the declaration itself"),
         "glue_item_outside_impl": (swap(SERIAL, dict(glue, glue_item="x.rs::f=" + PART_START)), pairs,
-                                   finals, "outside Impl"),
+                                   finals, "transcription outside Impl"),
+        "glue_final_outside_impl": (swap(SERIAL, dict(glue, final=out_of_impl)), pairs, finals,
+                                    "glue final outside Impl"),
         "glue_final_omits_item": (swap(SERIAL, dict(glue, glue_item=(
             "x.rs::f=PencilSpec.Impl.ScalarKernel.partition_range_bounds"))), pairs, finals,
                                   "does not mention the declaration and its transcription"),
@@ -136,7 +164,7 @@ def main() -> None:
         (d / "impl_coverage.tsv").write_text(dump(lh, rows), encoding="utf-8")
         (d / "impl_coverage_pairs.tsv").write_text(dump(ph, prs), encoding="utf-8")
         (d / "impl_coverage_finals.tsv").write_text(fin, encoding="utf-8")
-        (d / "expect").write_text(expect or "outside Impl", encoding="utf-8")
+        (d / "expect").write_text(expect, encoding="utf-8")
         dirs.append(str(d))
     print(" ".join(dirs))
 

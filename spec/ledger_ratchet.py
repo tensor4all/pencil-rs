@@ -5,12 +5,14 @@ Usage: python3 -B spec/ledger_ratchet.py [--base <rev>] [--touched]
 
 Compares spec/impl_coverage{,_pairs,_finals,_changes}.tsv in the working tree with the same
 files at <base>. Every regression needs a line in spec/impl_coverage_changes.tsv that is added
-by this change (absent at <base>) with the same key and `change`. Without --touched it checks,
+by this change (the full line is absent at <base>, compared as multisets) with the same key and
+`change` and a non-empty `reason` and `pr`. Cells must not carry surrounding whitespace. Without --touched it checks,
 then lists the rows whose dependencies changed (section 4.3); --touched only lists them.
 
 <base>: --base; else on pull requests the merge base with origin/$GITHUB_BASE_REF; else on
-pushes $GITHUB_EVENT_BEFORE (all zeros: merge base with origin/dev); else the merge base with
-origin/dev.
+pushes to a feature branch ($GITHUB_REF other than refs/heads/dev and refs/heads/main) the merge
+base with origin/dev, since force pushes rewrite `before`; else on pushes $GITHUB_EVENT_BEFORE
+(all zeros: merge base with origin/dev); else the merge base with origin/dev.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,8 +37,9 @@ COLUMNS = {
     FINALS: ["final", "type"],
     CHANGES: ["decl", "entry", "observation", "domain", "change", "reason", "pr"],
 }
-CHANGE_KINDS = {"removed", "narrowed", "downgraded", "entry-changed", "test-changed",
+CHANGE_KINDS = {"removed", "narrowed", "downgraded", "reclassified", "entry-changed", "test-changed",
                 "statement-changed", "pair-removed"}
+PROTECTED_REFS = {"refs/heads/dev", "refs/heads/main"}
 
 
 def fail(msg: str) -> SystemExit:
@@ -43,7 +47,8 @@ def fail(msg: str) -> SystemExit:
 
 
 def parse(text: str, name: str) -> list[dict[str, str]]:
-    """Rows of a ledger-format TSV: `#` comments, one header line, missing trailing fields empty."""
+    """Rows of a ledger-format TSV: `#` comments, one header line, missing trailing fields empty.
+    Every cell must equal its whitespace-stripped form, so all audits read the same values."""
     header = COLUMNS[name]
     lines = [line for line in text.split("\n") if line and not line.startswith("#")]
     if not lines or lines[0].split("\t") != header:
@@ -53,6 +58,8 @@ def parse(text: str, name: str) -> list[dict[str, str]]:
         cols = line.split("\t")
         if len(cols) > len(header):
             raise fail(f"{name}: too many columns in {line!r}")
+        if any(c != c.strip() for c in cols):
+            raise fail(f"{name}: a cell has surrounding whitespace in {line!r}")
         rows.append(dict(zip(header, cols + [""] * (len(header) - len(cols)))))
     return rows
 
@@ -94,6 +101,8 @@ def base_rev(explicit: str | None) -> str:
         rev = explicit
     elif env.get("GITHUB_BASE_REF"):
         rev = merge_base(f"origin/{env['GITHUB_BASE_REF']}")
+    elif env.get("GITHUB_REF") and env["GITHUB_REF"] not in PROTECTED_REFS:
+        rev = merge_base("origin/dev")  # feature branch: force pushes rewrite `before`
     elif env.get("GITHUB_EVENT_BEFORE"):
         before = env["GITHUB_EVENT_BEFORE"]
         rev = merge_base("origin/dev") if set(before) == {"0"} else before
@@ -125,6 +134,38 @@ def base_tables(base: str) -> dict[str, list[dict[str, str]]]:
     return tables
 
 
+def transition(k: tuple, b: dict[str, str], h: dict[str, str], old_finals: dict[str, str],
+               new_finals: dict[str, str]) -> list[tuple]:
+    """Regressions from base row `b` to its replacement `h`, reported at key `k`."""
+    found = []
+    bs, hs = b["status"], h["status"]
+    if b["class"] != "vocab" and h["class"] != b["class"]:
+        found.append((*k, "reclassified", f"class {b['class']} -> {h['class']}"))
+    if bs == "refined" or bs.startswith("glue:"):
+        if hs != bs:
+            found.append((*k, "downgraded", f"{bs} -> {hs}"))
+    elif bs.startswith("trusted:"):
+        if h["class"] == "vocab" or hs == "pending":
+            found.append((*k, "downgraded", f"{bs} -> {h['class']} {hs}"))
+    elif b["class"] in ("rust", "proto") and (h["class"] == "vocab" or hs.startswith("trusted:")):
+        found.append((*k, "downgraded", f"{b['class']} {bs} -> {h['class']} {hs}"))
+    if b["test"] and h["test"] != b["test"]:
+        found.append((*k, "test-changed", f"test {b['test']!r} -> {h['test']!r}"))
+    if b["final"]:
+        if not h["final"]:
+            found.append((*k, "statement-changed", f"final {b['final']} cleared"))
+        else:
+            missing = "<not in finals snapshot: {}>"
+            before = old_finals.get(b["final"], missing.format(b["final"]))
+            after = new_finals.get(h["final"], missing.format(h["final"]))
+            changed = [f for f in ("premises", "hypotheses", "kernels", "glue_item") if b[f] != h[f]]
+            if before != after:
+                changed.append("final type")
+            if changed:
+                found.append((*k, "statement-changed", ", ".join(changed) + " changed"))
+    return found
+
+
 def regressions(old: dict[str, list], new: dict[str, list]) -> list[tuple]:
     """(decl, entry, observation, domain, change, detail); observation None matches any."""
     found = []
@@ -136,33 +177,20 @@ def regressions(old: dict[str, list], new: dict[str, list]) -> list[tuple]:
         h = new_rows.get(k)
         decl, entry, obs, domain = k
         if h is None:
-            same_target = [n for n in new_rows if n[0] == decl and n[2:] == (obs, domain) and n[1] != entry]
+            same_target = [n for n in new_rows
+                           if n[0] == decl and n[2:] == (obs, domain) and n[1] != entry and n not in old_rows]
             if any(n[:3] == (decl, entry, obs) for n in new_rows):
                 found.append((*k, "narrowed", "domain no longer present for this entry/observation"))
             elif entry == "-" and same_target:
-                continue  # an undetermined entry was determined
+                # Determining the entry is free; everything else is compared with each replacement.
+                for n in same_target:
+                    found += transition(n, b, new_rows[n], old_finals, new_finals)
             elif any((n[0], n[1]) not in old_entries for n in same_target):
                 found.append((*k, "entry-changed", "row moved to a new entry"))
             else:
                 found.append((*k, "removed", "key removed"))
             continue
-        if b["status"] == "refined" or b["status"].startswith("glue:"):
-            if h["status"] != b["status"]:
-                found.append((*k, "downgraded", f"{b['status']} -> {h['status']}"))
-        elif b["status"] == "pending" and b["class"] in ("rust", "proto"):
-            if h["class"] == "vocab" or h["status"].startswith("trusted:"):
-                found.append((*k, "downgraded", f"pending {b['class']} -> {h['class']} {h['status']}"))
-        if b["test"] and h["test"] != b["test"]:
-            found.append((*k, "test-changed", f"test {b['test']!r} -> {h['test']!r}"))
-        if b["final"] and h["final"]:
-            missing = "<not in finals snapshot: {}>"
-            before = old_finals.get(b["final"], missing.format(b["final"]))
-            after = new_finals.get(h["final"], missing.format(h["final"]))
-            changed = [field for field in ("premises", "hypotheses") if b[field] != h[field]]
-            if before != after:
-                changed.append("final type")
-            if changed:
-                found.append((*k, "statement-changed", ", ".join(changed) + " changed"))
+        found += transition(k, b, h, old_finals, new_finals)
     new_pairs = {key3(r) for r in new[PAIRS]}
     for r in old[PAIRS]:
         if key3(r) not in new_pairs:
@@ -175,15 +203,14 @@ def key3(row: dict[str, str]) -> tuple[str, str, str]:
 
 
 def added_changes(old: dict[str, list], new: dict[str, list]) -> set[tuple]:
-    present = {(*key(r), r["change"]) for r in old[CHANGES]}
-    added = set()
-    for r in new[CHANGES]:
-        if (*key(r), r["change"]) in present:
-            continue
-        if r["change"] not in CHANGE_KINDS or not r["reason"]:
-            raise fail(f"{CHANGES}: bad change line {r} (change in {sorted(CHANGE_KINDS)}, reason non-empty)")
-        added.add((*key(r), r["change"]))
-    return added
+    def line(r: dict[str, str]) -> tuple:
+        return (*key(r), r["change"], r["reason"], r["pr"])
+
+    added = Counter(map(line, new[CHANGES])) - Counter(map(line, old[CHANGES]))
+    for r in added:
+        if r[4] not in CHANGE_KINDS or not r[5] or not r[6]:
+            raise fail(f"{CHANGES}: bad change line {r} (change in {sorted(CHANGE_KINDS)}, reason and pr non-empty)")
+    return {r[:5] for r in added}
 
 
 def unauthorized(old: dict[str, list], new: dict[str, list]) -> list[tuple]:
