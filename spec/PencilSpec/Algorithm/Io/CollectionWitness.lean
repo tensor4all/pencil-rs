@@ -1,0 +1,175 @@
+import PencilSpec.Algorithm.Io.Collections
+import PencilSpec.Algorithm.Io.NamedCollections
+
+/-! Named collection calls: one that succeeds and one for each way to be rejected. -/
+namespace PencilSpec.Algorithm.Io.CollectionWitness
+
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Io.IoSession
+
+/-! ## The compatibility scan -/
+
+section Prepare
+open Collections AgreementEntry
+
+/-- A member of shape `4`, on a topology with one process per rank axis of extent 1. -/
+def member (extra : List ℕ) : Member 1 0 :=
+  ⟨⟨0, serialDist fun _ => 4, Equiv.refl _⟩, 7, extra, 8⟩
+
+/-- Two members with the extra shape `[2]`, in a collection written to `/a`. -/
+def call : Call 1 0 2 := ⟨81, some [47, 97], 10, 8, 7, fun _ => member [2], none, true, true, true⟩
+
+lemma flags_eq (calls : Fin 2 → Call 1 0 2) (flags : Fin 2 → Fin 2 → Bool)
+    (h : ∀ s i, flags s i = true ↔ Compatible (calls s).communicator ((calls s).members 0)
+      ((calls s).members i)) : (fun s => (calls s).compatible) = flags := by
+  funext s i
+  rw [Bool.eq_iff_iff, compatible_iff, h]
+
+lemma compatible_self : Compatible 7 (member [2]) (member [2]) :=
+  ⟨rfl, ⟨rfl, rfl, rfl, rfl, rfl⟩, rfl, rfl⟩
+
+lemma incompatible_extra (extra : List ℕ) (h : extra ≠ [2]) :
+    ¬ Compatible 7 (member [2]) (member extra) := fun c => h c.2.2.1.symm
+
+theorem prepare_accepted (r : Fin 2) : prepare (fun _ => call) r = .ok [2, 2] := by
+  have flags := flags_eq (fun _ => call) (fun _ _ => true)
+    fun _ _ => ⟨fun _ => compatible_self, fun _ => rfl⟩
+  change prepareMembers (fun _ => call) r = _
+  unfold prepareMembers
+  rw [flags]
+  revert r; decide +kernel
+
+/-- An empty collection. Member 1 of rank 1 with another extra shape: both ranks report index 1. A
+size limit on rank 1. Another path on rank 1. -/
+theorem prepare_rejected :
+    (∀ r : Fin 2, prepare (fun _ => (⟨81, some [47, 97], 10, 8, 7, Fin.elim0, none, true, true,
+      true⟩ : Call 1 0 0)) r = .error .empty) ∧
+    (∀ r, prepare ![call, { call with members := ![member [2], member [3]] }] r =
+      .error (.incompatible 1)) ∧
+    (∀ r, prepare ![call, { call with shape := some .byteLimit }] r = .error (.io .sizeLimit)) ∧
+    ∀ r, prepare ![call, { call with path := some [47, 98] }] r =
+      .error (.io .collectiveDescriptorMismatch) := by
+  refine ⟨fun _ => rfl, ?_, ?_, ?_⟩
+  · have flags := flags_eq ![call, { call with members := ![member [2], member [3]] }]
+      (fun s i => !(s == 1 && i == 1)) (by
+        intro s i
+        fin_cases s <;> fin_cases i <;>
+          first
+          | exact ⟨fun _ => compatible_self, fun _ => rfl⟩
+          | exact ⟨fun h => (by cases h), fun h => (incompatible_extra [3] (by decide) h).elim⟩)
+    intro r
+    change prepareMembers _ r = _
+    unfold prepareMembers
+    rw [flags]
+    revert r; decide +kernel
+  · have flags := flags_eq ![call, { call with shape := some .byteLimit }] (fun _ _ => true)
+      (by intro s i; fin_cases s <;> exact ⟨fun _ => compatible_self, fun _ => rfl⟩)
+    intro r
+    change prepareMembers _ r = _
+    unfold prepareMembers
+    rw [flags]
+    revert r; decide +kernel
+  · have flags := flags_eq ![call, { call with path := some [47, 98] }] (fun _ _ => true)
+      (by intro s i; fin_cases s <;> exact ⟨fun _ => compatible_self, fun _ => rfl⟩)
+    intro r
+    change prepareMembers _ r = _
+    unfold prepareMembers
+    rw [flags]
+    revert r; decide +kernel
+
+end Prepare
+
+/-! ## Reads -/
+
+section Read
+open Collections
+
+/-- Two bytes per member, two members. -/
+def plan : IoFormat.PhysicalDecodePlan 1 := ⟨fun _ => 2, Equiv.refl _, []⟩
+
+/-- The members after a read of the payload `1 2 3 4`, from members that hold zeros. -/
+def readAll (agreed checked cleanup : Except ℕ Unit) (payload : Except ℕ (List UInt8)) :
+    Except ℕ Unit × List (List UInt8) :=
+  let run := (readCollection (plan.combined 2) (fun bytes => bytes.headD 0) 1 2 agreed payload
+    checked cleanup).run fun _ : Fin 2 => [0, 0]
+  (run.1, List.ofFn run.2)
+
+/-- Only a read that passes the cleanup gate changes the members. -/
+theorem read_witness :
+    readAll (.ok ()) (.ok ()) (.ok ()) (.ok [1, 2, 3, 4]) = (.ok (), [[1, 2], [3, 4]]) ∧
+    readAll (.error 1) (.ok ()) (.ok ()) (.ok [1, 2, 3, 4]) = (.error 1, [[0, 0], [0, 0]]) ∧
+    readAll (.ok ()) (.ok ()) (.ok ()) (.error 2) = (.error 2, [[0, 0], [0, 0]]) ∧
+    readAll (.ok ()) (.error 3) (.ok ()) (.ok [1, 2, 3, 4]) = (.error 3, [[0, 0], [0, 0]]) ∧
+    readAll (.ok ()) (.ok ()) (.error 4) (.ok [1, 2, 3, 4]) = (.error 4, [[0, 0], [0, 0]]) := by
+  decide +kernel
+
+end Read
+
+/-! ## Named collections -/
+
+section Named
+open NamedCollections
+
+/-- The result and the committed entries after a call on an MPI container. -/
+def onMpi {β : Type} (program : Program (MpiFile ℕ) β) (before : Option (MpiFile ℕ)) :
+    Except NamedError β × Option (List (String × ℕ)) :=
+  let run := program.run before
+  (run.1, run.2.map MpiFile.entries)
+
+def one : Option (MpiFile ℕ) := some ⟨[("a", 1)], false⟩
+
+theorem mpi_accepted :
+    onMpi (mpiWrite false "a" 1 {}) none = (.ok (), some [("a", 1)]) ∧
+    onMpi (mpiWrite true "b" 2 {}) one = (.ok (), some [("a", 1), ("b", 2)]) ∧
+    onMpi (mpiRead "a" {}) one = (.ok 1, some [("a", 1)]) := by
+  decide +kernel
+
+/-- An empty name, a create over a file, an append without a file, to a damaged tail and under a
+used name, a failed transfer that leaves a tail, a failure after the commit, and a missing name. -/
+theorem mpi_rejected :
+    onMpi (mpiWrite false "" 1 {}) none = (.error .invalidName, none) ∧
+    onMpi (mpiWrite false "a" 2 {}) one =
+      (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
+    onMpi (mpiWrite true "a" 2 {}) none = (.error (.io .collectivePrecondition), none) ∧
+    onMpi (mpiWrite true "b" 2 {}) (some ⟨[("a", 1)], true⟩) =
+      (.error .invalidTail, some [("a", 1)]) ∧
+    onMpi (mpiWrite true "a" 2 {}) one = (.error .duplicateName, some [("a", 1)]) ∧
+    onMpi (mpiWrite true "b" 2 { transfer := .error .collectivePrecondition, image := .incomplete })
+      one = (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
+    onMpi (mpiWrite true "b" 2 { cleanup := .error .collectivePrecondition }) one =
+      (.error (.io .collectivePrecondition), some [("a", 1), ("b", 2)]) ∧
+    onMpi (mpiRead "b" {}) one = (.error .notFound, some [("a", 1)]) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
+/-- The result and the committed datasets after a call on an HDF5 file. -/
+def onHdf5 {β : Type} (program : Program (Hdf5File ℕ) β) (before : Option (Hdf5File ℕ)) :
+    Except NamedError β × Option (List (String × ℕ)) :=
+  let run := program.run before
+  (run.1, run.2.map entries)
+
+def dataset : Dataset ℕ := ⟨hexLink "a", "a", true, 1⟩
+
+theorem hdf5_accepted :
+    hexLink "a/" = [54, 49, 50, 102] ∧
+    onHdf5 (hdf5Write false "a" 1 {}) none = (.ok (), some [("a", 1)]) ∧
+    onHdf5 (hdf5Write true "b" 2 {}) (some [dataset]) = (.ok (), some [("a", 1), ("b", 2)]) ∧
+    onHdf5 (hdf5Read "a" {}) (some [dataset]) = (.ok 1, some [("a", 1)]) := by
+  decide +kernel
+
+/-- A create over a file, an append under a used name (also of an uncommitted dataset), a missing
+name, another original name under the link, and an uncommitted dataset. -/
+theorem hdf5_rejected :
+    onHdf5 (hdf5Write false "a" 2 {}) (some [dataset]) =
+      (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
+    onHdf5 (hdf5Write true "a" 2 {}) (some [dataset]) = (.error .duplicateName, some [("a", 1)]) ∧
+    onHdf5 (hdf5Write true "a" 2 {}) (some [{ dataset with committed := false }]) =
+      (.error .duplicateName, some []) ∧
+    onHdf5 (hdf5Read "b" {}) (some [dataset]) = (.error .notFound, some [("a", 1)]) ∧
+    onHdf5 (hdf5Read "a" {}) (some [{ dataset with name := "b" }]) =
+      (.error (.io .metadataMismatch), some [("b", 1)]) ∧
+    onHdf5 (hdf5Read "a" {}) (some [{ dataset with committed := false }]) =
+      (.error (.io .incompleteFile), some []) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
+end Named
+
+end PencilSpec.Algorithm.Io.CollectionWitness

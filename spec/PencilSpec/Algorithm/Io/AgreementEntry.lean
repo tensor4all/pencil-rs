@@ -30,7 +30,8 @@ section Uniform
 variable [NeZero n]
 
 /-- `descriptor_agreement` succeeds on one rank exactly when it succeeds on all ranks: every rank
-built a descriptor, and operations and bytes are the same. -/
+built a descriptor and allocated the gather buffer, the total size is within the limit, and
+operations and bytes are the same. -/
 theorem descriptorAgreement_ok (calls : Fin n → Primary) (r : Fin n) :
     descriptorAgreement calls r = .ok () ↔
       (∀ s, (calls s).input.localError = none) ∧ Agrees (fun s => (calls s).operation) ∧
@@ -257,7 +258,9 @@ def prepareOptions (calls : Fin n → Call) (r : Fin n) : Except PreAgreementErr
     agreeLocal (fun s => (calls s).info) r
 
 /-- `write_mpi_inner` and `read_mpi_inner` on rank `r`, over the state `σ` of the file and the
-caller's array. `later` is everything from the open on, and may do anything to the state. -/
+caller's array, with `AgreedInputs::default()`: a collection skips the agreements that it has done
+itself. Rust passes no `extra` words with the options. `later` is everything from the open on, and
+may do anything to the state. -/
 def entry (calls : Fin n → Call) (later : Fin n → ExceptT PreAgreementError (StateM σ) Unit)
     (r : Fin n) : ExceptT PreAgreementError (StateM σ) Unit := do
   ExceptT.mk (pure (descriptorAgreement (fun s => (calls s).descriptor) r))

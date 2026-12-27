@@ -692,7 +692,7 @@ inductive KeyError where
   | io (error : Failure)
   deriving DecidableEq
 
-/-- The gate of a key; an invalid name has no gate, because the caller validates names first. -/
+/-- The gate of a key; an invalid name has none, because `Gate` has no such error. -/
 def keyGate (boundary : Boundary) : Except KeyError Unit → Option Gate
   | .ok _ => some .proceed
   | .error (.io e) => some (.rejectBefore boundary e)
@@ -707,7 +707,8 @@ def agreeName (names : Fin n → Bytes) (r : Fin n) : Except KeyError Unit :=
   else if ¬ contentEqual names (names r).length then .error (.io .collectivePrecondition)
   else .ok ()
 
-/-- `agree_session_descriptor` on rank `r`: the bound, then `agree_bytes` under one phase. -/
+/-- `agree_session_descriptor` on rank `r`: the bound, then `agree_bytes`. Both failures have the
+same error class. -/
 def agreeSessionKey (keys : Fin n → Bytes) (r : Fin n) : Except KeyError Unit :=
   if ¬ phase fun s => decide ((keys s).length ≤ 64 * 1024) then .error (.io .collectivePrecondition)
   else match agreeBytes keys r with

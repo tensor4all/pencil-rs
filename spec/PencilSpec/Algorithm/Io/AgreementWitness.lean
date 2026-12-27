@@ -10,7 +10,7 @@ open PencilSpec.Algorithm.Io.Agreement PencilSpec.Algorithm.Io.AgreementEntry
 /-! ## The primary descriptor -/
 
 /-- A `4 × 3` array of `f64`, cut along axis 1 over two ranks, written to `/a`. -/
-def primary : Primary := ⟨1, some [47, 97], [4, 3], [], [2], [1], [0, 1], 1, 8, true⟩
+def primary : Primary := ⟨1, some [47, 97], [4, 3], [], [2], [1], [0, 1], 10, 8, true⟩
 
 theorem descriptor_accepted (r : Fin 2) : descriptorAgreement (fun _ => primary) r = .ok () := by
   revert r; decide +kernel
@@ -47,6 +47,32 @@ theorem descriptor_too_long (k : ℕ) (long : 64 * 1024 ≤ k) :
       ite_eq_left (show PublicPerRankDescriptorMax < k + 120 from
         Nat.lt_of_le_of_lt long (Nat.lt_add_of_pos_right (by decide)))]
   rw [error]
+
+/-- A descriptor that only rank 1 cannot build: rank 1 returns its own error, and rank 0 a
+mismatch. -/
+lemma one_bad_descriptor (calls : Fin 2 → Primary) (e : PreAgreementError)
+    (good : (calls 0).build.isOk = true) (bad : (calls 1).build = .error e) :
+    descriptorAgreement calls 1 = .error e ∧
+    descriptorAgreement calls 0 = .error .collectiveDescriptorMismatch := by
+  have mixed : ¬ valuesEqual (fun s => (![0x494f0000, (calls s).operation, 4,
+      (match (calls s).build with | .ok bytes => bytes.length | .error _ => 0),
+      if (calls s).build.isOk then 1 else 0] : Fin 5 → ℕ)) := fun h => by
+    have flag := congrFun ((valuesEqual_iff _).mp h 0 1) 4
+    change (if (calls 0).build.isOk then 1 else 0) = if (calls 1).build.isOk then 1 else 0 at flag
+    rw [good, bad] at flag; cases flag
+  unfold descriptorAgreement
+  dsimp only
+  refine ⟨(ite_eq_left mixed).trans (by rw [bad]), (ite_eq_left mixed).trans ?_⟩
+  cases h : (calls 0).build with
+  | ok _ => rfl
+  | error _ => rw [h] at good; cases good
+
+theorem descriptor_size_limit (k : ℕ) (long : 64 * 1024 ≤ k) :
+    let calls := ![primary, { primary with path := some (List.replicate k 97) }]
+    descriptorAgreement calls 1 = .error .sizeLimit ∧
+    descriptorAgreement calls 0 = .error .collectiveDescriptorMismatch :=
+  one_bad_descriptor _ _ (show primary.build.isOk = true by decide +kernel)
+    (descriptor_too_long k long)
 
 /-- 1025 ranks with 64 KiB each exceed 64 MiB. -/
 theorem gather_too_long (r : Fin 1025) :
@@ -91,6 +117,26 @@ theorem options_too_long :
     rw [ite_eq_right (by rw [List.length_replicate]; decide)]; rfl
   unfold Controls.build
   rw [size]
+
+/-- Options that only rank 1 cannot serialize. -/
+lemma one_bad_options (calls : Fin 2 → Controls) (e : PreAgreementError)
+    (good : (calls 0).build.isOk = true) (bad : (calls 1).build = .error e) :
+    agreeControls calls 1 = .error e ∧
+    agreeControls calls 0 = .error .collectivePrecondition := by
+  have mixed : ¬ phase (fun s => (calls s).build.isOk) = true := fun h => by
+    have flag := (phase_iff _).mp h 1
+    rw [bad] at flag; cases flag
+  unfold agreeControls
+  refine ⟨(ite_eq_left mixed).trans (by rw [bad]), (ite_eq_left mixed).trans ?_⟩
+  cases h : (calls 0).build with
+  | ok _ => rfl
+  | error _ => rw [h] at good; cases good
+
+theorem options_size_limit :
+    let calls := ![options, { options with hints := [], extra := List.replicate 8192 0 }]
+    agreeControls calls 1 = .error .sizeLimit ∧
+    agreeControls calls 0 = .error .collectivePrecondition :=
+  one_bad_options _ _ (show options.build.isOk = true by decide +kernel) options_too_long
 
 /-! ## Paths, names and session descriptors -/
 
@@ -144,6 +190,8 @@ reaches rank 0. -/
 theorem entry_rejects :
     (∀ r, run ![call, { call with options := none }] r =
       (.error .collectiveDescriptorMismatch, 0)) ∧
+    run ![call, { call with primary := { primary with path := none } }] 1 =
+      (.error .invalidPath, 0) ∧
     (∀ r, run ![call, { call with prepared := some .byteLimit }] r = (.error .sizeLimit, 0)) ∧
     run ![call, { call with prepared := some (.other .allocationFailed) }] 0 =
       (.error .collectivePrecondition, 0) ∧
@@ -154,6 +202,7 @@ theorem entry_rejects :
     run ![call, { call with axesBuild := false }] 1 = (.error .allocationFailed, 0) ∧
     run ![call, { call with info := some .invalidInput }] 0 =
       (.error .collectivePrecondition, 0) ∧
+    run ![call, { call with info := some .invalidInput }] 1 = (.error .invalidInput, 0) ∧
     run ![call, { call with staging := some .allocationFailed }] 1 =
       (.error .allocationFailed, 0) := by
   decide +kernel

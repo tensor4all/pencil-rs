@@ -1,0 +1,159 @@
+import PencilSpec.Algorithm.Io.HeaderDecisions
+import PencilSpec.Algorithm.Io.IoSession.ScanContracts
+
+/-! Named files, records and sessions for the header, scan and append models: one that is accepted
+and one for each way to be rejected. -/
+namespace PencilSpec.Algorithm.Io.HeaderWitness
+
+open PencilSpec.Spec.Io.IoPersistence PencilSpec.Spec.Io.IoSession
+
+/-! ## Headers -/
+
+section Headers
+open HeaderDecisions
+
+def commitWord : ℕ := 0x434f4d4d49545445
+def incompleteWord : ℕ := 0x494e434f4d504c45
+
+def asked : Requested := ⟨[4], [], 10, 8⟩
+
+/-- Four `f64` values from one process. -/
+def file : V1File where
+  size := 152
+  magicOk := true
+  version := 4
+  commit := commitWord
+  rank := 1
+  extraRank := 0
+  gridRank := 1
+  code := 10
+  width := 8
+  headerLen := 120
+  payloadOffset := 120
+  payloadBytes := 32
+  reservedOk := true
+  global := [4]
+  extra := []
+  grid := [1]
+  perm := [0]
+
+theorem v1_accepted : file.read asked = .ok () ∧ file.catalog = .ok () ∧ file.defect = none := by
+  decide +kernel
+
+/-- A short prefix, another version, both other markers, a truncated header, a wrong permutation, a
+short and a long payload, an unknown type, and another shape than the caller's. -/
+theorem v1_rejected :
+    { file with size := 95 }.read asked = .error (.failed .invalidFile) ∧
+    { file with version := 3 }.read asked = .error (.failed .invalidFile) ∧
+    { file with commit := incompleteWord }.read asked = .error (.failed .incompleteFile) ∧
+    { file with commit := 0 }.read asked = .error (.failed .invalidFile) ∧
+    { file with size := 119 }.read asked = .error (.failed .invalidFile) ∧
+    { file with perm := [1] }.read asked = .error (.failed .invalidFile) ∧
+    { file with size := 151 }.read asked = .error (.failed .invalidFile) ∧
+    { file with size := 153 }.read asked = .error (.failed .invalidFile) ∧
+    { file with code := 99 }.read asked = .error (.failed .invalidFile) ∧
+    file.read { asked with global := [5] } = .error (.failed .metadataMismatch) := by
+  decide +kernel
+
+/-- A retired type is reported only behind the commit marker. The catalog calls every other defect
+a malformed header. -/
+theorem v1_retired :
+    { file with code := 1 }.read asked = .error .unsupportedScalar ∧
+    { file with code := 1, commit := incompleteWord }.read asked =
+      .error (.failed .incompleteFile) ∧
+    { file with code := 1 }.catalog = .error .unsupportedScalar ∧
+    { file with commit := incompleteWord }.catalog = .error (.failed .malformedHeader) := by
+  decide +kernel
+
+def chunked : ChunkedHeader := ⟨true, 4, true, 10, 8, true, 1, true⟩
+
+/-- The chunked reader checks the type before the marker. -/
+theorem chunked_witness : chunked.read = .ok () ∧
+    { chunked with lengthsOk := false }.read = .error (.failed .invalidFile) ∧
+    { chunked with code := 1, marker := 0 }.read = .error .unsupportedScalar ∧
+    { chunked with marker := 0 }.read = .error (.failed .invalidFile) ∧
+    { chunked with tableOk := false }.read = .error (.failed .invalidFile) := by
+  decide +kernel
+
+def attributes : Attributes := ⟨4, commitWord, 1, 10, 8, 0, true⟩
+
+/-- Both HDF5 readers, on two ranks for the parallel one. The type comes before the marker, and the
+marker before the shapes. A version 3 file has no retired types. -/
+theorem hdf5_witness :
+    let both (a : Attributes) (result : Check) :=
+      a.readSerial asked = result ∧ ∀ r : Fin 2, a.readParallel asked r = result
+    both attributes (.ok ()) ∧
+    both { attributes with code := 1, commit := incompleteWord } (.error .unsupportedScalar) ∧
+    both { attributes with code := 1, version := 3 } (.error (.failed .metadataMismatch)) ∧
+    both { attributes with rank := 2 } (.error (.failed .metadataMismatch)) ∧
+    both { attributes with commit := incompleteWord, shapesOk := false }
+      (.error (.failed .incompleteFile)) ∧
+    both { attributes with commit := 0 } (.error (.failed .invalidFile)) ∧
+    both { attributes with shapesOk := false } (.error (.failed .metadataMismatch)) := by
+  decide +kernel
+
+end Headers
+
+/-! ## Scan steps and appends -/
+
+section Scan
+open IoSession.NamedScan IoSession.ScanContracts
+
+/-- One `f64` under the name `a`. -/
+def candidate : Candidate where
+  fields := ⟨[97], 10, 8, [1], []⟩
+  metadataLen := 24
+  payload := 8
+  total := 113
+
+/-- A container with this record alone. -/
+def container (record : Candidate) : Container where
+  size := 145
+  fits := by decide
+  atOffset _ := record
+
+theorem scan_accepted : visible (scanStep (container candidate) [] 32) =
+      some (.ok [candidate.record 32]) ∧
+    scanLoop (container candidate) 1 [] 32 = .ok ([candidate.record 32], 145) := by
+  decide +kernel
+
+/-- A record without its marker and a repeated name end the scan. A retired type fails it, and so
+does a record past the limit. -/
+theorem scan_rejected :
+    visible (scanStep (container { candidate with committed := false }) [] 32) = some (.ok []) ∧
+    visible (scanStep (container candidate) [candidate.record 32] 32) =
+      some (.ok [candidate.record 32]) ∧
+    visible (scanStep (container { candidate with fields := ⟨[97], 8, 8, [1], []⟩ }) [] 32) =
+      some (.error .unsupportedScalar) ∧
+    scanLoop (container candidate) 0 [] 32 = .error .recordLimit := by
+  decide +kernel
+
+/-- An append to a complete container with another name, and its three refusals. -/
+theorem append_witness :
+    checkAppendTarget [candidate.record 32] 145 145 [98] (some 2) = none ∧
+    checkAppendTarget [candidate.record 32] 145 146 [98] (some 2) = some .invalidTail ∧
+    checkAppendTarget [candidate.record 32] 145 145 [97] (some 1) = some .duplicateName ∧
+    checkAppendTarget [candidate.record 32] 145 145 [98] (some 1) =
+      some (.sizeLimit "session records") := by
+  decide +kernel
+
+end Scan
+
+/-! ## Sessions -/
+
+section Sessions
+open IoSession.Protocol IoSession.ScanContracts
+
+def options : Options := ⟨.collective, [("cb_nodes", "2")]⟩
+
+/-- A new session, and an exhausted counter on both backends. -/
+theorem session_witness :
+    (∃ s, (mpiSessions 2 options).init s ∧ s.options = options) ∧
+    openingError (openResult .mpi 0 options .create () (.ok ())) = some .idExhausted ∧
+    openingError (openResult .hdf5 0 options .create () (.ok ())) =
+      some (.invalid "open identity exhausted") :=
+  ⟨⟨_, ⟨1, .create, {}, container candidate, none, _, rfl, rfl⟩, rfl⟩, rfl, rfl⟩
+
+end Sessions
+
+end PencilSpec.Algorithm.Io.HeaderWitness

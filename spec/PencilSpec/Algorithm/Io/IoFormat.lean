@@ -73,7 +73,7 @@ theorem indices_roundTrip (dims : List ℕ) (n : ℕ) (hn : n < dims.prod) :
     ValidExtra dims (colMajorDecode dims n) ∧ colMajorOffset dims (colMajorDecode dims n) = n :=
   ⟨colMajorDecode_inBounds _ _ hn, colMajorOffset_decode _ _ hn⟩
 
-private theorem bounds_append {ds es xs ys : List ℕ} (left : ValidExtra ds xs)
+theorem bounds_append {ds es xs ys : List ℕ} (left : ValidExtra ds xs)
     (right : ValidExtra es ys) : ValidExtra (ds ++ es) (xs ++ ys) := by
   induction left with
   | nil => exact right
@@ -114,7 +114,7 @@ theorem same_count (p : PhysicalDecodePlan N) : p.physical.prod = p.logical.prod
 
 end PhysicalDecodePlan
 
-private theorem spatial_bounds {d x : Fin N → ℕ} (h : ∀ i, x i < d i) :
+theorem spatial_bounds {d x : Fin N → ℕ} (h : ∀ i, x i < d i) :
     ValidExtra (List.ofFn d) (List.ofFn x) := by
   apply List.forall₂_iff_get.mpr
   exact ⟨by simp, fun i hi _ => by simp only [List.get_ofFn]; exact h ⟨i, by simpa using hi⟩⟩
@@ -123,6 +123,10 @@ private theorem physical_bounds (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {
     (hx : ∀ i, x i < p.spatial i) (he : ValidExtra p.extra e) :
     ValidExtra p.physical (List.ofFn (x ∘ p.perm) ++ e) :=
   bounds_append (spatial_bounds (fun i => hx (p.perm i))) he
+
+theorem PhysicalDecodePlan.slot_lt (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : List ℕ}
+    (hx : ∀ i, x i < p.spatial i) (he : ValidExtra p.extra e) : p.slot x e < p.logical.prod :=
+  p.same_count ▸ colMajorOffset_lt_prod _ _ (physical_bounds p hx he)
 
 def reorder (perm : Equiv.Perm (Fin N)) (indices : List ℕ) : List ℕ :=
   List.ofFn (fun i => indices[(perm i).val]?.getD 0) ++ indices.drop N
@@ -143,7 +147,7 @@ def packView (p : PhysicalDecodePlan N) (encode : α → Bytes) (src : ℕ → �
     some ((List.range elements).flatMap fun n => encode (src (colMajorOffset p.physical
       (reorder p.perm (colMajorDecode p.logical n)))))
 
-private theorem packed_byte (f : ℕ → Bytes) (fixed : ∀ i, (f i).length = width)
+theorem packed_byte (f : ℕ → Bytes) (fixed : ∀ i, (f i).length = width)
     (start len i b : ℕ) (hi : i < len) (hb : b < width) :
     ((List.range' start len).flatMap f)[width * i + b]? = (f (start + i))[b]? := by
   induction len generalizing start i with
@@ -183,7 +187,7 @@ theorem packView_exists (p : PhysicalDecodePlan N) (src : ℕ → α)
   simp only [List.length_flatMap, (codec _).1, List.map_const', List.length_range,
     List.sum_replicate_nat]
 
-private theorem logical_bounds (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : List ℕ}
+theorem logical_bounds (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : List ℕ}
     (hx : ∀ i, x i < p.spatial i) (he : ValidExtra p.extra e) :
     ValidExtra p.logical (List.ofFn x ++ e) := by
   rw [PhysicalDecodePlan.logical, logicalDims_eq]; exact bounds_append (spatial_bounds hx) he
@@ -214,7 +218,7 @@ def PhysicalDecodePlan.decodeInto (p : PhysicalDecodePlan N) (decode : Bytes →
     (bytes : Bytes) (width : ℕ) : List α :=
   (List.range p.physical.prod).map (p.decodeAt decode bytes width)
 
-private theorem decodeFrom (p : PhysicalDecodePlan N) (codec : CodecValid width encode decode)
+theorem decodeFrom (p : PhysicalDecodePlan N) (codec : CodecValid width encode decode)
     {bytes : Bytes} {x : Fin N → ℕ} {e : List ℕ} (hx : ∀ i, x i < p.spatial i)
     (he : ValidExtra p.extra e) {v : α}
     (placed : ∀ b < width, bytes[width * colMajorOffset p.logical (List.ofFn x ++ e) + b]? =
@@ -396,7 +400,7 @@ noncomputable def localPlan (c : Fin M → ℕ) : PhysicalDecodePlan N :=
 noncomputable def relative (c : Fin M → ℕ) (g : Fin N → ℕ) :=
   fun a => g a - (rankLayout P perm c).lo a
 
-private theorem relative_spec {c : Fin M → ℕ} {g : Fin N → ℕ} (h : P.Owns c g) (a : Fin N) :
+theorem relative_spec {c : Fin M → ℕ} {g : Fin N → ℕ} (h : P.Owns c g) (a : Fin N) :
     relative P perm c g a < (rankLayout P perm c).ext a ∧
     (rankLayout P perm c).lo a + relative P perm c g a = g a := by
   classical
@@ -443,7 +447,7 @@ noncomputable def fileOffset (c : Fin M → ℕ) (width j : ℕ) : ℕ :=
   rowMajorOffset (mpiSubarrayDims (List.ofFn P.globalShape) extra width)
     ((g ++ coords.drop N).reverse ++ [j % width])
 
-private theorem fileOffset_at {c g} (own : P.Owns c g) {e : List ℕ} (he : ValidExtra extra e)
+theorem fileOffset_at {c g} (own : P.Owns c g) {e : List ℕ} (he : ValidExtra extra e)
     {b : ℕ} (hb : b < width) :
     let localIndex := colMajorOffset (localPlan P perm extra c).logical
       (List.ofFn (relative P perm c g) ++ e)
@@ -480,7 +484,7 @@ noncomputable def readFile (file : ℕ → UInt8) (width : ℕ) (decode : Bytes 
   p.decodeAt decode (stage P perm extra c width file) width
     (p.slot (relative P perm c g) ((extraEquiv extra).symm e).val)
 
-private theorem wireByte_at (src : (Fin M → ℕ) → ℕ → α) (codec : CodecValid width encode decode)
+theorem wireByte_at (src : (Fin M → ℕ) → ℕ → α) (codec : CodecValid width encode decode)
     {c g} (own : P.Owns c g) {e : List ℕ} (he : ValidExtra extra e) {b : ℕ} (hb : b < width) :
     some (wireByte P perm extra src encode width
       (width * colMajorOffset (List.ofFn P.globalShape ++ extra) (List.ofFn g ++ e) + b)) =

@@ -2,6 +2,7 @@ import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Io.IoFormat
 import PencilSpec.Algorithm.Io.IoSession.NamedScan
+import PencilSpec.Algorithm.Io.HeaderDecisions
 import PencilSpec.Impl.Io.FormatKernelRefinement
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.RefinementCommon
@@ -800,6 +801,68 @@ theorem v1_header_checks_refines_spec :
     · rw [check_payload_tail_spec, tailDefect, ok.injEq, decide_eq_true_eq]
       split_ifs <;> simp <;> omega
     · cases d <;> simp [MpiFileContract]
+
+open PencilSpec.Algorithm.Io.HeaderDecisions (V1File)
+
+/-- The file that a v1 prefix, a file size and the arrays after the prefix describe. -/
+def v1FileOf (pfx : Array Std.U8 96#usize) (size : ℕ) (global extra grid perm : List ℕ) :
+    V1File where
+  size := size
+  magicOk := decide ((pfx.val.take 8).map (·.val) = v1Magic)
+  version := wordAt pfx.val 8
+  commit := wordAt pfx.val 24
+  rank := wordAt pfx.val 32
+  extraRank := wordAt pfx.val 56
+  gridRank := wordAt pfx.val 80
+  code := wordAt pfx.val 40
+  width := wordAt pfx.val 48
+  headerLen := wordAt pfx.val 16
+  payloadOffset := wordAt pfx.val 64
+  payloadBytes := wordAt pfx.val 72
+  reservedOk := decide (wordAt pfx.val 88 = 0)
+  global := global
+  extra := extra
+  grid := grid
+  perm := perm
+
+/-- The kernels compute the prefix checks of `HeaderDecisions.V1File`: identity, ranks, the exact
+header length, the reserved word, and the payload end. -/
+theorem v1_kernels_refine_v1File (pfx : Array Std.U8 96#usize) (size : Std.U64)
+    (global extra grid perm : List ℕ) :
+    let f := v1FileOf pfx size.val global extra grid perm
+    (check_v1_magic_and_version pfx = ok (.Ok ()) ↔ (f.magicOk && f.version == 4) = true) ∧
+    check_v1_reserved pfx = ok f.reservedOk ∧
+    ∃ fields, read_v1_prefix_fields pfx = ok fields ∧
+      v1_ranks_valid fields.n fields.extra_rank fields.grid_rank false = ok f.ranksOk ∧
+      (f.ranksOk = true → ∃ len,
+        v1_expected_header_len fields.n fields.extra_rank fields.grid_rank = ok (.Ok len) ∧
+        (f.lengthOk = true ↔ fields.header_len = len ∧
+          fields.header_len.val ≤ 1024 * 1024)) ∧
+      check_payload_tail fields.payload_offset fields.payload_bytes size =
+        ok (decide (f.payloadOffset + f.payloadBytes = f.size)) := by
+  intro f
+  refine ⟨?_, check_v1_reserved_spec pfx, ?_⟩
+  · rw [check_v1_magic_and_version_spec]
+    simp only [f, v1FileOf, ne_eq, ok.injEq, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+    split_ifs with h1 h2 <;> simp_all
+  obtain ⟨fields, read, hlen, hn, _, _, he, ho, hb, hg⟩ := read_v1_prefix_fields_spec pfx
+  refine ⟨fields, read, ?_, fun ranks => ?_, ?_⟩
+  · rw [v1_ranks_valid_spec, ok.injEq]
+    simp only [f, v1FileOf, V1File.ranksOk, hn, he, hg, Bool.false_eq_true, ite_false,
+      decide_eq_decide]
+    omega
+  · simp only [f, v1FileOf, V1File.ranksOk, decide_eq_true_eq] at ranks
+    obtain ⟨r, hr, hv⟩ := v1_expected_header_len_spec fields.n fields.extra_rank fields.grid_rank
+    unfold v1ExpectedSpec at hv
+    rw [hn, he, hg, ite_not_taken (by omega), ite_not_taken (by omega)] at hv
+    cases r with
+    | Err _ => simp [resultVal] at hv
+    | Ok len =>
+      refine ⟨len, hr, ?_⟩
+      simp only [resultVal, core.result.Result.Ok.injEq] at hv
+      simp only [f, v1FileOf, V1File.lengthOk, decide_eq_true_eq, u64_eq_iff, hlen, hv]
+      omega
+  · rw [check_payload_tail_spec, ho, hb]; rfl
 
 /-- With `limit = 2^31 - 1` (what `mpi_io.rs` passes as `c_int::MAX`), the three subarray
 checks are exactly the guards of `Algorithm.Io.IoFormat.buildMpiLayout`, the layout behind
