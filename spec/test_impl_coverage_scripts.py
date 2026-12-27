@@ -359,6 +359,24 @@ class TouchedTest(Fixture):
     def test_unrelated_file(self):
         self.assertEqual(self.listed("README.md"), set())
 
+    def test_macro_invocation_only_change(self):
+        # sol-4 finding 2: the method comes from a macro in macro.rs, instantiated in inst.rs
+        r = self.repo
+        r.write("crates/pencil-io/src/macro.rs", "macro_rules! api {\n    ($plan:ident, $n:expr) => {\n"
+                                                 "        impl $plan {\n            pub fn entry(&self) -> u32 "
+                                                 "{ crate::k::kfn($n) }\n        }\n    };\n}\npub(crate) use api;\n")
+        r.write("crates/pencil-io/src/inst.rs", "pub struct Plan;\ncrate::macro::api!(Plan, 1);\n")
+        r.write("crates/pencil-io/src/k.rs", "pub fn kfn(x: u32) -> u32 { x }\n")
+        macro_row = row("M", status="refined", entry="pencil_io::Plan::entry", test="crates/pencil-io/tests/h.rs::m",
+                        chain="crates/pencil-io/src/macro.rs::Plan::entry -> crates/pencil-io/src/k.rs::kfn",
+                        kernels="K.kfn=crates/pencil-io/src/k.rs::kfn")
+        r.ledger_files(rows=[*self.ROWS, macro_row])
+        r.git("update-ref", "refs/remotes/origin/dev", r.commit("macro base"))
+        r.write("crates/pencil-io/src/inst.rs", "pub struct Plan;\ncrate::macro::api!(Plan, 2);\n")
+        proc = self.ratchet("--touched")
+        self.assert_passes(proc)
+        self.assertEqual({line.split("\t")[0] for line in proc.stdout.splitlines()[1:]}, {"M"})
+
     def rows_listed(self, rows: list[str]) -> set[str]:
         self.repo.write("spec/impl_coverage.tsv", ledger(*rows))
         proc = self.ratchet("--touched")
@@ -707,6 +725,121 @@ class RustAuditTest(Fixture):
         self.assert_fails(self.audit(entry="demo::W::entry", chain=f"{CALLER}::W::entry -> {KERNEL}::kfn"),
                           "is ambiguous among candidate item(s)")
 
+    def test_macro_invocation_must_be_live_and_select_the_arm(self):
+        # sol-4 finding 1
+        api = ("pub struct Plan;\nmacro_rules! api {\n    (no, $plan:ident) => {\n        impl $plan {\n"
+               "            pub fn entry(&self, x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n        }\n    };\n"
+               "    (yes, $plan:ident) => {\n        impl $plan {}\n    };\n    ($plan:ident) => { api!(no, $plan); };\n}\n")
+        chain = dict(entry="demo::Plan::entry", chain=f"{CALLER}::Plan::entry -> {KERNEL}::kfn")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::Plan.entry(1); }\n")
+        self.repo.write(CALLER, api + "api!(no, Plan);\n")
+        self.assert_passes(self.audit(**chain))
+        self.repo.write(CALLER, api + "api!(yes, Plan);\n")
+        self.assert_fails(self.audit(**chain), "entry demo::Plan::entry is not defined")
+        self.repo.write(CALLER, api + "macro_rules! unused {\n    () => { api!(no, Plan); };\n}\n")
+        self.assert_fails(self.audit(**chain), "entry demo::Plan::entry is not defined")
+        self.repo.write(CALLER, api + "macro_rules! used {\n    () => { api!(no, Plan); };\n}\nused!();\n")
+        self.assert_passes(self.audit(**chain))
+        # an invocation passing a metavariable on is not followed (fails closed)
+        self.repo.write(CALLER, api + "api!(Plan);\n")
+        self.assert_fails(self.audit(**chain), "entry demo::Plan::entry is not defined")
+        # a string literal in the arguments cannot be matched after masking (fails closed)
+        self.repo.write(CALLER, api.replace("(no, $plan:ident)", "(no, $plan:ident, $s:literal)") + 'api!(no, Plan, "s");\n')
+        self.assert_fails(self.audit(**chain), "entry demo::Plan::entry is not defined")
+
+    def test_macro_arm_selection_details(self):
+        chain = dict(entry="demo::Plan::entry", chain=f"{CALLER}::Plan::entry -> {KERNEL}::kfn")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::Plan.entry(1); }\n")
+        # shortcut in the audit: `impl` blocks start a line (rustfmt layout)
+        entry_fn = "pub fn entry(&self, x: u32) -> u32 { crate::demo_kernel::kfn(x) }"
+        cases = [  # (macro arms, invocation, entry generated?)
+            # top-level code of an arm counts only where that arm is selected
+            (f"(a) => {{ {entry_fn} }}; (b) => {{ pub fn other(&self) {{}} }};", "impl Plan {\n    m!(b);\n}", False),
+            (f"(a) => {{ {entry_fn} }}; (b) => {{ pub fn other(&self) {{}} }};", "impl Plan {\n    m!(a);\n}", True),
+            # trailing tokens leave the arm unmatched
+            (f"($p:ident) => {{\n        impl $p {{ {entry_fn} }}\n    }};", "m!(Plan, extra);", False),
+            # a group is not an ident: the expr arm is selected
+            (f"($p:ident) => {{}}; ($e:expr) => {{\n        impl Plan {{ {entry_fn} }}\n    }};", "m!((Plan));", True),
+            (f"($p:ident) => {{\n        impl Plan {{ {entry_fn} }}\n    }}; ($e:expr) => {{}};", "m!((Plan));", False),
+            # a string literal decides the arm in rustc; after masking it must fail closed
+            (f"($p:ident, $s:literal) => {{}}; ($p:ident, $($rest:tt)*) => {{\n        impl $p {{ {entry_fn} }}\n    }};",
+             'm!(Plan, "s");', False),
+        ]
+        for arms, call, generated in cases:
+            self.repo.write(CALLER, f"pub struct Plan;\nmacro_rules! m {{\n    {arms}\n}}\n{call}\n")
+            if generated:
+                self.assert_passes(self.audit(**chain))
+            else:
+                self.assert_fails(self.audit(**chain), "entry demo::Plan::entry is not defined")
+
+    def test_repeated_macro_parameter_binds_each_argument(self):
+        self.repo.write(CALLER, "pub trait Scalar { fn sum(self) -> u32; }\n"
+                                "macro_rules! scalars {\n    ($($ty:ty),+ $(,)?) => {$(\n        impl Scalar for $ty {\n"
+                                "            fn sum(self) -> u32 { crate::demo_kernel::kfn(self as u32) }\n        }\n    )+};\n}\n"
+                                "scalars!(i32, i64,);\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { 1i32.sum(); }\n")
+        for ty in ("i32", "i64"):
+            q = f"<{ty} as Scalar>::sum"
+            self.assert_passes(self.audit(entry=f"demo::{q}", chain=f"{CALLER}::{q} -> {KERNEL}::kfn"))
+        self.assert_fails(self.audit(entry="demo::<u8 as Scalar>::sum", chain=f"{CALLER}::<u8 as Scalar>::sum -> {KERNEL}::kfn"),
+                          "is not defined")
+
+    def test_inline_module_scopes(self):
+        self.repo.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n\n[dependencies]\nmpi = \"0.8\"\n")
+        self.repo.write(GLUE, "pub fn open() -> i32 { 1 }\npub mod native {\n    use mpi::ffi;\n\n"
+                              "    pub fn open() -> i32 {\n        ffi::MPI_MODE_EXCL\n    }\n}\n"
+                              "pub mod other {\n    use mpi::ffi;\n}\npub fn open2() -> i32 { ffi::MPI_MODE_EXCL }\n")
+        self.repo.write(CALLER, "pub fn entry() -> i32 { crate::glue::native::open() + crate::glue::open2() }\n")
+        endpoint = "mpi::ffi::MPI_MODE_EXCL"
+        self.assert_passes(self.trusted(f"{CALLER}::entry -> {GLUE}::native::open -> {endpoint}"))
+        self.assert_fails(self.trusted(f"{CALLER}::entry -> {GLUE}::open -> {endpoint}"), f"{GLUE}::open does not reference")
+        self.assert_fails(self.trusted(f"{CALLER}::entry -> {GLUE}::open2 -> {endpoint}"), f"{GLUE}::open2 does not reference")
+        self.assert_fails(self.trusted(f"{CALLER}::entry -> {GLUE}::missing::open -> {endpoint}"), "is not defined")
+
+    def test_import_alone_is_not_a_reference(self):
+        # sol-4 finding 4
+        for body in ("use std::mem::size_of; 0", "let f = std::mem::size_of; 0"):
+            self.repo.write(CALLER, f"pub fn entry() -> usize {{ {body} }}\n")
+            self.assert_fails(self.trusted(f"{CALLER}::entry -> std::mem::size_of"), "does not reference std::mem::size_of")
+        for body in ("std::mem::size_of::<u8>()", "use std::mem::size_of; size_of::<u8>()", "use std::mem; mem::size_of::<u8>()"):
+            self.repo.write(CALLER, f"pub fn entry() -> usize {{ {body} }}\n")
+            self.assert_passes(self.trusted(f"{CALLER}::entry -> std::mem::size_of"))
+        self.repo.write(CALLER, "pub fn entry() -> u32 { use crate::demo_kernel::LIMIT; 0 }\n")
+        self.assert_fails(self.audit(lean="LIMIT", rust="LIMIT"), "does not reference")
+        self.repo.write(CALLER, "pub fn entry() -> u32 { use crate::demo_kernel::kfn; 0 }\n")
+        self.assert_fails(self.audit(), "does not reference")
+
+    def test_bare_test_attribute_is_not_production(self):
+        # sol-4 finding 3
+        self.repo.write(CALLER, "#[test]\npub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.assert_fails(self.audit(), "entry demo::entry is not defined")
+
+    def test_contradictory_feature_gate(self):
+        self.repo.write(CALLER, "#[cfg(all(feature = \"x\", not(feature = \"x\")))]\n"
+                                "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.assert_fails(self.audit(), "entry demo::entry is not defined")
+        self.repo.write(CALLER, "#[cfg(all(feature = \"x\", not(feature = \"y\")))]\n"
+                                "pub fn entry(x: u32) -> u32 { crate::demo_kernel::kfn(x) }\n")
+        self.assert_passes(self.audit())
+
+    def test_row_features(self):
+        self.repo.write("crates/demo/Cargo.toml", "[package]\nname = \"demo\"\n\n[features]\n"
+                                                  "default = [\"x\"]\nx = [\"dep:mpi\", \"z\"]\nz = []\ny = []\n")
+        gated = lambda f: f"#[cfg(feature = \"{f}\")]\npub fn entry(x: u32) -> u32 {{ crate::demo_kernel::kfn(x) }}\n"  # noqa: E731
+        self.repo.write(CALLER, gated("x"))
+        for features in ("demo:x", "demo:default", "-", "other:y"):
+            self.assert_passes(self.audit(features=features))
+        self.assert_fails(self.audit(features="demo:y"), "entry demo::entry is not compiled with features demo:y")
+        self.assert_fails(self.audit(features="demo:x demo:y"), "not compiled with features demo:y")
+        self.repo.write(CALLER, gated("z"))
+        self.assert_passes(self.audit(features="demo:default"))
+        self.repo.write(CALLER, gated("x"))
+        self.repo.write(TEST, "#[cfg(not(feature = \"x\"))]\n#[test]\nfn calls_entry() { demo::entry(1); }\n")
+        self.assert_fails(self.audit(features="demo:x"), "test 'crates/demo/tests/t.rs::calls_entry' is not compiled in test builds")
+        self.repo.write("crates/demo/src/lib.rs", "#[cfg(feature = \"y\")]\nmod caller;\nmod demo_kernel;\n")
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::entry(1); }\n")
+        self.assert_fails(self.audit(features="demo:x"), "entry demo::entry is not compiled with features demo:x")
+
     def test_macro_generated_methods(self):
         self.repo.write(CALLER, "pub struct Plan;\npub struct Other;\npub enum Mode { A }\n"
                                 "macro_rules! shared {\n    () => {\n        pub fn entry(&self, x: u32) -> u32 "
@@ -781,6 +914,22 @@ class RealTreeTest(unittest.TestCase):
         for item, path in cases.items():
             self.assertEqual(audit.resolve_entry(f"pencil_array::{item}", kernels), (path, item))
         self.assertIsInstance(audit.resolve_entry("pencil_array::CommunicationMode::execute_views", kernels), str)
+
+    def test_seeded_native_and_scalar_chains(self):
+        # #445 section 4.3 examples (carbon-4 findings 1 and 2)
+        import impl_coverage_rust as audit
+        for chain, kernel_less in [
+                (["crates/pencil-io/src/mpi_io.rs::open_file_collective", "crates/pencil-io/src/ffi.rs::file_open",
+                  "mpi::ffi::MPI_MODE_EXCL"], True),
+                (["crates/pencil-io/src/hdf5_io.rs::open_hdf5_mode", "crates/pencil-io/src/ffi.rs::hdf5::file_open",
+                  "hdf5_metno_sys::h5f::H5F_ACC_EXCL"], True),
+                (["crates/pencil-array/src/collectives.rs::<i32 as SupportedScalar>::collective_sum",
+                  "crates/pencil-array/src/collectives.rs::integer_collective_sum"], False)]:
+            errors: list[str] = []
+            audit.check_chain(chain, kernel_less, errors, "real")
+            self.assertEqual(errors, [])
+        self.assertEqual(len(audit.items("crates/pencil-io/src/ffi.rs", "file_open")), 1)
+        self.assertEqual(audit.items("crates/pencil-array/src/collectives.rs", "collective_sum"), [])
 
 
 class CountTest(unittest.TestCase):

@@ -260,8 +260,25 @@ def is_checked(row: dict[str, str]) -> bool:
         s.startswith("trusted:") and bool(row["test"]))  # test-backed trusted rows
 
 
+def macro_generated(rel: str, name: str) -> bool:
+    """Whether a `macro_rules!` body of file `rel` defines `fn name` (comments and literals blanked)."""
+    from impl_coverage_rust import close, mask  # lazy: impl_coverage_rust imports this module
+    path = ROOT / rel
+    text = mask(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else ""
+    return any(re.search(rf"\bfn\s+{re.escape(name)}\b", text[m.end():close(text, m.end() - 1)])
+               for m in re.finditer(r"\bmacro_rules!\s*\w+\s*\{", text))
+
+
 def dependencies(row: dict[str, str]) -> set[str]:
-    files = {hop_file(h) for c in chain_hops(row["chain"]) for h in c}
+    hops = [h for c in chain_hops(row["chain"]) for h in c]
+    files = {hop_file(h) for h in hops}
+    # An item a macro generates also depends on its invocations (and the types they name):
+    # shortcut: every Rust source of the crate, rather than the invocation files.
+    named = [(hop_file(h), h.split("::")[-1].strip()) for h in hops + [row["glue_item"].partition("=")[0]] if h]
+    named += [(f, row["entry"].split("::")[-1]) for f in entry_files(row["entry"])]
+    for rel, name in named:
+        if (crate := crate_of(rel)) and macro_generated(rel, name):
+            files |= {p.relative_to(ROOT).as_posix() for p in (ROOT / "crates" / crate / "src").rglob("*.rs")}
     if row["test"]:
         files.add(row["test"].split("::", 1)[0])
     kernel_less = row["status"].startswith(("glue:", "trusted:"))

@@ -12,9 +12,13 @@ plain feature gate keeps its item. Production files are those reachable from
   `crate::mods::name` is an item-level item; `crate::mods::Type::method` (a CamelCase segment
   before the last) is a `fn` in an inherent impl of Type or in `trait Type`, failing that in a
   trait impl for Type; `crate::mods::<Type as Trait>::method` is the one in `impl Trait for Type`.
-  An `impl .. $param` inside a `macro_rules!` body counts for the types its invocations in the
-  crate pass as `$param` (by position, else every CamelCase name in the arguments), and a macro
-  body's top level counts where the macro is invoked (`impl_transpose_plan_api!`,
+  Code in a `macro_rules!` body counts only through live invocations: in a production file
+  outside macro bodies, or in an arm of a macro that a live invocation selects. Each invocation
+  selects the first arm whose matcher (literal tokens, fragments, `$(..) sep op` repetitions) its
+  arguments match; an undecidable matcher or invocation (unsupported fragment, string literal,
+  `$` metavariable) fails closed. An `impl .. $param` there counts for the type each selecting
+  invocation binds to `$param` (`impl_integer_scalar!(i32, i64)` -> i32 and i64), and code at
+  the body's top level counts where the macro is invoked (`impl_transpose_plan_api!`,
   `impl_view_shared!` -> `impl_layout_shared!`); the item's file is the macro's file. The file's
   module path (plus enclosing inline `mod x {}`) must start with `mods` (re-exports upward are
   allowed). Several matching items, in one file or several, are ambiguous.
@@ -31,7 +35,14 @@ plain feature gate keeps its item. Production files are those reachable from
   the chain is required unless the glue item is the entry item itself. Test-backed trusted rows (`trusted:program-order` or a
   non-empty `test`) need a chain of >= 2 hops whose last hop is the native endpoint: an in-crate
   item, or an external `dep::..::NAME` (`dep` a dependency of the hop's crate, or std/core/alloc)
-  that the previous hop uses by that full path or through a `use dep::..` import of a prefix of it.
+  that the previous hop uses by that full path or through a `use dep::..` import of a prefix of it
+  (in the body, the file, or an enclosing inline module); a snake_case NAME needs a call.
+  Reference checks ignore `use` declarations: a fn hop needs a call, others a value or path use.
+- Lowercase leading segments of a hop item are inline `mod x {}` blocks: `ffi.rs::hdf5::file_open`.
+- `features` (`crate:f1,f2` sets, `default` expanded from the crate's `[features]`): for each set
+  of the entry's (test's) crate, the entry (test) and its file must be compiled with exactly
+  those features, cfg evaluated with them (functions with a `#[test]`-like attribute are never
+  production).
 - `test` is a `fn` carrying a `#[test]`-like attribute in a module file of its crate (or a
   `crates/*/tests/` target) that test builds keep. Its body, expanded through the fns of its file
   that it calls (transitively), calls the entry or a production caller of it: a fn or
@@ -50,6 +61,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+from itertools import product
 from pathlib import Path
 
 import aeneas_registry
@@ -141,60 +153,114 @@ def split_args(args: str) -> list[str]:
     return [a for a in [*out, cur.strip()] if a]
 
 
-def evaluate(pred: str, test: bool) -> bool | None:
-    """A cfg predicate's value in builds where `test` is as given; None if other options decide it."""
+def cfg_tree(pred: str):
     p = pred.strip()
-    if p == "test":
-        return test
-    m = re.fullmatch(r"(all|any|not)\s*\((.*)\)", p, re.S)
-    if not m:
+    if m := re.fullmatch(r"(all|any|not)\s*\((.*)\)", p, re.S):
+        return m.group(1), [cfg_tree(a) for a in split_args(m.group(2))]
+    return re.sub(r"\s+", "", p)
+
+
+def cfg_value(tree, env: dict[str, bool]) -> bool:
+    if isinstance(tree, str):
+        return env[tree]
+    op, args = tree
+    if op == "not":
+        return len(args) == 1 and not cfg_value(args[0], env)
+    values = [cfg_value(a, env) for a in args]
+    return any(values) if op == "any" else all(values)
+
+
+def cfg_atoms(tree) -> set[str]:
+    return {tree} if isinstance(tree, str) else {a for t in tree[1] for a in cfg_atoms(t)}
+
+
+def evaluate(pred: str, test: bool, feats: frozenset[str] | None = None) -> bool | None:
+    """A cfg predicate's value with `test` as given and Cargo features `feats` (None: unknown); None
+    if other options decide it. Unknown atoms are independent booleans, so a predicate false (true)
+    under every assignment is false (true): `all(feature = "x", not(feature = "x"))` is false.
+    shortcut: more than 12 unknown atoms count as undecided."""
+    tree = cfg_tree(pred)
+    known = {"test": test}
+    for atom in cfg_atoms(tree):
+        if feats is not None and (f := re.fullmatch(r'feature="([^"]*)"', atom)):
+            known[atom] = f.group(1) in feats
+    free = sorted(cfg_atoms(tree) - set(known))
+    if len(free) > 12:
         return None
-    args = [evaluate(a, test) for a in split_args(m.group(2))]
-    if m.group(1) == "not":
-        return None if len(args) != 1 or args[0] is None else not args[0]
-    stop = m.group(1) == "any"  # any() is false, all() is true
-    return stop if stop in args else None if None in args else not stop
+    values = {cfg_value(tree, known | dict(zip(free, bits))) for bits in product((False, True), repeat=len(free))}
+    return values.pop() if len(values) == 1 else None
 
 
-def disables(attr: str, test: bool, nested: bool = False) -> bool | None:
+def disables(attr: str, test: bool, nested: bool = False, feats: frozenset[str] | None = None) -> bool | None:
     """Whether attribute `attr` (the inside of `#[..]`) removes its item: certainly (True), never
     (False), or maybe (None: a `cfg_attr` that other options decide). Only a plain top-level `cfg`
-    that other options decide (a feature gate) keeps its item."""
+    that other options decide (a feature gate with unknown features) keeps its item."""
     m = re.fullmatch(r"(cfg|cfg_attr)\s*\((.*)\)", attr.strip(), re.S)
     if not m:
         return False
     if m.group(1) == "cfg":
-        value = evaluate(m.group(2), test)
+        value = evaluate(m.group(2), test, feats)
         return value is False if value is not None or not nested else None
     pred, *rest = split_args(m.group(2)) or [""]
-    inner = [disables(a, test, nested=True) for a in rest]
+    inner = [disables(a, test, True, feats) for a in rest]
     inner = True if True in inner else None if None in inner else False
-    cond = evaluate(pred, test)
+    cond = evaluate(pred, test, feats)
     return False if cond is False or inner is False else inner if cond else None
 
 
-def gates(text: str, test: bool, inner: bool = False):
-    """(start, end) of every `#[cfg..]`/`#[cfg_attr..]` (`#![..]` if inner) that may remove its item
-    in builds where `test` is as given (failing closed on an undecidable `cfg_attr`)."""
+def gates(text: str, test: bool, inner: bool = False, feats: frozenset[str] | None = None,
+          raw: str | None = None):
+    """Over masked `text` (with its unmasked `raw`, whose strings name the features), (start, end) of every `#[cfg..]`/`#[cfg_attr..]` (`#![..]` if inner) that may remove its item
+    in builds where `test` and `feats` are as given (failing closed on an undecidable `cfg_attr`),
+    and in non-test builds of every `#[test]`-like attribute."""
     for m in re.finditer(r"#!\[\s*(?=cfg)" if inner else r"#\[\s*(?=cfg)", text):
         depth, j = 0, m.end()
         while j < len(text) and depth >= 0:
             depth += (text[j] in "([") - (text[j] in ")]")
             j += 1
-        if disables(text[m.end():j - 1], test) is not False:
+        if disables((raw or text)[m.end():j - 1], test, False, feats) is not False:
             yield m.start(), j
+    if not test and not inner:
+        for m in TEST_ATTR.finditer(text):
+            yield m.start(), text.index("]", m.end()) + 1
 
 
-def strip_cfg(text: str, test: bool = False) -> str:
-    """`text` without the items that builds with `test` as given may not compile."""
+def strip_cfg(text: str, test: bool = False, feats: frozenset[str] | None = None, raw: str | None = None) -> str:
+    """Masked `text` (unmasked: `raw`) without the items builds with `test` and `feats` may not compile."""
     out = list(text)
-    for start, i in gates(text, test):
+    for start, i in gates(text, test, False, feats, raw):
         while a := re.compile(r"\s*" + ATTR).match(text, i):
             i = a.end()
         for j in range(start, item_end(text, i)):
             if out[j] != "\n":
                 out[j] = " "
     return "".join(out)
+
+
+def crate_features(crate: str, names: list[str]) -> frozenset[str]:
+    """`names` of crate `crates/<crate>` closed under its `[features]` table (`default` only if named)."""
+    manifest = ROOT / "crates" / crate / "Cargo.toml"
+    text = manifest.read_text(encoding="utf-8") if manifest.is_file() else ""
+    section = re.search(r"(?ms)^\[features\]\s*$(.*?)(?=^\[|\Z)", text)
+    body = re.sub(r"#[^\n]*", "", section.group(1)) if section else ""
+    table = {k.strip('"'): re.findall(r'"([^"]+)"', v)
+             for k, v in re.findall(r'(?m)^\s*("[^"]+"|[\w-]+)\s*=\s*\[(.*?)\]', body, re.S)}
+    out, todo = set(), list(names)
+    while todo:
+        if (f := todo.pop()) not in out:
+            out.add(f)
+            todo += [x for x in table.get(f, []) if "/" not in x and not x.startswith("dep:")]
+    return frozenset(out)
+
+
+def feature_sets(features: str) -> list[tuple[str, frozenset[str]]]:
+    """(crate directory, enabled features) of each `crate:f1,f2` set of a row's `features`."""
+    out = []
+    for item in features.split():
+        if item != "-":
+            crate, _, names = item.partition(":")
+            out.append((crate, crate_features(crate, [n for n in names.split(",") if n])))
+    return out
 
 
 def is_test_path(rel: str) -> bool:
@@ -205,6 +271,10 @@ def is_test_path(rel: str) -> bool:
 
 _masked: dict[str, str | None] = {}
 _code: dict[str, str | None] = {}
+
+
+def raw_text(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
 
 
 def masked(rel: str) -> str | None:
@@ -219,15 +289,15 @@ def module_dir(rel: str) -> str:
     return (path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.parent / path.stem).as_posix()
 
 
-_walk: tuple[set[str], set[str], set[str]] | None = None
+_walks: dict[frozenset[str] | None, tuple[set[str], set[str], set[str]]] = {}
 
 
-def walk() -> tuple[set[str], set[str], set[str]]:
+def walk(feats: frozenset[str] | None = None) -> tuple[set[str], set[str], set[str]]:
     """(production, test-only, absent from test builds) module files reached from the crate roots
-    and `crates/*/tests/*.rs`. A file is production unless a cfg removes it from non-test builds.
+    and `crates/*/tests/*.rs`, with Cargo features `feats` (None: unknown). A file is production
+    unless a cfg removes it from non-test builds.
     shortcut: `mod` inside inline modules is not followed; add it when a chain needs it."""
-    global _walk
-    if _walk is None:
+    if feats not in _walks:
         production, tests, untested, seen = set(), set(), set(), set()
         todo = [(p.relative_to(ROOT).as_posix(), p.parent.name == "tests", False)
                 for pattern in ("crates/*/src/lib.rs", "crates/*/src/main.rs", "crates/*/tests/*.rs")
@@ -238,15 +308,16 @@ def walk() -> tuple[set[str], set[str], set[str]]:
             if rel in seen or text is None:
                 continue
             seen.add(rel)
-            prod_gone = prod_gone or is_test_path(rel) or any(gates(text, False, inner=True))
-            test_gone = test_gone or any(gates(text, True, inner=True))
+            raw = (ROOT / rel).read_text(encoding="utf-8")
+            prod_gone = prod_gone or is_test_path(rel) or any(gates(text, False, True, feats, raw))
+            test_gone = test_gone or any(gates(text, True, True, feats, raw))
             if not prod_gone:
                 production.add(rel)
             elif not test_gone:
                 tests.add(rel)
             if test_gone:
                 untested.add(rel)
-            raw, prod, tst = (ROOT / rel).read_text(encoding="utf-8"), strip_cfg(text), strip_cfg(text, True)
+            prod, tst = strip_cfg(text, False, feats, raw), strip_cfg(text, True, feats, raw)
             for m in re.finditer(r"\bmod\s+(\w+)\s*;", text):
                 gone = (prod_gone or "mod" not in prod[m.start():m.end()], test_gone or "mod" not in tst[m.start():m.end()])
                 attrs = attrs_before(raw, m.start())
@@ -255,15 +326,24 @@ def walk() -> tuple[set[str], set[str], set[str]]:
                     continue
                 for child in (f"{module_dir(rel)}/{m.group(1)}.rs", f"{module_dir(rel)}/{m.group(1)}/mod.rs"):
                     todo.append((child, *gone))
-        _walk = production, tests, untested
-    return _walk
+        _walks[feats] = production, tests, untested
+    return _walks[feats]
+
+
+def available(rel: str, start: int, test: bool, feats: frozenset[str] | None) -> bool:
+    """Whether the item starting at `start` of `rel` is compiled in builds with `test` and `feats`.
+    shortcut: an item generated by a macro is checked at its definition, not at the invocation."""
+    production, tests, untested = walk(feats)
+    if rel not in ((production | tests) - untested if test else production):
+        return False
+    return strip_cfg(masked(rel), test, feats, raw_text(rel))[start] != " "
 
 
 def code(rel: str) -> str | None:
     """Production text of a Rust file (None if missing or test code)."""
     if rel not in _code:
         text = masked(rel)
-        _code[rel] = None if text is None or rel not in walk()[0] else strip_cfg(text)
+        _code[rel] = None if text is None or rel not in walk()[0] else strip_cfg(text, raw=raw_text(rel))
     return _code[rel]
 
 
@@ -354,86 +434,306 @@ def macros(text: str) -> list[tuple[str, int, int]]:
             for m in re.finditer(r"\bmacro_rules!\s*(\w+)\s*\{", text)]
 
 
-_invocations: dict[str, dict[str, list[tuple[str, int, str]]]] = {}
+_invocations: dict[str, dict[str, list[tuple[str, int, str | None]]]] = {}
 
 
-def invocations(rel: str) -> dict[str, list[tuple[str, int, str]]]:
-    """macro name -> (file, position, argument text) of its invocations in production files of the crate."""
+def close(text: str, i: int) -> int:
+    """Index of the bracket closing the one at `i`."""
+    depth = 0
+    for j in range(i, len(text)):
+        depth += (text[j] in "([{") - (text[j] in ")]}")
+        if depth == 0:
+            return j
+    return len(text)
+
+
+def has_literal(raw: str, text: str, a: int, b: int) -> bool:
+    """Whether raw[a:b] holds a string or char literal (blanked in the masked `text`), not counting
+    quotes inside comments."""
+    k = a
+    while k < b:
+        if raw.startswith("//", k):
+            k = raw.find("\n", k) if "\n" in raw[k:b] else b
+        elif raw.startswith("/*", k):
+            depth, k = 1, k + 2
+            while k < b and depth:
+                step = raw.startswith("/*", k) - raw.startswith("*/", k)
+                depth, k = depth + step, k + (2 if step else 1)
+        elif raw[k] in "\"'" and text[k] == " ":
+            return True
+        else:
+            k += 1
+    return False
+
+
+def invocations(rel: str) -> dict[str, list[tuple[str, int, str | None]]]:
+    """macro name -> (file, position, argument text) of its invocations in production files of the
+    crate; the arguments are None where they hold a string or char literal (blanked by masking)."""
     crate = rel.split("/")[1]
     if crate not in _invocations:
-        out: dict[str, list[tuple[str, int, str]]] = {}
+        out: dict[str, list[tuple[str, int, str | None]]] = {}
         for f in crate_files(rel):
-            text = code(f)
+            text, raw = code(f), (ROOT / f).read_text(encoding="utf-8")
             for m in re.finditer(r"(?<![\w$])(\w+)\s*!\s*[({\[]", text):
-                depth, j = 0, m.end() - 1
-                for j in range(m.end() - 1, len(text)):
-                    depth += (text[j] in "([{") - (text[j] in ")]}")
-                    if depth == 0:
-                        break
-                out.setdefault(m.group(1), []).append((f, m.start(), text[m.end():j]))
+                j = close(text, m.end() - 1)
+                blanked = has_literal(raw, text, m.end(), j)
+                out.setdefault(m.group(1), []).append((f, m.start(), None if blanked else text[m.end():j]))
         _invocations[crate] = out
     return _invocations[crate]
 
 
-def bound(rel: str, macro: tuple[str, int, int], at: int, param: str) -> set[str]:
-    """Types the macro's `$param` takes at its invocations: the argument in the param's position
-    when the arm matcher (the last before `at`) is a comma list of `$x:frag` and the counts match,
-    else every CamelCase identifier of the arguments (an argument mentioning the type)."""
-    name, start, _ = macro
-    arms = list(re.finditer(r"\(((?:[^()]|\([^()]*\))*)\)\s*=>", code(rel)[start:at]))
-    params = re.findall(r"\$(\w+)\s*:", arms[-1].group(1)) if arms else []
-    out = set()
-    for _, _, args in invocations(rel).get(name, []):
-        vals = split_args(args)
-        if param in params and len(vals) == len(params):
-            if m := re.search(r"(\w+)\s*(?:<.*>)?\s*$", vals[params.index(param)], re.S):
-                out.add(m.group(1))
+class Unsupported(Exception):
+    """A macro pattern or invocation the matcher cannot decide; such expansions do not count."""
+
+
+TOKEN = re.compile(r"\s*(?:(\$\s*\()|\$(\w+)\s*:\s*(\w+)|(\$\w+)|([(\[{])|('\w+|\w+|::|=>|->|\.\.=|\.\.|\S))")
+
+
+def tokens(text: str) -> list[tuple]:
+    """Token trees: ('rep', inner, sep, op), ('frag', name, kind), ('g', bracket, inner text), ('t', text)."""
+    out, i = [], 0
+    while text[i:].strip():
+        m = TOKEN.match(text, i)
+        rep, name, kind, meta, group, tok = m.groups()
+        if rep:
+            j = close(text, m.end() - 1)
+            nxt = TOKEN.match(text, j + 1)
+            sep, i = None, nxt.end() if nxt else len(text)
+            op = nxt.group(6) if nxt else None
+            if op not in ("*", "+", "?"):
+                sep, nxt = op, TOKEN.match(text, i)
+                op, i = (nxt.group(6), nxt.end()) if nxt else (None, len(text))
+            if op not in ("*", "+", "?") or sep in ("*", "+", "?"):
+                raise Unsupported(f"repetition in {text!r}")
+            out.append(("rep", tokens(text[m.end():j]), sep, op))
+        elif name:
+            out.append(("frag", name, kind))
+            i = m.end()
+        elif meta:
+            raise Unsupported(f"metavariable {meta} in an invocation")
+        elif group:
+            j = close(text, m.end() - 1)
+            out.append(("g", group, text[m.end():j]))
+            i = j + 1
         else:
-            out |= set(re.findall(r"\b[A-Z]\w*", args))
+            out.append(("t", tok))
+            i = m.end()
     return out
+
+
+# Tokens that end a fragment parsed as a run (the follow sets rustc allows after it).
+STOPS = {"expr": {",", ";", "=>"}, "stmt": {",", ";", "=>"}, "pat": {"=>", ",", "=", "|", "if", "in"},
+         "pat_param": {"=>", ",", "=", "|", "if", "in"},
+         "ty": {",", ";", "=>", "=", "|", ":", "as", "where", ">"}, "path": {",", ";", "=>", "=", "|", ":", "as", "where", ">"}}
+
+
+def frag_len(kind: str, a: list[tuple]) -> int:
+    """Tokens of `a` a fragment of `kind` consumes (0: no match)."""
+    if not a:
+        return 0
+    first = a[0]
+    if kind == "ident":
+        return int(first[0] == "t" and re.fullmatch(r"[A-Za-z_]\w*", first[1]) is not None)
+    if kind == "tt":
+        return 1
+    if kind == "lifetime":
+        return int(first[0] == "t" and first[1].startswith("'"))
+    if kind == "literal":
+        return int(first[0] == "t" and re.fullmatch(r"\d\w*", first[1]) is not None)
+    if kind == "block":
+        return int(first[0] == "g" and first[1] == "{")
+    if kind not in STOPS:
+        raise Unsupported(f"fragment kind {kind}")
+    angle, n = 0, 0
+    for t in a:
+        if t[0] == "g" and t[1] in "{[" and kind in ("ty", "path"):
+            break
+        if t[0] == "t" and kind in ("ty", "path") and t[1] in "<>":
+            if t[1] == ">" and angle == 0:
+                break
+            angle += 1 if t[1] == "<" else -1
+        elif t[0] == "t" and angle == 0 and t[1] in STOPS[kind]:
+            break
+        n += 1
+    return n
+
+
+def match_prefix(m: list[tuple], a: list[tuple], binds: dict):
+    """(binds, rest of `a`) for each way the matcher `m` matches a prefix of `a` (backtracking over
+    repetitions; a run fragment takes the longest run its follow set allows, as rustc commits)."""
+    if not m:
+        yield binds, a
+        return
+    t, rest = m[0], m[1:]
+    if t[0] == "frag":
+        if n := frag_len(t[2], a):
+            yield from match_prefix(rest, a[n:], binds | {t[1]: binds.get(t[1], []) + [a[:n]]})
+    elif t[0] == "rep":
+        yield from match_rep(t, rest, a, binds, 0)
+    elif t[0] == "g":
+        if a and a[0][:2] == t[:2]:
+            for b, left in match_prefix(tokens(t[2]), tokens(a[0][2]), binds):
+                if not left:
+                    yield from match_prefix(rest, a[1:], b)
+    elif a and a[0] == t:
+        yield from match_prefix(rest, a[1:], binds)
+
+
+def match_rep(t: tuple, rest: list[tuple], a: list[tuple], binds: dict, count: int):
+    _, inner, sep, op = t
+    if not (op == "?" and count == 1):
+        pre = a[1:] if count and sep else a
+        if (not count or not sep or (a and a[0] == ("t", sep))) and pre:
+            for b, left in match_prefix(inner, pre, binds):
+                if len(left) < len(pre):
+                    yield from match_rep(t, rest, left, b, count + 1)
+    if count or op != "+":
+        yield from match_prefix(rest, a, binds)
+
+
+_arms: dict[tuple[str, int], list | None] = {}
+
+
+def macro_arms(rel: str, macro: tuple[str, int, int]) -> list[tuple[list | None, int, int]] | None:
+    """(matcher tokens or None if unsupported, transcriber start, end) of each arm; None if the body
+    does not parse as `(matcher) => {transcriber};` arms."""
+    key = (rel, macro[1])
+    if key not in _arms:
+        text, (_, start, end) = code(rel), macro
+        arms, i = [], start + 1
+        while True:
+            while i < end - 1 and text[i].isspace():
+                i += 1
+            if i >= end - 1:
+                break
+            if text[i] not in "([{":
+                arms = None
+                break
+            j = close(text, i)
+            arrow = re.compile(r"\s*=>\s*([(\[{])").match(text, j + 1)
+            if not arrow:
+                arms = None
+                break
+            k = close(text, arrow.start(1))
+            try:
+                matcher = tokens(text[i + 1:j])
+            except Unsupported:
+                matcher = None
+            arms.append((matcher, arrow.start(1), k + 1))
+            i = k + 1
+            semi = re.compile(r"\s*;").match(text, i)
+            i = semi.end() if semi else i
+        _arms[key] = arms
+    return _arms[key]
+
+
+def select(rel: str, macro: tuple[str, int, int], args: str | None) -> tuple[int, dict] | None:
+    """(arm index, bindings) of the arm `args` select, like rustc trying arms in order; None if no
+    arm matches or the choice cannot be decided (failing closed)."""
+    arms = macro_arms(rel, macro)
+    if arms is None or args is None:
+        return None
+    try:
+        a = tokens(args)
+        for idx, (matcher, _, _) in enumerate(arms):
+            if matcher is None:
+                return None
+            if (b := next((b for b, left in match_prefix(matcher, a, {}) if not left), None)) is not None:
+                return idx, b
+    except Unsupported:
+        return None
+    return None
+
+
+def arm_at(rel: str, macro: tuple[str, int, int], pos: int) -> int | None:
+    return next((i for i, (_, a, b) in enumerate(macro_arms(rel, macro) or []) if a < pos < b), None)
+
+
+_expansions: dict[tuple[str, int], list[tuple[str, int, int, dict]]] = {}
+
+
+def expansions(rel: str, macro: tuple[str, int, int]) -> list[tuple[str, int, int, dict]]:
+    """(file, position, arm, bindings) of each live invocation of `macro` in the crate: one in a
+    production file outside any macro body, or in the transcriber of an arm a live invocation of
+    the enclosing macro selects. A name defined twice in the crate has none (failing closed), and
+    so does a recursive macro."""
+    key = (rel, macro[1])
+    if key not in _expansions:
+        _expansions[key] = []
+        defined = [f for f in crate_files(rel) for m in macros(code(f)) if m[0] == macro[0]]
+        out = []
+        for f, pos, args in invocations(rel).get(macro[0], []) if len(defined) == 1 else []:
+            outer = [m for m in macros(code(f)) if m[1] < pos < m[2]]
+            if outer and not any(e[2] == arm_at(f, outer[-1], pos) for e in expansions(f, outer[-1])):
+                continue
+            if sel := select(rel, macro, args):
+                out.append((f, pos, *sel))
+        _expansions[key] = out
+    return _expansions[key]
 
 
 _contexts: dict[tuple[str, int], set] = {}
 
 
-def contexts(rel: str, pos: int, depth: int = 0) -> set[tuple[str | None, str | None]]:
+def contexts(rel: str, pos: int) -> set[tuple[str | None, str | None]]:
     """(self type, trait) pairs the code at `pos` of production file `rel` may expand in; (None,
-    None) at item level. An `impl $param` inside a `macro_rules!` body binds `$param` through the
-    macro's invocations; a macro body's top level takes the contexts of its invocations.
+    None) at item level. Code in a `macro_rules!` body counts only through live expansions that
+    select its arm: an `impl $param` binds `$param` to the type named by the argument, and code at
+    the body's top level takes the contexts of the invocations.
     shortcut: a `$param` passed on to an inner macro is not followed."""
     if (rel, pos) not in _contexts:
         text = code(rel)
         own = [(o, t, a) for o, t, a, b in owners(text) if a < pos < b]
         mac = [m for m in macros(text) if m[1] < pos < m[2]]
         out: set = set()
-        if own and (not mac or own[-1][2] > mac[-1][1]):
+        if mac and not (own and own[-1][2] > mac[-1][1]):
+            arm = arm_at(rel, mac[-1], pos)
+            for f, p, ai, _ in expansions(rel, mac[-1]):
+                if ai == arm and arm is not None:
+                    out |= contexts(f, p)
+        elif own:
             o, t, a = own[-1]
-            if not o.startswith("$"):
+            if not mac:
                 out = {(o, t)}
-            elif mac:
-                out = {(ty, t) for ty in bound(rel, mac[-1], a, o[1:])}
-        elif mac:
-            if depth < 5:
-                for f, p, _ in invocations(rel).get(mac[-1][0], []):
-                    out |= contexts(f, p, depth + 1)
+            else:
+                arm = arm_at(rel, mac[-1], a)
+                for _, _, ai, b in expansions(rel, mac[-1]):
+                    if ai != arm or arm is None:
+                        continue
+                    sub = {n: {type_name(" ".join(tok[1] for tok in val if tok[0] == "t")) for val in b.get(n[1:], [])}
+                           for n in (o, t) if n and n.startswith("$")}
+                    for ty in sub.get(o, {o}):
+                        out |= {(ty, tr) for tr in sub.get(t, {t})}
         else:
             out = {(None, None)}
         _contexts[rel, pos] = out
     return _contexts[rel, pos]
 
 
-def items(rel: str, item: str) -> list[tuple[str, int, int]]:
-    """defs in production file `rel` of `name` (item level), `Owner::name` (in an inherent impl of
-    Owner or in `trait Owner`; failing that, in a trait impl for Owner) or `<Type as Trait>::name`.
-    Several results are ambiguous for the caller."""
+def inline_mods(text: str, pos: int) -> list[str]:
+    """Names of the inline `mod x { .. }` blocks enclosing `pos`, outermost first."""
+    return [m.group(1) for m in re.finditer(r"\bmod\s+(\w+)\s*\{", text) if m.end() - 1 < pos < close(text, m.end() - 1)]
+
+
+def items(rel: str, item: str, scoped: bool = True) -> list[tuple[str, int, int]]:
+    """defs in production file `rel` of `mods::name` (item level), `mods::Owner::name` (in an
+    inherent impl of Owner or in `trait Owner`; failing that, in a trait impl for Owner) or
+    `mods::<Type as Trait>::name`, where the leading lowercase segments `mods` are exactly the
+    enclosing inline `mod x {}` blocks (unless not `scoped`). Several results are ambiguous.
+    shortcut: an item a macro generates takes the inline modules of the macro definition."""
     text = code(rel)
     if text is None:
         return []
-    *owner, name = item.split("::")
-    found = [(k, s, e, contexts(rel, s)) for k, s, e in defs(text, name)]
+    segs = [x.strip() for x in re.split(r"::(?![^<]*>)", item)]
+    *owner, name = segs
+    mods = []
+    while owner and owner[0][:1].islower():
+        mods.append(owner.pop(0))
+    found = [(k, s, e, contexts(rel, s)) for k, s, e in defs(text, name)
+             if not scoped or inline_mods(text, s) == mods]
     if not owner:
         return [(k, s, e) for k, s, e, c in found if (None, None) in c]
-    o = owner[-1].strip()
+    o = owner[-1]
     if q := re.fullmatch(r"<\s*(\w+)(?:<.*>)?\s+as\s+(\w+)(?:<.*>)?\s*>", o, re.S):
         return [(k, s, e) for k, s, e, c in found if q.groups() in c]
     direct = [(k, s, e) for k, s, e, c in found if (o, None) in c or (o, o) in c]
@@ -463,7 +763,7 @@ def resolve_entry(entry: str, kernels: dict[str, str]) -> tuple[str, str] | str:
                 continue
             inline = [(m.group(1), m.end() - 1, item_end(text, m.end() - 1))
                       for m in re.finditer(r"\bmod\s+(\w+)\s*\{", text)]
-            for _, s, _ in items(rel, item):
+            for _, s, _ in items(rel, item, scoped=False):
                 found.add(rel)
                 if (file_mods(rel) + [n for n, a, b in inline if a < s < b])[:len(mods)] == mods:
                     matching.append(rel)
@@ -512,19 +812,37 @@ def path_rx(segs: list[str]) -> str:
     return r"(?<![\w:])(?:::\s*)?" + r"\s*::\s*".join(map(re.escape, segs)) + r"(?!\w)"
 
 
-def external_referenced(path: str, text: str, spans: list[str], hop: str) -> bool:
-    """Whether hop bodies `spans` of file `path` use the external item `dep::..::NAME`: by that full
-    path, or through a `use dep::..` import (in the span, or at the top level of the file) of a
-    prefix of it whose local name the span uses with the rest of the path. A glob import does not
-    count where a local item or module of the next name exists.
-    shortcut: top-level means a rustfmt `use` at column 0."""
+USE = re.compile(r"\buse\b[^;]*;")
+
+
+def without_uses(span: str) -> str:
+    """`span` with its `use` declarations blanked: an import alone references nothing."""
+    return USE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), span)
+
+
+def external_referenced(path: str, text: str, found: list[tuple[str, int, int]], hop: str) -> bool:
+    """Whether the hop bodies `found` of file `path` use the external item `dep::..::NAME` outside
+    `use` declarations: by that full path, or through a `use dep::..` import of a prefix of it (in
+    the body, or at the level of the file or an inline module enclosing the body) whose local name
+    the body uses with the rest of the path. A snake_case NAME is a function and needs a call
+    (`name(`, `name::<`); others (consts, statics, types) need a value or path use. A glob import
+    does not count where a local item or module of the next name exists.
+    shortcut: a module-level `use` is one indented 4 spaces per enclosing inline module (rustfmt)."""
     segs = [x.strip() for x in hop.split("::")]
     if len(segs) < 2 or not (segs[0] in STD or depends(path, segs[0])):
         return False
-    if any(re.search(path_rx(segs), sp) for sp in spans):
+    tail = r"\s*(?:\(|::\s*<)" if re.fullmatch(r"[a-z_][a-z0-9_]*", segs[-1]) else ""
+    spans = [text[s:e] for _, s, e in found]
+    bodies = [without_uses(sp) for sp in spans]
+    if any(re.search(path_rx(segs) + tail, b) for b in bodies):
         return True
-    top = "\n".join(m.group(0) for m in re.finditer(r"(?m)^(?:pub(?:\([^)]*\))?\s+)?use\b[^;]*;", text))
-    for full, local in [u for sp in spans for u in use_paths(sp)] + use_paths(top):
+    scopes = [inline_mods(text, s) for _, s, _ in found]
+    top = []
+    for m in re.finditer(r"(?m)^([ \t]*)(?:pub(?:\([^)]*\))?\s+)?use\b[^;]*;", text):
+        lvl = inline_mods(text, m.end(1))
+        if len(m.group(1).expandtabs(4)) == 4 * len(lvl) and any(sc[:len(lvl)] == lvl for sc in scopes):
+            top.append(m.group(0))
+    for full, local in [u for sp in spans for u in use_paths(sp)] + use_paths("\n".join(top)):
         rest = segs[len(full):]
         if not full or segs[:len(full)] != full:
             continue
@@ -534,7 +852,7 @@ def external_referenced(path: str, text: str, spans: list[str], hop: str) -> boo
             need = rest
         else:
             need = [local, *rest]
-        if any(re.search(path_rx(need), sp) for sp in spans):
+        if any(re.search(path_rx(need) + tail, b) for b in bodies):
             return True
     return False
 
@@ -634,7 +952,7 @@ def test_error(test: str, entry: str, kernels: dict[str, str]) -> str | None:
     tests = [(s, e) for s, e in found if any(TEST_ATTR.match(a) for a in attrs_before(text, s))]
     if not tests:
         return f"test {test!r} is not a registered test (no #[test]-like attribute on the fn)"
-    text = strip_cfg(text, test=True)
+    text = strip_cfg(text, test=True, raw=raw_text(path))
     tests = [(s, e) for s, e in tests if text[s:s + 2] == "fn"]
     if not tests:
         return f"test {test!r} is removed from test builds by a cfg (or a cfg_attr it cannot evaluate)"
@@ -680,9 +998,9 @@ def check_chain(chain: list[str], kernel_less: bool, errors: list[str], where: s
             continue
         nxt = chain[i + 1]
         nxt_path, nxt_item = split_item(nxt)
-        spans = [text[s:e] for _, s, e in found]
+        spans = [without_uses(text[s:e]) for _, s, e in found]
         if not nxt_path.startswith("crates/"):
-            ok = external_referenced(path, text, spans, nxt)
+            ok = external_referenced(path, text, found, nxt)
         else:
             nxt_defs = items(nxt_path, nxt_item)
             # A const or a type endpoint is referenced bare; an unresolved next hop (reported on
@@ -752,6 +1070,16 @@ def check_row(row: dict[str, str], kernels: dict[str, str], errors: list[str]) -
             errors.append(f"{where}: glue item {rust} is not the entry item; record the chain")
     if err := test_error(row["test"], row["entry"], kernels):
         errors.append(f"{where}: {err}")
+    test_path, test_name = split_item(row["test"])
+    tests = [s for k, s, _ in defs(masked(test_path) or "", test_name)
+             if k == "fn" and any(TEST_ATTR.match(a) for a in attrs_before(masked(test_path), s))] if test_path else []
+    for crate, feats in feature_sets(row["features"]):
+        label = f"{crate}:{','.join(sorted(feats))}"
+        if isinstance(resolved, tuple) and resolved[0].split("/")[1] == crate and not any(
+                available(resolved[0], s, False, feats) for _, s, _ in items(*resolved)):
+            errors.append(f"{where}: entry {row['entry']} is not compiled with features {label}")
+        if tests and test_path.split("/")[1] == crate and not any(available(test_path, s, True, feats) for s in tests):
+            errors.append(f"{where}: test {row['test']!r} is not compiled in test builds with features {label}")
 
 
 def check_dead_code(kernels: dict[str, str], errors: list[str]) -> None:
