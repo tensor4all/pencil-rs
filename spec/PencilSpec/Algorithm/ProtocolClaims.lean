@@ -17,6 +17,9 @@ import PencilSpec.Algorithm.Array.Reductions
 import PencilSpec.Algorithm.Array.MapReduce
 import PencilSpec.Algorithm.Array.TransposeExecution
 import PencilSpec.Algorithm.Array.SpatialRemap.Agreement
+import PencilSpec.Algorithm.Array.LocalAccess
+import PencilSpec.Algorithm.Array.Construction
+import PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -1072,9 +1075,9 @@ theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.
     (T.common r s).WellFormed :=
   T.common_wellFormed r s cache
 
-theorem cached_ok (before : Fin k → RankState α) (r : Fin k) (ok : T.CacheOk r (before r).cache) :
-    T.CacheOk r (T.cached before r) :=
-  T.cached_ok before r ok
+theorem cached_ok [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (ok : T.CacheOk r (before r).cache) : T.CacheOk r (T.cached calls before r) :=
+  T.cached_ok calls before r ok
 
 theorem run_preserves_on_error [NeZero k] (calls : Fin k → ExecCall)
     (before : Fin k → RankState α) :
@@ -1097,6 +1100,210 @@ theorem run_values [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → R
 end Call
 
 end ArrayTransposes
+
+namespace ArrayAccess
+open PencilSpec.Spec.Array.ArrayOps PencilSpec.Algorithm.Array.ArrayLayout
+open PencilSpec.Algorithm.Array.TransposeDistributed PencilSpec.Algorithm.Array.LocalAccess
+open PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards (spatialOrder)
+open PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed
+
+variable {N M : ℕ} {α β : Type}
+
+theorem columnMajorOffset_ok (usizeMax : ℕ) (shape indices : List ℕ)
+    (fits : shape.prod ≤ usizeMax) (v : ℕ) : columnMajorOffset usizeMax shape indices = .ok v ↔
+      ValidExtra shape indices ∧ v = colMajorOffset shape indices :=
+  PencilSpec.Algorithm.Array.LocalAccess.columnMajorOffset_ok usizeMax shape indices fits v
+
+theorem memoryOrder_eq {γ : Type} (axes : Equiv.Perm (Fin N)) (logical : Fin N → γ) :
+    memoryOrder axes logical = PencilSpec.Spec.Array.ArrayConstruction.permute axes logical :=
+  PencilSpec.Algorithm.Array.LocalAccess.memoryOrder_eq axes logical
+
+theorem fromSlice_contract (usizeMax : ℕ) (P : Pencil N M) (c : Fin M → ℕ) (extra : List ℕ)
+    (storage : List α) (slice : storage.length ≤ usizeMax) :
+    ExternalViewLenContract (P.layout c).localLen extra storage.length
+      (fromSlice usizeMax P c extra storage).isSome :=
+  PencilSpec.Algorithm.Array.LocalAccess.fromSlice_contract usizeMax P c extra storage slice
+
+theorem view_publicLocalAccess (P : Pencil N M) (c : Fin M → ℕ) (hc : P.Valid c)
+    (extra : List ℕ) (storage : List α) (usizeMax : ℕ) (slice : storage.length ≤ usizeMax)
+    (V : View N M α) (built : fromSlice usizeMax P c extra storage = some V)
+    (axes : Fin N → List β) :
+    ∃ (L : PencilSpec.Spec.Array.Distribution.LocalStorageLayout (Point P.toPencilDist c extra)
+        (P.layout c).localLen extra.prod) (length : storage.length =
+          (P.layout c).localLen * extra.prod),
+      PublicLocalAccess P.perm (spatialOrder P c hc) L (fun i =>
+          storage[i.val]'(by rw [length]; exact i.isLt))
+        (V.getGlobal usizeMax) (fun a => (axes a).length) (fun a j => (axes a)[j]?)
+        (grid P c axes) :=
+  PencilSpec.Algorithm.Array.LocalAccess.view_publicLocalAccess P c hc extra storage usizeMax slice
+      V built axes
+
+theorem view_write (P : Pencil N M) (c : Fin M → ℕ) (hc : P.Valid c)
+    (extra : List ℕ) (storage : List α) (usizeMax : ℕ) (slice : storage.length ≤ usizeMax)
+    (V : View N M α) (built : fromSlice usizeMax P c extra storage = some V)
+    (g : Fin N → ℕ) (e : List ℕ) (value : α) :
+    ∃ (L : PencilSpec.Spec.Array.Distribution.LocalStorageLayout (Point P.toPencilDist c extra)
+        (P.layout c).localLen extra.prod) (length : storage.length =
+          (P.layout c).localLen * extra.prod),
+      StorageFactorization (spatialOrder P c hc) L ∧
+      ((V.setGlobal usizeMax g e value).isSome ↔
+        P.toPencilDist.Owns c g ∧ ValidExtra extra e) ∧
+      ∀ after, V.setGlobal usizeMax g e value = some after →
+        ∃ (h : P.toPencilDist.Owns c g ∧ ValidExtra extra e) (same : after.length = storage.length),
+          MutableViewWrite L ⟨(g, e), h⟩ (fun i => storage[i.val]'(by rw [length]; exact i.isLt))
+            (fun i => after[i.val]'(by rw [same, length]; exact i.isLt)) value :=
+  PencilSpec.Algorithm.Array.LocalAccess.view_write P c hc extra storage usizeMax slice V built g e
+      value
+
+theorem pointwise2_contract (spatial : ℕ) (dst : ℕ → β) (c : Fin M → ℕ)
+    (offset : (Fin N → ℕ) → ℕ) {A : Fin 2 → Type} (inputs : Fin 2 → Operand N M)
+    (output : Operand N M) (src : ∀ i, ℕ → A i) (f : (∀ i, A i) → β)
+    (bounded : ∀ g, output.layout.dist.Owns c g → offset g < spatial) :
+    let error := twoError (inputs 0) (inputs 1) output
+    PointwiseContract .two .layoutsFirst inputs output none c
+      (fun i => shown spatial offset (inputs i).extra (src i)) (fun _ => f)
+      (shown spatial offset output.extra dst) (shown spatial offset output.extra
+        (runFixed inputs output spatial src dst error false fun _ => f)) error :=
+  PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed.pointwise2_contract spatial dst c offset
+    inputs output src f bounded
+
+theorem pointwise2_inPlace_contract (spatial : ℕ) (dst : ℕ → β) (c : Fin M → ℕ)
+    (offset : (Fin N → ℕ) → ℕ) {A : Fin 1 → Type} (right : Fin 1 → Operand N M)
+    (output : Operand N M) (src : ∀ i, ℕ → A i) (f : β → (∀ i, A i) → β)
+    (bounded : ∀ g, output.layout.dist.Owns c g → offset g < spatial) :
+    let error := twoError output (right 0) output
+    let call := fun (old : Option β) values => f (old.getD (dst 0)) values
+    PointwiseContract .two .layoutsFirst right output (some output) c
+      (fun i => shown spatial offset (right i).extra (src i)) call
+      (shown spatial offset output.extra dst) (shown spatial offset output.extra
+        (runFixed right output spatial src dst error true call)) error :=
+  PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed.pointwise2_inPlace_contract spatial dst c
+      offset
+    right output src f bounded
+
+theorem pointwise3_contract (spatial : ℕ) (dst : ℕ → β) (c : Fin M → ℕ)
+    (offset : (Fin N → ℕ) → ℕ) {A : Fin 3 → Type} (inputs : Fin 3 → Operand N M)
+    (output : Operand N M) (src : ∀ i, ℕ → A i) (f : (∀ i, A i) → β)
+    (bounded : ∀ g, output.layout.dist.Owns c g → offset g < spatial) :
+    let error := (inputError 0 (inputs 0) output).or
+      ((inputError 1 (inputs 1) output).or (inputError 2 (inputs 2) output))
+    PointwiseContract .three (.perInput 0) inputs output none c
+      (fun i => shown spatial offset (inputs i).extra (src i)) (fun _ => f)
+      (shown spatial offset output.extra dst) (shown spatial offset output.extra
+        (runFixed inputs output spatial src dst error false fun _ => f)) error :=
+  PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed.pointwise3_contract spatial dst c offset
+    inputs output src f bounded
+
+theorem pointwise3_inPlace_contract (spatial : ℕ) (dst : ℕ → β) (c : Fin M → ℕ)
+    (offset : (Fin N → ℕ) → ℕ) {A : Fin 2 → Type} (inputs : Fin 2 → Operand N M)
+    (output : Operand N M) (src : ∀ i, ℕ → A i) (f : β → (∀ i, A i) → β)
+    (bounded : ∀ g, output.layout.dist.Owns c g → offset g < spatial) :
+    let error := (inputError 1 (inputs 0) output).or (inputError 2 (inputs 1) output)
+    let call := fun (old : Option β) values => f (old.getD (dst 0)) values
+    PointwiseContract .three (.perInput 1) inputs output (some output) c
+      (fun i => shown spatial offset (inputs i).extra (src i)) call
+      (shown spatial offset output.extra dst) (shown spatial offset output.extra
+        (runFixed inputs output spatial src dst error true call)) error :=
+  PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed.pointwise3_inPlace_contract spatial dst c
+      offset
+    inputs output src f bounded
+
+end ArrayAccess
+
+namespace ArrayConstruction
+open PencilSpec.Spec.Array.ArrayConstruction PencilSpec.Algorithm.Array.Construction
+
+variable {N M k : ℕ}
+
+theorem markAxes_eq (dimensions : ℕ) (axes : List ℕ) :
+    markAxes dimensions (fun _ => false) axes = firstAxisError dimensions axes :=
+  PencilSpec.Algorithm.Array.Construction.markAxes_eq dimensions axes
+
+theorem spatialAxisNew_eq (dimensions index : ℕ) :
+    spatialAxisNew dimensions index = validateSpatialAxis dimensions index :=
+  PencilSpec.Algorithm.Array.Construction.spatialAxisNew_eq dimensions index
+
+theorem logicalToMemory_eq (perm : Equiv.Perm (Fin N)) (out : Fin N → Fin N) :
+    logicalToMemory perm out = inversePosition perm :=
+  PencilSpec.Algorithm.Array.Construction.logicalToMemory_eq perm out
+
+theorem unpermute_eq {γ : Type} (perm : Equiv.Perm (Fin N)) (out : Fin N → Fin N)
+    (memory : Fin N → γ) :
+    (fun a => memory (logicalToMemory perm out a)) = unpermute perm memory :=
+  PencilSpec.Algorithm.Array.Construction.unpermute_eq perm out memory
+
+theorem completeProcessGrid_eq (axes : Fin M → Fin N) (injective : Function.Injective axes)
+    (grid : Fin M → ℕ) : scatter axes grid (fun _ => 1) = completeProcessGrid axes grid :=
+  PencilSpec.Algorithm.Array.Construction.completeProcessGrid_eq axes injective grid
+
+theorem completeProcessCoords_eq (axes : Fin M → Fin N) (injective : Function.Injective axes)
+    (coords : Fin M → ℕ) :
+    scatter axes coords (fun _ => 0) = completeProcessCoords axes coords :=
+  PencilSpec.Algorithm.Array.Construction.completeProcessCoords_eq axes injective coords
+
+theorem decompositionNew_eq (N M : ℕ) (axes : List ℕ) (len : axes.length = M) :
+    decompositionNew N M axes = (validateDecomposition N M axes len).map
+      fun d => List.ofFn fun t => (d.1 t).val :=
+  PencilSpec.Algorithm.Array.Construction.decompositionNew_eq N M axes len
+
+theorem gridError_eq (usizeMax countMax : ℕ) (pos : 0 < usizeMax) (grid : List ℕ)
+    (communicatorSize : ℤ) : gridError usizeMax countMax grid communicatorSize =
+      validateGridLocal usizeMax countMax grid communicatorSize :=
+  PencilSpec.Algorithm.Array.Construction.gridError_eq usizeMax countMax pos grid communicatorSize
+
+theorem topologyNew_eq [NeZero k] (usizeMax countMax : ℕ) (pos : 0 < usizeMax)
+    (interCommunicator : Bool) (dimensions : Fin k → ℕ) (communicatorSize : ℤ)
+    (grids : Fin k → List ℕ) (len : ∀ r, (grids r).length = dimensions r) :
+    topologyNew usizeMax countMax interCommunicator dimensions communicatorSize grids =
+      fun r => match topologyNewOutcome usizeMax countMax interCommunicator dimensions
+          communicatorSize grids len r with
+        | .error e => .error e.toPublic
+        | .ok grid => .ok grid :=
+  PencilSpec.Algorithm.Array.Construction.topologyNew_eq usizeMax countMax pos interCommunicator
+    dimensions communicatorSize grids len
+
+theorem rankAt_eq (countMax : ℕ) (grid coords : List ℕ) (rankOf : List ℕ → ℤ) :
+    rankAt countMax grid coords rankOf = rankAtOutcome countMax grid coords rankOf :=
+  PencilSpec.Algorithm.Array.Construction.rankAt_eq countMax grid coords rankOf
+
+theorem rangesAt_eq (countMax : ℕ) (shape : Fin N → ℕ) (grid coords : List ℕ)
+    (hGrid : grid.length = M) (hCoords : coords.length = M)
+    (axes : {f : Fin M → Fin N // Function.Injective f}) :
+    rangesAt countMax shape grid coords axes.1 =
+      pencilRangesAtOutcome countMax N M shape grid hGrid axes coords hCoords :=
+  PencilSpec.Algorithm.Array.Construction.rangesAt_eq countMax shape grid coords hGrid hCoords axes
+
+theorem pencilNew_eq (usizeMax countMax N M : ℕ) (pos : 0 < usizeMax)
+    (shape axes grid coords : List ℕ) (hShape : shape.length = N) (hAxes : axes.length = M)
+    (hGrid : grid.length = M) (hCoords : coords.length = M) :
+    pencilNew usizeMax countMax N M shape axes grid coords =
+      pencilNewPermutedOutcome usizeMax countMax N M shape axes hShape hAxes grid coords hGrid
+        hCoords :=
+  PencilSpec.Algorithm.Array.Construction.pencilNew_eq usizeMax countMax N M pos shape axes grid
+      coords
+    hShape hAxes hGrid hCoords
+
+theorem pencilNew_eq_new (usizeMax countMax N M : ℕ) (pos : 0 < usizeMax)
+    (shape axes grid coords : List ℕ) (hShape : shape.length = N) (hAxes : axes.length = M)
+    (hGrid : grid.length = M) (hCoords : coords.length = M) :
+    pencilNew usizeMax countMax N M shape axes grid coords =
+      pencilNewOutcome usizeMax countMax N M shape axes hShape hAxes grid coords hGrid hCoords ∧
+    pencilNew usizeMax countMax N M shape axes grid coords =
+      pencilReconfiguredOutcome usizeMax countMax N M shape axes hShape hAxes grid coords hGrid
+        hCoords :=
+  PencilSpec.Algorithm.Array.Construction.pencilNew_eq_new usizeMax countMax N M pos shape axes grid
+      coords
+    hShape hAxes hGrid hCoords
+
+theorem pencilNewDefault_eq (usizeMax countMax N M : ℕ) (pos : 0 < usizeMax)
+    (shape grid coords : List ℕ) (hShape : shape.length = N) (hGrid : grid.length = M)
+    (hCoords : coords.length = M) : pencilNewDefault usizeMax countMax N M shape grid coords =
+      pencilNewDefaultOutcome usizeMax countMax N M shape hShape grid coords hGrid hCoords :=
+  PencilSpec.Algorithm.Array.Construction.pencilNewDefault_eq usizeMax countMax N M pos shape grid
+      coords
+    hShape hGrid hCoords
+
+end ArrayConstruction
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution

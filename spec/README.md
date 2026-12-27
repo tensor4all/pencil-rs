@@ -154,7 +154,7 @@ local in-place panics are unmodeled).
 | Path | Covers |
 |---|---|
 | [`PencilSpec/Algorithm/Array/ArrayLayout.lean`](PencilSpec/Algorithm/Array/ArrayLayout.lean) | Floor-rule partitioning (`floorPartition1D`, `Balanced`, `PublicFloorRule`), column-major offsets (`PublicColMajorContract`), route conservation |
-| [`PencilSpec/Algorithm/Array/ArrayOps/`](PencilSpec/Algorithm/Array/ArrayOps/) | `Pointwise`: strides and validation. `GridAndGuards`: the local grid odometer and `ManyPencilArray` write guards. `Norms`: scaled and streaming norms |
+| [`PencilSpec/Algorithm/Array/ArrayOps/`](PencilSpec/Algorithm/Array/ArrayOps/) | `Pointwise`: strides and validation. `PointwiseFixed`: the two- and three-input operations with inputs of different types. `GridAndGuards`: the local grid odometer and `ManyPencilArray` write guards. `Norms`: scaled and streaming norms |
 | [`PencilSpec/Algorithm/Io/IoFormat.lean`](PencilSpec/Algorithm/Io/IoFormat.lean) | Logical packing, physical decoding, MPI byte placement, `checkedPrefixProduct`, scalar classification into `CatalogScalarContract`, HDF5 metadata agreement and collection preflight |
 | [`PencilSpec/Algorithm/Io/IoChunkedRaw.lean`](PencilSpec/Algorithm/Io/IoChunkedRaw.lean) | Chunked MPI (`PNCHUNK4`) header size, rank counts and offsets, the scan and read model refining `ChunkedFileContract` and `ChunkedReadContract`, and raw MPI bounds, big-endian component reversal and decoding refining `RawReadContract` |
 | [`PencilSpec/Algorithm/Io/IoControls.lean`](PencilSpec/Algorithm/Io/IoControls.lean) | Serial HDF5 layout error order, HDF5 chunk/filter acceptance (`hdf5ControlsValid`) and its injective control words, HDF5 session paths on bytes refining `Hdf5TreeWalk.validPathImpl` on UTF-8, MPI-IO descriptor size mapped into `OptionsControlInput`, strictly ordered hints, named catalog lengths against `NamedScan.encodeCatalog`, and named failure status decoding with its projection to `NamedScan.ScanStatus` |
@@ -174,6 +174,7 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Array/LayoutPreflight.lean`](PencilSpec/Algorithm/Array/LayoutPreflight.lean), [`Reductions.lean`](PencilSpec/Algorithm/Array/Reductions.lean), [`MapReduce.lean`](PencilSpec/Algorithm/Array/MapReduce.lean) | `prepare_layout`, the norms that use it, and `map_reduce2`, `map_reduce3` and `map_reduce_many` with their preparation, broadcast walk and rank-ordered fold |
 | [`PencilSpec/Algorithm/Array/TransposePreflight.lean`](PencilSpec/Algorithm/Array/TransposePreflight.lean), [`TransposeExecution.lean`](PencilSpec/Algorithm/Array/TransposeExecution.lean) | The fused descriptor and failure-bit reduction of both transports, the local checks with their cached path, and a call after its preflight: state, timing, active slots and tail, and the values that an overlap callback sees |
 | [`PencilSpec/Algorithm/Array/PreflightWitness.lean`](PencilSpec/Algorithm/Array/PreflightWitness.lean) | Named calls of these models that succeed or are rejected |
+| [`PencilSpec/Algorithm/Array/LocalAccess.lean`](PencilSpec/Algorithm/Array/LocalAccess.lean), [`Construction.lean`](PencilSpec/Algorithm/Array/Construction.lean), [`AccessWitness.lean`](PencilSpec/Algorithm/Array/AccessWitness.lean) | The storage check and checked lookups of `view.rs`; the axis, decomposition, topology and pencil constructors with their loops and error order; named calls that succeed or are rejected |
 | [`PencilSpec/Algorithm/Array/Collectives.lean`](PencilSpec/Algorithm/Array/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Array.Collectives` |
 | [`PencilSpec/Algorithm/Array/FloatCollectives.lean`](PencilSpec/Algorithm/Array/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Array.Collectives` excludes float sums |
 | [`PencilSpec/Algorithm/Fft/DistributedFftRoute/`](PencilSpec/Algorithm/Fft/DistributedFftRoute/) | `StageRoute`: route planner (`moveToFrontPerm`, `buildRouteOrdered`). `StageTransitions`: identity/local/distributed transitions. `UnifiedBuildRoute`: the R2C and C2R real-boundary split. `StageFold`: the folded local view. `RouteExecution` and `RouteRefinement`: route execution refining `Spec.Fft.DistributedFft.globalTransform`. `StorageRun` and `StorageRoute`: the same route on rank-local buffers, refining `DistributedFftPreservesGlobal` |
@@ -394,6 +395,20 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `InPlaceSuccessPreservesTail` | `TransposeExecution.Setting.run_values` |
 | `PreCallbackValueBoundary` | `TransposeExecution.callback_boundary` |
 | `RawOffsetAgreement` | `SpatialRemap.Agreement.agreePlan_offsets` |
+| `PublicLocalAccess`, `StorageFactorization`, `LocalLookupContract`, `extraColMajor`, `Point` | `LocalAccess.view_publicLocalAccess` |
+| `ExternalViewLenContract` | `LocalAccess.fromSlice_contract` |
+| `MutableViewWrite` | `LocalAccess.view_write` |
+| `PointwiseContract` for `.two` | `PointwiseFixed.pointwise2_contract`, `pointwise2_inPlace_contract` |
+| `PointwiseContract` for `.three` | `PointwiseFixed.pointwise3_contract`, `pointwise3_inPlace_contract` |
+| `validateSpatialAxis`, `validateDecomposition` | `Construction.spatialAxisNew_eq`, `decompositionNew_eq` |
+| `inversePosition`, `permute`, `unpermute` | `Construction.logicalToMemory_eq`, `LocalAccess.memoryOrder_eq`, `Construction.unpermute_eq` |
+| `completeProcessGrid` | `Construction.completeProcessGrid_eq` |
+| `topologyNewOutcome`, `TopologyNewError.toPublic` | `Construction.topologyNew_eq` |
+| `rankAtOutcome` | `Construction.rankAt_eq` |
+| `pencilRangesAtOutcome` | `Construction.rangesAt_eq` |
+| `pencilNewPermutedOutcome`, `validatePencilNew` | `Construction.pencilNew_eq` |
+| `pencilNewOutcome`, `pencilReconfiguredOutcome` | `Construction.pencilNew_eq_new` |
+| `pencilNewDefaultOutcome`, `defaultDecomposition` | `Construction.pencilNewDefault_eq` |
 
 In `Values`, the execution class and the expected slices are computed by the storage run on the
 members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
@@ -415,10 +430,11 @@ the same axes in different orders agree. `RunOptions.timedInvoke` adds the clock
 reported because clock values are free.
 
 `TransposeExecution.Setting.run` is a transpose call as a program over the state of a rank: source,
-storage, active layout, send and receive buffer, and the key that the plan caches. The local
-preflight reads this state and may change the key; then the ranks agree, and only after that the
-program packs, exchanges, unpacks and commits. The peer table comes from the two pencils
-(`planPeers_wellFormed`). `observe` reads the result, the data and the clocks of that program.
+storage, active layout, send and receive buffer, and the key that the plan caches. The headers agree
+first. The local preflight then reads this state and may change the key, the ranks agree, and only
+after that the program packs, exchanges, unpacks and commits. The peer table comes from the two
+pencils and the coordinates of the rank (`planPeers_wellFormed`). `observe` reads the result, the
+data and the clocks of that program, and which ranks passed their own checks.
 
 The array models take these as inputs: whether an allocation succeeds and with which error,
 whether MPI finds the communicators of several inputs congruent, the clocks, and the numbers that
@@ -437,6 +453,11 @@ stand for the layouts compared by `same_layout`. The remaining hypotheses are th
   every region as in bounds, because each is an intersection with the local box.
 - `agreePlan_offsets`: signs are `i8` values. An overflow of the descriptor length is not modeled.
 - `callback_boundary`: a completed receive has delivered its segment. MPI guarantees this.
+- `view_publicLocalAccess`, `view_write`: a slice has at most `usize::MAX` elements.
+- The pointwise contracts exclude allocation failures and callback panics, as the specification does.
+  They hold for every spatial offset that maps owned points below the local length.
+- `topologyNew_eq` ends before `MPI_Cart_create`. That call, the coordinates of a rank and the map
+  from coordinates to a rank are native. `auto` and `from_cartesian` are not modeled.
 
 ### Transform laws
 

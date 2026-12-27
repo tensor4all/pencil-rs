@@ -343,8 +343,8 @@ theorem call_accepted (mode : TransportMode) (inPlace : Bool) (r : Fin 2) :
   · rw [observe_timing T timedCall before (fun d => d.storage 99) r agree]; rfl
 
 /-- Rank 1 cannot reserve its requests, or holds a poisoned array. No storage changes and nothing is
-timed. The rejected preflight of rank 0 still stores its key, for extra count 2 and the lengths 8
-and 12. -/
+timed. Rank 0 passes its own preflight and stores its key, for extra count 2 and the lengths 8 and
+12, although the call is rejected. -/
 theorem call_rejected :
     let T := setting .pointToPoint true ![true, false]
     let run := T.run (fun s => (timedCall s).exec .pointToPoint true) before
@@ -368,13 +368,43 @@ theorem call_rejected :
   have p1 : (setting .allToAllv true fun _ => true).agreed
       (fun s => (timedCall s).exec .allToAllv true) poisoned 1 = .error .poisoned := by
     decide +kernel
-  have key : T.cached before 0 = some (2, 8, 12) := by decide +kernel
+  have key : T.cached (fun s => (timedCall s).exec .pointToPoint true) before 0 =
+      some (2, 8, 12) := by decide +kernel
   have r0 : run 0 = _ := T.run_error _ before 0 h0
   have r1 : run 1 = _ := T.run_error _ before 1 h1
   have b0 : bad 0 = _ := (setting .allToAllv true fun _ => true).run_error _ poisoned 0 p0
   have b1 : bad 1 = _ := (setting .allToAllv true fun _ => true).run_error _ poisoned 1 p1
   rw [r0, r1, b0, b1, observe_timing_error T timedCall before _ 0 h0]
   exact ⟨rfl, rfl, rfl, key, rfl, rfl, rfl, rfl⟩
+
+/-- Only rank 0 times the call: the operation words differ, so the headers do. Both ranks report the
+mismatch, nothing is timed, and no preflight has touched a cached key. An untimed call succeeds
+without fields. -/
+theorem timing_rejected (r : Fin 2) :
+    let T := setting .allToAllv false fun _ => true
+    let mixed : Fin 2 → TimedCall := ![timedCall 0, { timedCall 1 with timed := false }]
+    let untimed : Fin 2 → TimedCall := fun s => { timedCall s with timed := false }
+    let run := T.run (fun s => (mixed s).exec .allToAllv false) before r
+    run.1 = .error .collectiveDescriptorMismatch ∧ run.2.cache = none ∧
+      (observe T mixed before (fun d => d.storage 0) r).timing = none ∧
+      (T.run (fun s => (untimed s).exec .allToAllv false) before r).1 = .ok () ∧
+      (observe T untimed before (fun d => d.storage 0) r).timing = none := by
+  intro T mixed untimed run
+  have bad : ∀ r, T.agreed (fun s => (mixed s).exec .allToAllv false) before r =
+      .error .collectiveDescriptorMismatch := by decide +kernel
+  have key : ∀ r, T.cached (fun s => (mixed s).exec .allToAllv false) before r = none := by
+    decide +kernel
+  have good : ∀ r, T.agreed (fun s => (untimed s).exec .allToAllv false) before r =
+      T.check r (before r) := by decide +kernel
+  have passes : ∀ r, (T.check r (before r)).isOk = true := by decide +kernel
+  have h : run = _ := T.run_error _ before r (bad r)
+  cases ok : T.check r (before r) with
+  | error e => have := passes r; rw [ok] at this; cases this
+  | ok v =>
+    rw [h, observe_timing_error T mixed before _ r (bad r),
+      T.run_ok _ before r ((good r).trans ok), observe_timing T untimed before _ r
+          ((good r).trans ok)]
+    exact ⟨rfl, key r, rfl, rfl, rfl⟩
 
 /-- Rank 1 is about to run its callback: its unpacked values are the specified ones. -/
 theorem callback_witness (src : (Fin 1 → ℕ) → ℕ → ℕ) :

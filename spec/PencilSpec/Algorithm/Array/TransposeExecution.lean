@@ -297,7 +297,7 @@ structure RankState (α : Type) where
   data : Buffers α
   cache : Option (ℕ × ℕ × ℕ)
 
-/-- What the local preflight of one rank reads besides its state and the plan. -/
+/-- What one rank brings to a call besides its state and the plan. -/
 structure Local where
   usizeMax : ℕ
   countMax : ℕ
@@ -311,7 +311,7 @@ structure Local where
   extras : List ℕ × List ℕ
   /-- Whether the in-place array registers the destination layout. -/
   registered : Bool
-  /-- Whether the request vectors can be allocated. -/
+  /-- Whether the request vectors can be allocated; the agreement reads it, not the preflight. -/
   reserved : Bool
 
 /-- A transpose of `source` to `destination` on `k` ranks. -/
@@ -434,10 +434,12 @@ def commit (r : Fin k) (d : Buffers α) : Buffers α :=
 /-! ### The call -/
 
 /-- `execute_views_impl` and `execute_in_place_impl` on rank `r`, as a program over the rank's
-state. The local preflight replaces the cached key, also when the call is rejected. `?` leaves the
-program at the agreement. -/
+state. A header mismatch ends it before the local preflight. That preflight replaces the cached key,
+also when the agreement after it rejects the call. A rejected call ends before the first write. -/
 noncomputable def program [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α)
     (r : Fin k) : ExceptT TransposePreflightError (StateM (RankState α)) Unit := do
+  if ¬ headersEqual (fun s => (calls s).header) then
+    throw .collectiveDescriptorMismatch
   modify fun s => { s with
     cache := if T.reaches r s then cacheAfter (T.common r s) else s.cache }
   let _ ← (agreement T.mode calls (fun s => T.check s (before s))
@@ -457,31 +459,50 @@ def agreed [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState
     Fin k → Except TransposePreflightError (ℕ × ℕ) :=
   agreement T.mode calls (fun s => T.check s (before s)) fun s => (T.locals s).reserved
 
-/-- The cached key after the local preflight. -/
-def cached (before : Fin k → RankState α) (r : Fin k) : Option (ℕ × ℕ × ℕ) :=
-  if T.reaches r (before r) then cacheAfter (T.common r (before r)) else (before r).cache
+/-- The cached key after the call. -/
+def cached [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k) :
+    Option (ℕ × ℕ × ℕ) :=
+  if ¬ headersEqual (fun s => (calls s).header) then (before r).cache
+  else if T.reaches r (before r) then cacheAfter (T.common r (before r)) else (before r).cache
 
 lemma run_error [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     {e : TransposePreflightError} (h : T.agreed calls before r = .error e) :
-    T.run calls before r = (.error e, ⟨(before r).data, T.cached before r⟩) := by
+    T.run calls before r = (.error e, ⟨(before r).data, T.cached calls before r⟩) := by
   unfold agreed at h
-  unfold run program
-  rw [h]
-  rfl
+  unfold run program cached
+  by_cases header : headersEqual fun s => (calls s).header
+  · simp only [header, not_true, ite_false]
+    rw [h]
+    rfl
+  · have mismatch : agreement T.mode calls (fun s => T.check s (before s))
+        (fun s => (T.locals s).reserved) r = .error .collectiveDescriptorMismatch := by
+      cases T.mode <;> exact ite_eq_left header
+    obtain rfl := Except.error.inj (h.symm.trans mismatch)
+    simp only [header, not_false_eq_true, ite_true]
+    rfl
 
 lemma run_ok [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     {v : ℕ × ℕ} (h : T.agreed calls before r = .ok v) :
     T.run calls before r = (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r
-      (T.pack before r (before r).data))), T.cached before r⟩) := by
+      (T.pack before r (before r).data))), T.cached calls before r⟩) := by
   unfold agreed at h
-  unfold run program
+  unfold run program cached
+  have header : headersEqual fun s => (calls s).header := by
+    by_contra bad
+    have : agreement T.mode calls (fun s => T.check s (before s))
+        (fun s => (T.locals s).reserved) r = .error .collectiveDescriptorMismatch := by
+      cases T.mode <;> exact ite_eq_left bad
+    rw [this] at h; cases h
+  simp only [header, not_true, ite_false]
   rw [h]
   rfl
 
 /-- A call keeps the invariant of the cached key, also when it is rejected. -/
-theorem cached_ok (before : Fin k → RankState α) (r : Fin k) (ok : T.CacheOk r (before r).cache) :
-    T.CacheOk r (T.cached before r) := by
+theorem cached_ok [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (ok : T.CacheOk r (before r).cache) : T.CacheOk r (T.cached calls before r) := by
   unfold cached
+  split
+  · exact ok
   split
   · exact cacheAfter_wellFormed (T.common r (before r)) ok
   · exact ok
