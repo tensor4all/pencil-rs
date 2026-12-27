@@ -466,8 +466,9 @@ def hdf5Write (append : Bool) (key : String) (value : α) (s : Steps) :
   check s.finish
 
 /-- The lookup of `read_hdf5_inner`: the link, the original name, then the marker. Rust compares the
-type and the scalar attributes between the last two; here they belong to `Steps.transfer`, so a
-dataset that fails both checks has another error class. -/
+scalar attributes (version, ranks, type and width) between the last two; here they belong to
+`Steps.transfer`, so a dataset that fails there and at the marker has another error class. Both
+compare the shapes after the marker. -/
 def findDataset (file : Hdf5File α) (key : String) : Except NamedError α :=
   match file.find? fun d => d.link == hexLink key with
   | none => .error .notFound

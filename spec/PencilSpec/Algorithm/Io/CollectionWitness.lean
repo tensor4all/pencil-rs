@@ -154,8 +154,8 @@ theorem mpi_rejected :
     onMpi (mpiRead "b" {}) one = (.error .notFound, some [("a", 1)]) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
-/-- A read of a present record that fails before the open, at the open, in the transfer or in the
-cleanup, and a read without a file. -/
+/-- A read with an empty name, a read of a present record that fails before the open, at the open, in
+the transfer or in the cleanup, and a read without a file. -/
 theorem mpiRead_rejected :
     onMpi (mpiRead "" {}) one = (.error .invalidName, some [("a", 1)]) ∧
     onMpi (mpiRead "a" { prepared := .error .sizeLimit }) one =
@@ -223,9 +223,9 @@ open SerialPersistence PencilSpec.Algorithm.Array.ArrayLayout
 /-- Two bytes per value. -/
 def twoBytes (value : ℕ) : List UInt8 := [UInt8.ofNat value, 0]
 
-/-- A `2 × 3` slice with the first axis fastest. Index `(1, 0)` is value 1, and `(0, 1)` is value 2.
-Reading with the wrong width gives another value. The model has no rejection: `layout` checks shape
-and length before it. -/
+/-- A `2 × 3` slice with the first axis fastest. Slot `k` holds `10 + k`: index `(1, 0)` is slot 1,
+and `(0, 1)` is slot 2. Reading with the wrong width gives another value. The model has no
+rejection: `layout` checks shape and length before it. -/
 theorem serial_witness :
     let packed := serialPack twoBytes (fun k => 10 + k) (dims ![2, 3] []).prod
     let decode := fun bytes : List UInt8 => (bytes.headD 0).toNat

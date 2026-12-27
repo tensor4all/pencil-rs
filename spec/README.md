@@ -479,9 +479,10 @@ names are UTF-8 strings in Rust and bytes here.
 A reader in `HeaderDecisions` takes the words of a file as they are stored. These results are inputs:
 whether the magic is right; for MPI v1 whether the reserved word is zero; for the chunked format
 whether the length and rank words are valid and whether the other bytes equal the table that the
-reader rebuilds; and for HDF5 whether the shape attributes exist with the right lengths and pass
+reader rebuilds; and for HDF5 whether the shape attributes can be read, with the right type and lengths, and pass
 `metadata_acceptance`. The parallel HDF5 reader has already agreed the attributes, so they are equal
-on all ranks. The arrays of an MPI v1 file have the lengths that its rank words state. The decision
+on all ranks. The arrays of a stored MPI v1 file have the lengths that its rank words state;
+`V1File` does not enforce this, so the theorems also cover files that cannot exist. The decision
 theorems are for a file that is right except for its marker and type, because the specification fixes
 no other order. Failed native reads and allocations are not modeled. `Impl` proves that the
 extracted kernels compute the marker (`commit_state_refines_commitState`) and the MPI v1 prefix checks
@@ -497,9 +498,11 @@ A named collection is a program over the file: its committed records, and for MP
 follow them. The steps between the name and the open, whether the native open works, the transfer
 with what a failed one leaves behind, and the cleanup are inputs. `nativeOpen` states what is assumed
 about `MPI_File_open` and `H5Fcreate`: with the exclusive flag, an existing file is refused and not
-changed. An HDF5 append opens the file twice, and one input decides both opens. In an HDF5 read, the
-model reports a type or shape mismatch after the marker, and Rust before it; a successful read passes
-both. `hdf5Write_contract` assumes that every link is the hexadecimal form of its name, which
+changed. An HDF5 append opens the file twice, and one input decides both opens. In an HDF5 read,
+the model reports a mismatch of the scalar attributes (version, ranks, type and width) after the
+marker, and Rust before it. Both compare the shapes after the marker, and a successful read passes all
+of these checks. The flags of a creating open are copied from `ffi.rs` and `serial_hdf5.rs`
+(`mpiFlags`, `hdf5CreateFlags`). `hdf5Write_contract` assumes that every link is the hexadecimal form of its name, which
 every write keeps.
 
 `mpiSession_options` models the methods of `MpiFileSession` as calls that assign no option field.

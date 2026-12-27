@@ -70,6 +70,7 @@ def chunked : ChunkedHeader := ⟨true, 4, true, 10, 8, true, 1, true⟩
 /-- The chunked reader checks the type before the marker. -/
 theorem chunked_witness : chunked.read = .ok () ∧
     { chunked with lengthsOk := false }.read = .error (.failed .invalidFile) ∧
+    { chunked with ranksOk := false }.read = .error (.failed .invalidFile) ∧
     { chunked with code := 1, marker := 0 }.read = .error .unsupportedScalar ∧
     { chunked with marker := 0 }.read = .error (.failed .invalidFile) ∧
     { chunked with tableOk := false }.read = .error (.failed .invalidFile) := by
