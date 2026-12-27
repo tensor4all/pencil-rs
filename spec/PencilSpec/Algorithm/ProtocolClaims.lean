@@ -11,6 +11,8 @@ import PencilSpec.Algorithm.Io.IoSession.Mutations
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions
+import PencilSpec.Algorithm.Fft.PlanBuild
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -696,6 +698,154 @@ theorem collection_values [NeZero n] (s : Setup n m (ℕ → ℂ)) (B b : CBatch
     v s B b reach X input
 
 end FftValues
+
+namespace FftPlans
+open PencilSpec.Algorithm.Array.TransposeDistributed (Pencil)
+open PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.FftApi
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute (StageLayout)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute (RouteParts unifiedBuildRoute)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution (orientationOf)
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
+open PencilSpec.Algorithm.Fft.PlanRequest PencilSpec.Algorithm.Fft.PlanBuild
+open PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions
+
+variable {N M n : ℕ} {α : Type}
+
+theorem resolveRequest_valid (global : Coord N) (axes : List ℤ) (shape : Option (List ℕ))
+    (family : Family) (extra : List ℕ) (q : Request N) (pos : ∀ a, 0 < global a)
+    (ok : resolveRequest global axes shape family = .ok q) (ne : q.listed ≠ [])
+    (lens : ∀ kind norm, q.transform = .r2r kind norm → ∀ a ∈ q.listed,
+      (kind a).ValidLen (q.full a)) :
+    ∃ nd : q.listed.Nodup,
+      let p := q.plan nd ne extra
+      (∀ a, 0 < p.full a) ∧ ValidRequest p axes shape family.kinds ∧ p.endpoint .forward = global :=
+  PencilSpec.Algorithm.Fft.PlanRequest.resolveRequest_valid global axes shape family extra q pos ok
+      ne lens
+
+theorem resolveRequest_c2rShapeError (global : Coord N) (axes : List ℤ) (shape : Option (List ℕ))
+    (norm : FftNorm) (l : List (Fin N)) (hr : resolveAxes N axes = some l) (ne : l ≠ []) :
+    (match resolveRequest global axes shape (.irfftn norm) with
+      | .ok _ => none
+      | .error e => some e) = c2rShapeError global l shape :=
+  PencilSpec.Algorithm.Fft.PlanRequest.resolveRequest_c2rShapeError global axes shape norm l hr ne
+
+theorem geometryError_eq_inputError (topo : ℕ) (P : Pencil N M) :
+    geometryError (layoutOf P) = inputError (specLayout topo P) :=
+  PencilSpec.Algorithm.Fft.PlanRequest.geometryError_eq_inputError topo P
+
+theorem buildCore_ok_iff [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) (q : Request N) (parts : RouteParts N M) :
+    buildCore calls res r = .ok (q, parts) ↔ CallsAgree calls res ∧
+      (∀ s, ∃ q b parts, RankOk (calls s) res s q b parts) ∧
+      ∃ b, RankOk (calls r) res r q b parts :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_ok_iff calls res r q parts
+
+theorem buildCore_valid [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) (q : Request N) (parts : RouteParts N M) (topo : ℕ)
+    (built : buildCore calls res r = .ok (q, parts)) :
+    ∃ (nd : q.listed.Nodup) (ne : q.listed ≠ []),
+      let c := calls r
+      let p := q.plan nd ne c.extra
+      ValidPlan p (specLayout topo c.input) ∧
+        ValidRequest p c.axes c.shape c.family.kinds ∧
+        inputError (specLayout topo c.input) = none ∧
+        unifiedBuildRoute (layoutOf c.input) p.axes p.nonempty (orientationOf p.transform)
+          (p.full (p.axes.getLast p.nonempty)) c.permuteDims = some parts :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_valid calls res r q parts topo built
+
+theorem buildCore_succeeds [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (topo : ℕ) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ q b, (calls s).resolve = .ok (q, b) ∧
+      ∀ parts, (calls s).route q none = .ok parts →
+      (calls s).prepare q parts res.usizeMax (res.prepare s) = .ok ())
+    (geometry : ∀ s, inputError (specLayout topo (calls s).input) = none)
+    (routed : ∀ s, res.route s = none) (moved : ∀ s, res.transitions s = none) (r : Fin n) :
+    ∃ v, buildCore calls res r = .ok v :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_succeeds calls res topo agree requests geometry
+      routed moved r
+
+theorem buildCore_header_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) (mixed : ¬ HeaderAgrees calls) : buildCore calls res r = .error .otherPreflight :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_header_error calls res r mixed
+
+theorem buildCore_request_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) (header : HeaderAgrees calls) (bad : ∃ s e, (calls s).resolve = .error e) :
+    buildCore calls res r = .error (reported (calls r).resolve) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_request_error calls res r header bad
+
+theorem buildCore_descriptor_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (header : HeaderAgrees calls)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (bad : ¬ CallsAgree calls res) : buildCore calls res r = .error .otherPreflight :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_descriptor_error calls res r header requests bad
+
+theorem buildCore_route_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) (agree : CallsAgree calls res) (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (bad : ∃ s e, rankRoute calls res s = .error e) :
+    buildCore calls res r = .error (reported (rankRoute calls res r)) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_route_error calls res r agree requests bad
+
+theorem buildCore_input_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (topo : ℕ) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a) (e : Error)
+    (bad : inputError (specLayout topo (calls r).input) = some e) :
+    buildCore calls res r = .error e :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_input_error calls res topo r agree requests e bad
+
+theorem buildCore_prepare_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) (agree : CallsAgree calls res) (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (bad : ∃ s e, rankPrepare calls res s = .error e) :
+    buildCore calls res r = .error (reported (rankPrepare calls res r)) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_prepare_error calls res r agree requests routes bad
+
+theorem buildCore_transition_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (bad : ∃ s e, res.transitions s = some e) :
+    buildCore calls res r = .error ((res.transitions r).getD .otherPreflight) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_transition_error calls res r agree requests routes
+      prepared bad
+
+theorem entryAt_engineAgreement [NeZero n] (calls : Fin n → RankCall)
+    (ok : entryAt calls 0 = none) : EngineAgreement fun r => (calls r).engine :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions.entryAt_engineAgreement calls ok
+
+theorem validateErr_overlapContract (c : RankCall) :
+    OverlapContract c.inPlace c.overlap c.desc.method c.validateErr :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.RankCall.validateErr_overlapContract c
+
+theorem mixed_timing_rejected [NeZero n] (calls : Fin n → RankCall) (r : Fin n)
+    (mixed : (calls r).timing ≠ (calls 0).timing) :
+    standaloneEntryAt calls = some .otherPreflight :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions.mixed_timing_rejected calls r mixed
+
+theorem mixed_timing_rejected_collection [NeZero n] (calls : Fin n → RankCall) (r s : Fin n)
+    (mixed : (calls r).timing ≠ (calls 0).timing) : entryAt calls s ≠ none :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions.mixed_timing_rejected_collection calls r
+      s mixed
+
+theorem timedInvoke_reply (j : Job n α) (asked : Fin n → Bool) (clock : Fin n → ℕ → ℕ)
+    (x : Fin n → Member α) (ws : Fin n → Ws) :
+    (timedInvoke j asked clock x ws).1 = j.invoke x ws :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions.timedInvoke_reply j asked clock x ws
+
+theorem timedInvoke_timingContract [NeZero n] (j : Job n α) (calls : Fin n → RankCall)
+    (clock : Fin n → ℕ → ℕ) (x : Fin n → Member α) (ws : Fin n → Ws) :
+    let job := j.withEntry calls
+    let out := timedInvoke job (fun r => (calls r).timing) clock x ws
+    TimingContract (calls 0).timing (succeeded out.1)
+      (fun r => clock r job.route.length - clock r 0) out.2 (out.1.postStates x ws).1
+      (fun r => Completed job.run (x r) (job.expected r)) :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions.timedInvoke_timingContract j calls clock
+      x ws
+
+end FftPlans
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution

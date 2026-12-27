@@ -357,7 +357,7 @@ theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
     have hip : (calls q).inPlace = (calls 0).inPlace := congrArg Run.inPlace hrun
     have hov : (calls q).overlap = (calls 0).overlap := congrArg Run.overlap hrun
     have hmeth : (calls q).desc.method = (calls 0).desc.method := congrArg Run.method hrun
-    simp [RankCall.validateErr, hip, hov, hmeth]
+    simp [RankCall.validateErr_eq, hip, hov, hmeth]
   have hspec (r : Fin n) : out r =
       if ¬ ∀ q, word q = word 0 then some .otherPreflight
       else match (calls r).validateErr with
@@ -381,11 +381,12 @@ theorem fusedDescriptorAndPreflight_eq_withEntry_invoke [NeZero n]
         have hov' : overlapUnsupported j'.run.inPlace j'.run.overlap j'.run.method = true := hov
         simp [Job.pre, runPreflightError, resourceError, hst, hov']
       exact hrejIff (fun _ => .unsupported)
-        (fun r => by rw [hspec r, ite_eq_right (not_not.mpr hw), hvalAgreed hw r]; simp [RankCall.validateErr, hov])
+        (fun r => by rw [hspec r, ite_eq_right (not_not.mpr hw), hvalAgreed hw r]
+                     simp [RankCall.validateErr_eq, hov])
         (by unfold Job.invoke; simp [hagr, hpreUnsup])
     | false =>
       have hvalNone (r : Fin n) : (calls r).validateErr = none := by
-        rw [hvalAgreed hw r]; simp [RankCall.validateErr, hov]
+        rw [hvalAgreed hw r]; simp [RankCall.validateErr_eq, hov]
       by_cases hpre : ∀ q, j'.pre x ws q = none
       · have hout (r : Fin n) : out r = none := by
           rw [hspec r, ite_eq_right (not_not.mpr hw), hvalNone r, ite_eq_left hpre]

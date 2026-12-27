@@ -235,7 +235,7 @@ def Inv : Machine n m α → Prop
 theorem entryAt_not_peer (r : Fin n) (e : CollectionError) (h : entryAt s.calls r = some e) (i : ℕ) :
     e ≠ .peerExecution i := by
   revert h
-  simp only [entryAt]
+  simp only [entryAt, RankCall.validateErr_eq]
   split_ifs <;> intro h <;> cases h <;> simp
 
 theorem column_eq {b0 b : CBatch n m α} {k : ℕ} (h : k < m)
@@ -318,8 +318,8 @@ theorem reachable_inv {a : Machine n m α} (h : (system s).Reachable a) : Inv s 
     refine ⟨prep, usable, h, by simp [CBatch.update, nextEq, work], fun r j hj => ?_,
       fun r j hj => ?_⟩
     · by_cases eq : j = ⟨k, h⟩
-      · subst eq; obtain ⟨-, -, -, -, -, -, kindOk, yEq, -⟩ := c.2.1 r
-        simpa [CBatch.update, yEq, Setup.job, CBatch.column, after r ⟨k, h⟩ le_rfl] using kindOk
+      · subst eq; obtain ⟨-, -, -, -, -, -, -, yEq, -⟩ := c.2.1 r
+        simp [CBatch.update, yEq, Setup.job, CBatch.column, after r ⟨k, h⟩ le_rfl]
       · simpa [CBatch.update, eq] using before r j (Nat.lt_of_le_of_ne (Nat.lt_succ_iff.mp hj) (Fin.val_ne_of_ne eq))
     · have ne : j ≠ ⟨k, h⟩ := fun e => by subst e; simp at hj
       simpa [CBatch.update, ne] using after r j (by omega)

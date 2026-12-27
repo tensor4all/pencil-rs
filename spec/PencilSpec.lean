@@ -54,6 +54,9 @@ import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteRefinement
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRun
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
 import PencilSpec.Algorithm.Fft.R2rRequest
+import PencilSpec.Algorithm.Fft.PlanRequest
+import PencilSpec.Algorithm.Fft.PlanBuild
+import PencilSpec.Algorithm.Fft.PlanWitness
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
@@ -61,6 +64,7 @@ import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions
 import PencilSpec.Algorithm.Array.Collectives
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Algorithm.Array.P2pOverlap.Observation
