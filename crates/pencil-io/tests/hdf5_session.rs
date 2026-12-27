@@ -7,6 +7,7 @@ use pencil_io::{
     Hdf5FileSession, Hdf5ReadOptions, Hdf5SessionError, Hdf5WriteOptions, IoElement, IoError,
     MpiIoMode, MpiIoOptions,
 };
+use std::io::Write as _;
 use std::path::Path;
 
 #[path = "support/hdf5_fixtures.rs"]
@@ -147,7 +148,10 @@ fn persistent_native_hierarchy_and_protocol() {
         if mode == "finalized" {
             drop(universe);
         }
-        eprintln!("session child {mode}: entering unclosed Drop");
+        // One write: `eprintln!` splits the line, and the MPI_Abort banner can land in between.
+        std::io::stderr()
+            .write_all(format!("session child {mode}: entering unclosed Drop\n").as_bytes())
+            .unwrap();
         drop(session);
         std::process::exit(86);
     }
