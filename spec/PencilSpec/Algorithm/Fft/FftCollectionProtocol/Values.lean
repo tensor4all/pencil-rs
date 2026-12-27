@@ -276,8 +276,9 @@ theorem invoke_unwound_singleRun [NeZero n] (j : Job n (ℕ → ℂ)) (x : Fin n
     runContract_lift c (fun _ => by simp) _ _ _ _ (fun h => by simp at h)⟩
 
 omit [NeZero N] in
-/-- An engine rejection is not a `SingleRun`, which fixes the provider and engine to the serial CPU
-defaults. `CheckedStandaloneCall` covers it. -/
+/-- An engine that is rejected as `.unsupported` is not a `SingleRun`, which fixes the provider and
+engine to the serial CPU defaults. `CheckedStandaloneCall` covers it. A broken engine reports
+`.otherPreflight`, which `RunContract` accepts on every rank. -/
 theorem singleRun_false_on_engine_rejection (p : Plan N) (run : Run) (kind : Execution)
     (x : Member (Fin p.extra.prod → Field N)) (ws : Workspace) (exec : ExecutionFor p run.dir kind)
     (passed : resourceError run (kind == .sameType) x ws = none) :
@@ -330,7 +331,7 @@ theorem member_singleRun [NeZero n] (s : Setup n m (ℕ → ℂ)) (B b : CBatch 
     (fun _ r => work ▸ usable r) ran Xs Xd input
   exact ⟨Yd, stored, fun r => by rw [← same r]; exact single r⟩
 
-/-- **A collection in which every member ran** has the values of the specification, and its
+/-- **A collection in which every member succeeded** has the values of the specification, and its
 destinations store the transforms of its inputs `X`. -/
 theorem collection_values [NeZero n] (s : Setup n m (ℕ → ℂ)) (B b : CBatch n m (ℕ → ℂ))
     (reach : (system (setupWithValues v s B)).Reachable (.executing B b m))

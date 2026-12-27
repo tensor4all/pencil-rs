@@ -367,13 +367,15 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `ExecutionFor` | `Values.kind_executionFor` |
 | `SingleRun` | `Values.invoke_singleRun`, `Values.invoke_unwound_singleRun`, `Values.member_singleRun` |
 | `CollectionValues` | `Values.collection_values` |
+| `OwnershipContract` | part of `SingleRun` |
 
 In `Values`, the execution class and the expected slices are computed by the storage run on the
 members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
-panics is a `SingleRun` on logical fields that its buffers store. A preflight rejection stays with
-`CheckedStandaloneCall`: `singleRun_false_on_engine_rejection` shows that `SingleRun` cannot
-describe an engine error, because it fixes the serial CPU engine. Members that never ran keep the
-collection contract of `Safety`.
+panics is a `SingleRun` on logical fields that its buffers store. `collection_values` covers a
+collection in which every member succeeded; the other members keep the collection contract of
+`Safety`. Preflight rejections stay with `CheckedStandaloneCall`, because `SingleRun` fixes the
+serial CPU engine: `singleRun_false_on_engine_rejection` shows that it is false when an engine is
+rejected as `.unsupported`.
 
 ### Transform laws
 
