@@ -292,8 +292,8 @@ theorem view_publicLocalAccess (axes : Fin N → List β) :
     · congr 1; exact slot.symm
 
 include slice built hc in
-/-- **`MutableViewWrite`**: a write through `get_global_mut` succeeds exactly at an owned index, and
-updates only its slot. -/
+/-- **`MutableViewWrite`**: a write through `get_global_mut` succeeds exactly at an owned index with
+valid extra indices, and updates only its slot. -/
 theorem view_write (g : Fin N → ℕ) (e : List ℕ) (value : α) :
     ∃ (L : PencilSpec.Spec.Array.Distribution.LocalStorageLayout (Point P.toPencilDist c extra)
         (P.layout c).localLen extra.prod) (length : storage.length =

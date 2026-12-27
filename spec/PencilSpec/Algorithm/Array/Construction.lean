@@ -483,8 +483,8 @@ lemma rangesAt_size (countMax : ℕ) (shape : Fin N → ℕ) (grid coords : List
     · rw [scatter_off axes injective _ _ a (not_exists.mp cut)]; simp
 
 /-- `Pencil::new_permuted`. A permutation is validated before, by its own constructor. `coords` are
-the coordinates of the calling rank. The last branch is unreachable: `Decomposition::new` returns
-`M` axes below `N`. -/
+the coordinates of the calling rank. For `M` axes, which Rust's array type guarantees, the last
+branch is unreachable: `Decomposition::new` returns `M` axes below `N`. -/
 def pencilNew (usizeMax countMax N M : ℕ) (shape axes grid coords : List ℕ) :
     Option PencilValidationError :=
   if M = 0 ∨ M > N then some (.invalidDimensionRelation N M)

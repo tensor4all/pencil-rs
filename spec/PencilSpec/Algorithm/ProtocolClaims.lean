@@ -20,6 +20,7 @@ import PencilSpec.Algorithm.Array.SpatialRemap.Agreement
 import PencilSpec.Algorithm.Array.LocalAccess
 import PencilSpec.Algorithm.Array.Construction
 import PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed
+import PencilSpec.Algorithm.Io.AgreementEntry
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -1304,6 +1305,98 @@ theorem pencilNewDefault_eq (usizeMax countMax N M : ℕ) (pos : 0 < usizeMax)
     hShape hGrid hCoords
 
 end ArrayConstruction
+
+namespace IoAgreement
+open PencilSpec.Spec.Io.IoPersistence
+open PencilSpec.Algorithm.Io.IoControls (hintsValid)
+open PencilSpec.Algorithm.Io.IoSession.NamedScan (validName)
+open PencilSpec.Algorithm.Io.Agreement PencilSpec.Algorithm.Io.AgreementEntry
+
+variable {n : ℕ} {σ : Type} [NeZero n]
+
+theorem descriptorAgreement_contract (access : Access) (calls : Fin n → Primary) :
+    FullDescriptorAgreementContract access (fun s => (calls s).input)
+      fun r => gate access.boundary (descriptorAgreement calls r) :=
+  PencilSpec.Algorithm.Io.Agreement.descriptorAgreement_contract access calls
+
+theorem descriptorAgreement_ok (calls : Fin n → Primary) (r : Fin n) :
+    descriptorAgreement calls r = .ok () ↔
+      (∀ s, (calls s).input.localError = none) ∧ Agrees (fun s => (calls s).operation) ∧
+      ¬ PublicTotalDescriptorMax < n * (calls 0).input.byteLen ∧
+      (∀ s, (calls s).allocates = true) ∧ Agrees fun s => (calls s).input.payload :=
+  PencilSpec.Algorithm.Io.AgreementEntry.descriptorAgreement_ok calls r
+
+theorem descriptorAgreement_prepared (access : Access) (calls : Fin n → Primary)
+    (operation : Agrees fun s => (calls s).operation)
+    (built : ∀ s, (calls s).build.isOk = true)
+    (length : Agrees fun s => (calls s).input.payload.length)
+    (total : n * (calls 0).input.payload.length ≤ PublicTotalDescriptorMax)
+    (allocates : ∀ s, (calls s).allocates = true) :
+    ∃ result : Fin n → Gate,
+      DescriptorAgreement access (fun s => (calls s).input.payload) result ∧
+      ∀ r, (result r).toPreAgreement =
+        some (gate access.boundary (descriptorAgreement calls r)) :=
+  PencilSpec.Algorithm.Io.AgreementEntry.descriptorAgreement_prepared access calls operation built
+    length total allocates
+
+omit [NeZero n] in
+theorem hintsOk_iff (maxKey maxVal : ℕ) (hints : List (Bytes × Bytes)) :
+    Controls.hintsOk maxKey maxVal none hints = true ↔ hintsValid maxKey maxVal hints :=
+  PencilSpec.Algorithm.Io.Agreement.Controls.hintsOk_iff maxKey maxVal hints
+
+theorem agreeControls_contract (calls : Fin n → Controls) :
+    OptionsControlAgreementContract (fun s => (calls s).input)
+      fun r => gate .fileOpen (agreeControls calls r) :=
+  PencilSpec.Algorithm.Io.Agreement.agreeControls_contract calls
+
+theorem agreeControls_ok (calls : Fin n → Controls) (r : Fin n) :
+    agreeControls calls r = .ok () ↔
+      (∀ s, (calls s).input.localError.isNone = true) ∧
+      Agrees (fun s => (calls s).input.sizeBytes) ∧
+      ¬ PublicTotalDescriptorMax < n * (calls 0).input.sizeBytes.getD 0 ∧
+      (∀ s, (calls s).allocates = true) ∧ Agrees fun s => (calls s).bytes :=
+  PencilSpec.Algorithm.Io.AgreementEntry.agreeControls_ok calls r
+
+theorem agreeBytes_eq (bytes : Fin n → Bytes) (r : Fin n) [Decidable (ChunkedByteAgreement bytes)] :
+    agreeBytes bytes r = if ChunkedByteAgreement bytes then .ok ()
+      else .error .collectiveDescriptorMismatch :=
+  PencilSpec.Algorithm.Io.Agreement.agreeBytes_eq bytes r
+
+theorem agreePath_contract (calls : Fin n → CatalogPathInput) :
+    CatalogPathAgreementContract calls fun r => gate .fileOpen (agreePath calls r) :=
+  PencilSpec.Algorithm.Io.Agreement.agreePath_contract calls
+
+theorem agreeName_contract (access : Access) (names : Fin n → Bytes)
+    (valid : ∀ s, validName (names s) = true) (ranks : n ≤ 65536) :
+    ∃ result, KeyAgreement (.flatName access) names result ∧
+      ∀ r, keyGate access.boundary (agreeName names r) = some (result r) :=
+  PencilSpec.Algorithm.Io.Agreement.agreeName_contract access names valid ranks
+
+theorem agreeSessionKey_contract (keys : Fin n → Bytes)
+    (limit : ∀ s, (keys s).length ≤ 64 * 1024) : ∃ result, KeyAgreement .hdf5Group keys result ∧
+      ∀ r, keyGate .memberAccess (agreeSessionKey keys r) = some (result r) :=
+  PencilSpec.Algorithm.Io.Agreement.agreeSessionKey_contract keys limit
+
+theorem entry_run (calls : Fin n → Call)
+    (later : Fin n → ExceptT PreAgreementError (StateM σ) Unit) (r : Fin n) (before : σ) :
+    (entry calls later r).run before = match gates calls r with
+      | .error e => (.error e, before)
+      | .ok _ => (later r).run before :=
+  PencilSpec.Algorithm.Io.AgreementEntry.entry_run calls later r before
+
+theorem entry_rejected (calls : Fin n → Call)
+    (later : Fin n → ExceptT PreAgreementError (StateM σ) Unit) (r : Fin n) (before : σ)
+    (boundary : Boundary) (e : PreAgreementError)
+    (rejected : fullDescriptorGate .single (fun s => (calls s).descriptor.input) r =
+      .rejectBefore boundary e) :
+    boundary = .fileOpen ∧ (entry calls later r).run before = (.error e, before) :=
+  PencilSpec.Algorithm.Io.AgreementEntry.entry_rejected calls later r before boundary e rejected
+
+theorem gates_uniform (calls : Fin n → Call) (r s : Fin n) (passed : gates calls r = .ok ()) :
+    gates calls s = .ok () :=
+  PencilSpec.Algorithm.Io.AgreementEntry.gates_uniform calls r s passed
+
+end IoAgreement
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution

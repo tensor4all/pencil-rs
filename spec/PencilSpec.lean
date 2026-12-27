@@ -77,6 +77,9 @@ import PencilSpec.Algorithm.Array.LocalAccess
 import PencilSpec.Algorithm.Array.Construction
 import PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed
 import PencilSpec.Algorithm.Array.AccessWitness
+import PencilSpec.Algorithm.Io.Agreement
+import PencilSpec.Algorithm.Io.AgreementEntry
+import PencilSpec.Algorithm.Io.AgreementWitness
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Algorithm.Array.P2pOverlap.Observation
 import PencilSpec.Algorithm.Array.P2pOverlap.Progress
