@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Lean-free consistency check for spec/aeneas_kernels.tsv (schema, SHA-256 manifests,
-# Aeneas banners/orphans, and formal-spec.yml push/pull_request paths). Catches accidental
+# Aeneas banners/orphans, formal-spec.yml push/pull_request paths) plus the #445 Rust audit of
+# spec/impl_coverage.tsv (impl_coverage_rust.py). Catches accidental
 # drift; authenticity relies on registry review and local `extract_aeneas.sh --check`.
 
 CDPATH='' cd -- "$(dirname -- "$0")/.."
@@ -48,5 +49,6 @@ while IFS= read -r -d '' path; do
 done < <(find spec/PencilSpec \( -name '*.lean' -o -name '*.sha256' \) -print0)
 
 python3 -B spec/aeneas_registry.py check-workflow
+python3 -B spec/impl_coverage_rust.py
 
 echo "Aeneas manifests consistent: $(wc -l <<<"$rows" | tr -d ' ') registered kernel(s)."

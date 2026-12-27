@@ -725,3 +725,38 @@ branch by hand:
 ```sh
 gh workflow run formal-spec.yml --ref <branch>
 ```
+
+### Coverage ledger (#445)
+
+[`impl_coverage.tsv`](impl_coverage.tsv) has one row per obligation: an
+`Algorithm` definition, the production Rust entry point that implements it, the
+compared observation and its domain. Each row is `refined`, `glue:<kind>`,
+`trusted:<reason>`, `pending` (with the PR of #445 that closes it) or, for
+proof vocabulary, `vocab`. PR 0 seeds every `rust`, `proto` and `native` row as
+`pending`, including rows whose kernels are refined today: a row becomes
+`refined` only with one `final` `Impl` theorem that mentions the definition and
+every listed kernel, and a test that calls the entry and kills a kernel mutant.
+
+- [`impl_coverage_audit.sh`](impl_coverage_audit.sh) (run by `verify_lean.sh`)
+  checks that the ledger lists exactly the qualifying `Algorithm` declarations
+  (cross-checked against a static count of source headers), that no `Algorithm`
+  definition is `private`, the closed lists of statuses, reasons, glue kinds and
+  targets, the cited theorems and kernels, the `local`/`composed` pairs of
+  [`impl_coverage_pairs.tsv`](impl_coverage_pairs.tsv), and the statement
+  snapshot [`impl_coverage_finals.tsv`](impl_coverage_finals.tsv)
+  (`--update-finals` regenerates it). The fixtures of
+  [`impl_coverage_fixtures.py`](impl_coverage_fixtures.py) run in the same Lean
+  process. `SKIP_IMPL_COVERAGE=1` skips the ledger audit.
+- [`impl_coverage_rust.py`](impl_coverage_rust.py) (run by
+  `check_aeneas_manifests.sh`) checks kernels, call chains, tests and dead-code
+  allowances against the Rust sources with test code stripped.
+- [`ledger_ratchet.py`](ledger_ratchet.py) (run by the `rust` CI job) compares
+  the ledger with its base revision. Removing or narrowing an obligation,
+  downgrading a row, changing its entry or test, or changing a `final`
+  statement needs a line in
+  [`impl_coverage_changes.tsv`](impl_coverage_changes.tsv) added by the same
+  change and maintainer approval. `--touched` lists rows whose dependencies
+  changed, for which the PR reruns the row's mutation check or entry test.
+
+These checks are bookkeeping: review still decides whether a `final` theorem is
+a refinement.

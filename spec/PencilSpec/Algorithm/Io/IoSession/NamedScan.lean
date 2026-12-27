@@ -25,7 +25,7 @@ def validName (name : Bytes) : Bool :=
   !name.isEmpty && decide (name.length ≤ PublicNamedKeyMax) && !name.contains 0 &&
     (String.fromUTF8? ⟨name.toArray⟩).isSome
 
-private def checkedScalar (f : Fields) : Option (ℕ × Bool) := do
+def checkedScalar (f : Fields) : Option (ℕ × Bool) := do
   guard (validName f.name)
   guard (f.typ ≤ wordMax ∧ f.width ≤ wordMax)
   guard ((f.global ++ f.extra).all (· ≤ wordMax))
@@ -516,11 +516,11 @@ theorem scanRoot_uncommitted_retired_is_tail {c : Container} {n p seen limit byt
 
 /-! ## Catalog wire encoding -/
 
-private def put : ℕ → ℕ → Bytes
+def put : ℕ → ℕ → Bytes
   | 0, _ => []
   | n+1, x => UInt8.ofNat x :: put n (x / 256)
 
-private def get : ℕ → Bytes → Option (ℕ × Bytes)
+def get : ℕ → Bytes → Option (ℕ × Bytes)
   | 0, bs => some (0, bs)
   | _+1, [] => none
   | n+1, b :: bs => (get n bs).map fun (x, rest) => (b.toNat + 256 * x, rest)
@@ -536,9 +536,9 @@ private theorem get_put (n x : ℕ) (bs : Bytes) (bound : x < 256^n) :
     simp only [Option.map_some, UInt8.toNat_ofNat']
     rw [show 2^8 = 256 by decide, Nat.mod_add_div]
 
-private def words (xs : List ℕ) : Bytes := xs.flatMap (put 8)
+def words (xs : List ℕ) : Bytes := xs.flatMap (put 8)
 
-private def readWords : ℕ → Bytes → Option (List ℕ × Bytes)
+def readWords : ℕ → Bytes → Option (List ℕ × Bytes)
   | 0, bs => some ([], bs)
   | n+1, bs => do
     let (x, rest) ← get 8 bs

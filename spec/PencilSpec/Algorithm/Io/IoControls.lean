@@ -414,9 +414,6 @@ theorem hintsValid_strict_order {maxKey maxVal : ℕ} {hints : List (Bytes × By
 def catalogEntryBytes (nameLen spatial extraRank : ℕ) : ℕ :=
   48 + nameLen + 8 * (spatial + extraRank)
 
-open private PencilSpec.Algorithm.Io.IoSession.NamedScan.words
-  PencilSpec.Algorithm.Io.IoSession.NamedScan.put from PencilSpec.Algorithm.Io.IoSession.NamedScan
-
 private theorem catalog_put_length (n x : ℕ) :
     (PencilSpec.Algorithm.Io.IoSession.NamedScan.put n x).length = n := by
   induction n generalizing x with

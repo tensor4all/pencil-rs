@@ -57,7 +57,7 @@ write_mod() {
 }
 
 expect_rejected() {
-  check_rejection "$1" "$2" "$3" "${4:-}" bash verify_lean.sh
+  check_rejection "$1" "$2" "$3" "${4:-}" env SKIP_IMPL_COVERAGE=1 bash verify_lean.sh
 }
 
 expect_static_rejected() {
@@ -133,7 +133,7 @@ end PencilSpec.Algorithm.SpecWrapper
 LEAN
 write_mod "$case_dir" Impl/AlgorithmWrapper \
   $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.AlgorithmWrapper\nend PencilSpec.Impl.AlgorithmWrapper'
-if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
+if (cd "$case_dir" && SKIP_IMPL_COVERAGE=1 SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
   printf 'valid_wrappers: accepted by moduleData imports\n'
   rm -rf -- "$case_dir"
 else
@@ -347,7 +347,8 @@ expect_rejected tests_orphan_module "$case_dir" \
 new_mock_repo() {
   local repo="$tmp/$1" path rust_rel lean_rel hash_rel
   mkdir -p "$repo/spec" "$repo/.github/workflows"
-  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh verify_lean.sh "$repo/spec/"
+  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh impl_coverage_rust.py ledger_ratchet.py \
+    verify_lean.sh "$repo/spec/"
   cp ../.github/workflows/formal-spec.yml "$repo/.github/workflows/"
   while IFS=$'\t' read -r _ rust_rel _ lean_rel hash_rel; do
     for path in "$rust_rel" "$lean_rel" "$hash_rel"; do
@@ -360,7 +361,8 @@ new_mock_repo() {
 
 expect_manifest_accepted() {
   local name=$1 repo=$2 label=$3
-  if ! "$repo/spec/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
+  # Mock repositories carry no ledger; impl_coverage_rust.py is covered by test_impl_coverage_scripts.py.
+  if ! IMPL_COVERAGE_ALLOW_MISSING=1 "$repo/spec/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
     printf '%s:\n' "$label" >&2
     tail -30 "$tmp/$name.out" >&2
     exit 1
@@ -389,7 +391,7 @@ rm -rf -- "$mock_repo"
 # 27. Reject omitted Rust entry, tampered digest, orphan/newline manifests, missing workflow path, or missing banner.
 mock_repo=$(new_mock_repo omitted_manifest_entry)
 grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.sha256"
-if (cd "$mock_repo/spec" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
+if (cd "$mock_repo/spec" && SKIP_IMPL_COVERAGE=1 SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
   printf 'verify_lean.sh accepted ScalarKernel.sha256 with omitted Rust entry\n' >&2
   exit 1
 fi
@@ -457,7 +459,7 @@ bad_registry() {
   repo=$(new_mock_repo "$name")
   printf '%b' "$content" > "$repo/spec/aeneas_kernels.tsv"
   expect_manifest_rejected "$name" "$repo" "$diagnostic"
-  if (cd "$repo/spec" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
+  if (cd "$repo/spec" && SKIP_IMPL_COVERAGE=1 SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
     >"$tmp/$name.verify.out" 2>&1 || ! grep -F -- "$diagnostic" "$tmp/$name.verify.out" >/dev/null; then
     printf 'verify_lean.sh Step A did not reject registry %s:\n' "$name" >&2
     tail -30 "$tmp/$name.verify.out" >&2

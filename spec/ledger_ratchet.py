@@ -1,0 +1,286 @@
+#!/usr/bin/env python3
+"""Git-only baseline ratchet for the implementation coverage ledger (#445 section 4.2 check 7).
+
+Usage: python3 -B spec/ledger_ratchet.py [--base <rev>] [--touched]
+
+Compares spec/impl_coverage{,_pairs,_finals,_changes}.tsv in the working tree with the same
+files at <base>. Every regression needs a line in spec/impl_coverage_changes.tsv that is added
+by this change (absent at <base>) with the same key and `change`. Without --touched it checks,
+then lists the rows whose dependencies changed (section 4.3); --touched only lists them.
+
+<base>: --base; else on pull requests the merge base with origin/$GITHUB_BASE_REF; else on
+pushes $GITHUB_EVENT_BEFORE (all zeros: merge base with origin/dev); else the merge base with
+origin/dev.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+LEDGER = "spec/impl_coverage.tsv"
+PAIRS = "spec/impl_coverage_pairs.tsv"
+FINALS = "spec/impl_coverage_finals.tsv"
+CHANGES = "spec/impl_coverage_changes.tsv"
+SCRIPT = "spec/ledger_ratchet.py"
+COLUMNS = {
+    LEDGER: "decl class status entry observation domain kernels chain features final support "
+    "hypotheses premises test glue_item target note".split(),
+    PAIRS: ["decl", "entry", "domain"],
+    FINALS: ["final", "type"],
+    CHANGES: ["decl", "entry", "observation", "domain", "change", "reason", "pr"],
+}
+CHANGE_KINDS = {"removed", "narrowed", "downgraded", "entry-changed", "test-changed",
+                "statement-changed", "pair-removed"}
+
+
+def fail(msg: str) -> SystemExit:
+    return SystemExit(f"error: {msg}")
+
+
+def parse(text: str, name: str) -> list[dict[str, str]]:
+    """Rows of a ledger-format TSV: `#` comments, one header line, missing trailing fields empty."""
+    header = COLUMNS[name]
+    lines = [line for line in text.split("\n") if line and not line.startswith("#")]
+    if not lines or lines[0].split("\t") != header:
+        raise fail(f"{name}: header must be {chr(9).join(header)!r}")
+    rows = []
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) > len(header):
+            raise fail(f"{name}: too many columns in {line!r}")
+        rows.append(dict(zip(header, cols + [""] * (len(header) - len(cols)))))
+    return rows
+
+
+def key(row: dict[str, str]) -> tuple[str, str, str, str]:
+    return row["decl"], row["entry"], row["observation"], row["domain"]
+
+
+def ledger_by_key(rows: list[dict[str, str]], name: str = LEDGER) -> dict[tuple, dict[str, str]]:
+    out = {}
+    for row in rows:
+        if key(row) in out:
+            raise fail(f"{name}: duplicate key {key(row)}")
+        out[key(row)] = row
+    return out
+
+
+def read_worktree(name: str) -> list[dict[str, str]]:
+    path = ROOT / name
+    if not path.is_file():
+        raise fail(f"missing {name}")
+    return parse(path.read_bytes().decode("utf-8"), name)
+
+
+def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+    proc = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True)
+    if check and proc.returncode:
+        raise fail(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+    return proc
+
+
+def merge_base(ref: str) -> str:
+    return git("merge-base", "HEAD", ref).stdout.strip()
+
+
+def base_rev(explicit: str | None) -> str:
+    env = os.environ
+    if explicit:
+        rev = explicit
+    elif env.get("GITHUB_BASE_REF"):
+        rev = merge_base(f"origin/{env['GITHUB_BASE_REF']}")
+    elif env.get("GITHUB_EVENT_BEFORE"):
+        before = env["GITHUB_EVENT_BEFORE"]
+        rev = merge_base("origin/dev") if set(before) == {"0"} else before
+    else:
+        rev = merge_base("origin/dev")
+    proc = git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}", check=False)
+    if proc.returncode:
+        raise fail(f"base {rev} is missing from history (the job needs fetch-depth: 0)")
+    return proc.stdout.strip()
+
+
+def at_base(base: str, name: str) -> str | None:
+    if git("cat-file", "-e", f"{base}:{name}", check=False).returncode:
+        return None
+    return git("show", f"{base}:{name}").stdout
+
+
+def base_tables(base: str) -> dict[str, list[dict[str, str]]]:
+    if at_base(base, LEDGER) is None:
+        if at_base(base, SCRIPT) is not None:
+            raise fail(f"base {base} has {SCRIPT} but no {LEDGER}")
+        return {name: [] for name in COLUMNS}  # PR 0 bootstrap: empty baseline
+    tables = {}
+    for name in COLUMNS:
+        text = at_base(base, name)
+        if text is None:
+            raise fail(f"base {base} has {LEDGER} but no {name}")
+        tables[name] = parse(text, name)
+    return tables
+
+
+def regressions(old: dict[str, list], new: dict[str, list]) -> list[tuple]:
+    """(decl, entry, observation, domain, change, detail); observation None matches any."""
+    found = []
+    old_rows, new_rows = ledger_by_key(old[LEDGER]), ledger_by_key(new[LEDGER])
+    old_finals = {r["final"]: r["type"] for r in old[FINALS]}
+    new_finals = {r["final"]: r["type"] for r in new[FINALS]}
+    old_entries = {k[0:2] for k in old_rows}
+    for k, b in old_rows.items():
+        h = new_rows.get(k)
+        decl, entry, obs, domain = k
+        if h is None:
+            same_target = [n for n in new_rows if n[0] == decl and n[2:] == (obs, domain) and n[1] != entry]
+            if any(n[:3] == (decl, entry, obs) for n in new_rows):
+                found.append((*k, "narrowed", "domain no longer present for this entry/observation"))
+            elif entry == "-" and same_target:
+                continue  # an undetermined entry was determined
+            elif any((n[0], n[1]) not in old_entries for n in same_target):
+                found.append((*k, "entry-changed", "row moved to a new entry"))
+            else:
+                found.append((*k, "removed", "key removed"))
+            continue
+        if b["status"] == "refined" or b["status"].startswith("glue:"):
+            if h["status"] != b["status"]:
+                found.append((*k, "downgraded", f"{b['status']} -> {h['status']}"))
+        elif b["status"] == "pending" and b["class"] in ("rust", "proto"):
+            if h["class"] == "vocab" or h["status"].startswith("trusted:"):
+                found.append((*k, "downgraded", f"pending {b['class']} -> {h['class']} {h['status']}"))
+        if b["test"] and h["test"] != b["test"]:
+            found.append((*k, "test-changed", f"test {b['test']!r} -> {h['test']!r}"))
+        if b["final"] and h["final"]:
+            missing = "<not in finals snapshot: {}>"
+            before = old_finals.get(b["final"], missing.format(b["final"]))
+            after = new_finals.get(h["final"], missing.format(h["final"]))
+            changed = [field for field in ("premises", "hypotheses") if b[field] != h[field]]
+            if before != after:
+                changed.append("final type")
+            if changed:
+                found.append((*k, "statement-changed", ", ".join(changed) + " changed"))
+    new_pairs = {key3(r) for r in new[PAIRS]}
+    for r in old[PAIRS]:
+        if key3(r) not in new_pairs:
+            found.append((r["decl"], r["entry"], None, r["domain"], "pair-removed", "pair designation removed"))
+    return found
+
+
+def key3(row: dict[str, str]) -> tuple[str, str, str]:
+    return row["decl"], row["entry"], row["domain"]
+
+
+def added_changes(old: dict[str, list], new: dict[str, list]) -> set[tuple]:
+    present = {(*key(r), r["change"]) for r in old[CHANGES]}
+    added = set()
+    for r in new[CHANGES]:
+        if (*key(r), r["change"]) in present:
+            continue
+        if r["change"] not in CHANGE_KINDS or not r["reason"]:
+            raise fail(f"{CHANGES}: bad change line {r} (change in {sorted(CHANGE_KINDS)}, reason non-empty)")
+        added.add((*key(r), r["change"]))
+    return added
+
+
+def unauthorized(old: dict[str, list], new: dict[str, list]) -> list[tuple]:
+    added = added_changes(old, new)
+    any_obs = {(d, e, dom, c) for d, e, _, dom, c in added}
+    return [r for r in regressions(old, new)
+            if (r[:5] not in added if r[2] is not None else (r[0], r[1], r[3], r[4]) not in any_obs)]
+
+
+# --touched (section 4.3): rows whose dependencies changed against the base.
+
+def hop_file(hop: str) -> str:
+    return hop.strip().split("::", 1)[0]
+
+
+def chain_hops(chain: str) -> list[list[str]]:
+    return [[h.strip() for h in c.split("->")] for c in chain.split(";") if c.strip()]
+
+
+def crate_of(path: str) -> str | None:
+    parts = path.split("/")
+    return parts[1] if len(parts) > 2 and parts[0] == "crates" else None
+
+
+def entry_files(entry: str) -> set[str]:
+    # shortcut: textual `fn <last>` match over the crate's src; over-inclusion only lists more rows.
+    segs = entry.split("::")
+    src = ROOT / "crates" / segs[0].replace("_", "-") / "src"
+    if len(segs) < 2 or not src.is_dir():
+        return set()
+    pattern = re.compile(rf"\b(?:fn|const)\s+{re.escape(segs[-1])}\b")
+    return {p.relative_to(ROOT).as_posix() for p in src.rglob("*.rs")
+            if pattern.search(p.read_text(encoding="utf-8", errors="replace"))}
+
+
+def is_checked(row: dict[str, str]) -> bool:
+    s = row["status"]
+    return s == "refined" or s.startswith("glue:") or s == "trusted:program-order" or (
+        s.startswith("trusted:") and bool(row["test"]))  # test-backed trusted rows
+
+
+def dependencies(row: dict[str, str]) -> set[str]:
+    files = {hop_file(h) for c in chain_hops(row["chain"]) for h in c}
+    if row["test"]:
+        files.add(row["test"].split("::", 1)[0])
+    kernel_less = row["status"].startswith(("glue:", "trusted:"))
+    if kernel_less:
+        files |= entry_files(row["entry"])
+        if row["glue_item"]:
+            files.add(row["glue_item"].split("::", 1)[0])
+    if kernel_less or row["test"]:
+        files.add("Cargo.lock")
+    crates = {c for c in map(crate_of, files) if c}
+    crates.add(row["entry"].split("::", 1)[0].replace("_", "-"))
+    crates |= {f.split(":", 1)[0] for f in row["features"].split() if f != "-"}
+    files.add("Cargo.toml")
+    for c in crates:
+        if (ROOT / "crates" / c).is_dir():
+            files |= {f"crates/{c}/Cargo.toml", f"crates/{c}/src/lib.rs"}
+    return files
+
+
+def touched(base: str, rows: list[dict[str, str]]) -> list[tuple[dict[str, str], list[str]]]:
+    changed = set(git("diff", "--name-only", base, "--").stdout.split("\n"))
+    changed |= set(git("ls-files", "--others", "--exclude-standard").stdout.split("\n"))
+    return [(row, sorted(dependencies(row) & changed)) for row in rows
+            if is_checked(row) and dependencies(row) & changed]
+
+
+def main(argv: list[str]) -> int:
+    args, explicit = list(argv), None
+    only_touched = "--touched" in args
+    if only_touched:
+        args.remove("--touched")
+    if args[:1] == ["--base"] and len(args) == 2:
+        explicit = args[1]
+    elif args:
+        raise SystemExit(f"usage: {sys.argv[0]} [--base <rev>] [--touched]")
+    base = base_rev(explicit)
+    new = {name: read_worktree(name) for name in COLUMNS}
+    if not only_touched:
+        old = base_tables(base)
+        bad = unauthorized(old, new)
+        if bad:
+            print(f"error: ledger regressions against {base} without a change entry added by this change:",
+                  file=sys.stderr)
+            for decl, entry, obs, domain, change, detail in bad:
+                print(f"  {change}: {decl}\t{entry}\t{obs or '*'}\t{domain}  ({detail})", file=sys.stderr)
+            print(f"add lines to {CHANGES} (decl entry observation domain change reason pr)", file=sys.stderr)
+            return 1
+        print(f"ledger ratchet against {base}: ok")
+    rows = touched(base, new[LEDGER])
+    print(f"rows whose dependencies changed against {base}: {len(rows)}")
+    for row, files in rows:
+        print("\t".join([*key(row), row["status"], row["features"], row["test"], " ".join(files)]))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

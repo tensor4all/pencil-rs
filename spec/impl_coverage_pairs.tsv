@@ -1,0 +1,16 @@
+decl	entry	domain
+PencilSpec.Algorithm.Array.LayoutPreflight.headersEqual	-	all
+PencilSpec.Algorithm.Array.TransposePreflight.allToAllPreflight	pencil_array::AllToAllvTransposePlan::execute_in_place	all
+PencilSpec.Algorithm.Array.TransposePreflight.allToAllPreflight	pencil_array::AllToAllvTransposePlan::execute_views	all
+PencilSpec.Algorithm.Array.TransposePreflight.fusedBits	pencil_array::AllToAllvTransposePlan::execute_in_place	all
+PencilSpec.Algorithm.Array.TransposePreflight.fusedBits	pencil_array::AllToAllvTransposePlan::execute_views	all
+PencilSpec.Algorithm.Array.TransposePreflight.fusedBits	pencil_array::PointToPointTransposePlan::execute_in_place	all
+PencilSpec.Algorithm.Array.TransposePreflight.fusedBits	pencil_array::PointToPointTransposePlan::execute_views	all
+PencilSpec.Algorithm.Array.TransposePreflight.pointToPointPreflight	pencil_array::PointToPointTransposePlan::execute_in_place	all
+PencilSpec.Algorithm.Array.TransposePreflight.pointToPointPreflight	pencil_array::PointToPointTransposePlan::execute_views	all
+PencilSpec.Algorithm.Array.TransposePreflight.wordEqual	pencil_array::AllToAllvTransposePlan::execute_in_place	all
+PencilSpec.Algorithm.Array.TransposePreflight.wordEqual	pencil_array::AllToAllvTransposePlan::execute_views	all
+PencilSpec.Algorithm.Array.TransposePreflight.wordEqual	pencil_array::PointToPointTransposePlan::execute_in_place	all
+PencilSpec.Algorithm.Array.TransposePreflight.wordEqual	pencil_array::PointToPointTransposePlan::execute_views	all
+PencilSpec.Algorithm.Io.HeaderDecisions.V1File.catalog	pencil_io::catalog::read_mpi_catalog	all
+PencilSpec.Algorithm.Io.HeaderDecisions.V1File.read	pencil_io::mpi_io::read_mpi_inner	all
