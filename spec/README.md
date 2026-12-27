@@ -175,7 +175,7 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Array/FloatCollectives.lean`](PencilSpec/Algorithm/Array/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Array.Collectives` excludes float sums |
 | [`PencilSpec/Algorithm/Fft/DistributedFftRoute/`](PencilSpec/Algorithm/Fft/DistributedFftRoute/) | `StageRoute`: route planner (`moveToFrontPerm`, `buildRouteOrdered`). `StageTransitions`: identity/local/distributed transitions. `UnifiedBuildRoute`: the R2C and C2R real-boundary split. `StageFold`: the folded local view. `RouteExecution` and `RouteRefinement`: route execution refining `Spec.Fft.DistributedFft.globalTransform`. `StorageRun` and `StorageRoute`: the same route on rank-local buffers, refining `DistributedFftPreservesGlobal` |
 | [`PencilSpec/Algorithm/Fft/R2rRequest.lean`](PencilSpec/Algorithm/Fft/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
-| [`PencilSpec/Algorithm/Fft/FftCollectionProtocol/`](PencilSpec/Algorithm/Fft/FftCollectionProtocol/) | `WireEntry`: header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`. `RouteWalk` and `SingleRun`: single-run transactions refining `CheckedStandaloneRun`. `Collection`, `Safety` and `Mutations`: the collection protocol, progress, nine mutations and two witnesses |
+| [`PencilSpec/Algorithm/Fft/FftCollectionProtocol/`](PencilSpec/Algorithm/Fft/FftCollectionProtocol/) | `WireEntry`: header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`. `RouteWalk` and `SingleRun`: single-run transactions refining `CheckedStandaloneRun`. `Collection`, `Safety` and `Mutations`: the collection protocol, progress, nine mutations and two witnesses. `Values`: runs whose results come from `StorageRoute`, refining `SingleRun` and `CollectionValues` |
 
 ### Array operation refinements
 
@@ -289,10 +289,12 @@ two ranks through two redistributions per direction and restores its input.
 Limits: buffers hold exact complex values, so real arrays are complex buffers
 and rounding is not covered. The staging copies, the choice of writing the last
 step directly into `dst`, `skip_self` and overlap do not change values and are
-not separate steps. The input layout must be canonical
-(`validate_route_input`), rejected requests are not modelled here, per-stage
-scaling follows the `stage_options` specification rather than `tenferro`
-source, and free-axis selection is pinned only by a concrete witness.
+not separate steps. The theorems assume what Rust checks before a run: a valid
+request, positive extents, `0 < M < N`, and a canonical input pencil
+(`validate_route_input`) with the forward shape of the plan. Rejected requests
+are not modelled here, per-stage scaling follows the `stage_options`
+specification rather than `tenferro` source, and free-axis selection is pinned
+only by a concrete witness.
 
 `Algorithm.Fft.FftCollectionProtocol` links the 5-word header to
 `Preflight.agreeHeader_complement_iff`, bridges `RankCall.standaloneHeader`,
@@ -352,6 +354,26 @@ commit, unusable workspace reuse, failure mutating later members, and
 `m_fused_without_descriptor_check`), and 2 witnesses
 (`w_collection_member_descriptor_infallible` and
 `w_standalone_descriptor_preempts_resource`).
+
+### Contracts proved for algorithm models
+
+A contract in `Spec` is only a definition until a theorem concludes it for a model of the Rust
+control flow. These theorems do, and `ProtocolClaims` restates them:
+
+| Contract | Theorem |
+|---|---|
+| `DistributedFftPreservesGlobal` | `StorageRoute.storageRoute_refines_distributedFft` |
+| `Represents`, `ValidRoute` | `StorageRoute.storageRoute_represents` |
+| `ExecutionFor` | `Values.kind_executionFor` |
+| `SingleRun` | `Values.invoke_singleRun`, `Values.invoke_unwound_singleRun`, `Values.member_singleRun` |
+| `CollectionValues` | `Values.collection_values` |
+
+In `Values`, the execution class and the expected slices are computed by the storage run on the
+members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
+panics is a `SingleRun` on logical fields that its buffers store. A preflight rejection stays with
+`CheckedStandaloneCall`: `singleRun_false_on_engine_rejection` shows that `SingleRun` cannot
+describe an engine error, because it fixes the serial CPU engine. Members that never ran keep the
+collection contract of `Safety`.
 
 ### Transform laws
 

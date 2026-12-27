@@ -60,6 +60,7 @@ import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
 import PencilSpec.Algorithm.Array.Collectives
 import PencilSpec.Algorithm.Array.FloatCollectives
 import PencilSpec.Algorithm.Array.P2pOverlap.Observation

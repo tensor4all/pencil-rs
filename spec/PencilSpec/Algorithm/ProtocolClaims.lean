@@ -10,6 +10,7 @@ import PencilSpec.Algorithm.Array.CollectiveProtocol.Mutations
 import PencilSpec.Algorithm.Io.IoSession.Mutations
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Mutations
+import PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
 
 /-! Independently stated protocol obligations. -/
 namespace PencilSpec.Algorithm.ProtocolClaims
@@ -637,6 +638,64 @@ theorem storageRoute_refines_distributedFft [NeZero N] (p : Plan N) (listed : Li
     p listed shape kinds pos hreq hM hMN P can hs pd topo
 
 end FftStorage
+
+namespace FftValues
+open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution
+open PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Safety
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
+
+variable {N M n m : ℕ} [NeZero N] (v : Built N M n)
+
+theorem kind_executionFor (d : ApiDir) : ExecutionFor v.plan d (kindOf (v.stages d)) :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values.kind_executionFor
+    v d
+
+theorem invoke_singleRun [NeZero n] (j : Job n (ℕ → ℂ)) (x : Fin n → Member (ℕ → ℂ))
+    (ws : Fin n → Ws) (obliged : Obliged j ws)
+    {out failure y next} (ran : (withValues v j x).invoke x ws = .done out failure y next)
+    (Xs Xd : Fin v.plan.extra.prod → Field N)
+    (input : v.Stored j.run.dir (fun r => inputOf j.run (x r)) (if j.run.inPlace then Xd else Xs)) :
+    ∃ Yd, v.Stored j.run.dir.flip (fun r => (y r).dst) Yd ∧
+      ∀ r, SingleRun v.plan j.run out (lift Xs Xd (x r)) (lift Xs Yd (y r)) (ws r).abs (next r).abs :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values.invoke_singleRun
+    v j x ws obliged ran Xs Xd input
+
+theorem invoke_unwound_singleRun [NeZero n] (j : Job n (ℕ → ℂ)) (x : Fin n → Member (ℕ → ℂ))
+    (ws : Fin n → Ws) (obliged : Obliged j ws)
+    {o} (ran : (withValues v j x).invoke x ws = .unwound o)
+    (Xs Xd : Fin v.plan.extra.prod → Field N) :
+    SingleRun v.plan j.run .ipPanic (lift Xs Xd (x o))
+      { lift Xs Xd (x o) with carrier := .poisoned } (ws o).abs (ws o).abs :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values.invoke_unwound_singleRun
+    v j x ws obliged ran Xs Xd
+
+theorem member_singleRun [NeZero n] (s : Setup n m (ℕ → ℂ)) (B b : CBatch n m (ℕ → ℂ)) (k : Fin m)
+    (reach : (system (setupWithValues v s B)).Reachable (.executing B b k))
+    {out failure y next}
+    (ran : ((setupWithValues v s B).job k).invoke (b.column k) b.work = .done out failure y next)
+    (Xs Xd : Fin v.plan.extra.prod → Field N)
+    (input : v.Stored s.run.dir (fun r => inputOf s.run (B.member r k))
+      (if s.run.inPlace then Xd else Xs)) :
+    ∃ Yd, v.Stored s.run.dir.flip (fun r => (y r).dst) Yd ∧
+      ∀ r, SingleRun v.plan s.run out (lift Xs Xd (B.member r k)) (lift Xs Yd (y r))
+        (b.work r).abs (next r).abs :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values.member_singleRun
+    v s B b k reach ran Xs Xd input
+
+theorem collection_values [NeZero n] (s : Setup n m (ℕ → ℂ)) (B b : CBatch n m (ℕ → ℂ))
+    (reach : (system (setupWithValues v s B)).Reachable (.executing B b m))
+    (X : Fin m → Fin v.plan.extra.prod → Field N)
+    (input : ∀ i, v.Stored s.run.dir (fun r => inputOf s.run (B.member r i)) (X i)) :
+    CollectionValues v.plan (setupWithValues v s B).spec X (v.slice s.run.dir.flip) ∧
+      ∀ i, v.Stored s.run.dir.flip (fun r => (b.member r i).dst)
+        fun e => globalTransform v.plan s.run.dir (X i e) :=
+  PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values.collection_values
+    v s B b reach X input
+
+end FftValues
 
 namespace Fft
 open PencilSpec.Spec.Fft.DistributedFft PencilSpec.Spec.Fft.DistributedFftExecution
