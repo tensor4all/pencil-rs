@@ -175,7 +175,8 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Array/FloatCollectives.lean`](PencilSpec/Algorithm/Array/FloatCollectives.lean) | Floating-point `sum` non-finite resolution (`sumComponentResolve` precedence, partition-invariant flags and forced `re`/`im` outcomes over `ArrayOps.reduceFlags`) and `min`/`max` empty and NaN resolution with partition-invariant exact extrema; algorithmic only, since `Spec.Array.Collectives` excludes float sums |
 | [`PencilSpec/Algorithm/Fft/DistributedFftRoute/`](PencilSpec/Algorithm/Fft/DistributedFftRoute/) | `StageRoute`: route planner (`moveToFrontPerm`, `buildRouteOrdered`). `StageTransitions`: identity/local/distributed transitions. `UnifiedBuildRoute`: the R2C and C2R real-boundary split. `StageFold`: the folded local view. `RouteExecution` and `RouteRefinement`: route execution refining `Spec.Fft.DistributedFft.globalTransform`. `StorageRun` and `StorageRoute`: the same route on rank-local buffers, refining `DistributedFftPreservesGlobal` |
 | [`PencilSpec/Algorithm/Fft/R2rRequest.lean`](PencilSpec/Algorithm/Fft/R2rRequest.lean) | R2R/DHT request validation, kind binding, and the `R2rStages::prepare` length loop refining `r2rErrorBounded`, including the precedence of an earlier `Fold::len` failure over a later invalid logical length |
-| [`PencilSpec/Algorithm/Fft/FftCollectionProtocol/`](PencilSpec/Algorithm/Fft/FftCollectionProtocol/) | `WireEntry`: header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`. `RouteWalk` and `SingleRun`: single-run transactions refining `CheckedStandaloneRun`. `Collection`, `Safety` and `Mutations`: the collection protocol, progress, nine mutations and two witnesses. `Values`: runs whose results come from `StorageRoute`, refining `SingleRun` and `CollectionValues` |
+| [`PencilSpec/Algorithm/Fft/PlanRequest.lean`](PencilSpec/Algorithm/Fft/PlanRequest.lean), [`PlanBuild.lean`](PencilSpec/Algorithm/Fft/PlanBuild.lean), [`PlanWitness.lean`](PencilSpec/Algorithm/Fft/PlanWitness.lean) | The plan constructors: `resolve_request` and the geometry checks of `build_route_ordered`, the collective `build_core` with every agreement in order, and named calls that succeed or are rejected |
+| [`PencilSpec/Algorithm/Fft/FftCollectionProtocol/`](PencilSpec/Algorithm/Fft/FftCollectionProtocol/) | `WireEntry`: header and descriptor words, chunked complemented-MAX (`Preflight.pairedChunks_eq`) and fused tail+preflight agreement (`fusedDescriptorAndPreflight_spec`, bridged directly to `Job.withEntry.invoke` via `fusedDescriptorAndPreflight_eq_withEntry_invoke`), the standalone wire-header bridge to `CheckedStandaloneCall`. `RouteWalk` and `SingleRun`: single-run transactions refining `CheckedStandaloneRun`. `Collection`, `Safety` and `Mutations`: the collection protocol, progress, nine mutations and two witnesses. `Values`: runs whose results come from `StorageRoute`, refining `SingleRun` and `CollectionValues`. `RunOptions`: engine agreement after an accepted entry, and runs with the timing of `StageOutcome` |
 
 ### Array operation refinements
 
@@ -368,14 +369,31 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `SingleRun` | `Values.invoke_singleRun`, `Values.invoke_unwound_singleRun`, `Values.member_singleRun` |
 | `CollectionValues` | `Values.collection_values` |
 | `OwnershipContract` | part of `SingleRun` |
+| `ValidPlan`, `ValidTransform`, `ValidRequest`, `Canonical` | `PlanBuild.buildCore_valid`; the converse is `PlanBuild.buildCore_succeeds` |
+| `RfftnRequestValid`, `IrfftnRequestValid` | the R2C and C2R cases of `ValidRequest` |
+| `inputError` | `PlanRequest.geometryError_eq_inputError`, `PlanBuild.buildCore_input_error` |
+| `c2rShapeError` | `PlanRequest.resolveRequest_c2rShapeError` |
+| `EngineAgreement` | `RunOptions.entryAt_engineAgreement` |
+| `OverlapContract` | `RankCall.validateErr_overlapContract` |
+| `TimingContract` | `RunOptions.timedInvoke_timingContract` |
 
 In `Values`, the execution class and the expected slices are computed by the storage run on the
 members' own inputs, not given as arguments. A call that finishes, fails after its preflight or
 panics is a `SingleRun` on logical fields that its buffers store. `collection_values` covers a
 collection in which every member succeeded; the other members keep the collection contract of
-`Safety`. Preflight rejections stay with `CheckedStandaloneCall`, because `SingleRun` fixes the
+`Safety`. Preflight rejections of a run stay with `CheckedStandaloneCall`, because `SingleRun` fixes the
 serial CPU engine: `singleRun_false_on_engine_rejection` shows that it is false when an engine is
 rejected as `.unsupported`.
+
+`PlanBuild.buildCore` is `build_core` on all ranks. It succeeds on one rank exactly when the
+headers and descriptors agree and every rank's own steps succeed (`buildCore_ok_iff`). For each
+step that can fail, a theorem states what every rank reports. Three results are inputs of the
+model: whether an allocation, the warm-up of the local backend, or the construction of a transpose
+fails on a rank. An FFT provider that the build cannot identify is not modeled, because `Provider`
+has only the CPU and FFTW. The descriptor carries the set of transformed axes, so ranks that list
+the same axes in different orders agree. `RunOptions.timedInvoke` adds the clock reads of
+`StageOutcome` to `Job.invoke`: the reply does not depend on them, and only the total time is
+reported because clock values are free.
 
 ### Transform laws
 

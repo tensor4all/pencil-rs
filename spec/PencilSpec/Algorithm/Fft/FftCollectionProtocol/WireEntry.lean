@@ -170,9 +170,24 @@ def standaloneHeader (c : RankCall) : StandaloneHeader :=
 
 def run (c : RankCall) (plan : ℕ) : Run := ⟨plan, c.dir, c.inPlace, c.desc.method, c.overlap⟩
 
-/-- `run.validate` as evaluated locally by rank `c` inside `begin_run`. -/
+/-- `run.validate` (`unified.rs:102-116`), called by `begin_run` and by the collection entry:
+overlap first excludes an in-place run, then every method but point-to-point. -/
 def validateErr (c : RankCall) : Option Error :=
-  if overlapUnsupported c.inPlace c.overlap c.desc.method then some .unsupported else none
+  if c.overlap then
+    if c.inPlace then some .unsupported
+    else match c.desc.method with
+      | .pointToPoint => none
+      | .allToAllv => some .unsupported
+  else none
+
+theorem validateErr_overlapContract (c : RankCall) :
+    OverlapContract c.inPlace c.overlap c.desc.method c.validateErr := by
+  unfold OverlapContract validateErr overlapUnsupported
+  cases c.overlap <;> cases c.inPlace <;> cases c.desc.method <;> rfl
+
+lemma validateErr_eq (c : RankCall) : c.validateErr =
+    if overlapUnsupported c.inPlace c.overlap c.desc.method then some .unsupported else none :=
+  validateErr_overlapContract c
 
 /-- `usize` counts and the const generics `N` and `M` fit in a `u64`. -/
 def Bounded (c : RankCall) : Prop :=
@@ -367,7 +382,7 @@ def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option Collect
   else if c.sources ≠ c.destinations then some .countMismatch
   else if ¬ Agreed fun s => (calls s).planWords then some .headerMismatch
   else if ¬ DescriptorAgrees calls then some .headerMismatch
-  else if overlapUnsupported c.inPlace c.overlap c.desc.method then some (.member 0 .unsupported)
+  else if c.validateErr ≠ none then c.validateErr.map (.member 0)
   else if ∃ q, executionEngineError (calls q).planProvider (calls q).engine ≠ none then
     some (.member 0 ((executionEngineError c.planProvider c.engine).getD .otherPreflight))
   else if c.sources = 0 then some .empty
@@ -490,7 +505,8 @@ theorem entryAt_eq_entryError [NeZero n] {calls : Fin n → RankCall}
     · simp [count]
     by_cases planned : Agreed fun s => (calls s).planWords <;> by_cases same : DescriptorAgrees calls
     · obtain ⟨v1, v2, v3⟩ := validate_inputs_agree coll bounded wf h planned same r
-      simp only [count, planned, same, RankCall.run, v1, v2, v3, not_true, ite_false]
+      simp only [count, planned, same, RankCall.run, RankCall.validateErr_eq, v1, v2, v3, not_true,
+        ite_false]
       split_ifs <;> grind
     all_goals simp [count, planned, same]
   · have mixed : ∃ s, (calls s).header ≠ (calls 0).header := by
