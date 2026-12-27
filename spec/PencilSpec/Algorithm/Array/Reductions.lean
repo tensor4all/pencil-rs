@@ -24,6 +24,41 @@ lemma agreed_uniform {k : ℕ} [NeZero k] (calls : Fin k → Call) (m : Machine 
   rcases collectivePreflight_all_ok_or_all_err (prepareLayout_contract calls m bounded) with
     h | h <;> rw [h r, h s]
 
+/-- All ranks leave `prepare_layout` with the same result: after the descriptors agree, their counts
+are equal. A permutation has one entry per spatial axis. -/
+theorem prepareLayout_same {k : ℕ} [NeZero k] (calls : Fin k → Call) (m : Machine k)
+    (bounded : ∀ r, (calls r).Bounded)
+    (square : ∀ r, (calls r).perm.length = (calls r).shape.length) (r s : Fin k) :
+    prepareLayout calls m r = prepareLayout calls m s := by
+  obtain ⟨h1, h2, h3, h4⟩ := prepareLayout_contract calls m bounded
+  by_cases header : CollectiveAgree univ (fun r => (calls r).header m.usizeMax) true
+  swap
+  · rw [h1 header r, h1 header s]
+  by_cases ready : ∀ r, (calls r).ready m.usizeMax (m.allocates r) = true
+  swap
+  · have := h2 header ⟨fun h => (by cases h), fun h => absurd (fun s => h s (mem_univ s)) ready⟩
+    rw [this r, this s]
+  have good : CollectiveAllValid univ (fun r => (calls r).ready m.usizeMax (m.allocates r)) true :=
+    ⟨fun _ s _ => ready s, fun _ => rfl⟩
+  by_cases same : CollectiveAgree univ (fun r => (calls r).payload) true
+  swap
+  · rw [h3 header good same r, h3 header good same s]
+  have count (r s : Fin k) : (calls r).count m.usizeMax = (calls s).count m.usizeMax := by
+    have words := halves_injective (same.mp rfl r (mem_univ r) s (mem_univ s))
+    obtain ⟨shape, extra⟩ := Call.words_fix (square r) (square s) words
+    unfold Call.count; rw [shape, extra]
+  obtain ⟨ok, bad⟩ := h4 header good same
+  cases h : (calls 0).count m.usizeMax with
+  | ok v =>
+    have all (r : Fin k) : (calls r).count m.usizeMax = .ok v := (count r 0).trans h
+    have := ok ⟨fun _ s _ => by simp only [all s]; rfl, fun _ => rfl⟩
+    rw [this r, this s]; exact (all r).trans (all s).symm
+  | error e =>
+    have all (r : Fin k) : (calls r).count m.usizeMax = .error e := (count r 0).trans h
+    have := bad ⟨fun h => (by cases h), fun h => by
+      have := h 0 (mem_univ 0); simp only [all 0] at this; cases this⟩
+    rw [this r, this s]; simp only [all r, all s]
+
 /-- A successful preflight returns the rank's own checked count. -/
 lemma prepareLayout_count {k : ℕ} [NeZero k] (calls : Fin k → Call) (m : Machine k) (r : Fin k)
     (count : ℕ) (ok : prepareLayout calls m r = .ok count) :
@@ -149,8 +184,8 @@ theorem norm_answer (valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid) (count : 
     rw [this]
     exact congrArg some norm
 
-/-- **`AsymmetricNormContract` for `l2_norm` and `norm_by`.** Ranks may fail the preflight with
-different errors. `total` says that the shards partition the global array. -/
+/-- **`AsymmetricNormContract` for `l2_norm` and `norm_by`.** `total` says that the shards partition
+the global array. -/
 theorem norm_contract (valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid)
     (bounded : ∀ r, (calls r).Bounded)
     (total : ∀ r, (calls r).extra.prod * (calls r).shape.prod = ∑ s, (shards.get s).length) :
@@ -176,14 +211,17 @@ theorem norm_contract (valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid)
       simp only [normBy, ok]
       exact congrArg Except.ok (Prod.ext edge value)
 
-/-- The uniform contract holds when all ranks leave the preflight with the same result. -/
+/-- **`NormContract`**: all ranks leave this preflight with the same result, so the uniform form
+holds too. -/
 theorem norm_contract_uniform (valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid)
     (bounded : ∀ r, (calls r).Bounded)
-    (total : ∀ r, (calls r).extra.prod * (calls r).shape.prod = ∑ s, (shards.get s).length)
-    (preflight : Except Error Unit) (uniform : ∀ r, agreed calls m r = preflight) :
+    (square : ∀ r, (calls r).perm.length = (calls r).shape.length)
+    (total : ∀ r, (calls r).extra.prod * (calls r).shape.prod = ∑ s, (shards.get s).length) :
     ∀ result ∈ [l2Norm shards calls m, normBy shards calls m],
-      NormContract preflight (edgeInput univ shards.get) (fun x => x.mag.value ^ 2) shards
+      NormContract (agreed calls m 0) (edgeInput univ shards.get) (fun x => x.mag.value ^ 2) shards
         result := by
+  have uniform (r) : agreed calls m r = agreed calls m 0 := by
+    unfold agreed; rw [prepareLayout_same calls m bounded square r 0]
   intro result mem
   obtain ⟨zero, -, each⟩ := norm_contract shards calls m valid bounded total result mem
   exact ⟨fun ok => zero fun r => (uniform r).trans ok, fun r => by rw [each r, uniform r]⟩

@@ -35,7 +35,7 @@ def offsetBits (offset : ℤ) : ℕ := (offset % 2 ^ 128).toNat
 /-- `bits as u64` and `(bits >> 64) as u64`. -/
 def offsetWords (offset : ℤ) : List ℕ := [offsetBits offset % 2 ^ 64, offsetBits offset / 2 ^ 64]
 
-/-- `sign_word`: `sign as u8 as u64`. -/
+/-- `sign_word`: `sign as u8 as u64` for an `i8`. -/
 def signWord (sign : ℤ) : ℕ := (sign % 2 ^ 8).toNat
 
 namespace RemapCall
@@ -59,7 +59,7 @@ def InRange (c : RemapCall N M) : Prop := ∀ a, -2 ^ 127 ≤ c.offsets a ∧ c.
 end RemapCall
 
 /-- `agree_plan_descriptor` on rank `r`: the length, the allocation, then MIN and MAX over the
-words. -/
+words. A length that overflows `usize` is not modeled. -/
 def agreePlan [NeZero k] (calls : Fin k → RemapCall N M) (allocates : Fin k → Bool) (r : Fin k) :
     Except Error Unit :=
   if univ.inf' univ_nonempty (fun s => (calls s).words.length) ≠

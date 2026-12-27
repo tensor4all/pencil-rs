@@ -199,6 +199,19 @@ theorem collectiveDescriptor_spec (ready : Fin k → Bool) (payload : Fin k → 
     rw [this, ite_eq_right all]
     cases ready r <;> simp [Except.bind]
 
+/-- The descriptor determines the shape and the extra shape. -/
+lemma Call.words_fix {c d : Call} (hc : c.perm.length = c.shape.length)
+    (hd : d.perm.length = d.shape.length) (h : c.words = d.words) :
+    c.shape = d.shape ∧ c.extra = d.extra := by
+  simp only [Call.words, List.append_assoc, List.cons_append, List.nil_append, List.cons.injEq,
+    true_and] at h
+  obtain ⟨-, shape, decomp, h⟩ := h
+  obtain ⟨eq, h⟩ := List.append_inj h shape
+  obtain ⟨-, h⟩ := List.append_inj h decomp
+  obtain ⟨-, h⟩ := List.append_inj h (by rw [hc, hd, shape])
+  obtain ⟨extra, h⟩ := List.cons.inj h
+  exact ⟨eq, (List.append_inj h extra).1⟩
+
 lemma Call.header_lt (c : Call) {usizeMax : ℕ} (small : usizeMax < 2 ^ 64) (bounded : c.Bounded)
     (i : Fin 5) : c.header usizeMax i < 2 ^ 64 := by
   have mem (w) (h : w ∈ [4, 0x434d0001, c.operation, c.shape.length, c.decomp.length]) :

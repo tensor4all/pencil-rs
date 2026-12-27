@@ -37,6 +37,75 @@ theorem layout_overflow (r : Fin 2) :
 
 end Layout
 
+section Norms
+open LayoutPreflight Reductions Spec.Array.ArrayOps
+open PencilSpec.Algorithm.Array.ArrayOps.Norms (NormScalar NormMag infFlag nanFlag edgeInput
+  normValuesReduce normStateFinish)
+open scoped NNReal
+
+/-- The finite real `a`. -/
+def scalar (a : ℝ≥0) : NormScalar := ⟨fun _ => false, .finite a⟩
+
+/-- Rank 0 holds 3 and rank 1 holds 4. -/
+abbrev shards : List (List NormScalar) := [[scalar 3], [scalar 4]]
+
+instance : NeZero shards.length := ⟨by decide⟩
+
+def pair : Call := { view with shape := [2, 1] }
+
+/-- Both norms are 5 on both ranks. -/
+theorem norm_accepted (r : Fin shards.length) :
+    l2Norm shards (fun _ => pair) machine r = .ok (.finitePos, some 5) ∧
+    normBy shards (fun _ => pair) machine r = .ok (.finitePos, some 5) := by
+  have ok : prepareLayout (fun _ : Fin shards.length => pair) machine r = .ok 2 := by
+    have : ∀ r : Fin 2, prepareLayout (fun _ => pair) machine r = .ok 2 := by decide
+    exact this r
+  have valid : ∀ xs ∈ shards, ∀ x ∈ xs, x.Valid := by
+    simp [shards, NormScalar.Valid, scalar, infFlag, nanFlag]
+  have edge : normEdge (edgeInput Finset.univ shards.get) = .finitePos := by
+    have flags : edgeInput Finset.univ shards.get = ⟨false, false, false⟩ := by
+      have some : ¬ ∀ r ∈ (Finset.univ : Finset (Fin shards.length)), ∀ x ∈ shards.get r,
+          x.mag.value = 0 := fun h => by
+        have := h (0 : Fin 2) (Finset.mem_univ _) (scalar 3) (by simp)
+        simp [scalar, NormMag.value] at this
+      unfold edgeInput
+      simp only [some, decide_false]
+      simp [scalar, nanFlag]
+    rw [flags]; rfl
+  have five : finiteNorm (fun x : NormScalar => x.mag.value ^ 2) shards = 5 := by
+    have : normSq (fun x : NormScalar => x.mag.value ^ 2) shards = 25 := by
+      simp [normSq, shards, scalar, NormMag.value, Spec.Array.Collectives.foldShards,
+        Spec.Array.Collectives.foldMonoid]
+      norm_num
+    rw [finiteNorm, this]
+    rw [show ((25 : ℝ≥0) : ℝ) = 5 ^ 2 by norm_num, Real.sqrt_sq (by norm_num)]
+  have answers := norm_answer shards valid 2 rfl
+  rw [edge, five] at answers
+  constructor
+  · obtain ⟨h1, h2⟩ := answers (normValuesReduce Finset.univ shards.get 2) (by simp)
+    simp only [l2Norm, ok]
+    exact congrArg Except.ok (Prod.ext h1 h2)
+  · obtain ⟨h1, h2⟩ := answers (normStateFinish Finset.univ shards.get 2) (by simp)
+    simp only [normBy, ok]
+    exact congrArg Except.ok (Prod.ext h1 h2)
+
+/-- The norms return the errors of the preflight. -/
+theorem norm_rejected (r : Fin shards.length) :
+    l2Norm shards ![pair, { pair with operation := 2 }] machine r = .error .descriptorMismatch ∧
+    normBy shards (fun _ => pair) { machine with allocates := ![true, false] } r =
+      .error .preparationFailed ∧
+    l2Norm shards (fun _ => { view with shape := [2 ^ 40, 2 ^ 40] }) machine r =
+      .error .countOverflow := by
+  have h1 : ∀ r : Fin 2, prepareLayout ![pair, { pair with operation := 2 }] machine r =
+      .error .descriptorMismatch := by decide
+  have h2 : ∀ r : Fin 2, prepareLayout (fun _ => pair) { machine with allocates := ![true, false] }
+      r = .error .preparationFailed := by decide
+  unfold l2Norm normBy
+  exact ⟨congrArg (Except.map _) (h1 r), congrArg (Except.map _) (h2 r),
+    congrArg (Except.map _) (layout_overflow r)⟩
+
+end Norms
+
 section MapReduce
 open LayoutPreflight (Error)
 open MapReduce
@@ -48,7 +117,8 @@ def rank (spatial : ℕ) (value : ℕ) : Rank ℕ ℕ :=
   ⟨7, (2, 1), [input [2] value, input [1] 1], spatial, 0, true⟩
 
 def resources : Resources 2 :=
-  ⟨2 ^ 64 - 1, by decide, fun _ => none, fun _ => none, fun _ => none, fun _ => none⟩
+  ⟨2 ^ 64 - 1, by decide, fun _ => none, fun _ => true, fun _ => none, fun _ _ => none,
+    fun _ => none⟩
 
 def bits (n : ℕ) : List ℕ := [n]
 
@@ -105,12 +175,21 @@ theorem memory_rejected :
       false 0 = .error .preconditionFailed ∧
     prepareFixed bits (fun _ => three) { resources with shape := ![none, some .allocationFailed] }
       true 1 = .error .preconditionFailed ∧
-    prepareFixed bits (fun _ => three) { resources with strides := ![none, some .allocationFailed] }
+    prepareFixed bits (fun _ => three)
+        { resources with strides := ![fun _ => none, fun _ => some .allocationFailed] }
       true 1 = .error .preparationFailed ∧
     prepareMany bits (fun _ => rank 3 5)
         { resources with partials := ![none, some .allocationFailed] }
-      1 = .error .allocationFailed := by
+      1 = .error .allocationFailed ∧
+    prepareMany bits (fun _ => rank 3 5) { resources with buffers := ![true, false] } 0 =
+      .error .preparationFailed := by
   decide +kernel
+
+/-- The combined descriptors have different lengths, which `map_reduce_many` agrees on its own. -/
+theorem length_rejected (r : Fin 2) :
+    prepareMany bits ![rank 3 5, { rank 3 5 with inputs := [input [2, 1] 5, input [1, 1] 1] }]
+      resources r = .error .descriptorMismatch := by
+  revert r; decide +kernel
 
 end MapReduce
 
@@ -187,17 +266,6 @@ theorem local_rejected :
     prepareCommon { common with allocates := false } = .error .preparationFailed := by
   decide
 
-/-- Both ranks time the call, or only rank 0 does. -/
-theorem timing_witness :
-    let calls (second : Bool) : Fin 2 → TimedCall :=
-      ![⟨true, call, fun _ => 3, 20⟩, ⟨second, call, fun _ => 4, 21⟩]
-    let run (second : Bool) := observe .pointToPoint false (calls second) (fun _ => passed)
-      (fun _ => true) (fun _ _ n => n + 1) (fun _ => 0) id
-    (run true 1).timing = some ⟨4, 4, 4, 0, 4, 4, 21⟩ ∧ (run true 1).stateAfter = 1 ∧
-      (run false 0).timing = none ∧ (run false 0).stateAfter = 0 ∧
-      (run false 0).result = .error .collectiveDescriptorMismatch := by
-  decide
-
 end Transpose
 
 /-! ## Values of a transpose -/
@@ -217,17 +285,113 @@ def pencil (axis : Fin 2) : Pencil 2 1 where
 theorem change : DecompChange (pencil 1) (pencil 0) 0 := by
   constructor <;> first | rfl | decide
 
-/-- The in-place call has a specified result, and slot 99 behind the active ones keeps its value. -/
-theorem tail_witness (src : (Fin 1 → ℕ) → ℕ → ℕ) (before : ℕ → ℕ) :
-    ∃ expected after : ℕ → ℕ, Expected (pencil 1) (pencil 0) 2 src (fun _ => 1) expected ∧
-      (∀ slot < 12, after slot = expected slot) ∧ after 99 = before 99 := by
-  have hc : (pencil 0).Valid fun _ => 1 := fun _ => Nat.one_lt_two
+/-- One call on two ranks, with 20 send and 20 receive slots, enough for every rank. -/
+def setting (mode : TransportMode) (inPlace : Bool) (reserved : Fin 2 → Bool) : Setting 2 1 2 where
+  source := pencil 1
+  destination := pencil 0
+  axis := 0
+  change := change
+  extra := 2
+  coords r _ := r
+  valid r _ := r.isLt
+  rankAt c := if c 0 = 1 then 1 else 0
+  own r := by revert r; decide
+  mode := mode
+  inPlace := inPlace
+  locals r := ⟨2 ^ 64 - 1, 2 ^ 31 - 1, ⟨20, 20, 20, 20⟩, true, 7, 8, (7, 8), ([2], [2]), true,
+      reserved r⟩
+
+def timedCall (r : Fin 2) : TimedCall :=
+  ⟨true, ⟨0, (2, 1), [3, 4], [2], [2], [8, 8]⟩, fun _ => 3, 20 + r⟩
+
+/-- Rank `r` holds the slot numbers from `100 * r` on; the array is in the source layout. -/
+def before (r : Fin 2) : RankState ℕ :=
+  ⟨⟨fun i => 100 * r + i, fun i => 100 * r + i, some 7, fun _ => 0, fun _ => 0⟩, none⟩
+
+/-- Every transport and both kinds of call succeed. The values are the specified ones, slot 99
+behind the active ones is kept, and each call reports its own total. -/
+theorem call_accepted (mode : TransportMode) (inPlace : Bool) (r : Fin 2) :
+    let T := setting mode inPlace fun _ => true
+    let after := (T.run (fun s => (timedCall s).exec mode inPlace) before r).2.data
+    (∃ expected, Expected (pencil 1) (pencil 0) 2 (T.sources before) (fun _ => r) expected ∧
+      ∀ slot < 12, after.storage slot = expected slot) ∧
+    after.storage 99 = 100 * r + 99 ∧ after.active = some (if inPlace then 8 else 7) ∧
+    ((observe T timedCall before (fun d => d.storage 99) r).timing.map (·.total)) =
+      some (20 + r.val) := by
+  intro T after
+  have agree : ∃ v, T.agreed (fun s => (timedCall s).exec mode inPlace) before r = .ok v := by
+    have all : ∀ (mode : TransportMode) (inPlace : Bool) (r : Fin 2),
+        (match (setting mode inPlace fun _ => true).agreed
+            (fun s => (timedCall s).exec mode inPlace)
+          before r with | .ok _ => true | .error _ => false) = true := by
+      intro mode inPlace; cases mode <;> cases inPlace <;> decide +kernel
+    have := all mode inPlace r
+    cases h : T.agreed (fun s => (timedCall s).exec mode inPlace) before r with
+    | ok v => exact ⟨v, rfl⟩
+    | error e => rw [h] at this; cases this
+  obtain ⟨v, agree⟩ := agree
+  have ok : (T.run (fun s => (timedCall s).exec mode inPlace) before r).1 = .ok () := by
+    rw [T.run_ok _ before r agree]
+  obtain ⟨expected, spec⟩ := expected_exists (pencil 1) (pencil 0) 0 change 2 (T.sources before)
+    (fun _ => r.val) 0
+  obtain ⟨⟨values, tail⟩, -, active⟩ := T.run_values _ before r ok spec 100
+  have lengths : ∀ r : Fin 2, ((pencil 0).layout fun _ => r.val).localLen * 2 = 12 := by decide
+  have len := lengths r
+  refine ⟨⟨expected, spec, fun slot h => values slot (len.symm ▸ h)⟩,
+    tail 99 (le_trans (le_of_eq len) (by decide)) (by decide), active.trans ?_, ?_⟩
+  · cases inPlace <;> rfl
+  · rw [observe_timing T timedCall before (fun d => d.storage 99) r agree]; rfl
+
+/-- Rank 1 cannot reserve its requests, or holds a poisoned array. No storage changes and nothing is
+timed. The rejected preflight of rank 0 still stores its key, for extra count 2 and the lengths 8
+and 12. -/
+theorem call_rejected :
+    let T := setting .pointToPoint true ![true, false]
+    let run := T.run (fun s => (timedCall s).exec .pointToPoint true) before
+    let poisoned : Fin 2 → RankState ℕ :=
+      ![before 0, { before 1 with data := { (before 1).data with active := none } }]
+    let bad := (setting .allToAllv true fun _ => true).run
+      (fun s => (timedCall s).exec .allToAllv true) poisoned
+    (run 0).1 = .error .collectivePreconditionFailed ∧ (run 1).1 = .error .preparationFailed ∧
+    (run 0).2.data = (before 0).data ∧ (run 0).2.cache = some (2, 8, 12) ∧
+    (observe T timedCall before (fun d => d.storage 0) 0).timing = none ∧
+    (bad 1).1 = .error .poisoned ∧ (bad 0).1 = .error .collectivePreconditionFailed ∧
+    (bad 1).2.data.active = none := by
+  intro T run poisoned bad
+  have h0 : T.agreed (fun s => (timedCall s).exec .pointToPoint true) before 0 =
+      .error .collectivePreconditionFailed := by decide +kernel
+  have h1 : T.agreed (fun s => (timedCall s).exec .pointToPoint true) before 1 =
+      .error .preparationFailed := by decide +kernel
+  have p0 : (setting .allToAllv true fun _ => true).agreed
+      (fun s => (timedCall s).exec .allToAllv true) poisoned 0 =
+        .error .collectivePreconditionFailed := by decide +kernel
+  have p1 : (setting .allToAllv true fun _ => true).agreed
+      (fun s => (timedCall s).exec .allToAllv true) poisoned 1 = .error .poisoned := by
+    decide +kernel
+  have key : T.cached before 0 = some (2, 8, 12) := by decide +kernel
+  have r0 : run 0 = _ := T.run_error _ before 0 h0
+  have r1 : run 1 = _ := T.run_error _ before 1 h1
+  have b0 : bad 0 = _ := (setting .allToAllv true fun _ => true).run_error _ poisoned 0 p0
+  have b1 : bad 1 = _ := (setting .allToAllv true fun _ => true).run_error _ poisoned 1 p1
+  rw [r0, r1, b0, b1, observe_timing_error T timedCall before _ 0 h0]
+  exact ⟨rfl, rfl, rfl, key, rfl, rfl, rfl, rfl⟩
+
+/-- Rank 1 is about to run its callback: its unpacked values are the specified ones. -/
+theorem callback_witness (src : (Fin 1 → ℕ) → ℕ → ℕ) :
+    ∃ expected, Expected (pencil 1) (pencil 0) 2 src (fun _ => 1) expected ∧
+      ∀ slot < 12, unpackFrom (pencil 1) (pencil 0) 0 change 2 (fun _ => 1)
+        (fun _ => Nat.one_lt_two) (selfCopy (pencil 1) src fun _ => 1)
+        (received (pencil 1) (pencil 0) 0 2 src (fun _ => 1) Nat.one_lt_two
+          (P2pOverlap.Model.requests (plan (pencil 1) (pencil 0) 0 2 (fun _ => 1) (fun _ => true)
+            fun _ => true) (1 : Fin 2) .run).completedRecv fun _ => 0) (fun _ => 0) slot =
+          expected slot := by
   obtain ⟨expected, spec⟩ := expected_exists (pencil 1) (pencil 0) 0 change 2 src (fun _ => 1) 0
-  obtain ⟨active, tail⟩ := inPlace_preservesTail (pencil 1) (pencil 0) 0 change 2 src
-    (fun _ => 1) hc spec (fun _ => 0) before 100
+  have values := callback_boundary (pencil 1) (pencil 0) 0 change 2 src (fun _ => 1)
+    (fun _ => Nat.one_lt_two) spec (fun _ => true) (fun _ => true) (fun _ => .run) false rfl
+    (fun _ => 0) fun _ => 0
   have len : ((pencil 0).layout fun _ => 1).localLen * 2 = 12 := by decide
-  rw [len] at active tail
-  exact ⟨expected, _, spec, active, tail 99 (by decide) (by decide)⟩
+  rw [len] at values
+  exact ⟨expected, spec, values⟩
 
 end Values
 

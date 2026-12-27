@@ -464,6 +464,19 @@ def prepareCommon (c : Common) : Except TransposePreflightError (ℕ × ℕ) :=
       (c.sourceLen, c.destinationLen)
   else prepareFull c
 
+/-- `ExchangeCounts::validated` after `prepare_common`. A hit, and an error before `reset`, keep it;
+`reset` clears it, and a full pass stores the new key. -/
+def cacheAfter (c : Common) : Option (ℕ × ℕ × ℕ) :=
+  if c.cached = some (c.batch, c.sourceLen, c.destinationLen) then c.cached
+  else match requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+    | none => c.cached
+    | some req =>
+      match ensureWorkspace req c.workspace with
+      | .error _ => c.cached
+      | .ok _ => match prepareFull c with
+        | .error _ => none
+        | .ok _ => some (c.batch, c.sourceLen, c.destinationLen)
+
 /-- The plan and storage of a call: the peers cover both local boxes, and the storage has one batch
 of every spatial point. -/
 structure Common.WellFormed (c : Common) : Prop where
@@ -473,6 +486,26 @@ structure Common.WellFormed (c : Common) : Prop where
   /-- The cached key was stored by a call that passed `prepareFull`. -/
   cached : ∀ key, c.cached = some key → ∃ req,
     requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) key.1 = some req
+
+/-- `prepare_common` keeps the invariant of the cached key: it was stored by a call that passed. -/
+theorem cacheAfter_wellFormed (c : Common)
+    (cached : ∀ key, c.cached = some key → ∃ req,
+      requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) key.1 = some req) :
+    ∀ key, cacheAfter c = some key → ∃ req,
+      requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) key.1 = some req := by
+  intro key h
+  unfold cacheAfter at h
+  split at h
+  · exact cached key h
+  · split at h
+    · exact cached key h
+    · rename_i req hreq
+      split at h
+      · exact cached key h
+      · split at h
+        · cases h
+        · obtain rfl := Option.some.inj h
+          exact ⟨req, hreq⟩
 
 lemma ensureWorkspace_eq (req : ℕ × ℕ) (ws : WorkspaceLengths) :
     ensureWorkspace req ws = if ¬ WorkspaceSufficient req ws then

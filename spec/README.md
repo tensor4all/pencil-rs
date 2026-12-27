@@ -381,7 +381,7 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `TimingContract` | `RunOptions.timedInvoke_timingContract` |
 | `CollectivePreflightContract` | `LayoutPreflight.prepareLayout_contract` |
 | `AsymmetricNormContract`, `AsymmetricCollectiveResult` | `Reductions.norm_contract` |
-| `NormContract`, `CollectiveResult` | `Reductions.norm_contract_uniform`, when all ranks leave the preflight alike |
+| `NormContract`, `CollectiveResult` | `Reductions.norm_contract_uniform`; all ranks leave `prepare_layout` alike (`prepareLayout_same`) |
 | `AsymmetricMapReduceContract` | `MapReduce.mapReduce_contract` with `prepareFixed_sound` or `prepareMany_sound` |
 | `MapReduceContract` | `MapReduce.mapReduce_contract_uniform`, when all ranks leave the preparation alike |
 | `AllToAllvExecutionPreflightContract` | `TransposePreflight.allToAllPreflight_contract` |
@@ -389,9 +389,9 @@ control flow. These theorems do, and `ProtocolClaims` restates them:
 | `p2pOutcomeToError` | `TransposePreflight.pointToPointPreflight_failure` |
 | `workspaceRequirementsSpec`, `workspaceRequirementsStep`, `WorkspaceSufficient` | `TransposePreflight.requirements_eq_spec`, `prepareCommon_eq_spec` |
 | `transposeViewsLocalPreflight`, `transposeInPlaceLocalPreflight` | `TransposePreflight.prepareViews_eq_spec`, `prepareInPlace_eq_spec` |
-| `PreflightPreservesStateOnError` | `TransposeExecution.execute_preserves_on_error` |
+| `PreflightPreservesStateOnError` | `TransposeExecution.Setting.run_preserves_on_error` |
 | `TransposeTimingContract`, `TransposeTimingObs.validForMode` | `TransposeExecution.observe_timingContract` |
-| `InPlaceSuccessPreservesTail` | `TransposeExecution.inPlace_preservesTail` |
+| `InPlaceSuccessPreservesTail` | `TransposeExecution.Setting.run_values` |
 | `PreCallbackValueBoundary` | `TransposeExecution.callback_boundary` |
 | `RawOffsetAgreement` | `SpatialRemap.Agreement.agreePlan_offsets` |
 
@@ -414,6 +414,12 @@ the same axes in different orders agree. `RunOptions.timedInvoke` adds the clock
 `StageOutcome` to `Job.invoke`: the reply does not depend on them, and only the total time is
 reported because clock values are free.
 
+`TransposeExecution.Setting.run` is a transpose call as a program over the state of a rank: source,
+storage, active layout, send and receive buffer, and the key that the plan caches. The local
+preflight reads this state and may change the key; then the ranks agree, and only after that the
+program packs, exchanges, unpacks and commits. The peer table comes from the two pencils
+(`planPeers_wellFormed`). `observe` reads the result, the data and the clocks of that program.
+
 The array models take these as inputs: whether an allocation succeeds and with which error,
 whether MPI finds the communicators of several inputs congruent, the clocks, and the numbers that
 stand for the layouts compared by `same_layout`. The remaining hypotheses are these:
@@ -423,10 +429,13 @@ stand for the layouts compared by `same_layout`. The remaining hypotheses are th
   consistent (`NormScalar.Valid`). Values are exact, not rounded.
 - `mapReduce_contract`: `append_le_bits` is injective and has one width per type, which is why
   agreed descriptors give one neutral value. All ranks pass the same `map` and `reduce`.
+- `norm_contract_uniform`: a permutation has one entry per spatial axis.
 - `prepareCommon_eq_spec`: the plan is a constructed one (`WellFormedPlanPeers`), and a cached key
-  was stored by a call that passed. A cached call allocates nothing. The checked products of
-  `prepare_in_place` for the two storage lengths are not modeled; registered storage already has
-  these lengths.
+  was stored by a call that passed; every call keeps this (`cached_ok`). A cached call allocates
+  nothing. Two checks are not modeled: the products of `prepare_in_place` for the two storage
+  lengths, and the position of the rank itself among the peers. The peer table of `Setting` marks
+  every region as in bounds, because each is an intersection with the local box.
+- `agreePlan_offsets`: signs are `i8` values. An overflow of the descriptor length is not modeled.
 - `callback_boundary`: a completed receive has delivered its segment. MPI guarantees this.
 
 ### Transform laws

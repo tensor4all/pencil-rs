@@ -30,13 +30,16 @@ structure Rank (α β : Type) where
   neutral : β
   related : Bool
 
-/-- Steps that can fail for lack of memory, with their error. -/
+/-- Allocations that a rank attempts and that fail, with their error: the combined descriptor, the
+broadcast shape, stride table `i` (the inputs in order, then the output) and the rank partials.
+`buffers` says whether the two reduction buffers of `collective_descriptor` are allocated. -/
 structure Resources (k : ℕ) where
   usizeMax : ℕ
   usize_lt : usizeMax < 2 ^ 64
   descriptor : Fin k → Option Error
+  buffers : Fin k → Bool
   shape : Fin k → Option Error
-  strides : Fin k → Option Error
+  strides : Fin k → ℕ → Option Error
   partials : Fin k → Option Error
 
 /-- `broadcast_shape_dims`. -/
@@ -75,9 +78,11 @@ def aligned : Bool :=
     i.call.shape == h.call.shape && i.call.decomp == h.call.decomp && i.call.perm == h.call.perm &&
       i.call.grid == h.call.grid
 
-/-- `combine_descriptors`: the descriptors of the inputs, then the bytes of the neutral value. -/
+/-- `combine_descriptors`: the descriptors of the inputs, built with the operation of this call and
+root word 0, then the bytes of the neutral value. -/
 def words (bits : β → List ℕ) : List ℕ :=
-  (c.inputs.map fun i => i.call.words).flatten ++ bits c.neutral
+  (c.inputs.map fun i => { i.call with operation := c.operation, root := 0 }.words).flatten ++
+    bits c.neutral
 
 def expected (bits : β → List ℕ) (usizeMax : ℕ) : Option ℕ :=
   if 2 * (c.words bits).length ≤ usizeMax then some (2 * (c.words bits).length) else none
@@ -86,8 +91,9 @@ def Bounded : Prop := c.operation < 2 ^ 64 ∧ c.dims.1 < 2 ^ 64 ∧ c.dims.2 < 
   c.inputs.length < 2 ^ 64
 
 /-- The first failing stride table: the inputs in order, then the output. -/
-def firstStrides (usizeMax : ℕ) (fault : Option Error) : Except Error Unit :=
-  match fault.or ((c.extents ++ [c.shape]).findSome? (stridesError usizeMax)) with
+def firstStrides (usizeMax : ℕ) (fault : ℕ → Option Error) : Except Error Unit :=
+  match (c.extents ++ [c.shape]).zipIdx.findSome? fun (dims, i) =>
+      (fault i).or (stridesError usizeMax dims) with
   | some e => .error e
   | none => .ok ()
 
@@ -134,7 +140,7 @@ def prepareFixed (common : Bool) (r : Fin k) : Except Error Unit :=
   (agreeDescriptor (fun s => ![4, (ranks s).operation, (ranks s).dims.1, (ranks s).dims.2,
       ((ranks s).expected bits m.usizeMax).getD (2 ^ 64 - 1)])
     (fun s => descriptorReady ((ranks s).expected bits m.usizeMax) (halves ((ranks s).words bits))
-      (m.descriptor s).isNone)
+      ((m.descriptor s).isNone && m.buffers s))
     (fun s => halves ((ranks s).words bits)) r).bind fun _ =>
   (agree .preconditionFailed (fun s =>
     let shape := unlessFault (m.shape s) (fixedShape (ranks s).extents)
@@ -180,7 +186,7 @@ def prepareMany (r : Fin k) : Except Error Unit :=
       .error .descriptorMismatch
     else (collectiveDescriptor
         (fun s => descriptorReady ((ranks s).expected bits m.usizeMax)
-          (halves ((ranks s).words bits)) (m.descriptor s).isNone)
+          (halves ((ranks s).words bits)) ((m.descriptor s).isNone && m.buffers s))
         (fun s => halves ((ranks s).words bits)) r).bind fun _ =>
       (agree .preconditionFailed (fun s => if (ranks s).aligned then Except.ok ()
         else .error .preconditionFailed) r).bind fun _ =>
@@ -401,7 +407,7 @@ theorem prepareFixed_sound (common : Bool) : Prepared (prepareFixed bits ranks m
       obtain ⟨h1, h2, h3, -⟩ := bounded s
       fin_cases i <;> [norm_num; exact h1; exact h2; exact h3; exact small s])
     (fun s => descriptorReady ((ranks s).expected bits m.usizeMax) (halves ((ranks s).words bits))
-      (m.descriptor s).isNone)
+      ((m.descriptor s).isNone && m.buffers s))
     (fun s => halves ((ranks s).words bits))
     fun header ready s r => ready_length (ready s) (ready r) (congrFun (header s r) 4)
   refine ⟨?_, fun r ok => ?_, fun r ok s => ?_⟩
@@ -450,7 +456,7 @@ theorem prepareMany_sound : Prepared (prepareMany bits ranks m) ranks := by
       (agree .preconditionFailed (manyLocal bits ranks m) r).bind fun _ =>
       (collectiveDescriptor
         (fun s => descriptorReady ((ranks s).expected bits m.usizeMax)
-          (halves ((ranks s).words bits)) (m.descriptor s).isNone)
+          (halves ((ranks s).words bits)) ((m.descriptor s).isNone && m.buffers s))
         (fun s => halves ((ranks s).words bits)) r).bind fun _ =>
       (agree .preconditionFailed (fun s => if (ranks s).aligned then Except.ok ()
         else .error .preconditionFailed) r).bind fun _ => reservePartials m r := by
@@ -458,7 +464,7 @@ theorem prepareMany_sound : Prepared (prepareMany bits ranks m) ranks := by
     simp only [ite_eq_right (not_not.mpr lens)]
   obtain ⟨second, same⟩ := collectiveDescriptor_uniform
     (fun s => descriptorReady ((ranks s).expected bits m.usizeMax) (halves ((ranks s).words bits))
-      (m.descriptor s).isNone)
+      ((m.descriptor s).isNone && m.buffers s))
     (fun s => halves ((ranks s).words bits)) fun ready s r => by
       have h := (inf'_eq_sup'_iff univ_nonempty _).mp lens s (mem_univ s) r (mem_univ r)
       have hs := ready s
