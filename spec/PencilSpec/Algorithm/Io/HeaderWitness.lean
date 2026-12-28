@@ -55,14 +55,49 @@ theorem v1_rejected :
     file.read { asked with global := [5] } = .error (.failed .metadataMismatch) := by
   decide +kernel
 
-/-- A retired type is reported only behind the commit marker. The catalog calls every other defect
-a malformed header. -/
+/-- A retired type is reported only behind the commit marker and keeps its code. The catalog
+reports an incomplete marker as malformed header. -/
 theorem v1_retired :
-    { file with code := 1 }.read asked = .error .unsupportedScalar ∧
+    { file with code := 1 }.read asked = .error (.unsupportedScalar 1) ∧
     { file with code := 1, commit := incompleteWord }.read asked =
       .error (.failed .incompleteFile) ∧
-    { file with code := 1 }.catalog = .error .unsupportedScalar ∧
-    { file with commit := incompleteWord }.catalog = .error (.failed .malformedHeader) := by
+    { file with code := 1 }.catalog = .error (.unsupportedScalar 1) ∧
+    { file with commit := incompleteWord }.catalog = .error (.malformed .header) := by
+  decide +kernel
+
+/-- The public `Malformed` reason strings are exactly the Rust strings. -/
+theorem catalog_malformed_text :
+    [CatalogMalformed.size, .header, .headerBounds, .type, .tail, .grid, .shape,
+      .shapeGridPermutation].map CatalogMalformed.text =
+      ["size", "header", "header bounds", "type", "tail", "grid", "shape",
+        "shape/grid/permutation"] := rfl
+
+/-- The catalog keeps every public malformed reason and its order: size conversion, identity and
+short prefix, bounds before type, type before offset, tail checks, then the catalog array order. -/
+theorem v1_catalog_errors :
+    { file with sizeFits := false }.catalog = .error (.malformed .size) ∧
+    { file with size := 95 }.catalog = .error (.malformed .header) ∧
+    { file with magicOk := false }.catalog = .error (.malformed .header) ∧
+    { file with commit := incompleteWord }.catalog = .error (.malformed .header) ∧
+    { file with headerLen := 95 }.catalog = .error (.malformed .headerBounds) ∧
+    { file with rank := 0 }.catalog = .error (.malformed .headerBounds) ∧
+    { file with gridRank := 0 }.catalog = .error (.malformed .headerBounds) ∧
+    { file with headerLen := 128 }.catalog = .error (.malformed .headerBounds) ∧
+    { file with rank := 0, code := 99 }.catalog = .error (.malformed .headerBounds) ∧
+    { file with code := 99 }.catalog = .error (.malformed .type) ∧
+    { file with code := 99, payloadOffset := 128 }.catalog = .error (.malformed .type) ∧
+    { file with payloadOffset := 128 }.catalog = .error (.malformed .tail) ∧
+    { file with reservedOk := false }.catalog = .error (.malformed .tail) ∧
+    { file with payloadBytes := 33 }.catalog = .error (.malformed .tail) ∧
+    { file with grid := [2 ^ 32, 2 ^ 32] }.catalog = .error (.malformed .grid) ∧
+    { file with global := [2 ^ 32, 2 ^ 32], grid := [2 ^ 32, 2 ^ 32] }.catalog =
+      .error (.malformed .grid) ∧
+    { file with global := [2 ^ 32, 2 ^ 32], grid := [1], perm := [1, 0, 0] }.catalog =
+      .error (.malformed .shape) ∧
+    { file with global := [2 ^ 32, 2 ^ 32], extra := [0] }.catalog =
+      .error (.malformed .shape) ∧
+    { file with grid := [0] }.catalog = .error (.malformed .shapeGridPermutation) ∧
+    { file with perm := [1] }.catalog = .error (.malformed .shapeGridPermutation) := by
   decide +kernel
 
 def chunked : ChunkedHeader := ⟨true, 4, true, 10, 8, true, 1, true⟩
@@ -71,7 +106,7 @@ def chunked : ChunkedHeader := ⟨true, 4, true, 10, 8, true, 1, true⟩
 theorem chunked_witness : chunked.read = .ok () ∧
     { chunked with lengthsOk := false }.read = .error (.failed .invalidFile) ∧
     { chunked with ranksOk := false }.read = .error (.failed .invalidFile) ∧
-    { chunked with code := 1, marker := 0 }.read = .error .unsupportedScalar ∧
+    { chunked with code := 1, marker := 0 }.read = .error (.unsupportedScalar 1) ∧
     { chunked with marker := 0 }.read = .error (.failed .invalidFile) ∧
     { chunked with tableOk := false }.read = .error (.failed .invalidFile) := by
   decide +kernel
@@ -84,7 +119,7 @@ theorem hdf5_witness :
     let both (a : Attributes) (result : Check) :=
       a.readSerial asked = result ∧ ∀ r : Fin 2, a.readParallel asked r = result
     both attributes (.ok ()) ∧
-    both { attributes with code := 1, commit := incompleteWord } (.error .unsupportedScalar) ∧
+    both { attributes with code := 1, commit := incompleteWord } (.error (.unsupportedScalar 1)) ∧
     both { attributes with code := 1, version := 3 } (.error (.failed .metadataMismatch)) ∧
     both { attributes with rank := 2 } (.error (.failed .metadataMismatch)) ∧
     both { attributes with commit := incompleteWord, shapesOk := false }

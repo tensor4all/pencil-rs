@@ -52,7 +52,7 @@ def main() -> None:
     refined["class"] = "rust"
     glue = dict(row(SERIAL), status="glue:error-mapping", entry="pencil_io::write_hdf5_serial",
                 observation="result", domain="all", final=(
-                    "PencilSpec.Impl.Io.Hdf5ControlsRefinement.serial_layout_refines_spec"),
+                    "PencilSpec.Impl.Io.Hdf5ControlsRefinement.serial_layout_mirror_matches"),
                 hypotheses="error-mapping", test=TEST, note="fixture",
                 glue_item=("crates/pencil-io/src/serial_hdf5.rs::layout="
                            "PencilSpec.Impl.Io.Hdf5ControlsRefinement.serialLayout"))

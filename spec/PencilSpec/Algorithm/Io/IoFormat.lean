@@ -47,9 +47,14 @@ theorem overflowing_prefix :
     elementCountImpl (2^64 - 1) [2^32, 2^32, 0] = some 0 ∧
     checkedPrefixProduct (2^64 - 1) 1 [2^32, 2^32, 0] = none := by decide
 
-def canonicalDimsWith (extra spatial : List ℕ) := extra ++ spatial
+/-- `format::canonical_dims_with`: the canonical `[extra..., spatial...]` dims, or `none` for
+rank 0 or a rank above the protocol limit 1024 (`IoError::SizeLimit { what = "logical rank" }`). -/
+def canonicalDimsWith (extra spatial : List ℕ) : Option (List ℕ) :=
+  let rank := extra.length + spatial.length
+  if rank = 0 ∨ 1024 < rank then none else some (extra ++ spatial)
 
-def logicalDims (extra spatial : List ℕ) := (canonicalDimsWith extra spatial).rotateLeft extra.length
+def logicalDims (extra spatial : List ℕ) : Option (List ℕ) :=
+  (canonicalDimsWith extra spatial).map fun dims => dims.rotateLeft extra.length
 
 theorem rotateLeft_canonicalDims (extra spatial : List ℕ) :
     (extra ++ spatial).rotateLeft extra.length = spatial ++ extra := by
@@ -66,8 +71,32 @@ theorem rotateLeft_canonicalDims (extra spatial : List ℕ) :
       simp [this]
     · rfl
 
-@[simp] theorem logicalDims_eq (extra spatial : List ℕ) :
-    logicalDims extra spatial = spatial ++ extra := rotateLeft_canonicalDims _ _
+theorem canonicalDimsWith_eq_some (extra spatial : List ℕ) :
+    canonicalDimsWith extra spatial = some (extra ++ spatial) ↔
+      0 < extra.length + spatial.length ∧ extra.length + spatial.length ≤ 1024 := by
+  unfold canonicalDimsWith
+  by_cases h : extra.length + spatial.length = 0 ∨ 1024 < extra.length + spatial.length
+  · rw [ite_eq_left h]
+    constructor
+    · intro heq; cases heq
+    · rintro ⟨hpos, hle⟩
+      rcases h with hz | hhi <;> omega
+  · rw [ite_eq_right h]
+    constructor
+    · intro _
+      have hpos : ¬ extra.length + spatial.length ≤ 0 := by
+        intro hle0; exact h (Or.inl (Nat.le_zero.mp hle0))
+      have hle : ¬ 1024 < extra.length + spatial.length := fun hhi => h (Or.inr hhi)
+      omega
+    · intro _; rfl
+
+theorem logicalDims_eq (extra spatial : List ℕ) (h0 : 0 < extra.length + spatial.length)
+    (hle : extra.length + spatial.length ≤ 1024) :
+    logicalDims extra spatial = some (spatial ++ extra) := by
+  have h := (canonicalDimsWith_eq_some extra spatial).2 ⟨h0, hle⟩
+  unfold logicalDims
+  rw [h]
+  exact congrArg some (rotateLeft_canonicalDims extra spatial)
 
 theorem indices_roundTrip (dims : List ℕ) (n : ℕ) (hn : n < dims.prod) :
     ValidExtra dims (colMajorDecode dims n) ∧ colMajorOffset dims (colMajorDecode dims n) = n :=
@@ -102,7 +131,9 @@ structure PhysicalDecodePlan (N : ℕ) where
 
 namespace PhysicalDecodePlan
 
-def logical (p : PhysicalDecodePlan N) := logicalDims p.extra (List.ofFn p.spatial)
+/-- The logical `[spatial..., extra...]` shape of a constructed plan; `packView` rejects a rank that
+`canonicalDimsWith` rejects. -/
+def logical (p : PhysicalDecodePlan N) := List.ofFn p.spatial ++ p.extra
 
 def physical (p : PhysicalDecodePlan N) := List.ofFn (p.spatial ∘ p.perm) ++ p.extra
 
@@ -141,11 +172,16 @@ private theorem reorder_coord (perm : Equiv.Perm (Fin N)) (x : Fin N → ℕ) (e
   rfl
 
 def packView (p : PhysicalDecodePlan N) (encode : α → Bytes) (src : ℕ → α)
-    (len width cap : ℕ) : Option Bytes := do
-  let elements ← elementCountImpl cap (canonicalDimsWith p.extra (List.ofFn p.spatial))
-  if elements ≠ len ∨ elements * width > cap then none else
-    some ((List.range elements).flatMap fun n => encode (src (colMajorOffset p.physical
-      (reorder p.perm (colMajorDecode p.logical n)))))
+    (len width cap : ℕ) : Option Bytes :=
+  match canonicalDimsWith p.extra (List.ofFn p.spatial) with
+  | none => none
+  | some dims =>
+    match elementCountImpl cap dims with
+    | none => none
+    | some elements =>
+      if elements ≠ len ∨ elements * width > cap then none else
+        some ((List.range elements).flatMap fun n => encode (src (colMajorOffset p.physical
+          (reorder p.perm (colMajorDecode p.logical n)))))
 
 theorem packed_byte (f : ℕ → Bytes) (fixed : ∀ i, (f i).length = width)
     (start len i b : ℕ) (hi : i < len) (hb : b < width) :
@@ -163,12 +199,22 @@ theorem packed_byte (f : ℕ → Bytes) (fixed : ∀ i, (f i).length = width)
 
 variable {encode : α → Bytes} {decode : Bytes → α}
 
-private theorem canonical_count (p : PhysicalDecodePlan N) (hc : 0 < cap) :
-    elementCountImpl cap (canonicalDimsWith p.extra (List.ofFn p.spatial)) =
-      if p.logical.prod ≤ cap then some p.logical.prod else none := by
-  have eq : (canonicalDimsWith p.extra (List.ofFn p.spatial)).prod = p.logical.prod := by
-    simp [canonicalDimsWith, PhysicalDecodePlan.logical, mul_comm]
-  rw [show elementCountImpl cap _ = _ from elementCountImpl_refines_spec hc _, eq]
+private theorem canonical_count (p : PhysicalDecodePlan N) (hc : 0 < cap)
+    {dims : List ℕ} (hcanon : canonicalDimsWith p.extra (List.ofFn p.spatial) = some dims) :
+    elementCountImpl cap dims = if p.logical.prod ≤ cap then some p.logical.prod else none := by
+  have hdims : dims = p.extra ++ List.ofFn p.spatial := by
+    by_cases hbad : p.extra.length + (List.ofFn p.spatial).length = 0 ∨
+        1024 < p.extra.length + (List.ofFn p.spatial).length
+    · simp only [canonicalDimsWith, hbad, ↓reduceIte] at hcanon
+      cases hcanon
+    · simp only [canonicalDimsWith, hbad, ↓reduceIte] at hcanon
+      cases hcanon
+      rfl
+  subst hdims
+  have eq : (p.extra ++ List.ofFn p.spatial).prod = p.logical.prod := by
+    simp [PhysicalDecodePlan.logical, List.prod_append, mul_comm]
+  rw [show elementCountImpl cap (p.extra ++ List.ofFn p.spatial) = _ from
+    elementCountImpl_refines_spec hc _, eq]
   split
   · rename_i hz; rw [← eq, List.prod_eq_zero hz]; simp
   · rfl
@@ -177,12 +223,18 @@ private theorem canonical_count (p : PhysicalDecodePlan N) (hc : 0 < cap) :
 bytes, including the empty payload. -/
 theorem packView_exists (p : PhysicalDecodePlan N) (src : ℕ → α)
     (codec : CodecValid width encode decode) (hc : 0 < cap) (fits : p.logical.prod ≤ cap)
-    (payload : p.logical.prod * width ≤ cap) :
+    (payload : p.logical.prod * width ≤ cap)
+    (rankOk : 0 < N + p.extra.length ∧ N + p.extra.length ≤ 1024) :
     ∃ bytes, packView p encode src p.physical.prod width cap = some bytes ∧
       bytes.length = p.physical.prod * width := by
-  rw [PhysicalDecodePlan.same_count, packView, canonical_count p hc, ite_eq_left fits]
-  simp only [Option.bind_eq_bind, Option.bind, ne_eq, not_true_eq_false, false_or,
-    not_lt.mpr payload, ↓reduceIte]
+  have hlen : (List.ofFn p.spatial).length = N := by simp
+  have hcanon : canonicalDimsWith p.extra (List.ofFn p.spatial) =
+      some (p.extra ++ List.ofFn p.spatial) := by
+    rw [canonicalDimsWith_eq_some, hlen]
+    constructor <;> omega
+  rw [PhysicalDecodePlan.same_count]
+  simp only [packView, hcanon, canonical_count p hc hcanon, ite_eq_left fits,
+    ne_eq, not_true_eq_false, false_or, not_lt.mpr payload, ↓reduceIte]
   refine ⟨_, rfl, ?_⟩
   simp only [List.length_flatMap, (codec _).1, List.map_const', List.length_range,
     List.sum_replicate_nat]
@@ -190,7 +242,7 @@ theorem packView_exists (p : PhysicalDecodePlan N) (src : ℕ → α)
 theorem logical_bounds (p : PhysicalDecodePlan N) {x : Fin N → ℕ} {e : List ℕ}
     (hx : ∀ i, x i < p.spatial i) (he : ValidExtra p.extra e) :
     ValidExtra p.logical (List.ofFn x ++ e) := by
-  rw [PhysicalDecodePlan.logical, logicalDims_eq]; exact bounds_append (spatial_bounds hx) he
+  rw [PhysicalDecodePlan.logical]; exact bounds_append (spatial_bounds hx) he
 
 theorem packView_at_logical_coord (p : PhysicalDecodePlan N) (src : ℕ → α)
     {len : ℕ} {bytes : Bytes} (codec : CodecValid width encode decode) (hc : 0 < cap)
@@ -199,15 +251,23 @@ theorem packView_at_logical_coord (p : PhysicalDecodePlan N) (src : ℕ → α)
     {b : ℕ} (hb : b < width) :
     bytes[width * colMajorOffset p.logical (List.ofFn x ++ e) + b]? = (encode (src (p.slot x e)))[b]? := by
   have valid := logical_bounds p hx he
-  rw [packView, canonical_count p hc] at packed
-  split at packed <;> try contradiction
-  simp only [Option.bind_eq_bind, Option.bind] at packed
-  split at packed; · contradiction
-  cases packed
-  rw [List.range_eq_range', packed_byte _ (fun _ => (codec _).1) _ _ _ _
-    (colMajorOffset_lt_prod _ _ valid) hb, zero_add,
-    colMajorDecode_offset _ _ valid, reorder_coord]
-  rfl
+  rw [packView] at packed
+  cases hcanon : canonicalDimsWith p.extra (List.ofFn p.spatial) with
+  | none => simp [hcanon] at packed
+  | some dims =>
+    simp only [hcanon] at packed
+    rw [canonical_count p hc hcanon] at packed
+    by_cases hfit : p.logical.prod ≤ cap
+    · rw [ite_eq_left hfit] at packed
+      dsimp only at packed
+      split at packed; · contradiction
+      cases packed
+      rw [List.range_eq_range', packed_byte _ (fun _ => (codec _).1) _ _ _ _
+        (colMajorOffset_lt_prod _ _ valid) hb, zero_add,
+        colMajorDecode_offset _ _ valid, reorder_coord]
+      rfl
+    · rw [ite_eq_right hfit] at packed
+      cases packed
 
 def PhysicalDecodePlan.decodeAt (p : PhysicalDecodePlan N) (decode : Bytes → α)
     (bytes : Bytes) (width flat : ℕ) : α :=
@@ -355,8 +415,9 @@ structure MpiLayout where
   starts : List ℕ
   empty : Bool
 
-def buildMpiLayout (global spatial starts : Fin N → ℕ) (extra : List ℕ) (width : ℕ) : Option MpiLayout :=
-  let bytes := (List.ofFn spatial).prod * extra.prod * width
+def buildMpiLayout (global spatial starts : Fin N → ℕ) (extra : List ℕ)
+    (localElements width : ℕ) : Option MpiLayout :=
+  let bytes := localElements * width
   let g := mpiSubarrayDims (List.ofFn global) extra width
   let l := mpiSubarrayLocal (List.ofFn spatial) extra width
   let s := mpiSubarrayStarts (List.ofFn starts) extra.length
@@ -366,8 +427,9 @@ def buildMpiLayout (global spatial starts : Fin N → ℕ) (extra : List ℕ) (w
   else none
 
 theorem mpiLayout_validated (global spatial starts : Fin N → ℕ) (extra : List ℕ)
-    (width : ℕ) (layout : MpiLayout) (built : buildMpiLayout global spatial starts extra width = some layout) :
-    let bytes := (List.ofFn spatial).prod * extra.prod * width
+    (localElements width : ℕ) (layout : MpiLayout)
+    (built : buildMpiLayout global spatial starts extra localElements width = some layout) :
+    let bytes := localElements * width
     bytes ≤ 2^31 - 1 ∧ N + extra.length + 1 ≤ 1024 ∧
     (∀ x ∈ layout.global ++ layout.spatial ++ layout.starts, x ≤ 2^31 - 1) ∧
     (layout.empty = true ↔ bytes = 0 ∨ 0 ∈ extra) := by
@@ -379,9 +441,38 @@ theorem mpiLayout_validated (global spatial starts : Fin N → ℕ) (extra : Lis
   · contradiction
 
 theorem empty_still_checks_dimensions :
-    buildMpiLayout (fun _ : Fin 1 => 2^31) (fun _ => 0) (fun _ => 0) [0] 4 = none ∧
-    (buildMpiLayout (fun _ : Fin 1 => 5) (fun _ => 0) (fun _ => 5) [] 4).map MpiLayout.empty =
+    buildMpiLayout (fun _ : Fin 1 => 2^31) (fun _ => 0) (fun _ => 0) [0] 0 4 = none ∧
+    (buildMpiLayout (fun _ : Fin 1 => 5) (fun _ => 0) (fun _ => 5) [] 0 4).map MpiLayout.empty =
       some true := by decide
+
+/-- The byte bound uses `local_elements`, not the product of the spatial and extra extents:
+a unit local element fits even when the extents differ, and a local element count above the limit
+is rejected. -/
+theorem local_elements_bound :
+    buildMpiLayout (fun _ : Fin 1 => 5) (fun _ => 1) (fun _ => 0) [] (2^31) 1 = none ∧
+    (buildMpiLayout (fun _ : Fin 1 => 5) (fun _ => 1) (fun _ => 0) [] 1 1).isSome = true := by
+  decide
+
+/-- `canonical_dims_with` rejects rank 0 and rank above 1024, and accepts rank 1024. -/
+theorem canonical_dims_rank_rejection :
+    canonicalDimsWith [] [] = none ∧
+    logicalDims [] [] = none ∧
+    canonicalDimsWith (List.replicate 1025 1) [] = none ∧
+    canonicalDimsWith (List.replicate 1024 1) [] = some (List.replicate 1024 1) ∧
+    logicalDims [2] [3] = some [3, 2] := by
+  refine ⟨rfl, by unfold logicalDims; rfl, ?_, ?_, by decide⟩
+  · have hc : (List.replicate 1025 (1 : ℕ)).length + ([] : List ℕ).length = 0 ∨
+        1024 < (List.replicate 1025 (1 : ℕ)).length + ([] : List ℕ).length := by
+      rw [List.length_replicate, List.length_nil, Nat.add_zero]; omega
+    unfold canonicalDimsWith
+    dsimp only
+    rw [ite_eq_left hc]
+  · have hc : ¬ ((List.replicate 1024 (1 : ℕ)).length + ([] : List ℕ).length = 0 ∨
+        1024 < (List.replicate 1024 (1 : ℕ)).length + ([] : List ℕ).length) := by
+      rw [List.length_replicate, List.length_nil, Nat.add_zero]; omega
+    unfold canonicalDimsWith
+    dsimp only
+    rw [ite_eq_right hc, List.append_nil]
 
 section AcrossGrids
 variable {M : ℕ} (P : PencilDist N M) (perm : Equiv.Perm (Fin N)) (extra : List ℕ)
@@ -456,7 +547,7 @@ theorem fileOffset_at {c g} (own : P.Owns c g) {e : List ℕ} (he : ValidExtra e
   intro localIndex
   let x := relative P perm c g
   have valid : ValidExtra (localPlan P perm extra c).logical (List.ofFn x ++ e) := by
-    rw [PhysicalDecodePlan.logical, logicalDims_eq]
+    rw [PhysicalDecodePlan.logical]
     exact bounds_append (spatial_bounds (fun a => (relative_spec P perm own a).1)) he
   have project : (fun a : Fin N => (rankLayout P perm c).lo a +
       (List.ofFn x ++ e)[a.val]?.getD 0) = g := by
@@ -658,10 +749,11 @@ theorem metadataGateImpl_refines_spec (mismatch : α) (ok : Fin ranks → Bool)
 
 /-! ## Collection preflight and publication -/
 
-/-- `compatible r i` is the local comparison with member zero, including the communicator, layout,
-extra dimensions and slice length. -/
+/-- `prepare_metadata`'s per-rank minimum: the first incompatible index, or `u64::MAX` when every
+member is compatible. `compatible r i` is the local comparison with member zero, including the
+communicator, layout, extra dimensions and slice length. -/
 def firstBad (compatible : Fin count → Bool) : ℕ :=
-  ((List.finRange count).findIdx? (fun i => !(compatible i))).getD count
+  ((List.finRange count).findIdx? (fun i => !(compatible i))).getD (2 ^ 64 - 1)
 
 def firstIncompatible (compatible : Fin ranks → Fin count → Bool) : ℕ :=
   Finset.univ.inf' Finset.univ_nonempty (fun r => firstBad (compatible r))
@@ -679,9 +771,10 @@ private theorem firstBad_le {flags : Fin count → Bool} {i : Fin count}
     have := prior i.val lt
     simp [List.getElem_finRange, bad] at this
 
-theorem firstIncompatible_spec (compatible : Fin ranks → Fin count → Bool) :
+theorem firstIncompatible_spec (compatible : Fin ranks → Fin count → Bool)
+    (countBound : count < 2 ^ 64) :
     let bad := firstIncompatible compatible
-    (bad = count ∧ ∀ r i, compatible r i = true) ∨
+    (bad = 2 ^ 64 - 1 ∧ ∀ r i, compatible r i = true) ∨
     ∃ i : Fin count, i.val = bad ∧ (∃ r, compatible r i = false) ∧
       ∀ j < i, ∀ r, compatible r j = true := by
   intro bad
@@ -695,10 +788,16 @@ theorem firstIncompatible_spec (compatible : Fin ranks → Fin count → Bool) :
   cases hit : (List.finRange count).findIdx? (fun j => !(compatible r j)) with
   | none =>
     rw [hit] at h
+    simp only [Option.getD_none] at h
     left; refine ⟨h, ?_⟩
     intro q j
     by_contra! fail
-    exact (Nat.not_le_of_lt j.isLt) (le_trans (le_of_eq h.symm) (minimal (Bool.eq_false_iff.mpr fail)))
+    have hge := le_trans (le_of_eq h.symm) (minimal (Bool.eq_false_iff.mpr fail))
+    have hlt : j.val < 2 ^ 64 - 1 := by
+      have := j.isLt
+      norm_num at countBound ⊢
+      omega
+    exact Nat.not_le_of_lt hlt hge
   | some k =>
     rw [hit] at h
     obtain ⟨lt, invalid, _⟩ := List.findIdx?_eq_some_iff_getElem.mp hit
@@ -709,6 +808,12 @@ theorem firstIncompatible_spec (compatible : Fin ranks → Fin count → Bool) :
     · intro j hj q
       by_contra! fail
       exact (Nat.not_le_of_lt hj) (le_trans (le_of_eq h.symm) (minimal (Bool.eq_false_iff.mpr fail)))
+
+/-- `firstBad` uses `u64::MAX` when every member is compatible and otherwise the first index. -/
+theorem firstBad_sentinel :
+    firstBad (fun _ : Fin 2 => true) = 2 ^ 64 - 1 ∧
+    firstBad (fun i : Fin 2 => decide (i.val ≠ 1)) = 1 := by
+  decide
 
 inductive Path where
   | anonMpi | namedMpi | anonHdf5 | namedHdf5
@@ -750,7 +855,8 @@ def run (path : Path) : IoStep × Bool :=
   else if count = 0 then (.empty, false)
   else if (path == .namedMpi || path == .namedHdf5) && !c.nameOk then (.name, false)
   else if (path == .namedMpi || path == .namedHdf5) && !c.optionsOk then (.options, false)
-  else if firstIncompatible c.compatible ≠ count then (.incompatible (firstIncompatible c.compatible), false)
+  else if firstIncompatible c.compatible ≠ 2 ^ 64 - 1 then
+    (.incompatible (firstIncompatible c.compatible), false)
   else if (path == .anonMpi || path == .namedMpi) && !c.bytesOk then (.sizeLimit, false)
   else if !c.stagingOk then (.staging, true)
   else if (path == .anonHdf5 || path == .anonMpi) && !c.optionsOk then (.options, true)
@@ -781,12 +887,13 @@ end Checks
 
 private theorem mpi_limit (path : Path) (c : Checks ranks count)
     (mpi : path = .anonMpi ∨ path = .namedMpi) (header : c.headerOk = true) (nonempty : 0 < count)
+    (countBound : count < 2 ^ 64)
     (named : path = .namedMpi → c.nameOk = true ∧ c.optionsOk = true)
     (compatible : ∀ r i, c.compatible r i = true) (before staged : Fin ranks → α) :
     PublicPayloadByteLimit c.payload (c.limitResult path) ∧
     ((∃ r, PublicMpiByteLimit < (c.payload r).localBytes) →
       c.run path = (.sizeLimit, false) ∧ c.read path before staged = before) := by
-  have all := (firstIncompatible_spec c.compatible).resolve_right (by
+  have all := (firstIncompatible_spec c.compatible countBound).resolve_right (by
     rintro ⟨_, _, ⟨r, no⟩, _⟩; simp [compatible] at no)
   have gate : (c.run path).1 = .sizeLimit ↔ c.bytesOk = false := by
     rcases mpi with rfl | rfl
@@ -809,21 +916,21 @@ private theorem mpi_limit (path : Path) (c : Checks ranks count)
       simp [Checks.run, header, nonempty.ne', all.1, no, name, opts]
 
 theorem anonMpiCollection_byteLimit_refines_spec (c : Checks ranks count)
-    (header : c.headerOk = true) (nonempty : 0 < count) (compatible : ∀ r i, c.compatible r i = true)
-    (before staged : Fin ranks → α) :
+    (header : c.headerOk = true) (nonempty : 0 < count) (countBound : count < 2 ^ 64)
+    (compatible : ∀ r i, c.compatible r i = true) (before staged : Fin ranks → α) :
     PublicPayloadByteLimit c.payload (c.limitResult .anonMpi) ∧
     ((∃ r, PublicMpiByteLimit < (c.payload r).localBytes) →
       c.run .anonMpi = (.sizeLimit, false) ∧ c.read .anonMpi before staged = before) :=
-  mpi_limit _ _ (.inl rfl) header nonempty (by simp) compatible before staged
+  mpi_limit _ _ (.inl rfl) header nonempty countBound (by simp) compatible before staged
 
 theorem namedMpiCollection_byteLimit_refines_spec (c : Checks ranks count)
-    (header : c.headerOk = true) (nonempty : 0 < count)
+    (header : c.headerOk = true) (nonempty : 0 < count) (countBound : count < 2 ^ 64)
     (name : c.nameOk = true) (options : c.optionsOk = true)
     (compatible : ∀ r i, c.compatible r i = true) (before staged : Fin ranks → α) :
     PublicPayloadByteLimit c.payload (c.limitResult .namedMpi) ∧
     ((∃ r, PublicMpiByteLimit < (c.payload r).localBytes) →
       c.run .namedMpi = (.sizeLimit, false) ∧ c.read .namedMpi before staged = before) :=
-  mpi_limit _ _ (.inr rfl) header nonempty (fun _ => ⟨name, options⟩) compatible before staged
+  mpi_limit _ _ (.inr rfl) header nonempty countBound (fun _ => ⟨name, options⟩) compatible before staged
 
 def exampleChecks : Checks 2 2 :=
   ⟨true, true, true, fun _ _ => true, fun r => if r = 0 then 0 else 2^28, 4, true, true, true⟩

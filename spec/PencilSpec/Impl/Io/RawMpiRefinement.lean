@@ -345,10 +345,12 @@ theorem raw_payload_bounds_ok (global_elements extra_elements width : Std.Usize)
     reduceCtorEq] at hv
   exact ⟨hv.1, hv.2, by omega⟩
 
-/-- The raw kernels compose with `Algorithm.Io.IoChunkedRaw.rawRead_refines_spec`: accepted
-payload bounds, a sufficient file size and an accepted component width give
-`Spec.Io.IoPersistence.RawReadContract` for the logical read. -/
-theorem raw_read_refines_spec {α : Type} (global extra : List ℕ) (global_elements extra_elements
+/-- Kernel-level composition (F10): the extracted raw kernels give
+`Spec.Io.IoPersistence.RawReadContract` for the hand-written Lean model
+`Algorithm.Io.IoChunkedRaw.rawRead`, assumed faithful payload bounds, file size and component width.
+It is not a refinement of the production wrapper `read_raw_inner`; the ledger row `rawRead` stays
+pending for 8c. -/
+theorem raw_read_kernels_compose {α : Type} (global extra : List ℕ) (global_elements extra_elements
     width : Std.Usize) (byte_offset : Std.U64) (file_size : Std.I64) (type_code : Std.U64)
     (component_width : Std.Usize) (order : ByteOrder)
     (decodeLE : (Fin (rawComponents type_code.val) →

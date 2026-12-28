@@ -1426,11 +1426,13 @@ theorem v1_fileContract (f : V1File) (view : Requested)
 
 theorem v1_commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     (type : PublicScalarCodes .mpiV1 f.code f.width = .supported)
-    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0) :
+    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0)
+    (sizeFits : f.sizeFits = true) :
     (∃ o, failureOutcome (f.read view) = some o ∧ CommitContract .mpiV1 (commitState f.commit) o) ∧
     ∃ o, failureOutcome f.catalog = some o ∧
       CommitContract .mpiV1Catalog (commitState f.commit) o :=
   PencilSpec.Algorithm.Io.HeaderDecisions.V1File.commitContract f view sound type asked ranks
+    sizeFits
 
 theorem chunked_headerDecision (f : ChunkedHeader)
     (sound : (f.magicOk && f.version == 4 && f.lengthsOk && f.ranksOk && f.tableOk) = true) :
@@ -1543,9 +1545,11 @@ variable {N M n count : ℕ} {α E : Type}
 
 theorem prepare_collectionCheck [NeZero n] (calls : Fin n → Call N M count)
     (words : ∀ [NeZero count] s, Words (calls s).primary) (r : Fin n) (result : CollectionResult)
-    (returned : checkResult (prepare calls r) = some result) :
+    (preflight : Bool) (countBound : count < 2 ^ 64)
+    (returned : checkResult (prepare preflight calls r) = some result) :
     CollectionCheck (fun s => (calls s).communicator) (fun s => (calls s).members) result :=
-  PencilSpec.Algorithm.Io.Collections.prepare_collectionCheck calls words r result returned
+  PencilSpec.Algorithm.Io.Collections.prepare_collectionCheck calls words r result preflight
+    countBound returned
 
 theorem readCollection_contract (plan : PhysicalDecodePlan N) (decode : Bytes → α)
     (width perMember : ℕ) (agreed : Except E Unit) (payload : Except E Bytes)
@@ -1580,40 +1584,42 @@ theorem exclusiveCreate_contract (flags : OpenFlags)
   PencilSpec.Algorithm.Io.NamedCollections.exclusiveCreate_contract flags creating blank works
     before
 
-theorem mpiWrite_contract (append : Bool) (key : String) (value : α) (s : Steps)
+theorem mpiWrite_contract (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (MpiFile α))
-    (ok : (mpiWrite append key value s).run before = (.ok (), after)) :
+    (ok : (mpiWrite count append key value s).run before = (.ok (), after)) :
     NamedCollection (if append then .append else .create) key value (before.map MpiFile.entries)
       (after.map MpiFile.entries) :=
-  PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_contract append key value s before after ok
+  PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_contract count append key value s before after ok
 
-theorem mpiWrite_refused (append : Bool) (key : String) (value : α) (s : Steps)
+theorem mpiWrite_refused (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (MpiFile α)) (e : NamedError)
     (refused : e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
-    (failed : (mpiWrite append key value s).run before = (.error e, after)) : after = before :=
-  PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_refused append key value s before after e
+    (failed : (mpiWrite count append key value s).run before = (.error e, after)) :
+    after = before :=
+  PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_refused count append key value s before after e
     refused failed
 
-theorem mpiRead_contract (key : String) (value : α) (s : Steps) (before after : Option (MpiFile α))
-    (ok : (mpiRead key s).run before = (.ok value, after)) :
+theorem mpiRead_contract (count : ℕ) (key : String) (value : α) (s : Steps)
+    (before after : Option (MpiFile α)) (ok : (mpiRead count key s).run before = (.ok value, after)) :
     NamedCollection .read key value (before.map MpiFile.entries) (after.map MpiFile.entries) :=
-  PencilSpec.Algorithm.Io.NamedCollections.mpiRead_contract key value s before after ok
+  PencilSpec.Algorithm.Io.NamedCollections.mpiRead_contract count key value s before after ok
 
 theorem hexLink_injective : Function.Injective hexLink :=
   PencilSpec.Algorithm.Io.NamedCollections.hexLink_injective
 
-theorem hdf5Write_contract (append : Bool) (key : String) (value : α) (s : Steps)
+theorem hdf5Write_contract (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (Hdf5File α)) (linked : ∀ file ∈ before, Linked file)
-    (ok : (hdf5Write append key value s).run before = (.ok (), after)) :
+    (ok : (hdf5Write count append key value s).run before = (.ok (), after)) :
     NamedCollection (if append then .append else .create) key value (before.map entries)
       (after.map entries) ∧ ∀ file ∈ after, Linked file :=
-  PencilSpec.Algorithm.Io.NamedCollections.hdf5Write_contract append key value s before after
+  PencilSpec.Algorithm.Io.NamedCollections.hdf5Write_contract count append key value s before after
     linked ok
 
-theorem hdf5Read_contract (key : String) (value : α) (s : Steps)
-    (before after : Option (Hdf5File α)) (ok : (hdf5Read key s).run before = (.ok value, after)) :
+theorem hdf5Read_contract (count : ℕ) (key : String) (value : α) (s : Steps)
+    (before after : Option (Hdf5File α))
+    (ok : (hdf5Read count key s).run before = (.ok value, after)) :
     NamedCollection .read key value (before.map entries) (after.map entries) :=
-  PencilSpec.Algorithm.Io.NamedCollections.hdf5Read_contract key value s before after ok
+  PencilSpec.Algorithm.Io.NamedCollections.hdf5Read_contract count key value s before after ok
 
 end IoCollections
 
