@@ -2,6 +2,9 @@ import Aeneas
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Array.ArrayOps.Pointwise
+import PencilSpec.Algorithm.Array.Construction
+import PencilSpec.Algorithm.Array.LocalAccess
+import PencilSpec.Algorithm.Array.MapReduce
 import PencilSpec.Impl.LayoutKernel
 import PencilSpec.Impl.RefinementCommon
 
@@ -544,5 +547,191 @@ theorem write_strides_err (dims out out' : Slice Std.Usize) (e : LayoutKernelErr
   · cases hres
     exact Or.inl ⟨hne, rfl, rfl⟩
   · exact Or.inr ⟨heq, hpost⟩
+
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `checked_product` on every input: `Construction.checkedProduct`, with `SizeOverflow` for
+its `none`. -/
+theorem checked_product_final (values : Slice Std.Usize) :
+    ∃ r, checked_product values = ok r ∧
+      match r with
+      | .Ok p => PencilSpec.Algorithm.Array.Construction.checkedProduct Usize.max (vals values) =
+          some p.val
+      | .Err e => e = .SizeOverflow ∧
+          PencilSpec.Algorithm.Array.Construction.checkedProduct Usize.max (vals values) = none := by
+  obtain ⟨r, hr, h⟩ := checked_product_refines_spec values
+  refine ⟨r, hr, ?_⟩
+  rw [PencilSpec.Algorithm.Array.Construction.checkedProduct_eq _ usize_max_pos]
+  cases r with
+  | Ok p => obtain ⟨h1, h2⟩ := h; simp [not_lt.2 h1, h2]
+  | Err e => obtain ⟨h1, rfl⟩ := h; simp [h1]
+
+/-- The offset-loop outcome a kernel result stands for; `none` for errors the kernel never
+returns. -/
+def offsetOutcome :
+    core.result.Result Std.Usize LayoutKernelError →
+      Option (Except PencilSpec.Algorithm.Array.LocalAccess.OffsetError ℕ)
+  | .Ok off => some (.ok off.val)
+  | .Err (.RankMismatch _ _) => some (.error .rankMismatch)
+  | .Err (.IndexOutOfBounds _ _ _) => some (.error .outOfBounds)
+  | .Err .SizeOverflow => some (.error .overflow)
+  | .Err _ => none
+
+/-- `LocalAccess.offsetLoop` from axis `b`, with the stride and offset of the axes before it:
+`ok` when every later axis passes `CmoStepOk`, else the error of the first failing axis. -/
+private lemma offsetLoop_from (S I : List ℕ) (hlen : S.length = I.length) :
+    ∀ n b, S.length - b = n → b ≤ S.length →
+      ((∀ a, b ≤ a → a < S.length → CmoStepOk S I a) →
+        PencilSpec.Algorithm.Array.LocalAccess.offsetLoop Usize.max (S.take b).prod
+          (colMajorOffset (S.take b) (I.take b)) (S.drop b) (I.drop b) =
+            .ok (colMajorOffset S I)) ∧
+      (∀ a, b ≤ a → a < S.length → (∀ c, b ≤ c → c < a → CmoStepOk S I c) →
+        ¬ CmoStepOk S I a →
+        PencilSpec.Algorithm.Array.LocalAccess.offsetLoop Usize.max (S.take b).prod
+          (colMajorOffset (S.take b) (I.take b)) (S.drop b) (I.drop b) =
+            .error (if S.getD a 0 ≤ I.getD a 0 then .outOfBounds else .overflow)) := by
+  intro n
+  induction n with
+  | zero =>
+    intro b hn hb
+    obtain rfl : b = S.length := by omega
+    rw [List.take_of_length_le le_rfl, List.take_of_length_le (by omega),
+      List.drop_of_length_le le_rfl, List.drop_of_length_le (by omega)]
+    exact ⟨fun _ => rfl, fun a ha ha' => absurd ha' (by omega)⟩
+  | succ n ih =>
+    intro b hn hb
+    have hbl : b < S.length := by omega
+    have hbi : b < I.length := by omega
+    obtain ⟨hA, hB⟩ := ih (b + 1) (by omega) (by omega)
+    have hprod : (S.take (b + 1)).prod = (S.take b).prod * S[b] := by
+      rw [list_take_succ S b hbl, List.prod_append, List.prod_singleton]
+    have hoff : colMajorOffset (S.take (b + 1)) (I.take (b + 1)) =
+        colMajorOffset (S.take b) (I.take b) + I[b] * (S.take b).prod := by
+      rw [list_take_succ S b hbl, list_take_succ I b hbi,
+        colMajorOffset_append _ _ _ _ (by simp [List.length_take]; omega)]
+    have hne : S.drop (b + 1) ≠ [] ↔ b + 1 < S.length := by
+      rw [ne_eq, List.drop_eq_nil_iff]; omega
+    have hstep : CmoStepOk S I b ↔ (I[b] < S[b] ∧ I[b] * (S.take b).prod ≤ Usize.max ∧
+        colMajorOffset (S.take b) (I.take b) + I[b] * (S.take b).prod ≤ Usize.max ∧
+        (b + 1 < S.length → (S.take b).prod * S[b] ≤ Usize.max)) := by
+      unfold CmoStepOk
+      rw [List.getD_eq_getElem _ _ hbl, List.getD_eq_getElem _ _ hbi, hoff, hprod]
+    rw [List.drop_eq_getElem_cons hbl, List.drop_eq_getElem_cons hbi]
+    have hrec (h : CmoStepOk S I b) :
+        PencilSpec.Algorithm.Array.LocalAccess.offsetLoop Usize.max (S.take b).prod
+          (colMajorOffset (S.take b) (I.take b)) (S[b] :: S.drop (b + 1)) (I[b] :: I.drop (b + 1)) =
+        PencilSpec.Algorithm.Array.LocalAccess.offsetLoop Usize.max (S.take (b + 1)).prod
+          (colMajorOffset (S.take (b + 1)) (I.take (b + 1))) (S.drop (b + 1)) (I.drop (b + 1)) := by
+      obtain ⟨h1, h2, h3, h4⟩ := hstep.1 h
+      rw [PencilSpec.Algorithm.Array.LocalAccess.offsetLoop, ite_eq_right (by omega),
+        ite_eq_right (by omega), ite_eq_right (by omega),
+        ite_eq_right (fun ⟨h, h'⟩ => by have := h4 (hne.1 h); omega), hprod, hoff,
+        Nat.mul_comm (S.take b).prod]
+    refine ⟨fun hall => ?_, fun a ha ha' hprev hbad => ?_⟩
+    · rw [hrec (hall b le_rfl hbl)]
+      exact hA fun a ha ha' => hall a (by omega) ha'
+    · by_cases hab : a = b
+      · subst hab
+        rw [List.getD_eq_getElem _ _ hbl, List.getD_eq_getElem _ _ hbi,
+          PencilSpec.Algorithm.Array.LocalAccess.offsetLoop]
+        by_cases h1 : S[a] ≤ I[a]
+        · rw [ite_eq_left h1, ite_eq_left h1]
+        rw [ite_eq_right h1, ite_eq_right h1]
+        by_cases h2 : Usize.max < I[a] * (S.take a).prod
+        · rw [ite_eq_left h2]
+        rw [ite_eq_right h2]
+        by_cases h3 : Usize.max < colMajorOffset (S.take a) (I.take a) + I[a] * (S.take a).prod
+        · rw [ite_eq_left h3]
+        rw [ite_eq_right h3]
+        by_cases h4 : S.drop (a + 1) ≠ [] ∧ Usize.max < (S.take a).prod * S[a]
+        · rw [ite_eq_left h4]
+        · exfalso
+          apply hbad
+          refine hstep.2 ⟨by omega, by omega, by omega, fun h => ?_⟩
+          by_contra h'
+          exact h4 ⟨hne.2 h, by omega⟩
+      · rw [hrec (hprev b le_rfl (by omega))]
+        exact hB a (by omega) ha' (fun c hc hc' => hprev c (by omega) hc') hbad
+
+/-- `column_major_offset` on every input: exactly `LocalAccess.columnMajorOffset` (whose loop is
+`offsetLoop`) with its three errors, and a returned offset is `colMajorOffset`. -/
+theorem column_major_offset_final (shape indices : Slice Std.Usize) :
+    ∃ r, column_major_offset shape indices = ok r ∧
+      offsetOutcome r = some (PencilSpec.Algorithm.Array.LocalAccess.columnMajorOffset Usize.max
+        (vals shape) (vals indices)) ∧
+      (shape.length = indices.length → offsetOutcome r =
+        some (PencilSpec.Algorithm.Array.LocalAccess.offsetLoop Usize.max 1 0
+          (vals shape) (vals indices))) ∧
+      ∀ off, r = .Ok off → off.val = colMajorOffset (vals shape) (vals indices) := by
+  by_cases hlen : shape.length = indices.length
+  · have hl : (vals shape).length = (vals indices).length := by simpa using hlen
+    have hcol : PencilSpec.Algorithm.Array.LocalAccess.columnMajorOffset Usize.max
+        (vals shape) (vals indices) = PencilSpec.Algorithm.Array.LocalAccess.offsetLoop Usize.max
+          1 0 (vals shape) (vals indices) := by
+      unfold PencilSpec.Algorithm.Array.LocalAccess.columnMajorOffset
+      rw [ite_eq_right (not_not.mpr hl)]
+    obtain ⟨hA, hB⟩ := offsetLoop_from (vals shape) (vals indices) hl _ 0 rfl (Nat.zero_le _)
+    simp only [List.take_zero, List.prod_nil, List.drop_zero] at hA hB
+    have h0 : colMajorOffset ([] : List ℕ) [] = 0 := rfl
+    rw [h0] at hA hB
+    obtain ⟨r, hr, hp⟩ := cmo_exists shape indices hlen
+    have hloop : offsetOutcome r = some (PencilSpec.Algorithm.Array.LocalAccess.offsetLoop
+        Usize.max 1 0 (vals shape) (vals indices)) := by
+      rcases r with off | e
+      · obtain ⟨hall, hoff⟩ := hp
+        rw [hA fun a _ ha => hall a (by simpa using ha), offsetOutcome, hoff]
+      · rcases e with _ | ⟨axis, index, extent⟩ | _ | _ | _ | _ <;> simp only [cmo_Post] at hp
+        · obtain ⟨a, ha, hprev, hoob, -⟩ := hp
+          rw [hB a (Nat.zero_le _) (by simpa using ha) (fun c _ hc => hprev c hc)
+            (fun h => by have := h.1; omega), ite_eq_left hoob]
+          rfl
+        · obtain ⟨a, ha, hprev, hin, hf⟩ := hp
+          rw [hB a (Nat.zero_le _) (by simpa using ha) (fun c _ hc => hprev c hc) hf,
+            ite_eq_right (by omega)]
+          rfl
+    refine ⟨r, hr, hcol ▸ hloop, fun _ => hloop, fun off h => ?_⟩
+    subst h
+    exact hp.2
+  · refine ⟨_, column_major_offset_rank_mismatch shape indices hlen, ?_, fun h => absurd h hlen,
+      fun off h => by cases h⟩
+    unfold PencilSpec.Algorithm.Array.LocalAccess.columnMajorOffset
+    rw [ite_eq_left (by simpa using hlen)]
+    rfl
+
+/-- `write_strides` on every input: `LengthMismatch` with `out` unchanged; else `out` becomes
+`extraStrides` exactly when `MapReduce.stridesError` finds no overflow, and otherwise
+`SizeOverflow` after writing the strides up to the first prefix product that does not fit. -/
+theorem write_strides_final (dims out : Slice Std.Usize) :
+    ∃ r, write_strides dims out = ok r ∧
+      if dims.length ≠ out.length then r = (.Err .LengthMismatch, out)
+      else match PencilSpec.Algorithm.Array.MapReduce.stridesError Usize.max (vals dims) with
+        | none => ∃ out', r = (.Ok (), out') ∧
+            vals out' = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals dims)
+        | some _ => r.1 = .Err .SizeOverflow ∧ ∃ k < dims.length,
+            (∀ i ≤ k, ((vals dims).take i).prod ≤ Usize.max) ∧
+            Usize.max < ((vals dims).take (k + 1)).prod ∧
+            vals r.2 = (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides
+              (vals dims)).take (k + 1) ++ (vals out).drop (k + 1) := by
+  obtain ⟨⟨r, o⟩, hr, hspec⟩ := wp_spec_to_exists (ws_spec dims out)
+  refine ⟨_, hr, ?_⟩
+  rcases hspec with ⟨hne, he⟩ | ⟨heq, hpost⟩
+  · rw [ite_eq_left hne]; exact he
+  · rw [ite_eq_right (not_not.mpr heq)]
+    cases r with
+    | Ok u =>
+      obtain ⟨hfit, hv⟩ := hpost
+      have : PencilSpec.Algorithm.Array.MapReduce.stridesError Usize.max (vals dims) = none := by
+        unfold PencilSpec.Algorithm.Array.MapReduce.stridesError
+        exact ite_eq_left fun i hi => hfit i (by simpa using hi)
+      rw [this]
+      exact ⟨o, rfl, hv⟩
+    | Err e =>
+      obtain ⟨rfl, k, hk, hfit, hover, hv⟩ := hpost
+      have : PencilSpec.Algorithm.Array.MapReduce.stridesError Usize.max (vals dims) =
+          some .countOverflow := by
+        unfold PencilSpec.Algorithm.Array.MapReduce.stridesError
+        rw [ite_eq_right fun h => by have := h (k + 1) (by simp; omega); omega]
+      rw [this]
+      exact ⟨rfl, k, hk, hfit, hover, hv⟩
 
 end PencilSpec.Impl.Array.Layout.Arithmetic

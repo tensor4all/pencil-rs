@@ -7,6 +7,7 @@ import PencilSpec.Impl.Io.FormatKernelRefinement
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.IoCommon
+import PencilSpec.Impl.Io.SchemaKernelRefinement
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-io/src/mpi_protocol_kernel.rs`
@@ -928,5 +929,27 @@ theorem named_record_refines_namedScan :
         h.end_offset.val < 2 ^ 63) :=
   ⟨named_record_layout_spec, check_named_record_refines_checkRecord,
     named_scalar_status_bridge, parse_named_record_header_progress⟩
+
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `Header::parse_prefix`'s rank check on every prefix: `combined_rank_in_range` and
+`v1_ranks_valid` of the prefix fields together are `HeaderDecisions.V1File.ranksOk`. -/
+theorem parse_prefix_ranks_final (pfx : Array Std.U8 96#usize) (size : Std.U64)
+    (global extra grid perm : List ℕ) :
+    ∃ fields a b, read_v1_prefix_fields pfx = ok fields ∧
+      PencilSpec.Impl.SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
+      v1_ranks_valid fields.n fields.extra_rank fields.grid_rank false = ok b ∧
+      (a && b) = (v1FileOf pfx size.val global extra grid perm).ranksOk := by
+  obtain ⟨fields, read, -, hn, -, -, he, -, -, hg⟩ := read_v1_prefix_fields_spec pfx
+  refine ⟨fields, _, _, read,
+    (PencilSpec.Impl.Io.SchemaKernelRefinement.combined_rank_in_range_iff _ _).2.1,
+    v1_ranks_valid_spec _ _ _ false, ?_⟩
+  simp only [v1FileOf, PencilSpec.Algorithm.Io.HeaderDecisions.V1File.ranksOk, hn, he, hg,
+    Bool.false_eq_true, ite_false]
+  apply Bool.eq_iff_iff.2
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h; exact decide_eq_true ⟨by omega, by omega⟩
+  · intro h; have := of_decide_eq_true h; omega
 
 end PencilSpec.Impl.Io.MpiProtocolKernelRefinement

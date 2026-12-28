@@ -444,4 +444,65 @@ theorem partition_owner_refines_spec
   have ho_eq : owner.val = u := huniq owner.val ⟨hlt_p, hlo, hhi⟩
   exact hc_eq.trans ho_eq.symm
 
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `partition_range_bounds` on every input: the two rejections, else `partStart`/`partEnd`. -/
+theorem partition_range_bounds_final (length parts coordinate : Std.Usize) :
+    ∃ r, partition_range_bounds length parts coordinate = ok r ∧
+      if parts.val = 0 then r = .Err PartitionKernelError.ZeroPartitions
+      else if parts.val ≤ coordinate.val then r = .Err PartitionKernelError.CoordinateOutOfBounds
+      else ∃ start «end» : Std.Usize, r = .Ok (start, «end») ∧
+        start.val = partStart length.val parts.val coordinate.val ∧
+        «end».val = partEnd length.val parts.val coordinate.val := by
+  by_cases h0 : parts.val = 0
+  · exact ⟨_, partition_range_bounds_zero_parts length parts coordinate h0, by simp [h0]⟩
+  by_cases hoob : parts.val ≤ coordinate.val
+  · exact ⟨_, partition_range_bounds_oob length parts coordinate (by omega) hoob, by simp [h0, hoob]⟩
+  obtain ⟨s, e, hok, hs, he⟩ := partition_range_bounds_spec length parts coordinate (by omega) (by omega)
+  exact ⟨_, hok, by simp only [h0, hoob, if_false]; exact ⟨s, e, rfl, hs, he⟩⟩
+
+/-- `affine_coordinate_axis` on every input: the extent check, then the sign check, else
+`affineAxis`. -/
+theorem affine_coordinate_axis_final (destination extent : Std.Usize) (sign : Std.I8)
+    (offset : Std.I128) :
+    ∃ r, affine_coordinate_axis destination extent sign offset = ok r ∧
+      if extent.val = 0 then r = .Err AffineKernelError.InvalidExtent
+      else if sign.val = 1 ∨ sign.val = -1 then ∃ src : Std.Usize, r = .Ok src ∧
+        src.val = affineAxis destination.val extent.val sign.val offset.val
+      else r = .Err AffineKernelError.InvalidSign := by
+  by_cases h0 : extent.val = 0
+  · exact ⟨_, affine_coordinate_axis_zero_extent destination extent sign offset h0, by simp [h0]⟩
+  by_cases hs : sign.val = 1 ∨ sign.val = -1
+  · obtain ⟨src, hok, hv⟩ := affine_coordinate_axis_spec destination extent sign offset
+      (by omega) hs
+    exact ⟨_, hok, by rw [ite_eq_right h0, ite_eq_left hs]; exact ⟨src, rfl, hv⟩⟩
+  · obtain ⟨h1, h2⟩ := not_or.1 hs
+    exact ⟨_, affine_coordinate_axis_invalid_sign destination extent sign offset (by omega) h1 h2,
+      by rw [ite_eq_right h0, ite_eq_right hs]⟩
+
+/-- `partition_owner` on every input: `ZeroPartitions`, then `CoordinateOutOfBounds` for an empty
+axis or an index past it, else the owner that `partitionOwner` (its search
+`partitionOwnerAux` over `0..parts`) finds. -/
+theorem partition_owner_final (index extent parts : Std.Usize) :
+    ∃ r, partition_owner index extent parts = ok r ∧
+      if parts.val = 0 then r = .Err PartitionKernelError.ZeroPartitions
+      else if extent.val = 0 ∨ extent.val ≤ index.val then
+        r = .Err PartitionKernelError.CoordinateOutOfBounds
+      else ∃ owner : Std.Usize, r = .Ok owner ∧
+        partitionOwner index.val extent.val parts.val = some owner.val ∧
+        partitionOwnerAux index.val extent.val parts.val 0 parts.val = some owner.val := by
+  by_cases hp : parts.val = 0
+  · exact ⟨_, partition_owner_zero_parts index extent parts hp, by simp [hp]⟩
+  by_cases he : extent.val = 0
+  · exact ⟨_, partition_owner_zero_extent index extent parts (by omega) he, by simp [hp, he]⟩
+  by_cases hi : extent.val ≤ index.val
+  · exact ⟨_, partition_owner_oob index extent parts (by omega) (by omega) hi, by simp [hp, hi]⟩
+  obtain ⟨owner, hok, hown⟩ := partition_owner_eq_algorithm index extent parts (by omega)
+    (by omega) (by omega)
+  refine ⟨_, hok, ?_⟩
+  rw [ite_eq_right hp, ite_eq_right (by omega)]
+  refine ⟨owner, rfl, hown, ?_⟩
+  rw [partitionOwner, ite_eq_right (by omega)] at hown
+  exact hown
+
 end PencilSpec.Impl.Array.ScalarKernelRefinement

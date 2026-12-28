@@ -235,4 +235,48 @@ theorem fold_len_left_to_right (dims : Array Std.Usize 3#usize)
     show ¬ Usize.max * 2 ≤ Usize.max by omega] at hs
   rw [hr, hs]
 
+/-! ## Coverage finals (#445) -/
+
+/-- `fold_dims` at a slot below `N` (as `Fold::new` passes it): `PreparationFailed` at the first
+overflow of the checked products, else `foldDims`. -/
+theorem fold_dims_final {N : ℕ} (ms : Fin N → ℕ) (p : Fin N) (memory : Slice Std.Usize)
+    (position extra : Std.Usize) (hms : vals memory = List.ofFn ms) (hp : position.val = p.val) :
+    ∃ r, fold_dims memory position extra = ok r ∧
+      match checkedProd 1 ((vals memory).take position.val),
+        checkedProd 1 ((vals memory).drop (position.val + 1)) with
+      | some _, some trail =>
+        if trail * extra.val ≤ Usize.max then
+          ∃ d, r = .Ok d ∧ d.val.map (·.val) =
+            [(PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra.val).1,
+              (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra.val).2.1,
+              (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra.val).2.2]
+        else r = .Err .PreparationFailed
+      | _, _ => r = .Err .PreparationFailed := by
+  obtain ⟨r, hr, hs⟩ := fold_dims_spec memory position extra
+  have hlen : memory.length = N := by simpa using congrArg List.length hms
+  rw [ite_eq_right (by omega)] at hs
+  refine ⟨r, hr, ?_⟩
+  revert hs
+  split
+  · intro hs
+    split_ifs at hs ⊢
+    · obtain ⟨d, rfl, -⟩ := hs
+      exact ⟨d, rfl, fold_dims_refines_foldDims ms p memory position extra hms hp d hr⟩
+    · exact hs
+  · exact id
+
+/-- `fold_len` on every input: `checkedFoldLen` of the three dims, else `PreparationFailed`. -/
+theorem fold_len_final (dims : Array Std.Usize 3#usize) :
+    ∃ r, fold_len dims = ok r ∧
+      match PencilSpec.Algorithm.Fft.R2rRequest.checkedFoldLen Usize.max
+          ((avals dims)[0]!, (avals dims)[1]!, (avals dims)[2]!) with
+      | some n => ∃ len, r = .Ok len ∧ len.val = n
+      | none => r = .Err .PreparationFailed := by
+  obtain ⟨a, b, c, hd⟩ := array3_eq dims
+  obtain ⟨r, hr, hs⟩ := fold_len_spec dims
+  have hav : avals dims = [a.val, b.val, c.val] := by simp [avals, hd]
+  rw [hav, checkedProd_eq_checkedFoldLen _ _ _ (usize_val_le_max a)] at hs
+  rw [hav]
+  exact ⟨r, hr, hs⟩
+
 end PencilSpec.Impl.Fft.FftRoute.Fold

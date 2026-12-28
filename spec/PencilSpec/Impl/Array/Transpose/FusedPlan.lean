@@ -910,4 +910,45 @@ theorem build_fused_transpose_plan_refines_spec {N : ℕ} (local_len : Std.Usize
     refine ⟨hd0, u, rfl, by omega, ?_⟩
     rw [huVal, (hent k hklt).2.1, hsk]
 
+/-! ## Coverage finals (#445) -/
+
+open PencilSpec.Algorithm.Array.Transpose in
+/-- `build_fused_transpose_plan` for two layouts of one nonempty local box
+(`FusedPlan::from_parts` from `LocalTransposePlan::new`): `build_fused_transpose_plan_refines_spec`,
+with `fuseAxes` the fold of `fuseStep` over `rawAxisTriples`. -/
+theorem build_fused_transpose_plan_final {N : ℕ} (local_len : Std.Usize)
+    (logical_shape src_mem_shape src_perm dst_mem_shape dst_perm
+      src_logical_strides dst_logical_strides extents src_strides dst_strides : Slice Std.Usize)
+    (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
+    (hpos : 0 < Ls.localLen) (hmax : Ls.localLen ≤ Usize.max)
+    (hlen : local_len.val = Ls.localLen)
+    (hshape : vals logical_shape = List.ofFn Ls.ext)
+    (hsm : vals src_mem_shape = List.ofFn Ls.memExt)
+    (hsp : vals src_perm = permVals Ls.perm)
+    (hdm : vals dst_mem_shape = List.ofFn Ld.memExt)
+    (hdp : vals dst_perm = permVals Ld.perm)
+    (hsls : src_logical_strides.length = N) (hdls : dst_logical_strides.length = N)
+    (hext : extents.length = N) (hss : src_strides.length = N) (hds : dst_strides.length = N) :
+    fuseAxes Ls Ld = (rawAxisTriples Ls Ld).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] ∧
+    ∃ summary sls' dls' ext' ss' ds',
+      build_fused_transpose_plan local_len logical_shape src_mem_shape src_perm
+        dst_mem_shape dst_perm src_logical_strides dst_logical_strides
+        extents src_strides dst_strides = ok (.Ok summary, sls', dls', ext', ss', ds') ∧
+      summary.rank.val = (fuseAxes Ls Ld).length ∧
+      summary.src_unit_axis.map (·.val) = fusedSrcUnitAxis (fuseAxes Ls Ld) ∧
+      (∀ k < (fuseAxes Ls Ld).length,
+        (vals ext')[k]! = (fuseAxes Ls Ld)[k]!.ext ∧
+        (vals ss')[k]! = (fuseAxes Ls Ld)[k]!.srcStride ∧
+        (vals ds')[k]! = (fuseAxes Ls Ld)[k]!.dstStride) ∧
+      (0 < summary.rank.val →
+        (vals ds')[0]! = 1 ∧
+        ∃ u : Std.Usize, summary.src_unit_axis = some u ∧ u.val < summary.rank.val ∧
+          (vals ss')[u.val]! = 1) ∧
+      (∀ g, Ls.inBox g →
+        ∃ hlt : Ld.off g < (fusedOffsetPairs (fuseAxes Ls Ld)).length,
+          (fusedOffsetPairs (fuseAxes Ls Ld))[Ld.off g]'hlt = (Ls.off g, Ld.off g)) :=
+  ⟨rfl, build_fused_transpose_plan_refines_spec local_len logical_shape src_mem_shape src_perm
+    dst_mem_shape dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides
+    Ls Ld hbox hpos hmax hlen hshape hsm hsp hdm hdp hsls hdls hext hss hds⟩
+
 end PencilSpec.Impl.Array.Transpose.FusedPlan

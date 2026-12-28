@@ -672,4 +672,36 @@ theorem valid_hdf5_path_bytes_refines_validPath (path : Slice Std.U8)
   rw [valid_hdf5_path_bytes_spec, Result.ok.injEq, h, Hdf5TreeWalk.validPathImpl_iff]
   exact ⟨Iff.rfl, Iff.rfl⟩
 
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `valid_hdf5_path_bytes` on every input: `validPathBytes`, whose components are checked by
+`validComponentBytes`. -/
+theorem valid_hdf5_path_bytes_final (path : Slice Std.U8) :
+    valid_hdf5_path_bytes path = ok (validPathBytes (toBytes path)) ∧
+      validPathBytes (toBytes path) =
+        (!(toBytes path).isEmpty && decide ((toBytes path).length ≤ 4096) &&
+          !(toBytes path).contains 0 && decide (((toBytes path).splitOn 47).length ≤ 32) &&
+          ((toBytes path).splitOn 47).all validComponentBytes) :=
+  ⟨valid_hdf5_path_bytes_spec path, rfl⟩
+
+/-- `format_kernel::element_count` on every input: `Algorithm.Io.IoControls.zeroFirstProduct` at
+`usize::MAX` (and `IoFormat.elementCountImpl`). -/
+theorem element_count_final (dims : Slice Std.Usize) :
+    ∃ r, PencilSpec.Impl.FormatKernel.element_count dims = ok r ∧
+      PencilSpec.Impl.Io.FormatKernelRefinement.okVal r =
+        elementCountImpl Usize.max (dims.val.map (·.val)) ∧
+      PencilSpec.Impl.Io.FormatKernelRefinement.okVal r =
+        zeroFirstProduct Usize.max (dims.val.map (·.val)) := by
+  obtain ⟨-, r, hr, hv, hs⟩ := PencilSpec.Impl.Io.FormatKernelRefinement.element_count_refines_spec dims
+  exact ⟨r, hr, hv, hs.trans (zeroFirstProduct_spec _ _).symm⟩
+
+/-- `valid_hdf5_path_bytes` returns exactly `validPathImpl` of the `/` components (#445 final). -/
+theorem valid_hdf5_path_bytes_validPathImpl_final (path : Slice Std.U8)
+    (utf8 : ByteArray.IsValidUTF8 ⟨(toBytes path).toArray⟩) :
+    valid_hdf5_path_bytes path = ok (Hdf5TreeWalk.validPathImpl
+      ((String.fromUTF8 ⟨(toBytes path).toArray⟩ utf8).splitOn "/")) := by
+  have h := validPathBytes_fromUTF8 ⟨(toBytes path).toArray⟩ utf8
+  simp only at h
+  rw [valid_hdf5_path_bytes_spec, h]
+
 end PencilSpec.Impl.Io.Hdf5ControlsRefinement

@@ -988,4 +988,89 @@ theorem advance_region_outer_all_wrap {n : ℕ} (extent stride counter : Slice S
   dsimp only
   omega
 
+/-! ## Coverage finals (#445) -/
+
+/-- `build_region_walk` on the pencil's own layout (`region_walk` passes the local ranges, memory
+shape and permutation of a pencil, `N`-length outputs): the walk `regionWalk` when the region
+passes the preflight, else `PreparationFailed` with the outputs unchanged. -/
+theorem build_region_walk_final {n : ℕ} (local_ranges : Slice AxisRange)
+    (shape_memory perm_axes : Slice Std.Usize) (region : Slice AxisRange)
+    (stride_out extent_out : Slice Std.Usize) (L : Layout (n + 1)) (r : Region (n + 1))
+    (hls : starts local_ranges = List.ofFn L.lo) (hle : ends local_ranges = List.ofFn L.hi)
+    (hrs : starts region = List.ofFn r.lo) (hre : ends region = List.ofFn r.hi)
+    (hperm : vals perm_axes = permVals L.perm) (hshape : vals shape_memory = List.ofFn L.memExt)
+    (hso : stride_out.length = n + 1) (heo : extent_out.length = n + 1)
+    (hmax : L.localLen ≤ Usize.max) :
+    ∃ res s e, build_region_walk local_ranges shape_memory perm_axes region stride_out
+        extent_out = ok (res, s, e) ∧
+      (Preflight L r → ∃ summary, res = .Ok summary ∧
+        summary.start.val = (regionWalk L r).start ∧
+        summary.outer_len.val = (regionWalk L r).outerLen ∧
+        summary.run_len.val = (regionWalk L r).runLen ∧
+        summary.run_stride.val = (regionWalk L r).runStride ∧
+        vals s = List.ofFn (regionWalk L r).stride ∧ vals e = List.ofFn (regionWalk L r).extent ∧
+        summary.max_offset.val = (regionWalk L r).start +
+          ∑ a, ((regionWalk L r).extent a - 1) * (regionWalk L r).stride a ∧
+        summary.max_offset.val < L.localLen) ∧
+      (¬ Preflight L r → res = .Err .PreparationFailed ∧ s = stride_out ∧ e = extent_out) := by
+  by_cases hpre : Preflight L r
+  · obtain ⟨summary, s, e, hrun, h⟩ := build_region_walk_refines_regionWalk local_ranges
+      shape_memory perm_axes region stride_out extent_out L r hls hle hrs hre hperm hshape hso
+      heo hpre hmax
+    exact ⟨_, s, e, hrun, fun _ => ⟨summary, rfl, h⟩, fun h' => absurd hpre h'⟩
+  · have hrl : region.length = n + 1 := by rw [← starts_length, hrs, List.length_ofFn]
+    have hll : local_ranges.length = n + 1 := by rw [← starts_length, hls, List.length_ofFn]
+    have hpl : perm_axes.length = n + 1 := by rw [← vals_length, hperm]; simp [permVals]
+    have hsl : shape_memory.length = n + 1 := by rw [← vals_length, hshape, List.length_ofFn]
+    have hbad : ∃ a < region.length, ¬((starts local_ranges)[a]! ≤ (starts region)[a]! ∧
+        (starts region)[a]! < (ends region)[a]! ∧ (ends region)[a]! ≤ (ends local_ranges)[a]!) := by
+      by_contra hall
+      push_neg at hall
+      have get (a : Fin (n + 1)) := hall a.val (by omega)
+      simp only [hls, hle, hrs, hre, list_ofFn_get! _ _ (Fin.isLt _)] at get
+      exact hpre ⟨fun a => (get a).1, fun a => (get a).2.2, fun a => (get a).2.1⟩
+    exact ⟨_, _, _, build_region_walk_preflight_fail local_ranges shape_memory perm_axes region
+      stride_out extent_out (by omega) (by omega) (by omega) (by omega) (by omega) (Or.inl hbad),
+      fun h => absurd h hpre, fun _ => ⟨rfl, rfl, rfl⟩⟩
+
+/-- One `advance_region` on a walk: `advance_region_outer` on the walk's extent and stride
+slices is `Walk.advance` of the cursor held in the outer counters and the offset, under the
+hypotheses of `advance_region_outer_refines_advanceOuter`. -/
+theorem advance_region_outer_walk_advance {n : ℕ} (w : Walk n) (cur : Cursor n)
+    (extent stride counter : Slice Std.Usize) (offset : Std.Usize) (base : ℕ)
+    (he : vals extent = List.ofFn w.extent) (hs : vals stride = List.ofFn w.stride)
+    (hcl : counter.length = n + 1)
+    (hcnt : ∀ j : Fin n, (vals counter)[j.val + 1]! = cur.counter j)
+    (hoff : offset.val = cur.offset)
+    (hc : ∀ j, cur.counter j < w.outerExt j)
+    (hnext : finColOff n w.outerExt cur.counter + 1 < w.outerLen)
+    (ho : cur.offset = base + ∑ j, cur.counter j * w.outerStride j)
+    (hbound : base + ∑ j, (w.outerExt j - 1) * w.outerStride j ≤ Usize.max) :
+    ∃ next counter', advance_region_outer extent stride counter offset =
+        ok (.Ok next, counter') ∧
+      next.val = (w.advance cur).offset ∧
+      (∀ j : Fin n, (vals counter')[j.val + 1]! = (w.advance cur).counter j) ∧
+      (vals counter')[0]! = (vals counter)[0]! := by
+  have hel : extent.length = n + 1 := by rw [← vals_length, he, List.length_ofFn]
+  have hsl : stride.length = n + 1 := by rw [← vals_length, hs, List.length_ofFn]
+  have hE : (fun j : Fin n => (vals extent)[j.val + 1]!) = w.outerExt := funext fun j => by
+    rw [he, list_ofFn_get! _ _ (by omega)]; rfl
+  have hS : (fun j : Fin n => (vals stride)[j.val + 1]!) = w.outerStride := funext fun j => by
+    rw [hs, list_ofFn_get! _ _ (by omega)]; rfl
+  have hC : (fun j : Fin n => (vals counter)[j.val + 1]!) = cur.counter := funext hcnt
+  have hcur : ({ counter := fun j : Fin n => (vals counter)[j.val + 1]!, offset := offset.val } :
+      Cursor n) = cur := by rw [hC, hoff]
+  obtain ⟨next, c', hrun, -, hv, hcnt', h0⟩ := advance_region_outer_refines_advanceOuter extent
+    stride counter offset base hel hsl hcl
+    (fun j => by rw [congrFun hC j, congrFun hE j]; exact hc j)
+    (by rw [hE, hC]; exact hnext)
+    (by rw [hoff, ho]; exact congrArg (base + ·) (Finset.sum_congr rfl fun j _ => by
+      rw [congrFun hC j, congrFun hS j]))
+    (by
+      calc base + ∑ j : Fin n, ((vals extent)[j.val + 1]! - 1) * (vals stride)[j.val + 1]! =
+          base + ∑ j, (w.outerExt j - 1) * w.outerStride j := by simp only [← hE, ← hS]
+        _ ≤ Usize.max := hbound)
+  rw [hE, hS, hcur] at hv hcnt'
+  exact ⟨next, c', hrun, hv, hcnt', h0⟩
+
 end PencilSpec.Impl.Array.Transpose.RegionWalk

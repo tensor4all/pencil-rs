@@ -1,6 +1,7 @@
 import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Array.TransposeDistributed
+import PencilSpec.Algorithm.Array.TransposePreflight
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.TransposeKernel
 import PencilSpec.Impl.Array.Transpose.Shared
@@ -392,5 +393,30 @@ theorem plan_descriptor_len_spec (n m : Std.Usize) :
   wp_checked_add' hc | z hz hle
   · wp_ok ⟨by omega, fun _ => rfl⟩
   wp_ok ⟨fun _ => ⟨z, rfl, by omega⟩, by omega⟩
+
+/-! ## Coverage finals (#445) -/
+
+/-- `checked_mpi_count` on every input is `TransposePreflight.checkedCount`, with
+`CountOverflow` for its `none`. -/
+theorem checked_mpi_count_final (count displacement countMax : Std.Usize)
+    (mode : PencilSpec.Spec.Array.Transpose.TransportMode) :
+    checked_mpi_count count displacement (mode = .allToAllv) countMax =
+      ok (match PencilSpec.Algorithm.Array.TransposePreflight.checkedCount Usize.max countMax.val
+          mode count.val displacement.val with
+        | some _ => .Ok count
+        | none => .Err .CountOverflow) := by
+  rw [checked_mpi_count_spec]
+  unfold PencilSpec.Algorithm.Array.TransposePreflight.checkedCount
+    PencilSpec.Algorithm.Array.TransposePreflight.checkedAdd
+  by_cases h1 : countMax.val < count.val
+  · simp [h1]
+  by_cases h2 : mode = .allToAllv ∧ countMax.val < displacement.val
+  · obtain ⟨rfl, h2⟩ := h2
+    simp [h1, h2]
+  by_cases h3 : Usize.max < count.val + displacement.val
+  · have : ¬ (count.val + displacement.val ≤ Usize.max) := by omega
+    simp only [gt_iff_lt, h1, ↓reduceIte, h2, this, h3, or_true, Option.map_none] <;> simp_all
+  · have : count.val + displacement.val ≤ Usize.max := by omega
+    simp only [gt_iff_lt, h1, ↓reduceIte, h2, this, h3, or_false, Option.map_some] <;> simp_all
 
 end PencilSpec.Impl.Array.Transpose.Regions

@@ -139,12 +139,27 @@ def qualifying : MetaM (Std.HashMap String String × Array String) := do
 def escape (s : String) : String :=
   (s.replace "\\" "\\\\").replace "\t" "\\t" |>.replace "\n" "\\n"
 
+/-- The statement as text. Proofs print as `⋯` (irrelevant to the proposition); depth elision and
+the step limit are off, so every subterm of the proposition is printed. -/
+def ppStatement (e : Expr) : MetaM String := do
+  let fmt ← withOptions (fun o => o |>.setBool `pp.fullNames true |>.setBool `pp.proofs false
+      |>.setBool `pp.universes false |>.setBool `pp.funBinderTypes true
+      |>.setBool `pp.deepTerms true |>.set `pp.maxSteps (100000000 : Nat)
+      |>.set `format.width (100000 : Nat)) (ppExpr e)
+  return toString fmt
+
 def finalType (n : Name) : MetaM String := do
   let some info := (← getEnv).find? n | throwError "missing {n}"
-  let fmt ← withOptions (fun o => o |>.setBool `pp.fullNames true |>.setBool `pp.proofs false
-      |>.setBool `pp.universes false |>.setBool `pp.funBinderTypes true |>.setBool `pp.oneline true
-      |>.set `format.width (100000 : Nat)) (ppExpr info.type)
-  return escape (toString fmt)
+  let text ← ppStatement info.type
+  -- An elided statement would hide a changed premise from the snapshot and the ratchet.
+  if (text.splitOn "[...]").length > 1 then throwError "the statement of {n} prints elided"
+  return escape text
+
+/-- Self-test: two terms that differ only at depth 200 must print differently. -/
+def deepProbe : MetaM Unit := do
+  let deep (leaf : Nat) := (List.range 200).foldl (fun e _ => mkApp (mkConst ``Nat.succ) e) (mkNatLit leaf)
+  if (← ppStatement (deep 0)) == (← ppStatement (deep 1)) then
+    throwError "the statement printer elides deep subterms"
 
 def mentions (e : Expr) (c : Name) : Bool := (e.find? fun x => x.isConstOf c).isSome
 
@@ -285,6 +300,7 @@ audit would reject in a library module. -/
 def PencilSpec.Impl.ScalarKernel.squatter : Nat := 0
 
 #eval show MetaM Unit from do
+  deepProbe
   let (qual, privates) ← qualifying
   unless privates.isEmpty do throwError "private definitions in Algorithm (promote or inline): {privates}"
   let srcCount := ((← IO.getEnv "SRC_COUNT").getD "0").toNat!

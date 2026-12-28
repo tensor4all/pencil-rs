@@ -1,6 +1,8 @@
 import Aeneas
 import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Array.SpatialRemap.Routing
+import PencilSpec.Algorithm.Array.SpatialRemap.Agreement
+import PencilSpec.Impl.Array.Layout.Arithmetic
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.SpatialRemapKernel
 
@@ -573,5 +575,67 @@ theorem local_source_offset_refines_layout {N : ℕ} (L : Layout N)
   exact ⟨v, hv, by rw [hvv, hcoords, hmem, ← finColOff_eq_colMajorOffset,
     finColOff_eq_finColMajor,
     Layout.off_eq_finColMajor_mem]⟩
+
+/-! ## Coverage finals (#445) -/
+
+/-- `sign_word` on every input is `Agreement.signWord`. -/
+theorem sign_word_final (s : Std.I8) :
+    ∃ w, sign_word s = ok w ∧
+      w.val = PencilSpec.Algorithm.Array.SpatialRemap.Agreement.signWord s.val := by
+  obtain ⟨w, hw, hv⟩ := sign_word_spec s
+  exact ⟨w, hw, by rw [hv]; rfl⟩
+
+/-- Both decoders on every input: `colMajorDecode` when the checks pass, else
+`StructuralInconsistency` with `out` unchanged. -/
+theorem decode_colMajorDecode_final :
+    (∀ (idx len : Std.Usize) (shape out : Slice Std.Usize),
+      ∃ r out', decode_local_logical idx len shape out = ok (r, out') ∧
+        (DecodeAccepts idx.val len.val (vals shape) out.length →
+          r = .Ok () ∧ vals out' = colMajorDecode (vals shape) idx.val) ∧
+        (¬ DecodeAccepts idx.val len.val (vals shape) out.length →
+          r = .Err .StructuralInconsistency ∧ out' = out)) ∧
+    (∀ (gi : Std.U64) (len : Std.Usize) (shape out : Slice Std.Usize),
+      ∃ r out', decode_global_coordinate gi len shape out = ok (r, out') ∧
+        (gi.val ≤ Usize.max ∧ DecodeAccepts gi.val len.val (vals shape) out.length →
+          r = .Ok () ∧ vals out' = colMajorDecode (vals shape) gi.val) ∧
+        (¬ (gi.val ≤ Usize.max ∧ DecodeAccepts gi.val len.val (vals shape) out.length) →
+          r = .Err .StructuralInconsistency ∧ out' = out)) :=
+  ⟨decode_local_logical_refines_colMajorDecode, decode_global_coordinate_refines_colMajorDecode⟩
+
+open PencilSpec.Algorithm.Array.SpatialRemap.Routing in
+/-- `column_major_offset` of an in-box global coordinate in the source global shape is its
+`requestIndex`, for a global shape whose size fits `usize`. -/
+theorem column_major_offset_requestIndex {N M : ℕ}
+    (p : PencilSpec.Algorithm.Array.TransposeDistributed.Pencil N M) (g : Global p)
+    (shape indices : Slice Std.Usize) (hs : vals shape = List.ofFn p.globalShape)
+    (hi : vals indices = List.ofFn g.val) (hfit : ∏ a, p.globalShape a ≤ Usize.max) :
+    ∃ off, PencilSpec.Impl.LayoutKernel.column_major_offset shape indices = ok (.Ok off) ∧
+      off.val = requestIndex p g := by
+  have hls : shape.length = N := by rw [← vals_length, hs, List.length_ofFn]
+  have hli : indices.length = N := by rw [← vals_length, hi, List.length_ofFn]
+  obtain ⟨off, h, hoff⟩ := Layout.Arithmetic.column_major_offset_complete_of_prod shape indices
+    (hls.trans hli.symm)
+    (fun a ha => by
+      rw [hs, hi, List.getD_eq_getElem _ _ (by simp; omega),
+        List.getD_eq_getElem _ _ (by simp; omega), List.getElem_ofFn, List.getElem_ofFn]
+      exact g.prop ⟨a, by omega⟩)
+    (by rw [hs, List.prod_ofFn]; exact hfit)
+  exact ⟨off, h, by rw [hoff, hs, hi, ← finColOff_eq_colMajorOffset]; rfl⟩
+
+open PencilSpec.Algorithm.Array.SpatialRemap.Routing in
+/-- `local_source_offset` of an owned coordinate, with the owner's box bounds, permutation and
+memory extents, is its `localSlot`, for a local block whose size fits `usize`. -/
+theorem local_source_offset_localSlot {N M ranks : ℕ}
+    (p : PencilSpec.Algorithm.Array.TransposeDistributed.Pencil N M) (order : RankOrder p ranks)
+    (r : Fin ranks) (gl : Local p order r) (g lo hi perm shapeMem : Slice Std.Usize)
+    (hg : vals g = List.ofFn gl.val.val) (hlo : vals lo = List.ofFn (p.layout (order r).val).lo)
+    (hhi : vals hi = List.ofFn (p.layout (order r).val).hi)
+    (hperm : vals perm = List.ofFn (fun q => ((p.layout (order r).val).perm q).val))
+    (hmem : vals shapeMem = List.ofFn (p.layout (order r).val).memExt)
+    (hprod : localLen p order r ≤ Usize.max) :
+    ∃ v, local_source_offset g lo hi perm shapeMem = ok (.Ok v) ∧
+      v.val = (localSlot p order r gl).val :=
+  local_source_offset_refines_layout (p.layout (order r).val) gl.val.val g lo hi perm shapeMem
+    hg hlo hhi hperm hmem gl.prop.2 hprod
 
 end PencilSpec.Impl.Array.SpatialRemap.Coords
