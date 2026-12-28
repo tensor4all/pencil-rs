@@ -11,13 +11,13 @@ inductive Fault where
   | m5 | m6 | m7 | m7b | m8 | m9
   deriving DecidableEq
 
-def failed : Plan 3 := { full with preflight := fun _ => false, reserved := fun _ => false }
+def failed : Plan 3 3 := { full with preflight := fun _ => false, reserved := fun _ => false }
 
-def plan : Fault → Plan 3
+def plan : Fault → Plan 3 3
   | .m5 | .m8 | .m9 => failed
   | _ => full
 
-def onFailure (m : Fault) : Snapshot 3 := fun i =>
+def onFailure (m : Fault) : Snapshot 3 3 := fun i =>
   let x := snapshot failed .rejected i
   match m with
   | .m5 => { x with pc := .postRecv }
@@ -25,10 +25,10 @@ def onFailure (m : Fault) : Snapshot 3 := fun i =>
   | .m9 => { x with out := .pending }
   | _ => x
 
-def jump (x : Snapshot 3) (i : Fin 3) (target : Pc) : Snapshot 3 :=
+def jump (x : Snapshot 3 3) (i : Fin 3) (target : Pc) : Snapshot 3 3 :=
   Function.update x i { x i with pc := target }
 
-def run (x : Snapshot 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapshot 3 :=
+def run (x : Snapshot 3 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapshot 3 3 :=
   Function.update x i { x i with
     pc := if m = .m7 then .barrier else .waitSend
     cb := some o
@@ -36,30 +36,30 @@ def run (x : Snapshot 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapshot 3 :=
 
 /-- Restrict the unchanged prefix to posts, plus real receive completions for M7 and M7b. M6 can
 never take a normal receive completion. -/
-inductive Edge (m : Fault) : Snapshot 3 → Snapshot 3 → Prop where
+inductive Edge (m : Fault) : Snapshot 3 3 → Snapshot 3 3 → Prop where
   | abort (h : m = .m5 ∨ m = .m8 ∨ m = .m9) :
       Edge m (snapshot failed .enter) (onFailure m)
-  | unchanged {s t : Machine 3} (h : m = .m6 ∨ m = .m7 ∨ m = .m7b)
-      (event : Action 3) (allowed : early (m != .m6) event = true)
-      (move : (event, t) ∈ successors full s) : Edge m (snapshot full s) (snapshot full t)
-  | skip {x : Snapshot 3} (i : Fin 3) (h : m = .m6) (atWait : (x i).pc = .waitRecv) :
+  | unchanged {s t : Machine 3 3} (h : m = .m6 ∨ m = .m7 ∨ m = .m7b)
+      (event : Action 3 3) (allowed : early (m != .m6) event = true)
+      (move : (event, t) ∈ successors full (rendezvous full) s) : Edge m (snapshot full s) (snapshot full t)
+  | skip {x : Snapshot 3 3} (i : Fin 3) (h : m = .m6) (atWait : (x i).pc = .waitRecv) :
       Edge m x (jump x i .run)
-  | earlyWait {x : Snapshot 3} (i : Fin 3) (h : m = .m7 ∨ m = .m7b)
+  | earlyWait {x : Snapshot 3 3} (i : Fin 3) (h : m = .m7 ∨ m = .m7b)
       (atWait : (x i).pc = .waitRecv) (all : (x i).req.completedRecv = incoming full i) :
       Edge m x (jump x i .waitSend)
-  | drain {x : Snapshot 3} (i : Fin 3) (h : m = .m7 ∨ (m = .m7b ∧ (x i).cb ≠ none))
+  | drain {x : Snapshot 3 3} (i : Fin 3) (h : m = .m7 ∨ (m = .m7b ∧ (x i).cb ≠ none))
       (atWait : (x i).pc = .waitSend)
       (left : Finset (Fin 3)) (rem : left = outgoing full i \ (x i).req.completedSend)
       (ne : left.Nonempty) (ready : i ∈ (x (sendPeer i left ne)).req.completedRecv) :
       Edge m x (Function.update x i { x i with req := { (x i).req with
         completedSend := insert (sendPeer i left ne) (x i).req.completedSend } })
-  | toCallback {x : Snapshot 3} (i : Fin 3) (atWait : (x i).pc = .waitSend)
+  | toCallback {x : Snapshot 3 3} (i : Fin 3) (atWait : (x i).pc = .waitSend)
       (h : (m = .m7 ∧ (x i).req.completedSend = outgoing full i) ∨
         (m = .m7b ∧ (x i).cb = none)) : Edge m x (jump x i .run)
-  | toBarrier {x : Snapshot 3} (i : Fin 3) (h : m = .m7b) (atWait : (x i).pc = .waitSend)
+  | toBarrier {x : Snapshot 3 3} (i : Fin 3) (h : m = .m7b) (atWait : (x i).pc = .waitSend)
       (ran : (x i).cb ≠ none) (all : (x i).req.completedSend = outgoing full i) :
       Edge m x (jump x i .barrier)
-  | callback {x : Snapshot 3} (i : Fin 3) (o : Callback) (atRun : (x i).pc = .run) :
+  | callback {x : Snapshot 3 3} (i : Fin 3) (o : Callback) (atRun : (x i).pc = .run) :
       Edge m x (run x i o m)
 
 def Violated (m : Fault) : Prop :=
@@ -94,7 +94,7 @@ theorem m8 : Violated .m8 := failure_bug _ (by decide) (by decide)
 theorem m9 : Violated .m9 := failure_bug _ (by decide) (by decide)
 
 private theorem before {m : Fault} (h : m = .m6 ∨ m = .m7 ∨ m = .m7b)
-    {s : Machine 3} (path : PrefixPath (m != .m6) s) :
+    {s : Machine 3 3} (path : PrefixPath (m != .m6) s) :
     Relation.ReflTransGen (Edge m) (snapshot full .enter) (snapshot full s) := by
   unfold PrefixPath at path
   induction path with
@@ -145,7 +145,7 @@ private theorem early_wait (m : Fault) (h : m = .m7 ∨ m = .m7b) : Violated m :
   have ran := (order step (by decide) (by decide)).2 (by decide)
   exact (by decide : ((project full (jump a 0 .waitSend)).rank 0).cbDone ≠ true) ran
 
-theorem callback_routes (x : Snapshot 3) (i : Fin 3) (o : Callback) :
+theorem callback_routes (x : Snapshot 3 3) (i : Fin 3) (o : Callback) :
     (run x i o .m7 i).pc = .barrier ∧ (run x i o .m7b i).pc = .waitSend ∧
     (run x i o .m7b i).req = (x i).req := by
   simp [run]

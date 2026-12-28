@@ -306,6 +306,7 @@ def setting (mode : TransportMode) (inPlace : Bool) (reserved : Fin 2 → Bool) 
   valid r _ := r.isLt
   rankAt c := if c 0 = 1 then 1 else 0
   own r := by revert r; decide
+  lookup j := j
   mode := mode
   inPlace := inPlace
   locals r := ⟨2 ^ 64 - 1, 2 ^ 31 - 1, ⟨20, 20, 20, 20⟩, true, 7, 8, (7, 8), ([2], [2]), true,
@@ -416,20 +417,24 @@ theorem timing_rejected (r : Fin 2) :
           ((good r).trans ok)]
     exact ⟨rfl, key r, rfl, rfl, rfl⟩
 
-/-- Rank 1 is about to run its callback: its unpacked values are the specified ones. -/
+/-- Rank 1 of a single sub-communicator of two ranks is about to run its callback: its unpacked
+values are the specified ones. -/
 theorem callback_witness (src : (Fin 1 → ℕ) → ℕ → ℕ) :
     ∃ expected, Expected (pencil 1) (pencil 0) 2 src (fun _ => 1) expected ∧
       ∀ slot < 12, unpackFrom (pencil 1) (pencil 0) 0 change 2 (fun _ => 1)
         (fun _ => Nat.one_lt_two) (selfCopy (pencil 1) src fun _ => 1)
         (received (pencil 1) (pencil 0) 0 2 src (fun _ => 1) Nat.one_lt_two
-          (P2pOverlap.Model.requests (plan (pencil 1) (pencil 0) 0 2 (fun _ => 1) (fun _ => true)
+          (P2pOverlap.Model.requests (plan (pencil 1) (pencil 0) 0 2
+            (P2pOverlap.Model.Fibres.single 2) (fun r _ => r) (fun j => j) (fun _ => true)
             fun _ => true) (1 : Fin 2) .run).completedRecv fun _ => 0) (fun _ => 0) slot =
           expected slot := by
   obtain ⟨expected, spec⟩ := expected_exists (pencil 1) (pencil 0) 0 change 2 src (fun _ => 1) 0
-  have values := callback_boundary (pencil 1) (pencil 0) 0 change 2 src (fun _ => 1)
-    (fun _ => Nat.one_lt_two) spec (fun _ => true) (fun _ => true) (fun _ => .run) false rfl
-    (fun _ => 0) fun _ => 0
+  have values := callback_boundary (pencil 1) (pencil 0) 0 change 2 src
+    (P2pOverlap.Model.Fibres.single 2) (fun r _ => r) (fun j => j) (fun _ => rfl) 1
+    (fun _ => Nat.one_lt_two) (fun _ => funext fun a => by rw [Subsingleton.elim a 0]; rfl) spec
+    (fun _ => true) (fun _ => true) (fun _ => .run) false rfl (fun _ => 0) fun _ => 0
   have len : ((pencil 0).layout fun _ => 1).localLen * 2 = 12 := by decide
+  simp only [Fin.val_one] at values
   rw [len] at values
   exact ⟨expected, spec, values⟩
 
