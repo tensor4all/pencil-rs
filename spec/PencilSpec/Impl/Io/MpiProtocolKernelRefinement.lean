@@ -810,7 +810,7 @@ open PencilSpec.Algorithm.Io.HeaderDecisions (V1File)
 def v1FileOf (pfx : Array Std.U8 96#usize) (size : ℕ) (global extra grid perm : List ℕ) :
     V1File where
   size := size
-  sizeFits := true
+  usizeMax := Usize.max
   magicOk := decide ((pfx.val.take 8).map (·.val) = v1Magic)
   version := wordAt pfx.val 8
   commit := wordAt pfx.val 24

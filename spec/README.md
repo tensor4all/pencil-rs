@@ -489,7 +489,8 @@ on all ranks. The arrays of a stored MPI v1 file have the lengths that its rank 
 `V1File` does not enforce this, so the theorems also cover files that cannot exist. The decision
 theorems are for a file that is right except for its marker and type, because the specification fixes
 no other order. For the MPI v1 catalog, `V1File.catalog` models the public `CatalogError` outcomes
-over the domain where native reads and allocations succeed: the size conversion, and `Malformed`
+over the domain where native reads and allocations succeed: the conversions of the file size and of
+the declared header length to `usize` (`usizeMax`, 32- or 64-bit), and `Malformed`
 reasons `size`, `header`, `header bounds`, `type`, `tail`, `grid`, `shape` and
 `shape/grid/permutation`, plus `UnsupportedScalar` with the original code, in Rust order. Native
 read failures and heap-allocation failures are separate pending domain rows. `Impl` proves that the

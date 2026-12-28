@@ -81,9 +81,9 @@ theorem validate_serial_payload_bytes_spec (elements len width : Std.Usize) :
 
 /-- Hand-written Lean mirror of `serial_hdf5.rs::layout` (F10): the rank check, `element_count` of
 `global`, the zero short-circuit, `element_count` of `extra` and the combined product, then the
-slice length and payload bytes. It is a kernel-level transcription for the pending ledger row
-`IoControls.serialHdf5Layout`, not a refinement of the production wrapper, and mentions no
-`SerialLayoutKernel` constant. -/
+slice length and payload bytes. Its body calls the extracted `validate_serial_rank` and
+`validate_serial_payload_bytes`, but theorem statements name this mirror rather than those calls or
+the production wrapper, so it does not refine the pending ledger row `IoControls.serialHdf5Layout`. -/
 def serialLayout (global extra : Slice Std.Usize) (len width : Std.Usize) :
     Result (Except SerialLayoutError Std.Usize) := do
   let rank ← validate_serial_rank global.len extra.len

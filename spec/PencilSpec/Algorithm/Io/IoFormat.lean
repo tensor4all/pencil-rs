@@ -809,6 +809,17 @@ theorem firstIncompatible_spec (compatible : Fin ranks → Fin count → Bool)
       by_contra! fail
       exact (Nat.not_le_of_lt hj) (le_trans (le_of_eq h.symm) (minimal (Bool.eq_false_iff.mpr fail)))
 
+/-- With every member compatible the minimum is the `u64::MAX` sentinel at any count. -/
+theorem firstIncompatible_allCompatible (compatible : Fin ranks → Fin count → Bool)
+    (all : ∀ r i, compatible r i = true) : firstIncompatible compatible = 2 ^ 64 - 1 := by
+  have bad : (fun r => firstBad (compatible r)) = fun _ => 2 ^ 64 - 1 := by
+    funext r
+    unfold firstBad
+    rw [List.findIdx?_eq_none_iff.mpr (by simp [all]), Option.getD_none]
+  unfold firstIncompatible
+  rw [bad]
+  exact Finset.inf'_const _ _
+
 /-- `firstBad` uses `u64::MAX` when every member is compatible and otherwise the first index. -/
 theorem firstBad_sentinel :
     firstBad (fun _ : Fin 2 => true) = 2 ^ 64 - 1 ∧
@@ -887,20 +898,18 @@ end Checks
 
 private theorem mpi_limit (path : Path) (c : Checks ranks count)
     (mpi : path = .anonMpi ∨ path = .namedMpi) (header : c.headerOk = true) (nonempty : 0 < count)
-    (countBound : count < 2 ^ 64)
     (named : path = .namedMpi → c.nameOk = true ∧ c.optionsOk = true)
     (compatible : ∀ r i, c.compatible r i = true) (before staged : Fin ranks → α) :
     PublicPayloadByteLimit c.payload (c.limitResult path) ∧
     ((∃ r, PublicMpiByteLimit < (c.payload r).localBytes) →
       c.run path = (.sizeLimit, false) ∧ c.read path before staged = before) := by
-  have all := (firstIncompatible_spec c.compatible countBound).resolve_right (by
-    rintro ⟨_, _, ⟨r, no⟩, _⟩; simp [compatible] at no)
+  have all := firstIncompatible_allCompatible c.compatible compatible
   have gate : (c.run path).1 = .sizeLimit ↔ c.bytesOk = false := by
     rcases mpi with rfl | rfl
-    · simp [Checks.run, header, nonempty.ne', all.1]
+    · simp [Checks.run, header, nonempty.ne', all]
       split_ifs <;> simp_all
     · obtain ⟨name, opts⟩ := named rfl
-      simp [Checks.run, header, nonempty.ne', name, opts, all.1]
+      simp [Checks.run, header, nonempty.ne', name, opts, all]
       split_ifs <;> simp_all
   have fail (large : ∃ r, PublicMpiByteLimit < (c.payload r).localBytes) : c.bytesOk = false := by
     obtain ⟨r, hr⟩ := large
@@ -911,26 +920,26 @@ private theorem mpi_limit (path : Path) (c : Checks ranks count)
   · have no := fail large
     refine ⟨?_, (c.publication path before staged).2 (by rw [gate.mpr no]; simp)⟩
     rcases mpi with rfl | rfl
-    · simp [Checks.run, header, nonempty.ne', all.1, no]
+    · simp [Checks.run, header, nonempty.ne', all, no]
     · obtain ⟨name, opts⟩ := named rfl
-      simp [Checks.run, header, nonempty.ne', all.1, no, name, opts]
+      simp [Checks.run, header, nonempty.ne', all, no, name, opts]
 
 theorem anonMpiCollection_byteLimit_refines_spec (c : Checks ranks count)
-    (header : c.headerOk = true) (nonempty : 0 < count) (countBound : count < 2 ^ 64)
+    (header : c.headerOk = true) (nonempty : 0 < count)
     (compatible : ∀ r i, c.compatible r i = true) (before staged : Fin ranks → α) :
     PublicPayloadByteLimit c.payload (c.limitResult .anonMpi) ∧
     ((∃ r, PublicMpiByteLimit < (c.payload r).localBytes) →
       c.run .anonMpi = (.sizeLimit, false) ∧ c.read .anonMpi before staged = before) :=
-  mpi_limit _ _ (.inl rfl) header nonempty countBound (by simp) compatible before staged
+  mpi_limit _ _ (.inl rfl) header nonempty (by simp) compatible before staged
 
 theorem namedMpiCollection_byteLimit_refines_spec (c : Checks ranks count)
-    (header : c.headerOk = true) (nonempty : 0 < count) (countBound : count < 2 ^ 64)
+    (header : c.headerOk = true) (nonempty : 0 < count)
     (name : c.nameOk = true) (options : c.optionsOk = true)
     (compatible : ∀ r i, c.compatible r i = true) (before staged : Fin ranks → α) :
     PublicPayloadByteLimit c.payload (c.limitResult .namedMpi) ∧
     ((∃ r, PublicMpiByteLimit < (c.payload r).localBytes) →
       c.run .namedMpi = (.sizeLimit, false) ∧ c.read .namedMpi before staged = before) :=
-  mpi_limit _ _ (.inr rfl) header nonempty countBound (fun _ => ⟨name, options⟩) compatible before staged
+  mpi_limit _ _ (.inr rfl) header nonempty (fun _ => ⟨name, options⟩) compatible before staged
 
 def exampleChecks : Checks 2 2 :=
   ⟨true, true, true, fun _ _ => true, fun r => if r = 0 then 0 else 2^28, 4, true, true, true⟩

@@ -110,8 +110,9 @@ prefix. The reader cuts them by the declared ranks, so in a stored file they hav
 The structure does not enforce that. -/
 structure V1File where
   size : ℕ
-  /-- Whether the native size converted to `usize` (and back to `u64`) in `read_mpi_catalog`. -/
-  sizeFits : Bool := true
+  /-- The target's `usize::MAX`. `read_mpi_catalog` converts the native size to `usize`, and
+  `v1_declared_header_len` the declared header length; a 32-bit target has `2 ^ 32 - 1`. -/
+  usizeMax : ℕ := 2 ^ 64 - 1
   magicOk : Bool
   version : ℕ
   commit : ℕ
@@ -279,17 +280,18 @@ theorem read_fileContract (f : V1File) (view : Requested)
       · simp [head, h, not_lt.mpr h.le, MpiFileContract]
       · simp [head, h, MpiFileContract]
 
-/-- `read_mpi_catalog`: the file-size conversion, then `v1_header_len` (identity before the
-declared-length bounds), then `decode_v1_catalog`. In the catalog mode the scalar type comes before
+/-- `read_mpi_catalog`: the file-size conversion, then `v1_header_len` (identity, then the
+declared-length conversion to `usize`, then the declared-length bounds), then `decode_v1_catalog`. In the catalog mode the scalar type comes before
 the payload offset, the payload end before the arrays, and the catalog array validation reports
 writer-grid overflow, then shape overflow, then the combined defect. Every defect is its public
 `CatalogError::Malformed` reason, a retired scalar keeps its code, and the bounds and size errors are
 not collapsed into `Malformed("header")`. The composed wrapper (agreements, native reads and
 allocations) stays pending for 11g. -/
 def catalog (f : V1File) : Check := do
-  require f.sizeFits (.malformed .size)
+  require (decide (f.size ≤ f.usizeMax)) (.malformed .size)
   require (decide (96 ≤ f.size)) (.malformed .header)
   identity
+  require (decide (f.headerLen ≤ f.usizeMax)) (.malformed .header)
   require (decide (96 ≤ f.headerLen ∧ f.headerLen ≤ 1024 * 1024 ∧ f.headerLen ≤ f.size))
     (.malformed .headerBounds)
   require (decide (f.rank + f.extraRank ≤ 1024 ∧ f.gridRank ≤ 1024 ∧ f.rank ≠ 0 ∧ f.gridRank ≠ 0))
@@ -325,7 +327,7 @@ where
 
 
 /-- A file whose catalog checks all pass, including the array validation, returns `ok ()`. -/
-private theorem catalog_ok_of_arrays (f : V1File) (hsize : f.sizeFits = true)
+private theorem catalog_ok_of_arrays (f : V1File) (hsize : f.size ≤ f.usizeMax)
     (hmagic : f.magicOk = true) (hversion : f.version = 4)
     (hcommit : commitState f.commit = .committed) (hsize96 : 96 ≤ f.size)
     (hdecl : 96 ≤ f.headerLen ∧ f.headerLen ≤ 1024 * 1024 ∧ f.headerLen ≤ f.size)
@@ -378,7 +380,7 @@ private theorem catalog_ok_of_arrays (f : V1File) (hsize : f.sizeFits = true)
     rw [hd]; rfl
   have hGridNotGt : ¬ f.grid.length > f.global.length := not_lt.mpr hGridLen
   unfold catalog catalog.identity
-  simp only [hsize, hmagic, hversion, hcommit, decide_eq_true hsize96,
+  simp only [decide_eq_true hsize, decide_eq_true (hdecl.2.2.trans hsize), hmagic, hversion, hcommit, decide_eq_true hsize96,
     decide_eq_true hdecl, decide_eq_true hranks, decide_eq_true hlen, htype,
     require_true, hoff, beq_self_eq_true, hres, decide_eq_true hTail',
     hGridCP, hp, hg, Option.isNone_some, Bool.false_eq_true, ↓reduceIte,
@@ -390,16 +392,16 @@ private theorem catalog_ok_of_arrays (f : V1File) (hsize : f.sizeFits = true)
 marker. The catalog also needs a nonzero rank and grid rank and a size that converts to `usize`. -/
 theorem commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     (type : PublicScalarCodes .mpiV1 f.code f.width = .supported)
-    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0)
-    (sizeFits : f.sizeFits = true) :
+    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0) :
     (∃ o, failureOutcome (f.read view) = some o ∧ CommitContract .mpiV1 (commitState f.commit) o) ∧
-    ∃ o, failureOutcome f.catalog = some o ∧
-      CommitContract .mpiV1Catalog (commitState f.commit) o := by
+    (f.size ≤ f.usizeMax → ∃ o, failureOutcome f.catalog = some o ∧
+      CommitContract .mpiV1Catalog (commitState f.commit) o) := by
   have ok : checkType f.code f.width = .ok () := by rw [checkType_eq .mpiV1 (by decide), type]
   constructor
   · rw [f.read_sound view sound fun _ => asked, ok]
     unfold acceptCommit
     cases commitState f.commit <;> exact ⟨_, rfl, rfl⟩
+  intro sizeFits
   unfold defect at sound
   split_ifs at sound with h1 h2 h3 h4 h5 h6
   simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true] at h2 h4
@@ -424,7 +426,7 @@ theorem commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     have hreq : (Marker.incomplete == Marker.committed) = false := by decide
     have hcat : f.catalog = .error (.malformed .header) := by
       unfold catalog catalog.identity
-      simp only [sizeFits, magic, version, decide_eq_true (not_lt.mp h1), require_true,
+      simp only [decide_eq_true sizeFits, magic, version, decide_eq_true (not_lt.mp h1), require_true,
         hmark, hreq]
       rfl
     rw [hcat]
@@ -433,7 +435,7 @@ theorem commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     have hreq : (Marker.invalid == Marker.committed) = false := by decide
     have hcat : f.catalog = .error (.malformed .header) := by
       unfold catalog catalog.identity
-      simp only [sizeFits, magic, version, decide_eq_true (not_lt.mp h1), require_true,
+      simp only [decide_eq_true sizeFits, magic, version, decide_eq_true (not_lt.mp h1), require_true,
         hmark, hreq]
       rfl
     rw [hcat]

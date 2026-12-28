@@ -326,7 +326,7 @@ theorem mpiWrite_contract (count : ℕ) (append : Bool) (key : String) (value : 
 /-- A refused target leaves the container as it was. -/
 theorem mpiWrite_refused (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (MpiFile α)) (e : NamedError)
-    (refused : e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
+    (refused : e = .empty ∨ e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
     (failed : (mpiWrite count append key value s).run before = (.error e, after)) :
     after = before := by
   rw [mpiWrite_run] at failed
@@ -354,7 +354,7 @@ theorem mpiWrite_refused (count : ℕ) (append : Bool) (key : String) (value : �
           rw [opened] at failed
           have io (f : Failure) (h : (Except.error (.io f) : Except NamedError Unit) = .error e) :
               False := by
-            cases h; rcases refused with h | h | h <;> cases h
+            cases h; rcases refused with h | h | h | h <;> cases h
           cases file with
           | none => exact (io _ (congrArg Prod.fst failed)).elim
           | some file => cases success with

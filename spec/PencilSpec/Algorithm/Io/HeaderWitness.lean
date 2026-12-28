@@ -73,9 +73,13 @@ theorem catalog_malformed_text :
         "shape/grid/permutation"] := rfl
 
 /-- The catalog keeps every public malformed reason and its order: size conversion, identity and
-short prefix, bounds before type, type before offset, tail checks, then the catalog array order. -/
+short prefix, the declared-length conversion before its bounds (a 32-bit `usize` turns a declared
+`2 ^ 32` into `header`, a 64-bit one into `header bounds`), bounds before type, type before offset, tail checks, then the catalog array order. -/
 theorem v1_catalog_errors :
-    { file with sizeFits := false }.catalog = .error (.malformed .size) ∧
+    { file with size := 2 ^ 32, usizeMax := 2 ^ 32 - 1 }.catalog = .error (.malformed .size) ∧
+    { file with headerLen := 2 ^ 32, usizeMax := 2 ^ 32 - 1 }.catalog =
+      .error (.malformed .header) ∧
+    { file with headerLen := 2 ^ 32 }.catalog = .error (.malformed .headerBounds) ∧
     { file with size := 95 }.catalog = .error (.malformed .header) ∧
     { file with magicOk := false }.catalog = .error (.malformed .header) ∧
     { file with commit := incompleteWord }.catalog = .error (.malformed .header) ∧

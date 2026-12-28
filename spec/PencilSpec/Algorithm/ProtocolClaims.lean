@@ -1426,13 +1426,11 @@ theorem v1_fileContract (f : V1File) (view : Requested)
 
 theorem v1_commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     (type : PublicScalarCodes .mpiV1 f.code f.width = .supported)
-    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0)
-    (sizeFits : f.sizeFits = true) :
+    (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0) :
     (∃ o, failureOutcome (f.read view) = some o ∧ CommitContract .mpiV1 (commitState f.commit) o) ∧
-    ∃ o, failureOutcome f.catalog = some o ∧
-      CommitContract .mpiV1Catalog (commitState f.commit) o :=
+    (f.size ≤ f.usizeMax → ∃ o, failureOutcome f.catalog = some o ∧
+      CommitContract .mpiV1Catalog (commitState f.commit) o) :=
   PencilSpec.Algorithm.Io.HeaderDecisions.V1File.commitContract f view sound type asked ranks
-    sizeFits
 
 theorem chunked_headerDecision (f : ChunkedHeader)
     (sound : (f.magicOk && f.version == 4 && f.lengthsOk && f.ranksOk && f.tableOk) = true) :
@@ -1593,7 +1591,7 @@ theorem mpiWrite_contract (count : ℕ) (append : Bool) (key : String) (value : 
 
 theorem mpiWrite_refused (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (MpiFile α)) (e : NamedError)
-    (refused : e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
+    (refused : e = .empty ∨ e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
     (failed : (mpiWrite count append key value s).run before = (.error e, after)) :
     after = before :=
   PencilSpec.Algorithm.Io.NamedCollections.mpiWrite_refused count append key value s before after e
