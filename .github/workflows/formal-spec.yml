@@ -72,6 +72,13 @@ jobs:
           restore-keys: |
             mathlib-cache-
 
+      # Lake reuses the restored Aeneas checkout and its build at the pinned revision (#445).
+      - name: Cache the Aeneas package build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: spec/.lake/packages/aeneas
+          key: aeneas-${{ runner.os }}-${{ hashFiles('spec/lake-manifest.json', 'spec/lean-toolchain') }}
+
       - name: Install pinned elan and Lean toolchain
         run: |
           set -euo pipefail
@@ -117,6 +124,13 @@ jobs:
           key: mathlib-cache-${{ hashFiles('spec/lake-manifest.json') }}
           restore-keys: |
             mathlib-cache-
+
+      # Lake reuses the restored Aeneas checkout and its build at the pinned revision (#445).
+      - name: Cache the Aeneas package build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: spec/.lake/packages/aeneas
+          key: aeneas-${{ runner.os }}-${{ hashFiles('spec/lake-manifest.json', 'spec/lean-toolchain') }}
 
       - name: Install pinned elan and Lean toolchain
         run: |
