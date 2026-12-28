@@ -33,7 +33,9 @@ def abs (w : Ws) : Workspace :=
   ⟨w.owner, w.intermediate.isNone, if w.poisoned then .unusable else .usable, w.scratch⟩
 
 /-- A panicking overlapped callback drops the `LayoutWriteGuard` on every rank
-(`point_to_point_transpose.rs:332-379, 741-757`), leaving that buffer poisoned. -/
+(`PointToPointTransposePlan::execute_in_place_with_callback` and
+`execute_point_to_point_exchange_callback` in
+`crates/pencil-array/src/point_to_point_transpose.rs`), leaving that buffer poisoned. -/
 def poison (w : Ws) : Site → Ws
   | .intermediate => { w with intermediate := some false }
   | .staging => { w with staging := some false }
@@ -54,7 +56,8 @@ structure Faults (n : ℕ) (α : Type) where
   transition : ℕ → Option (Fin n → ℕ)
   /-- The origin rank, transition gate and buffer of an overlapped callback panic. -/
   overlapPanic : Option (Fin n × ℕ × Site)
-  /-- A panic inside the in-place poison transaction (`same_type.rs:537-541`). -/
+  /-- A panic inside the in-place poison transaction
+  (`crates/pencil-fft/src/distributed/unified/same_type.rs::MpiFftPlan::execute_in_place`). -/
   ipPanic : Option (Fin n)
   /-- The arbitrary contents a failed run leaves in a written destination. -/
   leftover : Fin n → α
@@ -196,7 +199,8 @@ def pre (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) (r : Fin n)
 
 def failedOutcome (j : Job n α) : RunOutcome := if j.run.inPlace then .ipExecErr else .oopStageErr
 
-/-- The in-place carrier commits only after the closing agreement (`same_type.rs:552-556`); C2R
+/-- The in-place carrier commits only after the closing agreement
+(`crates/pencil-fft/src/distributed/unified/same_type.rs::MpiFftPlan::execute_in_place`); C2R
 writes `dst` only after its boundary agreement. -/
 def publish (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Halt n → Reply n α
   | .success => .done .success (fun _ => .localError Acc.peerCode)
@@ -222,8 +226,9 @@ def halt (j : Job n α) : Halt n :=
 /-- In-place execution of a plan that is not same-type does not typecheck. -/
 def static (j : Job n α) : Bool := j.run.inPlace && !(j.kind == .sameType)
 
-/-- `execute_into`, `execute_in_place` and `execute_real` (`same_type.rs:488-557`,
-`real.rs:715-740`). -/
+/-- `execute_into`, `execute_in_place` and `execute_real`
+(`crates/pencil-fft/src/distributed/unified/same_type.rs::MpiFftPlan::{execute_into,
+execute_in_place}`, `crates/pencil-fft/src/distributed/unified/real.rs::execute_real`). -/
 def invoke (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Reply n α :=
   if j.static = false ∧ j.descriptorAgreed = false then .rejected fun _ => .otherPreflight
   else if ∀ r, j.pre x ws r = none then
@@ -366,9 +371,11 @@ theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {
         simp only [walk]; split <;> [simp; exact ih hi fault]
 
 /-- An agreed transition error returns at once with its own per-rank variants, ahead of any
-deferred local stage error (`same_type.rs:507-516, 547-555`), and preserves `a.written`
+deferred local stage error (`crates/pencil-fft/src/distributed/unified.rs::{StageOutcome,
+execute_out_of_place}`, `same_type.rs::MpiFftPlan::execute_in_place`), and preserves `a.written`
 because transport preflight and reservation failures agree before mutating the destination
-(`alltoallv_transpose.rs:209-220`, `point_to_point_transpose.rs:591-611`). -/
+(`crates/pencil-array/src/transpose.rs::TransposePlanCore::agree_execute_preflight`,
+`crates/pencil-array/src/point_to_point_transpose.rs::agree_preflight_and_reservation`). -/
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
     (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
@@ -427,11 +434,12 @@ private theorem walk_failed_written_of {p : ℕ} {gs : List Gate} {a : Acc n}
       · exact .inl fun _ => by simp
     | check => exact absurd List.mem_cons_self noCheck
 
-/-- Direct-to-destination final transition (`run_transition_into`, `same_type.rs:605-617,
-693-726`, `real.rs:367-382, 663-692`): when the concrete non-C2R route executes its final
-transition directly into `dst` (`j.directFinal = true`, `transitions > 0`) and that transition
-succeeds, `dst` is written on every rank even when stage 0 recorded a deferred local error,
-while still reporting `.failed`. -/
+/-- Direct-to-destination final transition (`run_transition_into` in
+`crates/pencil-fft/src/distributed/unified.rs::UnifiedCore::{run_forward_tail,
+run_reverse_out_of_place}`, called by `same_type.rs` and `real.rs::UnifiedCore::run_r2c`): when
+the concrete non-C2R route executes its final transition directly into `dst`
+(`j.directFinal = true`, `transitions > 0`) and that transition succeeds, `dst` is written on
+every rank even when stage 0 recorded a deferred local error, while still reporting `.failed`. -/
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
     (hdirect : j.directFinal = true)
     (notC2r : j.kind ≠ .complexToReal)

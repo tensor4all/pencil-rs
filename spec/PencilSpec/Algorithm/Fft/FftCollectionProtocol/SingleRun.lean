@@ -143,7 +143,8 @@ theorem invoke_contract [NeZero n] (j : Job n α) (x : Fin n → Member α) (ws 
         · exact .inr h
 
 /-- Reusing an `unusable` workspace in place is a caller obligation: the in-place preflight
-(`same_type.rs:747-775`) never reads either intermediate. -/
+(`crates/pencil-fft/src/distributed/unified/same_type.rs::MpiFftPlan::preflight_in_place`) never
+reads either intermediate. -/
 def Obliged (j : Job n α) (ws : Fin n → Ws) : Prop :=
   j.run.inPlace = true → ∀ r, (ws r).poisoned = false
 

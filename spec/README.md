@@ -301,7 +301,7 @@ and rounding is not covered. The staging copies, the choice of writing the last
 step directly into `dst`, `skip_self` and overlap do not change values and are
 not separate steps. The theorems assume what Rust checks before a run: a valid
 request, positive extents, `0 < M < N`, and a canonical input pencil
-(`validate_route_input`) with the forward shape of the plan. Rejected requests
+(`build_route_ordered`) with the forward shape of the plan. Rejected requests
 are not modelled here, per-stage scaling follows the `stage_options`
 specification rather than `tenferro` source, and free-axis selection is pinned
 only by a concrete witness.
@@ -337,7 +337,7 @@ Protocol model limits:
   written.
 - Failed descriptor agreement (`Job.descriptorAgreed = false`) precedes local
   preflight checks as in `begin_run` (#371), bridging word-list `DescriptorAgrees`
-  to 64-word `agree_descriptor_chunks` (`descriptorAgrees_iff_pairedChunks`) and
+  to 64-word `agree_words` chunks (`descriptorAgrees_iff_pairedChunks`) and
   stack-allocated zero-heap `agree_execution_descriptor_ref` /
   `agree_execution_descriptor_and_preflight` (`fusedDescriptorAndPreflight_spec`,
   making `PreparationFailed` allocation errors unreachable at execution and
@@ -446,14 +446,21 @@ rejected as `.unsupported`.
 headers and descriptors agree, every rank's own steps succeed and every active transition
 gate is fault-free (`buildCore_ok_iff`); the result carries the request, route, descriptor and
 provider the build stores. For each step that can fail, a theorem states what every rank
-reports. The model takes these as inputs: whether a rank can build its descriptor; a route
+reports, assuming only that the steps before it in program order passed: a transition error is
+stated at the first failing active gate (`Before`, `GateClear`), so later or inactive gates may
+carry faults. The `OPERATION_PREPARE` header differs from the first header only in its operation
+word, so within one API call it cannot fail after `HeaderAgrees` and has no error theorem of its
+own. The model takes these as inputs: whether a rank can build its descriptor; a route
 fault; one pre-validation fault for `prepare_stages`, `Fold::new` (whose overflow reports
 `.invalidAxes`) and `real::prepare_boundary` and one post-validation warm-up fault around
 `r2rPrepareValidate`; layout-column and transition-vector faults; and one fault per transition
 gate (`TransitionGate`: none for an identity transition, one for local, and four for distributed:
 forward and backward plan and workspace requirements). The `OPERATION_PREPARE` header and every
-construction agreement are separate events in program order. The error of such a step, and of a
-failed engine setup, is arbitrary. An FFT provider that the build cannot identify is not modeled,
+agreement of the FFT wrapper (`build_core`, `build_transitions`) are separate events in program
+order. A distributed plan gate takes the result of the collective `TransposePlanCore::new`
+(`crates/pencil-array/src/transpose.rs`), not of a rank-local plan build; the header, descriptor
+and preflight agreements inside that constructor are not modeled here. The error of such a step,
+and of a failed engine setup, is arbitrary. An FFT provider that the build cannot identify is not modeled,
 because `Provider` has only the CPU and FFTW. The descriptor carries the set of transformed axes,
 so ranks that list the same axes in different orders agree. `RunOptions.timedInvoke` adds the clock reads of
 `StageOutcome` to `Job.invoke`: the reply does not depend on them, and only the total time is

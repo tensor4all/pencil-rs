@@ -779,10 +779,10 @@ theorem buildCore_succeeds [NeZero n] [NeZero N] (calls : Fin n → Call N M) (r
     (routed : ∀ s, res.route s = none)
     (layouts : ∀ s, res.initialLayouts s = none ∧ res.transitionLayouts s = none ∧
       res.initialVec s = none ∧ res.routeVec s = none)
-    (moved : ∀ s slot gate, res.transitionFault s slot gate = none) (r : Fin n) :
+    (clear : TransitionsClear calls res) (r : Fin n) :
     ∃ v, buildCore calls res r = .ok v :=
   PencilSpec.Algorithm.Fft.PlanBuild.buildCore_succeeds calls res topo agree requests geometry
-      routed layouts moved r
+      routed layouts clear r
 
 theorem buildCore_header_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
     (r : Fin n) (mixed : ¬ HeaderAgrees calls) : buildCore calls res r = .error .otherPreflight :=
@@ -819,20 +819,65 @@ theorem buildCore_prepare_error [NeZero n] [NeZero N] (calls : Fin n → Call N 
     buildCore calls res r = .error (reported (rankPrepare calls res r)) :=
   PencilSpec.Algorithm.Fft.PlanBuild.buildCore_prepare_error calls res r agree requests routes bad
 
+theorem buildCore_initialLayouts_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (bad : ∃ s e, res.initialLayouts s = some e) :
+    buildCore calls res r = .error ((res.initialLayouts r).getD .otherPreflight) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_initialLayouts_error calls res r agree requests
+      routes prepared bad
+
+theorem buildCore_initialVec_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (initialLayouts : ∀ s, res.initialLayouts s = none)
+    (bad : ∃ s e, res.initialVec s = some e) :
+    buildCore calls res r = .error ((res.initialVec r).getD .otherPreflight) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_initialVec_error calls res r agree requests routes
+      prepared initialLayouts bad
+
+theorem buildCore_transitionLayouts_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (initial : ∀ s, res.initialLayouts s = none ∧ res.initialVec s = none)
+    (first : ∀ gate, GateClear calls res 0 gate)
+    (bad : ∃ s e, res.transitionLayouts s = some e) :
+    buildCore calls res r = .error ((res.transitionLayouts r).getD .otherPreflight) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_transitionLayouts_error calls res r agree requests
+      routes prepared initial first bad
+
+theorem buildCore_routeVec_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (initial : ∀ s, res.initialLayouts s = none ∧ res.initialVec s = none)
+    (first : ∀ gate, GateClear calls res 0 gate)
+    (columns : ∀ s, res.transitionLayouts s = none)
+    (bad : ∃ s e, res.routeVec s = some e) :
+    buildCore calls res r = .error ((res.routeVec r).getD .otherPreflight) :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_routeVec_error calls res r agree requests routes
+      prepared initial first columns bad
+
 theorem buildCore_transition_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
     (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
     (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
     (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
     (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
-    (layouts : ∀ s, res.initialLayouts s = none ∧ res.transitionLayouts s = none ∧
-      res.initialVec s = none ∧ res.routeVec s = none)
-    (slot : ℕ) (gate : TransitionGate) (e : Error)
-    (onlyBad : ∀ s slot' gate', (slot', gate') ≠ (slot, gate) →
-      res.transitionFault s slot' gate' = none)
-    (bad : checkGate calls res r slot gate = .error e) :
-    buildCore calls res r = .error e :=
+    (initial : ∀ s, res.initialLayouts s = none ∧ res.initialVec s = none)
+    (slot : ℕ) (gate : TransitionGate)
+    (later : slot ≠ 0 → ∀ s, res.transitionLayouts s = none ∧ res.routeVec s = none)
+    (before : ∀ slot' gate', Before (slot', gate') (slot, gate) → GateClear calls res slot' gate')
+    (bad : ∃ s e, gateLocal calls res s slot gate = .error e) :
+    buildCore calls res r = .error (reported (gateLocal calls res r slot gate)) :=
   PencilSpec.Algorithm.Fft.PlanBuild.buildCore_transition_error calls res r agree requests routes
-      prepared layouts slot gate e onlyBad bad
+      prepared initial slot gate later before bad
 
 theorem entryAt_engineAgreement [NeZero n] (calls : Fin n → RankCall)
     (ok : entryAt calls 0 = none) : EngineAgreement fun r => (calls r).engine :=

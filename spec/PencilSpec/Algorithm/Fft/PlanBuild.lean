@@ -300,7 +300,9 @@ lemma headerAgreesOp_congr [NeZero n] (calls : Fin n → Call N M) {a b : ℕ}
 /-- `build_core` as seen by rank `r`: the request, route, stored descriptor and provider. The
 header, resolve, descriptor, route, `OPERATION_PREPARE` header, preparation, layout-column,
 transition-vector and per-transition agreements run in program order and stop at the first
-failure. -/
+failure. The `OPERATION_PREPARE` header differs from the first header only in its operation
+word, so it cannot fail once `HeaderAgrees` holds (`headerAgreesOp_congr`): within one API call
+it has no error of its own. -/
 noncomputable def buildCore [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
     (r : Fin n) : Except Error (Request N × RouteParts N M × DescriptorFields × Provider) := by
   classical exact
@@ -510,6 +512,17 @@ lemma mem_transitionEvents {start count slot : ℕ} {gate : TransitionGate} :
 def TransitionsClear [NeZero N] (calls : Fin n → Call N M) (res : Resources n) : Prop :=
   ∀ s slot kind gate, routeKindAt calls res s slot = some kind →
     gate ∈ transitionGates kind → res.transitionFault s slot gate = none
+
+/-- Gate `gate` at slot `slot` is fault-free on every rank that runs it. -/
+def GateClear [NeZero N] (calls : Fin n → Call N M) (res : Resources n) (slot : ℕ)
+    (gate : TransitionGate) : Prop :=
+  ∀ s kind, routeKindAt calls res s slot = some kind → gate ∈ transitionGates kind →
+    res.transitionFault s slot gate = none
+
+/-- Transition agreement event `a` runs before event `b`: an earlier slot, or an earlier gate of
+`gateOrder` in the same slot. -/
+def Before (a b : ℕ × TransitionGate) : Prop :=
+  a.1 < b.1 ∨ a.1 = b.1 ∧ gateOrder.idxOf a.2 < gateOrder.idxOf b.2
 
 lemma checkTransitionEvents_ok_iff [NeZero n] [NeZero N] (calls : Fin n → Call N M)
     (res : Resources n) (r : Fin n) :
@@ -970,7 +983,8 @@ theorem route_total [NeZero N] (c : Call N M) (q : Request N) (ne : q.listed ≠
   exact ⟨parts, (route_ok ..).mpr ⟨geometry, rfl, ne, h⟩⟩
 
 /-- **The converse.** Agreeing calls with accepted requests, engines and geometries build a plan
-when no allocation, preparation, layout or transition agreement fails. -/
+when no allocation, preparation or layout agreement fails and every active transition gate is
+fault-free. -/
 theorem buildCore_succeeds [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
     (topo : ℕ) (agree : CallsAgree calls res)
     (requests : ∀ s, ∃ q b, (calls s).resolve = .ok (q, b) ∧
@@ -980,9 +994,8 @@ theorem buildCore_succeeds [NeZero n] [NeZero N] (calls : Fin n → Call N M) (r
     (routed : ∀ s, res.route s = none)
     (layouts : ∀ s, res.initialLayouts s = none ∧ res.transitionLayouts s = none ∧
       res.initialVec s = none ∧ res.routeVec s = none)
-    (moved : ∀ s slot gate, res.transitionFault s slot gate = none) (r : Fin n) :
+    (clear : TransitionsClear calls res) (r : Fin n) :
     ∃ v, buildCore calls res r = .ok v := by
-  have clearAll : TransitionsClear calls res := fun s slot kind gate _ _ => moved s slot gate
   have each (s) : ∃ q b parts, RankOk (calls s) res s q b parts := by
     obtain ⟨q, b, resolve, prepared⟩ := requests s
     obtain ⟨q', hq, e, -, hb⟩ : ∃ q', resolveRequest (calls s).input.globalShape (calls s).axes
@@ -994,12 +1007,14 @@ theorem buildCore_succeeds [NeZero n] [NeZero N] (calls : Fin n → Call N M) (r
     obtain ⟨parts, h⟩ := route_total (calls s) q' (listed_ne_nil (NeZero.pos N) _ _ _ _ _ hq)
       ((geometryError_eq_inputError topo _).trans (geometry s))
     obtain ⟨hl, htl, hiv, hrv⟩ := layouts s
-    exact ⟨q', b, parts, resolve, by rw [routed s]; exact h, prepared parts h, hl, htl, hiv, hrv,
-      fun slot kind gate _ _ => moved s slot gate⟩
+    have route : (calls s).route q' (res.route s) = .ok parts := by rw [routed s]; exact h
+    exact ⟨q', b, parts, resolve, route, prepared parts h, hl, htl, hiv, hrv,
+      fun slot kind gate hkind hgate => clear s slot kind gate
+        (by rw [routeKindAt_eq_of (routePartsAt_eq_some resolve route)]; exact hkind) hgate⟩
   obtain ⟨q, b, parts, ok⟩ := each r
   exact ⟨(q, parts, descriptor (calls r) q b, b),
     (buildCore_ok_iff calls res r q parts (descriptor (calls r) q b) b).mpr
-      ⟨agree, clearAll, each, b, ok, rfl, rfl⟩⟩
+      ⟨agree, clear, each, b, ok, rfl, rfl⟩⟩
 
 /-! ### What each rank reports
 
@@ -1104,27 +1119,184 @@ theorem buildCore_prepare_error [NeZero n] [NeZero N] (calls : Fin n → Call N 
   simp only [fail]
   rfl
 
-lemma checkGates_error_of_mem [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
-    (r : Fin n) {events : List (ℕ × TransitionGate)} {slot : ℕ} {gate : TransitionGate}
-    {e : Error} (hmem : (slot, gate) ∈ events)
-    (bad : checkGate calls res r slot gate = .error e)
-    (good : ∀ p ∈ events, p ≠ (slot, gate) → checkGate calls res r p.1 p.2 = .ok ()) :
+lemma agreeFault_getD {n : ℕ} {fault : Fin n → Option Error} (bad : ∃ s e, fault s = some e)
+    (r : Fin n) : agreeFault fault r = .error ((fault r).getD .otherPreflight) := by
+  rw [agreeFault_error bad r]
+  cases fault r <;> rfl
+
+/-- With agreed calls, routes and preparations, `buildCore` continues with the layout-column,
+transition-vector and transition agreements in program order. -/
+lemma buildCore_after_prepare [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u) :
+    ∃ v, buildCore calls res r = (agreeFault res.initialLayouts r).bind fun _ =>
+      (agreeFault res.initialVec r).bind fun _ =>
+        (checkGates calls res r (transitionEvents 0 1)).bind fun _ =>
+          (agreeFault res.transitionLayouts r).bind fun _ =>
+            (agreeFault res.routeVec r).bind fun _ =>
+              (checkGates calls res r (transitionEvents 1 (maxTransitionSlots calls res - 1))).bind
+                fun _ => .ok v := by
+  obtain ⟨a, ha⟩ := requests r
+  obtain ⟨parts, hp⟩ := routes r
+  obtain ⟨u, hu⟩ := prepared r
+  have route := agreeResult_all routes r
+  have prep := agreeResult_all prepared r
+  rw [hp] at route
+  rw [hu] at prep
+  change agreeResult (fun s => (calls s).resolve.bind fun q => (calls s).route q.1
+    (res.route s)) r = _ at route
+  change agreeResult (fun s => (calls s).resolve.bind fun q =>
+    ((calls s).route q.1 (res.route s)).bind fun parts =>
+      (calls s).prepare q.1 parts res.usizeMax (res.prepareSetup s) (res.prepareWarm s)) r = _ at prep
+  simp only [Except.bind] at route prep
+  have hprepHeader : HeaderAgreesOp calls 139 :=
+    (headerAgreesOp_congr calls (by norm_num) (by norm_num)).mp agree.1
+  refine ⟨(a.1, parts, descriptor (calls r) a.1 a.2, a.2), ?_⟩
+  unfold buildCore
+  rw [ite_eq_right (not_not.mpr agree.1), agreeResult_all requests r, ha]
+  simp only [Except.bind]
+  rw [ite_eq_right (not_not.mpr agree.2.1), ite_eq_right (not_not.mpr agree.2.2), route]
+  dsimp only
+  rw [ite_eq_right (not_not.mpr hprepHeader)]
+  simp only [prep]
+
+/-- A failed initial layout-column agreement. -/
+theorem buildCore_initialLayouts_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (bad : ∃ s e, res.initialLayouts s = some e) :
+    buildCore calls res r = .error ((res.initialLayouts r).getD .otherPreflight) := by
+  obtain ⟨v, hv⟩ := buildCore_after_prepare calls res r agree requests routes prepared
+  rw [hv, agreeFault_getD bad r]
+  rfl
+
+/-- A failed initial transition-vector agreement after the initial layout columns. -/
+theorem buildCore_initialVec_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (initialLayouts : ∀ s, res.initialLayouts s = none)
+    (bad : ∃ s e, res.initialVec s = some e) :
+    buildCore calls res r = .error ((res.initialVec r).getD .otherPreflight) := by
+  obtain ⟨v, hv⟩ := buildCore_after_prepare calls res r agree requests routes prepared
+  rw [hv, (agreeFault_ok _ r).mpr initialLayouts, agreeFault_getD bad r]
+  rfl
+
+lemma checkGate_ok_of_clear [NeZero N] {calls : Fin n → Call N M} {res : Resources n}
+    (r : Fin n) {slot : ℕ} {gate : TransitionGate} (h : GateClear calls res slot gate) :
+    checkGate calls res r slot gate = .ok () :=
+  (checkGate_ok_iff calls res r slot gate).mpr fun s hs => by
+    obtain ⟨kind, hk, hg⟩ := gateActiveAt_eq_true_iff.mp hs
+    exact h s kind hk hg
+
+/-- A failure of gate `gate` at slot `slot` on some rank fails the agreement of that gate. -/
+lemma checkGate_error [NeZero N] {calls : Fin n → Call N M} {res : Resources n} {slot : ℕ}
+    {gate : TransitionGate} (bad : ∃ s e, gateLocal calls res s slot gate = .error e)
+    (r : Fin n) :
+    checkGate calls res r slot gate = .error (reported (gateLocal calls res r slot gate)) := by
+  have hany : (List.finRange n).any
+      (fun s => gateActiveAt (routeKindAt calls res s slot) gate) = true := by
+    obtain ⟨s, e, hs⟩ := bad
+    refine List.any_eq_true.mpr ⟨s, List.mem_finRange s, ?_⟩
+    by_contra h
+    unfold gateLocal at hs
+    rw [ite_eq_right h] at hs
+    cases hs
+  unfold checkGate
+  rw [ite_eq_left hany, agreeResult_error bad r]
+  cases gateLocal calls res r slot gate <;> rfl
+
+lemma gateOrder_pairwise :
+    gateOrder.Pairwise fun a b => gateOrder.idxOf a < gateOrder.idxOf b := by
+  decide
+
+lemma transitionEvents_pairwise (start count : ℕ) :
+    (transitionEvents start count).Pairwise Before := by
+  unfold transitionEvents
+  refine List.pairwise_flatMap.mpr ⟨fun i _ => ?_, ?_⟩
+  · exact List.pairwise_map.mpr (gateOrder_pairwise.imp fun h => Or.inr ⟨rfl, h⟩)
+  · refine List.pairwise_lt_range.imp fun {i j} hij => ?_
+    intro x hx y hy
+    obtain ⟨g, -, rfl⟩ := List.mem_map.mp hx
+    obtain ⟨g', -, rfl⟩ := List.mem_map.mp hy
+    exact Or.inl (show start + i < start + j by omega)
+
+/-- Ordered transition agreement events stop at the first failing one: only the events before it
+must pass. -/
+lemma checkGates_error_of_first [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
+    (r : Fin n) {events : List (ℕ × TransitionGate)} {p : ℕ × TransitionGate} {e : Error}
+    (sorted : events.Pairwise Before) (hmem : p ∈ events)
+    (bad : checkGate calls res r p.1 p.2 = .error e)
+    (good : ∀ q ∈ events, Before q p → checkGate calls res r q.1 q.2 = .ok ()) :
     checkGates calls res r events = .error e := by
   induction events with
   | nil => simp at hmem
-  | cons p rest ih =>
-    obtain ⟨ps, pg⟩ := p
-    rw [List.mem_cons] at hmem
-    rcases hmem with hEq | hmem
-    · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hEq
-      simp only [checkGates, bad]
-    · by_cases hpeq : (ps, pg) = (slot, gate)
-      · obtain ⟨rfl, rfl⟩ := Prod.mk.inj hpeq
-        simp only [checkGates, bad]
-      · have hp : checkGate calls res r ps pg = .ok () :=
-          good (ps, pg) List.mem_cons_self hpeq
-        simp only [checkGates, hp]
-        exact ih hmem (fun q hq hne => good q (List.mem_cons_of_mem _ hq) hne)
+  | cons q rest ih =>
+    obtain ⟨hq, hrest⟩ := List.pairwise_cons.mp sorted
+    obtain ⟨qs, qg⟩ := q
+    by_cases hpq : (qs, qg) = p
+    · subst hpq
+      simp only [checkGates]
+      rw [show checkGate calls res r qs qg = .error e from bad]
+    · have hp : p ∈ rest := (List.mem_cons.mp hmem).resolve_left (Ne.symm hpq)
+      have hok : checkGate calls res r qs qg = .ok () :=
+        good (qs, qg) List.mem_cons_self (hq p hp)
+      simp only [checkGates, hok]
+      exact ih hrest hp fun q' hq' hb => good q' (List.mem_cons_of_mem _ hq') hb
+
+lemma checkGates_ok_of_clear [NeZero N] {calls : Fin n → Call N M} {res : Resources n}
+    (r : Fin n) {events : List (ℕ × TransitionGate)}
+    (h : ∀ p ∈ events, GateClear calls res p.1 p.2) : checkGates calls res r events = .ok () :=
+  (checkGates_ok_iff calls res r events).mpr fun p hp => checkGate_ok_of_clear r (h p hp)
+
+/-- A failed agreement of the layout columns of the transitions after the first one. -/
+theorem buildCore_transitionLayouts_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (initial : ∀ s, res.initialLayouts s = none ∧ res.initialVec s = none)
+    (first : ∀ gate, GateClear calls res 0 gate)
+    (bad : ∃ s e, res.transitionLayouts s = some e) :
+    buildCore calls res r = .error ((res.transitionLayouts r).getD .otherPreflight) := by
+  obtain ⟨v, hv⟩ := buildCore_after_prepare calls res r agree requests routes prepared
+  have first' : checkGates calls res r (transitionEvents 0 1) = .ok () :=
+    checkGates_ok_of_clear r fun p hp => by
+      obtain ⟨slot, gate⟩ := p
+      obtain ⟨-, h1, -⟩ := mem_transitionEvents.mp hp
+      obtain rfl : slot = 0 := by omega
+      exact first gate
+  rw [hv, (agreeFault_ok _ r).mpr fun s => (initial s).1,
+    (agreeFault_ok _ r).mpr fun s => (initial s).2, first', agreeFault_getD bad r]
+  rfl
+
+/-- A failed agreement of the vectors of the transitions after the first one. -/
+theorem buildCore_routeVec_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
+    (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
+    (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
+    (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
+    (initial : ∀ s, res.initialLayouts s = none ∧ res.initialVec s = none)
+    (first : ∀ gate, GateClear calls res 0 gate)
+    (columns : ∀ s, res.transitionLayouts s = none)
+    (bad : ∃ s e, res.routeVec s = some e) :
+    buildCore calls res r = .error ((res.routeVec r).getD .otherPreflight) := by
+  obtain ⟨v, hv⟩ := buildCore_after_prepare calls res r agree requests routes prepared
+  have first' : checkGates calls res r (transitionEvents 0 1) = .ok () :=
+    checkGates_ok_of_clear r fun p hp => by
+      obtain ⟨slot, gate⟩ := p
+      obtain ⟨-, h1, -⟩ := mem_transitionEvents.mp hp
+      obtain rfl : slot = 0 := by omega
+      exact first gate
+  rw [hv, (agreeFault_ok _ r).mpr fun s => (initial s).1,
+    (agreeFault_ok _ r).mpr fun s => (initial s).2, first', (agreeFault_ok _ r).mpr columns,
+    agreeFault_getD bad r]
+  rfl
 
 lemma checkGate_event_mem [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
     (r : Fin n) {slot : ℕ} {gate : TransitionGate} {e : Error}
@@ -1156,73 +1328,39 @@ lemma checkGate_event_mem [NeZero n] [NeZero N] (calls : Fin n → Call N M) (re
   · rw [ite_eq_right h] at bad
     cases bad
 
-/-- A failed transition agreement gate under every other gate's success. -/
+/-- A failure at the first failing active transition agreement gate `(slot, gate)`: the layout,
+vector and gate agreements before it in program order pass, a rank whose own gate failed keeps its
+error and its peers report the shared failure. Later gates and inactive gates are unconstrained. -/
 theorem buildCore_transition_error [NeZero n] [NeZero N] (calls : Fin n → Call N M)
     (res : Resources n) (r : Fin n) (agree : CallsAgree calls res)
     (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
     (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
     (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
-    (layouts : ∀ s, res.initialLayouts s = none ∧ res.transitionLayouts s = none ∧
-      res.initialVec s = none ∧ res.routeVec s = none)
-    (slot : ℕ) (gate : TransitionGate) (e : Error)
-    (onlyBad : ∀ s slot' gate', (slot', gate') ≠ (slot, gate) →
-      res.transitionFault s slot' gate' = none)
-    (bad : checkGate calls res r slot gate = .error e) :
-    buildCore calls res r = .error e := by
-  obtain ⟨a, ha⟩ := requests r
-  obtain ⟨parts, hp⟩ := routes r
-  obtain ⟨u, hu⟩ := prepared r
-  have route := agreeResult_all routes r
-  have prep := agreeResult_all prepared r
-  rw [hp] at route
-  rw [hu] at prep
-  change agreeResult (fun s => (calls s).resolve.bind fun q => (calls s).route q.1
-    (res.route s)) r = _ at route
-  change agreeResult (fun s => (calls s).resolve.bind fun q =>
-    ((calls s).route q.1 (res.route s)).bind fun parts =>
-      (calls s).prepare q.1 parts res.usizeMax (res.prepareSetup s) (res.prepareWarm s)) r = _ at prep
-  simp only [Except.bind] at route prep
-  have hprepHeader : HeaderAgreesOp calls 139 :=
-    (headerAgreesOp_congr calls (by norm_num) (by norm_num)).mp agree.1
-  have hinitL : agreeFault res.initialLayouts r = .ok () :=
-    (agreeFault_ok res.initialLayouts r).mpr fun s => (layouts s).1
-  have hinitV : agreeFault res.initialVec r = .ok () :=
-    (agreeFault_ok res.initialVec r).mpr fun s => (layouts s).2.2.1
-  have htransL : agreeFault res.transitionLayouts r = .ok () :=
-    (agreeFault_ok res.transitionLayouts r).mpr fun s => (layouts s).2.1
-  have hrouteV : agreeFault res.routeVec r = .ok () :=
-    (agreeFault_ok res.routeVec r).mpr fun s => (layouts s).2.2.2
-  have gate_ok_of_ne : ∀ ps pg, (ps, pg) ≠ (slot, gate) →
-      checkGate calls res r ps pg = .ok () := by
-    intro ps pg hne
-    rw [checkGate_ok_iff]
-    intro s hs
-    exact onlyBad s ps pg hne
-  have hmem := checkGate_event_mem calls res r bad
-  unfold buildCore
-  rw [ite_eq_right (not_not.mpr agree.1), agreeResult_all requests r, ha]
-  simp only [Except.bind]
-  rw [ite_eq_right (not_not.mpr agree.2.1), ite_eq_right (not_not.mpr agree.2.2), route]
-  dsimp only
-  rw [ite_eq_right (not_not.mpr hprepHeader)]
-  rcases hmem with ⟨hs0, hmem0⟩ | ⟨hsne, hmem1⟩
-  · have hbad0 : checkGates calls res r (transitionEvents 0 1) = .error e :=
-      checkGates_error_of_mem calls res r hmem0 bad fun p hp hne => gate_ok_of_ne p.1 p.2 hne
-    simp only [prep, hinitL, hinitV, hbad0]
-  · have hok0 : checkGates calls res r (transitionEvents 0 1) = .ok () := by
-      rw [checkGates_ok_iff]
-      intro p hp
-      have hp0 : p.1 = 0 := by
-        have := (mem_transitionEvents.mp hp).1
-        have hlt := (mem_transitionEvents.mp hp).2.1
-        omega
-      apply gate_ok_of_ne p.1 p.2
-      intro hEq
-      obtain ⟨h1, -⟩ := Prod.mk.inj hEq
-      exact hsne (h1 ▸ hp0)
-    have hbad1 : checkGates calls res r
-        (transitionEvents 1 (maxTransitionSlots calls res - 1)) = .error e :=
-      checkGates_error_of_mem calls res r hmem1 bad fun p hp hne => gate_ok_of_ne p.1 p.2 hne
-    simp only [prep, hinitL, hinitV, hok0, htransL, hrouteV, hbad1]
+    (initial : ∀ s, res.initialLayouts s = none ∧ res.initialVec s = none)
+    (slot : ℕ) (gate : TransitionGate)
+    (later : slot ≠ 0 → ∀ s, res.transitionLayouts s = none ∧ res.routeVec s = none)
+    (before : ∀ slot' gate', Before (slot', gate') (slot, gate) → GateClear calls res slot' gate')
+    (bad : ∃ s e, gateLocal calls res s slot gate = .error e) :
+    buildCore calls res r = .error (reported (gateLocal calls res r slot gate)) := by
+  have hbad := checkGate_error bad r
+  have good (events : List (ℕ × TransitionGate)) :
+      ∀ q ∈ events, Before q (slot, gate) → checkGate calls res r q.1 q.2 = .ok () :=
+    fun q _ hb => checkGate_ok_of_clear r (before q.1 q.2 hb)
+  obtain ⟨v, hv⟩ := buildCore_after_prepare calls res r agree requests routes prepared
+  rw [hv, (agreeFault_ok _ r).mpr fun s => (initial s).1,
+    (agreeFault_ok _ r).mpr fun s => (initial s).2]
+  rcases checkGate_event_mem calls res r hbad with ⟨-, hmem⟩ | ⟨hs0, hmem⟩
+  · rw [checkGates_error_of_first calls res r (transitionEvents_pairwise 0 1) hmem hbad
+      (good _)]
+    rfl
+  · have first : checkGates calls res r (transitionEvents 0 1) = .ok () :=
+      checkGates_ok_of_clear r fun p hp => before p.1 p.2 (Or.inl (by
+        have := (mem_transitionEvents.mp hp).2.1
+        show p.1 < slot
+        omega))
+    rw [first, (agreeFault_ok _ r).mpr fun s => (later hs0 s).1,
+      (agreeFault_ok _ r).mpr fun s => (later hs0 s).2,
+      checkGates_error_of_first calls res r (transitionEvents_pairwise _ _) hmem hbad (good _)]
+    rfl
 
 end PencilSpec.Algorithm.Fft.PlanBuild

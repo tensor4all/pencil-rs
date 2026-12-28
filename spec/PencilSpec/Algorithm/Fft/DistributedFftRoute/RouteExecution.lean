@@ -53,9 +53,11 @@ lemma run_c2r (full : Coord N) (a : Fin N) (c : ℝ) (x : Field N) :
     (⟨a, .c2r, c⟩ : ExecStage N).run full x =
       fun g => ((c * c2r (full a) (fun k => x (Function.update g a k)) (g a) : ℝ) : ℂ) := rfl
 
-/-- `axes[axis]` after `for (axis, kind) in listed.zip(kinds.cycle())` in
-`MpiFftPlan::r2rn`'s request resolution (`crates/pencil-fft/src/distributed/unified/r2r_stage.rs`):
-kinds bind to the listed order before the route sorts. -/
+/-- The kind of `axis` after `route_kernel::assign_r2r_kind_indices`
+(`crates/pencil-fft/src/route_kernel.rs`), called by `MpiFftPlan::r2rn`'s request resolution
+(`crates/pencil-fft/src/distributed/unified/r2r_stage.rs`): kinds bind to the listed order before
+the route sorts. With the accepted kind counts (one shared kind or one per listed axis),
+`i % kinds.length` is Rust's index `0` or `i`. -/
 def bindKinds (listed : List (Fin N)) (kinds : List R2rKind) (a : Fin N) : Option R2rKind :=
   (listed.idxOf? a).bind fun i => kinds[i % kinds.length]?
 

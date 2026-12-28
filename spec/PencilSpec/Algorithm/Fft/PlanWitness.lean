@@ -141,7 +141,7 @@ theorem build_accepted (r : Fin 2) : ∃ v, buildCore call ample r = .ok v :=
       show (call s).prepare request parts (2 ^ 64) none none = _
       rw [prepare_eq, call_check s parts h]⟩)
     (fun s => (geometryError_eq_inputError 0 _).symm.trans (geometry s)) (fun _ => rfl)
-    (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun _ _ _ => rfl) r
+    (fun _ => ⟨rfl, rfl, rfl, rfl⟩) (fun _ _ _ _ _ _ => rfl) r
 
 theorem header_rejected (r : Fin 2) :
     buildCore (against { call 1 with extra := [2, 1] }) ample r = .error .otherPreflight :=
@@ -205,7 +205,8 @@ theorem resource_rejected :
       buildCore call { ample with prepareWarm := ![none, some .stage] } 1 = .error .stage ∧
       buildCore call { ample with prepareWarm := ![none, some .stage] } 0 = .error .otherPreflight ∧
       buildCore call { ample with prepareSetup := ![none, some .otherPreflight] } 1 =
-        .error .otherPreflight := by
+        .error .otherPreflight ∧
+      buildCore call { ample with transitionLayouts := ![none, some .stage] } 1 = .error .stage := by
   have requests (s : Fin 2) : ∃ a, (call s).resolve = .ok a := ⟨_, call_resolve s⟩
   have hrouteW : ∀ s, ({ ample with prepareWarm := ![none, some .stage] } : Resources 2).route s =
       none := fun _ => rfl
@@ -213,7 +214,7 @@ theorem resource_rejected :
       Resources 2).route s = none := fun _ => rfl
   have routesW := call_routes { ample with prepareWarm := ![none, some .stage] } hrouteW
   have routesS := call_routes { ample with prepareSetup := ![none, some .otherPreflight] } hrouteS
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · obtain ⟨parts, h⟩ := call_routes ample (fun _ => rfl) 0
     refine (buildCore_route_error call _ 0 (call_agrees _ fun _ => rfl) requests
       ⟨1, .otherPreflight, rfl⟩).trans ?_
@@ -227,6 +228,9 @@ theorem resource_rejected :
   · refine (buildCore_prepare_error call _ 1 (call_agrees _ fun _ => rfl) requests routesS
       ⟨1, .otherPreflight, by rw [call_prepared 1 _ rfl rfl]; rfl⟩).trans ?_
     rw [call_prepared 1 _ rfl rfl]; rfl
+  · exact buildCore_transitionLayouts_error call _ 1 (call_agrees _ fun _ => rfl) requests
+      (call_routes _ fun _ => rfl) (fun s => ⟨(), by rw [call_prepared s _ rfl rfl]; rfl⟩)
+      (fun _ => ⟨rfl, rfl⟩) (fun _ _ _ _ _ => rfl) ⟨1, .stage, rfl⟩
 
 /-- DCT-I needs two points. -/
 def dctCall (r : Fin 2) : Call 2 1 where
@@ -343,11 +347,21 @@ end F14Witness
 
 namespace F15Witness
 
-/-- Rank 0 has a reverse workspace-requirements fault; its own error survives, rank 1 reports the
-shared failure. -/
+/-- `ample` with the transition gate faults `fault`. -/
+def faulty (fault : Fin 2 → ℕ → TransitionGate → Option Error) : Resources 2 :=
+  { ample with transitionFault := fault }
+
+/-- Rank 0 has a reverse workspace-requirements fault at slot 1. -/
 def reverseRes : Resources 2 :=
-  { ample with transitionFault := fun r slot gate =>
-      if r = 0 ∧ slot = 1 ∧ gate = .backwardRequirements then some .stage else none }
+  faulty fun r slot gate =>
+    if r = 0 ∧ slot = 1 ∧ gate = .backwardRequirements then some .stage else none
+
+/-- At slot 1, rank 0 fails the forward and rank 1 the reverse workspace requirements. -/
+def precedenceRes : Resources 2 :=
+  faulty fun r slot gate =>
+    if slot = 1 ∧ r = 0 ∧ gate = .forwardRequirements then some .stage
+    else if slot = 1 ∧ r = 1 ∧ gate = .backwardRequirements then some .unsupported
+    else none
 
 lemma call_route_kind (s : Fin 2) (parts : RouteParts 2 1)
     (run : (call s).route request none = .ok parts) :
@@ -369,42 +383,36 @@ lemma call_routeKindAt (res : Resources 2) (plain : ∀ s, res.route s = none)
     (by rw [plain s]; exact run)) 1]
   exact call_route_kind s parts run
 
-lemma reverseRes_fault_only (s : Fin 2) (slot : ℕ) (gate : TransitionGate)
-    (hne : (slot, gate) ≠ (1, .backwardRequirements)) :
-    reverseRes.transitionFault s slot gate = none := by
-  change (if s = 0 ∧ slot = 1 ∧ gate = .backwardRequirements then
-    (some Error.stage : Option Error) else none) = none
-  split_ifs with h
-  · exfalso
-    apply hne
-    rw [h.2.1, h.2.2]
-  · rfl
-
-lemma reverseRes_active (s : Fin 2) :
-    gateActiveAt (routeKindAt call reverseRes s 1) .backwardRequirements = true := by
-  rw [call_routeKindAt reverseRes (fun _ => rfl) s]
-  simp [gateActiveAt, transitionGates]
-
-lemma reverseRes_gateLocal (s : Fin 2) :
-    gateLocal call reverseRes s 1 .backwardRequirements =
-      if s = 0 then (Except.error Error.stage : Except Error Unit) else Except.ok () := by
+lemma faulty_gateLocal (fault : Fin 2 → ℕ → TransitionGate → Option Error) (s : Fin 2)
+    (gate : TransitionGate) (hg : gate ∈ transitionGates .distributed) :
+    gateLocal call (faulty fault) s 1 gate = match fault s 1 gate with
+      | some e => .error e
+      | none => .ok () := by
   unfold gateLocal
-  rw [reverseRes_active s]
-  simp only [↓reduceIte]
-  by_cases hs : s = 0 <;> simp [reverseRes, hs]
+  rw [call_routeKindAt (faulty fault) (fun _ => rfl) s]
+  simp only [gateActiveAt, hg, decide_true, ↓reduceIte]
+  rfl
 
-lemma reverseRes_bad (r : Fin 2) :
-    checkGate call reverseRes r 1 .backwardRequirements =
-      .error (if r = 0 then .stage else .otherPreflight) := by
-  unfold checkGate
-  have hany : (List.finRange 2).any
-      (fun s => gateActiveAt (routeKindAt call reverseRes s 1) .backwardRequirements) = true := by
-    exact List.any_eq_true.mpr ⟨0, List.mem_finRange 0, reverseRes_active 0⟩
-  rw [ite_eq_left hany]
-  have bad : ∃ s e, gateLocal call reverseRes s 1 .backwardRequirements = .error e :=
-    ⟨0, .stage, by rw [reverseRes_gateLocal 0]; rfl⟩
-  rw [agreeResult_error bad r]
-  by_cases hr : r = 0 <;> simp [reverseRes_gateLocal, hr]
+/-- `buildCore_transition_error` on `call`: slot 1 is distributed, and gate `gate` there is the
+first failing one. -/
+lemma faulty_rejected (fault : Fin 2 → ℕ → TransitionGate → Option Error) (r : Fin 2)
+    (gate : TransitionGate) (hg : gate ∈ transitionGates .distributed)
+    (before : ∀ s slot' gate', Before (slot', gate') (1, gate) → fault s slot' gate' = none)
+    (bad : ∃ s e, fault s 1 gate = some e) :
+    buildCore call (faulty fault) r = .error ((fault r 1 gate).getD .otherPreflight) := by
+  have here (s) := faulty_gateLocal fault s gate hg
+  refine (buildCore_transition_error call (faulty fault) r (call_agrees _ fun _ => rfl)
+    (fun s => ⟨_, call_resolve s⟩) (call_routes _ fun _ => rfl)
+    (fun s => ⟨(), by simpa [faulty, ample] using call_prepared s (faulty fault) rfl rfl⟩)
+    (fun _ => ⟨rfl, rfl⟩) 1 gate (fun _ _ => ⟨rfl, rfl⟩)
+    (fun slot' gate' hb s _ _ _ => before s slot' gate' hb)
+    (by obtain ⟨s, e, h⟩ := bad; exact ⟨s, e, by rw [here s, h]⟩)).trans ?_
+  rw [here r]
+  cases fault r 1 gate <;> rfl
+
+lemma before_ne {a b : ℕ × TransitionGate} (h : Before a b) : a ≠ b := by
+  rintro rfl
+  rcases h with h | ⟨-, h⟩ <;> exact lt_irrefl _ h
 
 /-- A successful build returns the request, route, stored descriptor and provider. -/
 theorem built_result_carries_descriptor (r : Fin 2) :
@@ -422,28 +430,33 @@ reports the shared failure. -/
 theorem reverse_requirements_rejected :
     buildCore call reverseRes 0 = .error .stage ∧
       buildCore call reverseRes 1 = .error .otherPreflight := by
-  have reqs : ∀ s, ∃ a, (call s).resolve = .ok a := fun s => ⟨_, call_resolve s⟩
-  have routes : ∀ s, ∃ parts, rankRoute call reverseRes s = .ok parts :=
-    call_routes reverseRes (fun _ => rfl)
-  have prepared : ∀ s, ∃ u, rankPrepare call reverseRes s = .ok u := by
-    intro s
-    refine ⟨(), ?_⟩
-    have h := call_prepared s reverseRes rfl rfl
-    simpa [reverseRes, ample] using h
-  have layouts : ∀ s, reverseRes.initialLayouts s = none ∧
-      reverseRes.transitionLayouts s = none ∧
-      reverseRes.initialVec s = none ∧ reverseRes.routeVec s = none :=
-    fun _ => ⟨rfl, rfl, rfl, rfl⟩
-  have agree : CallsAgree call reverseRes := call_agrees _ fun _ => rfl
-  have onlyBad : ∀ s slot' gate', (slot', gate') ≠ (1, .backwardRequirements) →
-      reverseRes.transitionFault s slot' gate' = none := reverseRes_fault_only
-  constructor
-  · refine buildCore_transition_error call reverseRes 0 agree reqs routes prepared layouts
-      1 .backwardRequirements .stage onlyBad ?_
-    rw [reverseRes_bad 0]; rfl
-  · refine buildCore_transition_error call reverseRes 1 agree reqs routes prepared layouts
-      1 .backwardRequirements .otherPreflight onlyBad ?_
-    rw [reverseRes_bad 1]; rfl
+  have h (r : Fin 2) := faulty_rejected (fun r slot gate =>
+      if r = 0 ∧ slot = 1 ∧ gate = .backwardRequirements then some .stage else none) r
+    .backwardRequirements (by decide)
+    (fun s slot' gate' hb => ite_eq_right fun h => before_ne hb (by rw [h.2.1, h.2.2]))
+    ⟨0, .stage, rfl⟩
+  exact ⟨h 0, h 1⟩
+
+/-- Two faults at slot 1: the forward workspace requirements are agreed before the reverse ones,
+so rank 0 reports its forward fault, rank 1 the shared failure, and rank 1's reverse fault is
+never reached. -/
+theorem forward_requirements_precede_reverse :
+    buildCore call precedenceRes 0 = .error .stage ∧
+      buildCore call precedenceRes 1 = .error .otherPreflight := by
+  have h (r : Fin 2) := faulty_rejected (fun r slot gate =>
+      if slot = 1 ∧ r = 0 ∧ gate = .forwardRequirements then some .stage
+      else if slot = 1 ∧ r = 1 ∧ gate = .backwardRequirements then some .unsupported
+      else none) r .forwardRequirements (by decide)
+    (fun s slot' gate' hb => by
+      rcases hb with hb | ⟨h1, hb⟩
+      · have : slot' ≠ 1 := by simp only at hb; omega
+        simp [this]
+      · simp only at h1 hb
+        subst h1
+        revert hb
+        cases gate' <;> fin_cases s <;> decide)
+    ⟨0, .stage, rfl⟩
+  exact ⟨h 0, h 1⟩
 
 end F15Witness
 

@@ -911,11 +911,13 @@ PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.operationWord	rust	refi
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.specDescriptor	proto	pending	pencil_fft::distributed::agree_execution_descriptor_ref	result	all			-							11a	target by area
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.standaloneEntryAt	proto	pending	pencil_fft::distributed::agree_execution_descriptor_and_preflight	result	all			-							11a
 PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry.standaloneWireEncode	vocab	-	-	result	all			-								proof vocabulary: wire encoding of a standalone call
+PencilSpec.Algorithm.Fft.PlanBuild.Before	vocab	-	-	result	all			-								proof vocabulary: program order of transition agreement events
 PencilSpec.Algorithm.Fft.PlanBuild.Call	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Fft.PlanBuild.Call.prepare	rust	pending	pencil_fft::distributed::unified::build_core	result	all			-							9b	prepare_stages then R2rStages::prepare (F14 order)
 PencilSpec.Algorithm.Fft.PlanBuild.Call.resolve	rust	pending	pencil_fft::distributed::unified::build_core	result	all			-							9a
 PencilSpec.Algorithm.Fft.PlanBuild.Call.route	rust	pending	pencil_fft::distributed::unified::build_route	result	all			-							9a
 PencilSpec.Algorithm.Fft.PlanBuild.CallsAgree	vocab	-	-	result	all			-
+PencilSpec.Algorithm.Fft.PlanBuild.GateClear	vocab	-	-	result	all			-								proof vocabulary: one transition gate is fault-free on every rank that runs it
 PencilSpec.Algorithm.Fft.PlanBuild.HeaderAgrees	proto	pending	pencil_fft::distributed::agree_plan_header	result	all			-							11c
 PencilSpec.Algorithm.Fft.PlanBuild.HeaderAgreesOp	proto	pending	pencil_fft::distributed::agree_plan_header	result	all			-							11c
 PencilSpec.Algorithm.Fft.PlanBuild.RankOk	vocab	-	-	result	all			-
@@ -943,8 +945,8 @@ PencilSpec.Algorithm.Fft.PlanBuild.routeKindAt	vocab	-	-	result	all			-								p
 PencilSpec.Algorithm.Fft.PlanBuild.routePartsAt	vocab	-	-	result	all			-								proof vocabulary: route result of rank s
 PencilSpec.Algorithm.Fft.PlanBuild.stageKind	vocab	-	-	result	all			-								proof vocabulary: R2R kind of an axis
 PencilSpec.Algorithm.Fft.PlanBuild.transitionEvents	vocab	-	-	result	all			-								proof vocabulary: ordered transition agreement events of a slot range
-PencilSpec.Algorithm.Fft.PlanBuild.transitionGates	vocab	-	-	result	all			-								proof vocabulary: the 0/1/4 transition agreement gates of build_transitions
-PencilSpec.Algorithm.Fft.PlanBuild.transitionKindAt	vocab	-	-	result	all			-								proof vocabulary: transition kind at a route slot
+PencilSpec.Algorithm.Fft.PlanBuild.transitionGates	proto	pending	pencil_fft::distributed::build_transitions	result	all			-							11c	active 0/1/4 agreement sequence of build_transitions and build_one_distributed
+PencilSpec.Algorithm.Fft.PlanBuild.transitionKindAt	rust	pending	pencil_fft::distributed::build_transitions	result	all			-							4	pencil pair of each transition slot; closes with the StageTransitions.classify row
 PencilSpec.Algorithm.Fft.PlanRequest.Family	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Fft.PlanRequest.Family.kinds	vocab	-	-	result	all			-								proof vocabulary: projection of R2R kinds
 PencilSpec.Algorithm.Fft.PlanRequest.Request	vocab	-	-	result	all			-
@@ -953,6 +955,8 @@ PencilSpec.Algorithm.Fft.PlanRequest.geometryError	rust	pending	pencil_fft::dist
 PencilSpec.Algorithm.Fft.PlanRequest.resolveAxesNoShape	rust	pending	pencil_fft::distributed::unified::resolve_axes	result	all			-							9a
 PencilSpec.Algorithm.Fft.PlanRequest.resolveRequest	rust	pending	pencil_fft::distributed::unified::r2r_stage::build	result	all			-							9a
 PencilSpec.Algorithm.Fft.PlanRequest.resolveRequest	rust	pending	pencil_fft::distributed::unified::resolve_request	result	all			-							9a
+PencilSpec.Algorithm.Fft.PlanWitness.F15Witness.faulty	vocab	-	-	result	all			-								witness fixture: ample resources with transition gate faults
+PencilSpec.Algorithm.Fft.PlanWitness.F15Witness.precedenceRes	vocab	-	-	result	all			-								witness fixture: forward and reverse workspace-requirements faults at one slot
 PencilSpec.Algorithm.Fft.PlanWitness.F15Witness.reverseRes	vocab	-	-	result	all			-								witness fixture: reverse workspace-requirements fault
 PencilSpec.Algorithm.Fft.PlanWitness.against	vocab	-	-	result	all			-								witness fixture
 PencilSpec.Algorithm.Fft.PlanWitness.ample	vocab	-	-	result	all			-								witness fixture
