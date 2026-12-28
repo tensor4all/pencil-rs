@@ -2,6 +2,8 @@ import Aeneas
 import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Spec.Io.IoSession
 import PencilSpec.Algorithm.Io.IoControls
+import PencilSpec.Algorithm.Io.Agreement
+import PencilSpec.Algorithm.Io.NamedCollections
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.RefinementCommon
@@ -442,5 +444,41 @@ theorem named_status_constants_spec :
     STATUS_ALLOCATION STATUS_DIMENSIONS_ALLOCATION STATUS_INDEX_ALLOCATION STATUS_CATALOG_BYTES
     STATUS_CATALOG_ENCODING
   rfl
+
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `options_descriptor_add_hint` on every input: `Agreement.Controls.addHint` at the 64 KiB
+descriptor limit, for a hint whose key and value have the lengths passed. -/
+theorem options_descriptor_add_hint_final (current key_len val_len : Std.Usize)
+    (hint : List UInt8 × List UInt8) (hk : hint.1.length = key_len.val)
+    (hv : hint.2.length = val_len.val) :
+    ∃ r, options_descriptor_add_hint current key_len val_len = ok r ∧
+      resultVal (·.val) r =
+        match PencilSpec.Algorithm.Io.Agreement.Controls.addHint maxOptionsDescriptorBytes
+            current.val hint with
+        | some n => .Ok n
+        | none => .Err .DescriptorSizeLimit := by
+  obtain ⟨r, hr, hval⟩ := options_descriptor_add_hint_spec current key_len val_len
+  refine ⟨r, hr, ?_⟩
+  rw [hval]
+  unfold PencilSpec.Algorithm.Io.Agreement.Controls.addHint
+  rw [hk, hv]
+  split_ifs <;> rfl
+
+/-- `valid_named_key_structure` on the bytes of every `str` key: `NamedCollections.checkName`
+(the UTF-8 half of `lib.rs::valid_name_bytes` always holds for `str` bytes). -/
+theorem valid_named_key_structure_checkName_final (key : String) (bytes : Slice Std.U8)
+    (hb : toBytes bytes = key.toUTF8.data.toList) :
+    ∃ b, valid_named_key_structure bytes = ok b ∧
+      (b = true ↔ PencilSpec.Algorithm.Io.NamedCollections.checkName key = .ok ()) := by
+  obtain ⟨b, hs, hv⟩ := valid_named_key_wrapper_refines_namedScan bytes
+  have text : isUtf8 (toBytes bytes) = true := by
+    rw [hb]; unfold isUtf8; rw [Array.toArray_toList]; unfold String.fromUTF8?
+    rw [dite_eq_left (show ByteArray.IsValidUTF8 ⟨key.toUTF8.data⟩ from key.isValidUTF8)]; rfl
+  refine ⟨b, hs, ?_⟩
+  rw [text, Bool.and_true, hb] at hv
+  unfold PencilSpec.Algorithm.Io.NamedCollections.checkName
+  rw [← hv]
+  cases b <;> simp
 
 end PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement

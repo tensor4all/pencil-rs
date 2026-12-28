@@ -574,4 +574,26 @@ theorem chunked_geometry_offsets_end (global extra grid decomp perm : Slice Std.
     (by simpa using hdl) hnd hdr (by simpa using hcoords) hinj (by simpa using hsurj)
   exact ⟨main.1, by rw [main.2.2.2, he]⟩
 
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `chunked_header_geometry` on every input: `headerGeometrySpec`, and an accepted header is
+`chunkedHeaderBytes = 8 * chunkedHeaderWords` bytes long. -/
+theorem chunked_header_geometry_final (global extra grid decomp perm : Slice Std.Usize)
+    (ranks width : Std.Usize) :
+    ∃ r, chunked_header_geometry global extra grid decomp perm ranks width = ok r ∧
+      resultVal (fun g => (g.header_len.val, g.end.val)) r =
+        toResult (headerGeometrySpec (global.val.map (·.val)) (extra.val.map (·.val))
+          (grid.val.map (·.val)) (decomp.val.map (·.val)) (perm.val.map (·.val)) ranks.val
+          width.val) ∧
+      ∀ g, r = .Ok g →
+        g.header_len.val = chunkedHeaderBytes global.val.length extra.val.length
+          grid.val.length ranks.val ∧
+        chunkedHeaderBytes global.val.length extra.val.length grid.val.length ranks.val =
+          8 * chunkedHeaderWords global.val.length extra.val.length grid.val.length ranks.val := by
+  obtain ⟨r, hr, hv⟩ := chunked_header_geometry_refines_algorithm global extra grid decomp perm
+    ranks width
+  refine ⟨r, hr, hv, fun g hg => ⟨?_, rfl⟩⟩
+  subst hg
+  exact (chunked_header_geometry_ok global extra grid decomp perm ranks width g hr).1
+
 end PencilSpec.Impl.Io.ChunkedRefinement
