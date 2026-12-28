@@ -1,5 +1,7 @@
 import Aeneas
 import PencilSpec.Algorithm.Array.Preflight
+import PencilSpec.Algorithm.Array.LayoutPreflight
+import PencilSpec.Algorithm.Array.TransposePreflight
 import PencilSpec.Spec.Array.Collectives
 import PencilSpec.Impl.PreflightKernel
 import PencilSpec.Impl.RefinementCommon
@@ -7,9 +9,10 @@ import PencilSpec.Impl.RefinementCommon
 /-!
 # End-to-end Rust-to-Algorithm-to-Spec refinement for `preflight_kernel.rs`
 
-Connects the Aeneas-extracted `expand_for_max` and `split_min_max` in
-`PencilSpec.Impl.PreflightKernel` to `PencilSpec.Algorithm.Array.Preflight` and
-`PencilSpec.Spec.Array.Collectives.CollectiveAgree`.
+Connects the Aeneas-extracted `expand_for_max`, `split_min_max` and `paired_max_agrees`
+in `PencilSpec.Impl.PreflightKernel` to `PencilSpec.Algorithm.Array.Preflight`,
+`PencilSpec.Algorithm.Array.LayoutPreflight`, `PencilSpec.Algorithm.Array.TransposePreflight`
+and `PencilSpec.Spec.Array.Collectives.CollectiveAgree`.
 
 - `u64_not_val`: the extracted `~~~` on a `U64` is `complement 64`, via
   `toNat_add_toNat_not_64`.
@@ -22,19 +25,32 @@ Connects the Aeneas-extracted `expand_for_max` and `split_min_max` in
   returns `Ok` with the first half in `maximum'` and the complemented second half
   in `minimum'` (`SplitMinMax`). On any other lengths it returns
   `LengthMismatch` with both outputs unchanged.
-- `agree_header_end_to_end`: per-rank `expand_for_max`, an elementwise MAX over
-  any nonempty rank set, then `split_min_max` give `minimum' = maximum'` iff all
-  ranks supplied the same header (`agreeHeader_complement_iff`,
-  `CollectiveAgree`).
+- `paired_max_agrees_spec`: the inline comparison that `reduce_max_with_prefix`
+  uses: on a paired buffer of `2 * pairs` words it returns `true` iff each
+  `max` word is the complement of its paired `!min` word; other lengths are
+  `LengthMismatch`.
+- `pairedMaxAgrees` with `pairedMaxAgrees_sup_iff`: per-rank agreement of a
+  reduced paired buffer, and the bridge to the all-rank `sup'` equality.
+- `headersEqual_final`, `wordEqual_final` and `fusedBits_final`: the
+  `paired_max_agrees` bridges to `headersEqual` and
+  `wordEqual` / `fusedBits` for given reduced buffers.
+- `agree_header_end_to_end`: the `expand_for_max` -> MAX -> `split_min_max`
+  word path (the path of `collectives.rs`'s `split_min_max` callers), with
+  `minimum' = maximum'` iff all ranks supplied the same header
+  (`agreeHeader_complement_iff`, `CollectiveAgree`). `agree_header` itself now
+  uses the inline `paired_max_agrees` path.
 
-The MPI all-reduce itself is not extracted. The theorem takes its result as any
+The MPI all-reduce itself is not extracted. Each theorem takes its result as any
 slice whose words are the rank-wise maxima.
 -/
 
 namespace PencilSpec.Impl.Array.PreflightKernelRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
+open Finset
 open PencilSpec.Algorithm.Array.Preflight
+open PencilSpec.Algorithm.Array.LayoutPreflight
+open PencilSpec.Algorithm.Array.TransposePreflight
 open PencilSpec.Impl.PreflightKernel
 open PencilSpec.Impl.RefinementCommon
 
@@ -295,5 +311,452 @@ theorem agree_header_end_to_end {ι : Type} (R : Finset ι) (H : R.Nonempty) (k 
       agreeHeader_complement_iff 64 H k (fun r i => ((header r).val[i.val]!).val) hword]
     simp [funext_iff, Fin.forall_iff, slice_eq_iff _ _ k (hheader _) (hheader _)]
   exact ⟨minimum', maximum', hsplit, hiff, by simpa [PencilSpec.Spec.Array.Collectives.CollectiveAgree] using hiff⟩
+
+
+/-! ## Inline paired-max agreement: `paired_max_agrees` -/
+
+/-- A reduced paired buffer agrees when each of its first `pairs` words equals the complement
+of the paired word at `pairs + i`. -/
+def pairedMaxAgrees (reduced : List ℕ) (pairs : ℕ) : Prop :=
+  ∀ i < pairs, reduced[i]! = complement 64 reduced[pairs + i]!
+
+instance (reduced : List ℕ) (pairs : ℕ) : Decidable (pairedMaxAgrees reduced pairs) := by
+  unfold pairedMaxAgrees; infer_instance
+
+private lemma getElem!_map_val (s : Slice Std.U64) (i : ℕ) :
+    (s.val.map (·.val))[i]! = (s.val[i]!).val := by
+  simp only [List.getElem!_eq_getElem?_getD, List.getElem?_map]
+  cases h : s.val[i]? with
+  | none => rfl
+  | some x => rfl
+
+private lemma paired_max_agrees_loop_spec (reduced : Slice Std.U64) (pairs : Std.Usize)
+    (hlen : reduced.length = 2 * pairs.val) (hpairs : pairs.val ≤ Usize.max / 2) :
+    paired_max_agrees_loop reduced pairs 0#usize ⦃ b =>
+      b = decide (pairedMaxAgrees (reduced.val.map (·.val)) pairs.val) ⦄ := by
+  wp_usize_loop paired_max_agrees_loop body paired_max_agrees_loop.body
+    measure (fun i : Std.Usize => pairs.val - i.val)
+    inv (fun i : Std.Usize => i.val ≤ pairs.val ∧
+      ∀ j < i.val, (reduced.val.map (·.val))[j]! =
+        complement 64 (reduced.val.map (·.val))[pairs.val + j]!)
+    as i ⟨hi, hpre⟩ if hlt | hge
+  · have hb1 : i.val < reduced.length := by simp only [Slice.length] at hlen ⊢; omega
+    wp_idx reduced i as v hv
+    wp_bind (Usize.add_spec (x := pairs) (y := i) (by omega)) => i2 hi2
+    have hidx : i2.val = pairs.val + i.val := by omega
+    have hb2 : i2.val < reduced.length := by simp only [Slice.length] at hlen ⊢; omega
+    wp_idx reduced i2 as w hw
+    wp_bind (UScalar.not_spec w) => nw hnw
+    have hv! : v = reduced.val[i.val]! := by
+      rw [hv]; exact getElem_eq_getElem! reduced.val i.val (by omega)
+    have hw! : w = reduced.val[pairs.val + i.val]! := by
+      rw [hw, getElem_eq_getElem! reduced.val i2.val (by omega), hidx]
+    have hnwv : nw.val = complement 64 w.val := by rw [hnw, u64_not_val]
+    by_cases heq : v.val = complement 64 w.val
+    · have hbeq : (v != nw) = false := u64_bne_false (by rw [heq, hnwv])
+      simp only [hbeq, Bool.false_eq_true, ↓reduceIte]
+      wp_add_one i as i1 hi1
+      wp_ok
+      refine ⟨⟨by omega, fun j hj => ?_⟩, by omega⟩
+      rcases Nat.lt_succ_iff_lt_or_eq.1 (hi1 ▸ hj) with hj | rfl
+      · exact hpre j hj
+      · rw [getElem!_map_val, getElem!_map_val, ← hv!, ← hw!]
+        exact heq
+    · have hbne : (v != nw) = true := u64_bne_true (fun h => heq (h.trans hnwv))
+      simp only [hbne, ↓reduceIte]
+      wp_ok
+      symm; rw [decide_eq_false_iff_not]
+      intro hall
+      have h := hall i.val hlt
+      rw [getElem!_map_val, getElem!_map_val, ← hv!, ← hw!] at h
+      exact heq h
+  · wp_ok
+    symm
+    apply decide_eq_true
+    intro j hj
+    exact hpre j (by omega)
+  · exact ⟨by simp, fun j hj => by simp at hj⟩
+
+/-- `paired_max_agrees` on every input: a reduced buffer of `2 * pairs` words returns `Ok b`
+with `b = decide (pairedMaxAgrees ...)`; any other length returns `LengthMismatch`. -/
+theorem paired_max_agrees_spec (reduced : Slice Std.U64) (pairs : Std.Usize) :
+    ∃ res, PencilSpec.Impl.PreflightKernel.paired_max_agrees reduced pairs = ok res ∧
+      (res = .Err .LengthMismatch ↔ pairs.val > Usize.max / 2 ∨ reduced.length ≠ 2 * pairs.val) ∧
+      (pairs.val ≤ Usize.max / 2 → reduced.length = 2 * pairs.val →
+        res = .Ok (decide (pairedMaxAgrees (reduced.val.map (·.val)) pairs.val))) := by
+  have hspec : PencilSpec.Impl.PreflightKernel.paired_max_agrees reduced pairs ⦃ res =>
+      (res = .Err .LengthMismatch ↔
+        pairs.val > Usize.max / 2 ∨ reduced.length ≠ 2 * pairs.val) ∧
+      (pairs.val ≤ Usize.max / 2 → reduced.length = 2 * pairs.val →
+        res = .Ok (decide (pairedMaxAgrees (reduced.val.map (·.val)) pairs.val))) ⦄ := by
+    unfold PencilSpec.Impl.PreflightKernel.paired_max_agrees
+    obtain ⟨half, hhalf, hhalv⟩ := half_max
+    simp only [hhalf, bind_ok]
+    by_cases hgt : pairs.val > Usize.max / 2
+    · have hgt' : pairs > half := by change half.val < pairs.val; omega
+      simp only [hgt', ↓reduceIte, WP.spec_ok]
+      refine ⟨?_, fun hle => absurd hle (by omega)⟩
+      simp [hgt]
+    · have hle : pairs.val ≤ Usize.max / 2 := by omega
+      have hge' : ¬ pairs > half := by change ¬ half.val < pairs.val; omega
+      simp only [hge', ↓reduceIte]
+      obtain ⟨m, hm, hmv⟩ := double_len pairs hle
+      simp only [hm, bind_ok]
+      by_cases hlen : reduced.length = 2 * pairs.val
+      · have hne : (Slice.len reduced != m) = false := usize_bne_false (by
+          simp only [Slice.len_val, Slice.length] at hlen hmv ⊢; omega)
+        simp only [hne, Bool.false_eq_true, ↓reduceIte]
+        wp_bind (paired_max_agrees_loop_spec reduced pairs hlen hle) => b hb
+        simp only [hb, WP.spec_ok]
+        refine ⟨?_, fun _ _ => ?_⟩
+        · simp [hgt, hlen]
+        · trivial
+      · have hne : (Slice.len reduced != m) = true := usize_bne_true (by
+          simp only [Slice.len_val, Slice.length] at hlen hmv ⊢; omega)
+        simp only [hne, ↓reduceIte, WP.spec_ok]
+        refine ⟨?_, fun _ hlen' => absurd hlen' hlen⟩
+        simp [hgt, hlen]
+  obtain ⟨res, hres, hP⟩ := wp_spec_to_exists hspec
+  exact ⟨res, hres, hP⟩
+
+/-- The all-rank bridge: if a reduced buffer holds the rank-wise maxima of the `k` values in
+`values` and of their complements, then the per-rank paired agreement is the all-rank word
+equality `sup' !values = !sup' values`. -/
+theorem pairedMaxAgrees_sup_iff {ι : Type} (R : Finset ι) (H : R.Nonempty) (k : ℕ)
+    (values : ι → ℕ → ℕ) (reduced : List ℕ)
+    (hmax : ∀ i < k, reduced[i]! = R.sup' H fun r => values r i)
+    (hmin : ∀ i < k, reduced[k + i]! = R.sup' H fun r => complement 64 (values r i)) :
+    pairedMaxAgrees reduced k ↔
+      ∀ i < k, complement 64 (R.sup' H fun r => complement 64 (values r i)) =
+        R.sup' H fun r => values r i := by
+  unfold pairedMaxAgrees
+  constructor
+  · intro h i hi
+    have h1 := hmax i hi
+    have h2 := hmin i hi
+    have h3 := h i hi
+    rw [h1, h2] at h3
+    exact h3.symm
+  · intro h i hi
+    have h1 := hmax i hi
+    have h2 := hmin i hi
+    have h3 := h i hi
+    rw [h1, h2]
+    exact h3.symm
+
+/-- The `paired_max_agrees` bridge to `headersEqual` for a given reduced
+buffer of header pairs. -/
+theorem pairedMaxAgrees_iff_headersEqual {k : ℕ} [NeZero k]
+    (header : Fin k → Fin 5 → ℕ) (reduced : List ℕ)
+    (hmax : ∀ i : Fin 5, reduced[i.val]! =
+      univ.sup' univ_nonempty fun r => header r i)
+    (hmin : ∀ i : Fin 5, reduced[5 + i.val]! =
+      univ.sup' univ_nonempty fun r => complement 64 (header r i)) :
+    pairedMaxAgrees reduced 5 ↔ headersEqual header := by
+  unfold pairedMaxAgrees headersEqual
+  constructor
+  · intro hall i
+    have h1 := hmax i
+    have h2 := hmin i
+    have h3 := hall i.val i.isLt
+    rw [h1, h2] at h3
+    exact h3.symm
+  · intro hall i hi
+    have h1 := hmax ⟨i, hi⟩
+    have h2 := hmin ⟨i, hi⟩
+    have h3 := hall ⟨i, hi⟩
+    rw [h1, h2]
+    exact h3.symm
+
+/-- The `paired_max_agrees` bridge to `wordEqual` for a given reduced
+pair of one descriptor word position. -/
+theorem pairedMaxAgrees_iff_wordEqual {k : ℕ} [NeZero k]
+    (payload : Fin k → List ℕ) (i : ℕ) (reduced : List ℕ)
+    (hmax : reduced[0]! = univ.sup' univ_nonempty fun r => (payload r).getD i 0)
+    (hmin : reduced[1]! = univ.sup' univ_nonempty fun r =>
+      complement 64 ((payload r).getD i 0)) :
+    pairedMaxAgrees reduced 1 ↔ wordEqual payload i := by
+  unfold wordEqual
+  have hiff := pairedMaxAgrees_sup_iff (univ : Finset (Fin k)) univ_nonempty 1
+    (fun r _ => (payload r).getD i 0) reduced
+    (fun j hj => by
+      have hj0 : j = 0 := by omega
+      rw [hj0]
+      simpa using hmax)
+    (fun j hj => by
+      have hj0 : j = 0 := by omega
+      rw [hj0]
+      simpa using hmin)
+  simpa using hiff
+
+/-- Prefix chunks of 64 words before the final descriptor chunk (`DescriptorAgreement::begin`). -/
+def descriptorChunks (n : ℕ) : ℕ := (n - 1) / 64
+
+/-- The start of the final descriptor chunk (`DescriptorAgreement::begin`). -/
+def descriptorFront (n : ℕ) : ℕ := descriptorChunks n * 64
+
+/-- Words in the final descriptor chunk. -/
+def descriptorTailLen (n : ℕ) : ℕ := n - descriptorFront n
+
+private lemma chunk_decompose (q i : ℕ) (hi : i < q * 64) :
+    i / 64 < q ∧ i % 64 < 64 ∧ i = i / 64 * 64 + i % 64 := by
+  have hmod : i % 64 < 64 := Nat.mod_lt _ (by norm_num)
+  have hdm : 64 * (i / 64) + i % 64 = i := Nat.div_add_mod i 64
+  refine ⟨?_, hmod, by omega⟩
+  by_contra hge
+  have hge' : q ≤ i / 64 := Nat.le_of_not_lt hge
+  have : q * 64 ≤ i / 64 * 64 := Nat.mul_le_mul_right 64 hge'
+  omega
+
+private lemma usize_half_ge_64 : 64 ≤ Usize.max / 2 := by
+  have h2 : (2 ^ 32 - 1) / 2 ≤ Usize.max / 2 := Nat.div_le_div_right usize_max_ge
+  norm_num at h2 ⊢
+  omega
+
+private lemma descriptorTailLen_le (n : ℕ) : descriptorTailLen n ≤ 64 := by
+  unfold descriptorTailLen descriptorFront descriptorChunks
+  have hmod := Nat.mod_lt (n - 1) (by norm_num : 0 < 64)
+  have hdm := Nat.div_add_mod (n - 1) 64
+  cases n with
+  | zero => simp
+  | succ m =>
+    have hm : m + 1 - 1 = m := by omega
+    rw [hm] at hdm hmod ⊢
+    have hmul : 64 * (m / 64) = m / 64 * 64 := Nat.mul_comm _ _
+    omega
+
+/-- The `paired_max_agrees` bridge to `fusedBits`: with one reduced paired
+buffer per descriptor chunk (prefix chunks of 64 words and the final tail), the kernel's per-chunk
+agreement results decide `fusedBits` and the reduced failure bits. -/
+theorem pairedMaxAgrees_iff_fusedBits {k b : ℕ} [NeZero k]
+    (payload : Fin k → List ℕ) (bits : Fin k → Fin b → Bool) (r : Fin k)
+    (_lengths : ∀ s, (payload s).length = (payload r).length)
+    (chunkReduced : ℕ → List ℕ) (tailReduced : List ℕ)
+    (hchunk : ∀ c < descriptorChunks (payload r).length,
+      (chunkReduced c).length = 128 ∧
+      ∀ i < 64,
+        (chunkReduced c)[i]! =
+          univ.sup' univ_nonempty (fun s => (payload s).getD (c * 64 + i) 0) ∧
+        (chunkReduced c)[64 + i]! =
+          univ.sup' univ_nonempty (fun s =>
+            complement 64 ((payload s).getD (c * 64 + i) 0)))
+    (htail : tailReduced.length = 2 * descriptorTailLen (payload r).length ∧
+      ∀ i < descriptorTailLen (payload r).length,
+        tailReduced[i]! =
+          univ.sup' univ_nonempty (fun s =>
+            (payload s).getD (descriptorFront (payload r).length + i) 0) ∧
+        tailReduced[descriptorTailLen (payload r).length + i]! =
+          univ.sup' univ_nonempty (fun s =>
+            complement 64 ((payload s).getD (descriptorFront (payload r).length + i) 0))) :
+    fusedBits payload bits r =
+      if (∀ c < descriptorChunks (payload r).length, pairedMaxAgrees (chunkReduced c) 64) ∧
+          pairedMaxAgrees tailReduced (descriptorTailLen (payload r).length)
+      then some (fun (j : Fin b) => univ.sup' univ_nonempty fun s => indicator (bits s j))
+      else none := by
+  unfold fusedBits
+  dsimp only
+  have hprefix : (∀ i < descriptorFront (payload r).length,
+      wordEqual payload i) ↔
+      ∀ c < descriptorChunks (payload r).length, pairedMaxAgrees (chunkReduced c) 64 := by
+    constructor
+    · intro hall c hc
+      have hred := hchunk c hc
+      have hciff := pairedMaxAgrees_sup_iff (univ : Finset (Fin k)) univ_nonempty 64
+        (fun s j => (payload s).getD (c * 64 + j) 0) (chunkReduced c)
+        (fun j hj => (hred.2 j hj).1) (fun j hj => (hred.2 j hj).2)
+      refine hciff.mpr fun j hj => ?_
+      apply hall (c * 64 + j)
+      have hc' : (c + 1) * 64 ≤ descriptorChunks (payload r).length * 64 :=
+        Nat.mul_le_mul_right 64 (Nat.succ_le_of_lt hc)
+      have hfront : descriptorFront (payload r).length =
+          descriptorChunks (payload r).length * 64 := rfl
+      rw [hfront]
+      have : (c + 1) * 64 = c * 64 + 64 := by ring
+      omega
+    · intro hall i hi
+      have hfront : descriptorFront (payload r).length =
+          descriptorChunks (payload r).length * 64 := rfl
+      obtain ⟨hc, hj, he⟩ := chunk_decompose (descriptorChunks (payload r).length) i
+        (by rw [← hfront]; exact hi)
+      have hred := hchunk (i / 64) hc
+      have hciff := pairedMaxAgrees_sup_iff (univ : Finset (Fin k)) univ_nonempty 64
+        (fun s j => (payload s).getD (i / 64 * 64 + j) 0) (chunkReduced (i / 64))
+        (fun j hj => (hred.2 j hj).1) (fun j hj => (hred.2 j hj).2)
+      rw [he]
+      exact (hciff.mp (hall (i / 64) hc)) (i % 64) hj
+  have htailiff : (∀ i < descriptorTailLen (payload r).length,
+      wordEqual payload (descriptorFront (payload r).length + i)) ↔
+      pairedMaxAgrees tailReduced (descriptorTailLen (payload r).length) := by
+    have hciff := pairedMaxAgrees_sup_iff (univ : Finset (Fin k)) univ_nonempty
+      (descriptorTailLen (payload r).length)
+      (fun s j => (payload s).getD (descriptorFront (payload r).length + j) 0) tailReduced
+      (fun j hj => (htail.2 j hj).1) (fun j hj => (htail.2 j hj).2)
+    simpa [wordEqual] using hciff.symm
+  have hlenTail : (payload r).length - ((payload r).length - 1) / 64 * 64 =
+      descriptorTailLen (payload r).length := rfl
+  have hfrontEq : ((payload r).length - 1) / 64 * 64 =
+      descriptorFront (payload r).length := rfl
+  rw [hlenTail, hfrontEq]
+  by_cases hboth : (∀ i < descriptorFront (payload r).length,
+      wordEqual payload i) ∧
+      (∀ i < descriptorTailLen (payload r).length,
+        wordEqual payload (descriptorFront (payload r).length + i))
+  · have hboth' : ((∀ c < descriptorChunks (payload r).length,
+        pairedMaxAgrees (chunkReduced c) 64) ∧
+        pairedMaxAgrees tailReduced (descriptorTailLen (payload r).length)) := by
+      rw [← hprefix, ← htailiff]; exact hboth
+    rw [ite_eq_left hboth, ite_eq_left hboth']
+  · have hboth' : ¬ ((∀ c < descriptorChunks (payload r).length,
+        pairedMaxAgrees (chunkReduced c) 64) ∧
+        pairedMaxAgrees tailReduced (descriptorTailLen (payload r).length)) := by
+      rw [← hprefix, ← htailiff]; exact hboth
+    rw [ite_eq_right hboth, ite_eq_right hboth']
+
+/-- `paired_max_agrees` decides `headersEqual` on every header set and every
+reduced paired header buffer. -/
+theorem headersEqual_final {k : ℕ} [NeZero k] (header : Fin k → Fin 5 → ℕ)
+    (reduced : Slice Std.U64)
+    (hred : reduced.length = 10)
+    (hmax : ∀ i : Fin 5, (reduced.val[i.val]!).val =
+      univ.sup' univ_nonempty fun r => header r i)
+    (hmin : ∀ i : Fin 5, (reduced.val[5 + i.val]!).val =
+      univ.sup' univ_nonempty fun r => complement 64 (header r i)) :
+    PencilSpec.Impl.PreflightKernel.paired_max_agrees reduced 5#usize =
+      ok (.Ok (decide (headersEqual header))) := by
+  obtain ⟨res, hres, -, hok⟩ := paired_max_agrees_spec reduced 5#usize
+  have hle : (5#usize : Std.Usize).val ≤ Usize.max / 2 := by
+    change 5 ≤ Usize.max / 2; have := usize_half_ge_64; omega
+  have hlen : reduced.length = 2 * (5#usize : Std.Usize).val := by simpa using hred
+  rw [hres, hok hle hlen]
+  congr 2
+  apply decide_eq_decide.mpr
+  exact pairedMaxAgrees_iff_headersEqual header (reduced.val.map (·.val))
+    (fun i => by rw [getElem!_map_val]; exact hmax i)
+    (fun i => by rw [getElem!_map_val]; exact hmin i)
+
+/-- `paired_max_agrees` decides `wordEqual` on every descriptor payload
+and every reduced paired word buffer. -/
+theorem wordEqual_final {k : ℕ} [NeZero k]
+    (payload : Fin k → List ℕ) (i : ℕ) (reduced : Slice Std.U64)
+    (hred : reduced.length = 2)
+    (hmax : (reduced.val[0]!).val =
+      univ.sup' univ_nonempty fun r => (payload r).getD i 0)
+    (hmin : (reduced.val[1]!).val =
+      univ.sup' univ_nonempty fun r => complement 64 ((payload r).getD i 0)) :
+    PencilSpec.Impl.PreflightKernel.paired_max_agrees reduced 1#usize =
+      ok (.Ok (decide (wordEqual payload i))) := by
+  obtain ⟨res, hres, -, hok⟩ := paired_max_agrees_spec reduced 1#usize
+  have hle : (1#usize : Std.Usize).val ≤ Usize.max / 2 := by
+    change 1 ≤ Usize.max / 2; have := usize_half_ge_64; omega
+  have hlen : reduced.length = 2 * (1#usize : Std.Usize).val := by simpa using hred
+  rw [hres, hok hle hlen]
+  congr 2
+  apply decide_eq_decide.mpr
+  exact pairedMaxAgrees_iff_wordEqual payload i (reduced.val.map (·.val))
+    (by rw [getElem!_map_val]; exact hmax)
+    (by rw [getElem!_map_val]; exact hmin)
+
+/-- The `paired_max_agrees` per-chunk results decide `fusedBits` for given reduced paired
+descriptor buffers: the bits are reported exactly when every chunk kernel call returns
+`Ok true`. -/
+theorem fusedBits_final {k b : ℕ} [NeZero k]
+    (payload : Fin k → List ℕ) (bits : Fin k → Fin b → Bool) (r : Fin k)
+    (lengths : ∀ s, (payload s).length = (payload r).length)
+    (chunkReduced : ℕ → Slice Std.U64) (tailReduced : Slice Std.U64)
+    (tailPairs : Std.Usize)
+    (htailPairs : tailPairs.val = descriptorTailLen (payload r).length)
+    (hchunkLen : ∀ c < descriptorChunks (payload r).length,
+      (chunkReduced c).length = 128)
+    (hchunkVal : ∀ c < descriptorChunks (payload r).length, ∀ i < 64,
+      ((chunkReduced c).val[i]!).val =
+          univ.sup' univ_nonempty (fun s => (payload s).getD (c * 64 + i) 0) ∧
+      ((chunkReduced c).val[64 + i]!).val =
+          univ.sup' univ_nonempty (fun s =>
+            complement 64 ((payload s).getD (c * 64 + i) 0)))
+    (htailLen : tailReduced.length = 2 * tailPairs.val)
+    (htailVal : ∀ i < tailPairs.val,
+      (tailReduced.val[i]!).val =
+          univ.sup' univ_nonempty (fun s =>
+            (payload s).getD (descriptorFront (payload r).length + i) 0) ∧
+      (tailReduced.val[tailPairs.val + i]!).val =
+          univ.sup' univ_nonempty (fun s =>
+            complement 64 ((payload s).getD (descriptorFront (payload r).length + i) 0))) :
+    fusedBits payload bits r =
+      some (fun (j : Fin b) => univ.sup' univ_nonempty fun s => indicator (bits s j)) ↔
+      (∀ c < descriptorChunks (payload r).length,
+          PencilSpec.Impl.PreflightKernel.paired_max_agrees (chunkReduced c) 64#usize =
+            ok (.Ok true)) ∧
+        PencilSpec.Impl.PreflightKernel.paired_max_agrees tailReduced tailPairs =
+          ok (.Ok true) := by
+  have hbridge := pairedMaxAgrees_iff_fusedBits payload bits r lengths
+    (fun c => (chunkReduced c).val.map (·.val)) (tailReduced.val.map (·.val))
+    (fun c hc => ⟨by simp only [List.length_map]; exact hchunkLen c hc,
+      fun i hi => by
+        constructor
+        · rw [getElem!_map_val]; exact (hchunkVal c hc i hi).1
+        · rw [getElem!_map_val]; exact (hchunkVal c hc i hi).2⟩)
+    ⟨by
+      have h := htailLen
+      simp only [List.length_map, Slice.length] at h ⊢
+      omega,
+     fun i hi => by
+       have hi' : i < tailPairs.val := htailPairs ▸ hi
+       constructor
+       · rw [getElem!_map_val]; exact (htailVal i hi').1
+       · rw [getElem!_map_val, ← htailPairs]; exact (htailVal i hi').2⟩
+  have hkchunk : ∀ c < descriptorChunks (payload r).length,
+      (PencilSpec.Impl.PreflightKernel.paired_max_agrees (chunkReduced c) 64#usize =
+          ok (.Ok true)) ↔
+        pairedMaxAgrees ((chunkReduced c).val.map (·.val)) 64 := by
+    intro c hc
+    obtain ⟨res, hres, -, hok⟩ := paired_max_agrees_spec (chunkReduced c) 64#usize
+    have hle : (64#usize : Std.Usize).val ≤ Usize.max / 2 := by
+      change 64 ≤ Usize.max / 2; exact usize_half_ge_64
+    have hlen : (chunkReduced c).length = 2 * (64#usize : Std.Usize).val := by
+      rw [show (64#usize : Std.Usize).val = 64 from rfl]
+      simpa using hchunkLen c hc
+    rw [hres, hok hle hlen]
+    simp
+  have hktail : (PencilSpec.Impl.PreflightKernel.paired_max_agrees tailReduced tailPairs =
+      ok (.Ok true)) ↔
+      pairedMaxAgrees (tailReduced.val.map (·.val)) (descriptorTailLen (payload r).length) := by
+    have hle : tailPairs.val ≤ Usize.max / 2 := by
+      rw [htailPairs]
+      have hbound := descriptorTailLen_le (payload r).length
+      have := usize_half_ge_64; omega
+    obtain ⟨res, hres, -, hok⟩ := paired_max_agrees_spec tailReduced tailPairs
+    rw [hres, hok hle htailLen]
+    simp only [htailPairs]
+    simp
+  have hcond : ((∀ c < descriptorChunks (payload r).length,
+        PencilSpec.Impl.PreflightKernel.paired_max_agrees (chunkReduced c) 64#usize =
+          ok (.Ok true)) ∧
+      PencilSpec.Impl.PreflightKernel.paired_max_agrees tailReduced tailPairs =
+        ok (.Ok true)) ↔
+      ((∀ c < descriptorChunks (payload r).length,
+          pairedMaxAgrees ((chunkReduced c).val.map (·.val)) 64) ∧
+        pairedMaxAgrees (tailReduced.val.map (·.val))
+          (descriptorTailLen (payload r).length)) := by
+    constructor
+    · rintro ⟨h1, h2⟩
+      exact ⟨fun c hc => (hkchunk c hc).mp (h1 c hc), hktail.mp h2⟩
+    · rintro ⟨h1, h2⟩
+      exact ⟨fun c hc => (hkchunk c hc).mpr (h1 c hc), hktail.mpr h2⟩
+  rw [hbridge]
+  by_cases h : ((∀ c < descriptorChunks (payload r).length,
+      pairedMaxAgrees ((chunkReduced c).val.map (·.val)) 64) ∧
+      pairedMaxAgrees (tailReduced.val.map (·.val)) (descriptorTailLen (payload r).length))
+  · have hk := hcond.mpr h
+    rw [ite_eq_left h]
+    exact ⟨fun _ => hk, fun _ => rfl⟩
+  · have hk : ¬ ((∀ c < descriptorChunks (payload r).length,
+        PencilSpec.Impl.PreflightKernel.paired_max_agrees (chunkReduced c) 64#usize =
+          ok (.Ok true)) ∧
+      PencilSpec.Impl.PreflightKernel.paired_max_agrees tailReduced tailPairs =
+        ok (.Ok true)) := fun x => h (hcond.mp x)
+    rw [ite_eq_right h]
+    constructor
+    · intro h1; cases h1
+    · intro h2; exact absurd h2 hk
 
 end PencilSpec.Impl.Array.PreflightKernelRefinement

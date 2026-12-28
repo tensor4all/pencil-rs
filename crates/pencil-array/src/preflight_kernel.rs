@@ -40,3 +40,20 @@ pub fn split_min_max(
     }
     Ok(())
 }
+
+/// True when each of the first `pairs` words of `reduced` is the complement of its paired word at
+/// `pairs + i`, i.e. every rank's maximum and complemented minimum agree. `reduced` must hold
+/// exactly `2 * pairs` words.
+pub fn paired_max_agrees(reduced: &[u64], pairs: usize) -> Result<bool, PreflightKernelError> {
+    if pairs > usize::MAX / 2 || reduced.len() != pairs * 2 {
+        return Err(PreflightKernelError::LengthMismatch);
+    }
+    let mut i = 0;
+    while i < pairs {
+        if reduced[i] != !reduced[pairs + i] {
+            return Ok(false);
+        }
+        i += 1;
+    }
+    Ok(true)
+}

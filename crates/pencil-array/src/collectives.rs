@@ -384,10 +384,7 @@ macro_rules! impl_float_scalar {
             #[inline(never)]
             fn record_nonfinite_slow(flags: &mut [u32; 6], value: $ty) {
                 if !value.is_finite() {
-                    // `|=` on 0/1 flags matches `merge_nonfinite_flags`'s max.
-                    flags[0] |= u32::from(value.is_nan());
-                    flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
-                    flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
+                    *flags = merge_nonfinite_flags(*flags, value.nonfinite_flags());
                 }
             }
         }

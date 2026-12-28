@@ -29,8 +29,8 @@ use crate::mpi_protocol_kernel::{
     NamedRecordScalar, RECORD_MAGIC, STATUS_ALLOCATION, STATUS_CATALOG_BYTES,
     STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER, STATUS_CONTAINER_SIZE,
     STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION, STATUS_METADATA_READ,
-    STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, decode_named_report, encode_named_report,
-    named_record_layout, read_u64_le,
+    STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, StoredScalarStatus, decode_named_report,
+    encode_named_report, named_record_layout, read_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -332,13 +332,13 @@ fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck> {
         global,
         extra,
     } = fields;
-    let scalar_status = if ScalarType::decode(typ, width as u64).is_some() {
-        Some(NamedRecordScalar::Supported)
-    } else if crate::format::retired_scalar_width(typ) == Some(width) {
-        Some(NamedRecordScalar::Retired)
-    } else {
-        None
-    };
+    let (supported, retired) = crate::format::scalar_table_widths(typ);
+    let scalar_status =
+        match mpi_protocol_kernel::scalar_status(supported, retired, width as u64, true) {
+            StoredScalarStatus::Supported => Some(NamedRecordScalar::Supported),
+            StoredScalarStatus::Retired => Some(NamedRecordScalar::Retired),
+            StoredScalarStatus::Unknown => None,
+        };
     mpi_protocol_kernel::check_named_record(
         width,
         metadata_len,

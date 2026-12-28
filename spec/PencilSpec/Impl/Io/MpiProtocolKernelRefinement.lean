@@ -8,6 +8,7 @@ import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.Io.SchemaKernelRefinement
+import PencilSpec.Impl.Io.ScalarStatusRefinement
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-io/src/mpi_protocol_kernel.rs`
@@ -20,7 +21,7 @@ namespace PencilSpec.Impl.Io.MpiProtocolKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.IoFormat PencilSpec.Algorithm.Io.IoSession
 open PencilSpec.Impl.MpiProtocolKernel
-open PencilSpec.Impl.RefinementCommon PencilSpec.Impl.Io.IoCommon
+open PencilSpec.Impl.RefinementCommon PencilSpec.Impl.Io.IoCommon PencilSpec.Impl.Io.ScalarStatusRefinement
 
 theorem encode_named_report_spec (fields : Array Std.U64 5#usize) :
     encode_named_report fields ⦃ r => ∀ k < 5, wordAt r.val (8 * k) = (fields.val[k]!).val ⦄ := by
@@ -613,12 +614,6 @@ theorem check_named_record_spec (width metadata_len : Std.Usize)
         · subst hd; exact ⟨some ⟨d, sc⟩, by simp, by simp [hb, hle]⟩
         · exact ⟨none, by simp [hd], by simp [show d.val ≠ w.val * width.val by rw [← hb]; exact fun e => hd (by scalar_tac)]⟩
 
-/-- The `Spec.Io.IoPersistence` scalar status a kernel scalar status stands for. -/
-def statusOf : Option NamedRecordScalar → ScalarStatus
-  | some .Supported => .supported
-  | some .Retired => .retired
-  | none => .unknown
-
 def fieldsOf («name» : Bytes) (typ : Std.U64) (width : Std.Usize) (global extra : Slice Std.Usize) :
     NamedScan.Fields :=
   ⟨«name», typ.val, width.val, global.val.map (·.val), extra.val.map (·.val)⟩
@@ -703,24 +698,6 @@ theorem check_named_record_refines_acceptRecord (h64 : System.Platform.numBits =
   unfold NamedScan.acceptRecord
   rw [← hv]
   rcases r with _ | ⟨b, _ | _⟩ <;> simp [guard]
-
-/-- The status `named_mpi.rs::check_record` derives from the Phase 2 scalar tables. -/
-def rustScalarStatus (w r : Option Std.Usize) (width : Std.Usize) : Option NamedRecordScalar :=
-  if w = some width then some .Supported else if r = some width then some .Retired else none
-
-/-- Kernel-level bridge (F10) to `FormatKernelRefinement.scalar_tables_refines_public`: the status
-computed by the mirror `rustScalarStatus` from the extracted supported and retired table kernels is
-`scalarStatusImpl .namedMpi`, so it meets the `hstatus` hypothesis above. It is not the
-`ScalarType::decode` wrapper; the row stays pending for PR 2 (F7). -/
-theorem named_scalar_status_kernel_bridge (code : Std.U64) (width : Std.Usize) :
-    ∃ w r, PencilSpec.Impl.ScalarCodeKernel.scalar_width code = ok w ∧
-      PencilSpec.Impl.FormatKernel.retired_scalar_width code = ok r ∧
-      statusOf (rustScalarStatus w r width) = scalarStatusImpl .namedMpi code.val width.val := by
-  obtain ⟨w, r, hw, hr, -, -, -, hall⟩ := FormatKernelRefinement.scalar_tables_refines_public.1 code
-  refine ⟨w, r, hw, hr, ?_⟩
-  rw [scalarStatus_refines_spec, ← hall .namedMpi width.val]
-  unfold rustScalarStatus
-  rcases w with _ | a <;> rcases r with _ | b <;> simp only [Option.some.injEq, UScalar.eq_equiv] <;> grind [statusOf]
 
 /-- A parsed header with a valid record layout advances the cursor by at least
 `72 + 1 + 24 + 8` bytes and stays within the file and `i64`; this grounds
@@ -905,8 +882,9 @@ theorem mpi_subarray_limits_refines_ioFormat (limit : Std.Usize)
 /-- The named MPI record checks refine `Algorithm.Io.IoSession.NamedScan`: the layout rule
 `recordLayout`; on a 64-bit `usize`, `checkRecord` (with `none` as the declared payload for
 `decode_catalog`) under the caller's name check and the scalar status that
-`named_scalar_status_kernel_bridge` derives from the Phase 2 tables; and the progress bound behind
-`scanRoot_terminates`. `acceptRecord` and `validHeader` are separate theorems. -/
+`ScalarStatusRefinement.namedScalarOf_status` derives from the `scalar_status` kernel; and the
+progress bound behind `scanRoot_terminates`. `acceptRecord` and `validHeader` are separate
+theorems. -/
 theorem named_record_refines_namedScan :
     (∀ spatial extra_rank metadata_len : Std.Usize,
       ∃ r, named_record_layout spatial extra_rank metadata_len = ok r ∧
@@ -921,10 +899,14 @@ theorem named_record_refines_namedScan :
         r.map (fun c => (c.payload_bytes.val, c.scalar == .Supported)) =
           NamedScan.checkRecord (fieldsOf «name» typ width global extra) metadata_len.val
             (declared.map (·.val))) ∧
-    (∀ (code : Std.U64) (width : Std.Usize), ∃ w r,
-      PencilSpec.Impl.ScalarCodeKernel.scalar_width code = ok w ∧
-      PencilSpec.Impl.FormatKernel.retired_scalar_width code = ok r ∧
-      statusOf (rustScalarStatus w r width) = scalarStatusImpl .namedMpi code.val width.val) ∧
+    (∀ (code : Std.U64) (width : Std.Usize),
+      ∃ w r s,
+        PencilSpec.Impl.ScalarCodeKernel.scalar_width code = ok w ∧
+        PencilSpec.Impl.FormatKernel.retired_scalar_width code = ok r ∧
+        PencilSpec.Impl.MpiProtocolKernel.scalar_status
+          (ScalarStatusRefinement.widthU64 w) (ScalarStatusRefinement.widthU64 r)
+          (UScalar.cast .U64 width) true = ok s ∧
+        statusOf (namedScalarOf s) = scalarStatusImpl .namedMpi code.val width.val) ∧
     (∀ (rh : Array Std.U8 72#usize) (cursor file_size : Std.Usize)
       (h : NamedRecordHeader) (nr er rank : Std.Usize),
       parse_named_record_header rh cursor file_size = ok (some h) →
@@ -932,7 +914,7 @@ theorem named_record_refines_namedScan :
       cursor.val + 105 ≤ h.end_offset.val ∧ h.end_offset.val ≤ file_size.val ∧
         h.end_offset.val < 2 ^ 63) :=
   ⟨named_record_layout_spec, check_named_record_refines_checkRecord,
-    named_scalar_status_kernel_bridge, parse_named_record_header_progress⟩
+    fun code width => namedScalarOf_status code width, parse_named_record_header_progress⟩
 
 /-! ## Coverage finals (#445): one theorem per kernel over every input -/
 

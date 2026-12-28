@@ -126,6 +126,7 @@ import PencilSpec.Impl.Array.SpatialRemap.Partition
 import PencilSpec.Impl.Array.SpatialRemap.PayloadLayout
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.Io.IoCommon
+import PencilSpec.Impl.Io.ScalarStatusRefinement
 import PencilSpec.Impl.Io.MpiProtocolKernelRefinement
 import PencilSpec.Impl.ArrayControlKernel
 import PencilSpec.Impl.Array.ArrayControlKernelRefinement

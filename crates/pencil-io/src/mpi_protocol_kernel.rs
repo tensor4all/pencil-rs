@@ -50,10 +50,40 @@ pub enum GlobalPayloadKind {
     Named,
 }
 
+/// How this version treats a stored scalar code and width.
+pub enum StoredScalarStatus {
+    Supported,
+    Retired,
+    Unknown,
+}
+
 /// How this version treats a named record's scalar code and width.
 pub enum NamedRecordScalar {
     Supported,
     Retired,
+}
+
+/// Classifies one stored scalar `width` from the canonical supported width (`0` when the code is
+/// not supported) and the retired width (`0` when the code is not retired). Supported codes must
+/// match the canonical width; a retired code is `Retired`, but with `strict` it is `Retired` only
+/// at its historical width (named records) and `Unknown` otherwise.
+pub fn scalar_status(
+    supported_width: u64,
+    retired_width: u64,
+    width: u64,
+    strict: bool,
+) -> StoredScalarStatus {
+    if supported_width != 0 && width == supported_width {
+        StoredScalarStatus::Supported
+    } else if retired_width != 0 {
+        if strict && width != retired_width {
+            StoredScalarStatus::Unknown
+        } else {
+            StoredScalarStatus::Retired
+        }
+    } else {
+        StoredScalarStatus::Unknown
+    }
 }
 
 /// An accepted named record: its payload bytes and scalar status.

@@ -1,1 +1,2 @@
 decl	entry	observation	domain	change	reason	pr
+PencilSpec.Algorithm.Array.FloatCollectives.localFlags	pencil_array::global_sum	result	all	downgraded	F6: record_nonfinite_slow calls merge_nonfinite_flags; per-value flagOf is IEEE float behaviour (trusted:ieee754)	2

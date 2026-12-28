@@ -10,7 +10,9 @@ use crate::ffi;
 use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
-use crate::mpi_protocol_kernel::{self, MpiProtocolKernelError, V1PrefixFields, write_u64_le};
+use crate::mpi_protocol_kernel::{
+    self, MpiProtocolKernelError, StoredScalarStatus, V1PrefixFields, write_u64_le,
+};
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
@@ -1782,15 +1784,12 @@ impl Header {
             return Err(Invalid("header length"));
         }
         let check_type = || {
-            ScalarType::decode(f.type_code, f.width)
-                .map(|_| ())
-                .ok_or_else(|| {
-                    if crate::format::is_retired_scalar_code(f.type_code) {
-                        UnsupportedScalar(f.type_code)
-                    } else {
-                        Invalid("type descriptor")
-                    }
-                })
+            let (supported, retired) = crate::format::scalar_table_widths(f.type_code);
+            match mpi_protocol_kernel::scalar_status(supported, retired, f.width, false) {
+                StoredScalarStatus::Supported => Ok(()),
+                StoredScalarStatus::Retired => Err(UnsupportedScalar(f.type_code)),
+                StoredScalarStatus::Unknown => Err(Invalid("type descriptor")),
+            }
         };
         let check_off = || {
             (f.payload_offset == f.header_len)

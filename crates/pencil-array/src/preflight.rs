@@ -36,8 +36,12 @@ fn reduce_max_with_prefix<C: CommunicatorCollectives, const CAP: usize>(
     wire[..prefix.len()].copy_from_slice(prefix);
     expand_for_max(values, &mut wire[prefix.len()..count]);
     comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
-    let (max, inv_min) = result[prefix.len()..count].split_at(values.len());
-    max.iter().zip(inv_min).all(|(&a, &b)| a == !b)
+    let Ok(agrees) =
+        preflight_kernel::paired_max_agrees(&result[prefix.len()..count], values.len())
+    else {
+        unreachable!("validated preflight buffer lengths")
+    };
+    agrees
 }
 
 /// Agrees one fixed five-word header via a single MAX over `[header, !header]`.
