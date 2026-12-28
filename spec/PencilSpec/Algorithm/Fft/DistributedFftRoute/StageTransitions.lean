@@ -18,6 +18,7 @@ theorem StageLayout.eq_iff {a b : StageLayout N M} :
 
 inductive Transition
   | identity | «local» | distributed
+  deriving DecidableEq
 
 /-- `build_transitions`: the `distributed` flag first, then `same_layout`. -/
 def classify (s : RouteStage N M) : Transition :=

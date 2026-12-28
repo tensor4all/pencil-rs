@@ -53,7 +53,8 @@ lemma run_c2r (full : Coord N) (a : Fin N) (c : ℝ) (x : Field N) :
     (⟨a, .c2r, c⟩ : ExecStage N).run full x =
       fun g => ((c * c2r (full a) (fun k => x (Function.update g a k)) (g a) : ℝ) : ℂ) := rfl
 
-/-- `axes[axis]` after `for (axis, kind) in listed.zip(kinds.cycle())` (`real_same.rs:173-184`):
+/-- `axes[axis]` after `for (axis, kind) in listed.zip(kinds.cycle())` in
+`MpiFftPlan::r2rn`'s request resolution (`crates/pencil-fft/src/distributed/unified/r2r_stage.rs`):
 kinds bind to the listed order before the route sorts. -/
 def bindKinds (listed : List (Fin N)) (kinds : List R2rKind) (a : Fin N) : Option R2rKind :=
   (listed.idxOf? a).bind fun i => kinds[i % kinds.length]?
@@ -87,7 +88,7 @@ def planRoute (p : Plan N) : List (Fin N) :=
   routeAxes p.axes p.nonempty (orientationOf p.transform)
 
 /-- `forward_into` runs the stages in route order; `inverse_into` walks the route in reverse
-(`unified.rs:1085-1087`). -/
+(`crates/pencil-fft/src/distributed/unified.rs::build_route`). -/
 noncomputable def executeRoute (p : Plan N) (bound : Fin N → Option R2rKind) (d : ApiDir)
     (x : Field N) : Field N :=
   executeStages p.full

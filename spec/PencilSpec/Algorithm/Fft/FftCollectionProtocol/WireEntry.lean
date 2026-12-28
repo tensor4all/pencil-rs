@@ -12,7 +12,7 @@ variable {n m : ℕ} {α : Type}
 
 /-! ## Agreed words -/
 
-/-- `MpiFftRunOptions::operation_word` (`unified.rs:123-125`). -/
+/-- `MpiFftRunOptions::operation_word` (`crates/pencil-fft/src/distributed/unified.rs`). -/
 def operationWord (op : BitVec 32) (timing overlap : Bool) : BitVec 64 :=
   op.setWidth 64 ||| (BitVec.ofBool timing).setWidth 64 <<< 32 |||
     (BitVec.ofBool overlap).setWidth 64 <<< 33
@@ -28,8 +28,9 @@ theorem operationWord_injective {a b : BitVec 32} {t t' o o' : Bool}
   exact ⟨by rw [← low a t o, ← low b t' o', h], by rw [← timing a t o, ← timing b t' o', h],
     by rw [← overlap a t o, ← overlap b t' o', h]⟩
 
-/-- `RunDirection::operation` and `collection_operation` (`unified.rs:332-349`) with the words of
-`unified.rs:35-45`. Collection words lie above every single-call word. -/
+/-- `RunDirection::operation` and `collection_operation`
+(`crates/pencil-fft/src/distributed/unified.rs`) with the literals in those methods. Collection
+words lie above every single-call word. -/
 def opcode (collection inPlace : Bool) : ApiDir → BitVec 32
   | .forward => if collection then (if inPlace then 148 else 146) else (if inPlace then 143 else 140)
   | .inverse => if collection then (if inPlace then 149 else 147) else (if inPlace then 145 else 142)
@@ -50,7 +51,8 @@ theorem standaloneWireEncode_injective : StandaloneOpEncodeInjective standaloneW
   obtain ⟨_, hi, hd⟩ := opcode_injective hop
   exact ⟨hd, hi, ht, ho⟩
 
-/-- `u64::try_from(count).unwrap_or(INVALID_WORD)` (`distributed.rs:26`). -/
+/-- `u64::try_from(count).unwrap_or(INVALID_WORD)` with `INVALID_WORD` from
+`crates/pencil-fft/src/distributed.rs`. -/
 def countWord (c : ℕ) : ℕ := if c < 2 ^ 64 then c else 2 ^ 64 - 1
 
 theorem countWord_lt (c : ℕ) : countWord c < 2 ^ 64 := by
@@ -62,12 +64,13 @@ theorem countWord_inj {a b : ℕ} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64)
   split_ifs at h
   exact h
 
-/-- `TransposeMethod::descriptor_word` (`distributed.rs:252-257`). -/
+/-- `TransposeMethod::descriptor_word` (`crates/pencil-fft/src/distributed.rs`). -/
 def methodWord : Method → ℕ
   | .allToAllv => 0
   | .pointToPoint => 1
 
-/-- The inputs of `build_descriptor` (`unified.rs:857-924`), already converted to `u64` words.
+/-- The inputs of `build_descriptor` (`crates/pencil-fft/src/distributed/unified.rs`), already
+converted to `u64` words.
 `shape` has `N` words, `grid` `M`, `axes` `N` and `backend` three. -/
 structure DescriptorFields where
   shape : List ℕ
@@ -107,7 +110,7 @@ theorem descriptor_fixes_transposeMethod {d e : DescriptorFields}
 
 /-! ## Collection entry -/
 
-/-- `distributed.rs::agree_header`: one MAX over `[header, !header]`, then every maximum must
+/-- `distributed.rs::agree_words`: one MAX over `[header, !header]`, then every maximum must
 equal the complement of the complemented maximum. -/
 def Agreed [NeZero n] (w : Fin n → Fin 5 → ℕ) : Prop :=
   ∀ i, univ.sup' univ_nonempty (fun r => w r i) =
@@ -120,7 +123,7 @@ private theorem pairwise_eq_iff_eq_zero [NeZero n] {β : Type} (w : Fin n → β
     (∀ r ∈ univ, ∀ s ∈ univ, w r = w s) ↔ ∀ r, w r = w 0 :=
   ⟨fun h r => h r (mem_univ _) 0 (mem_univ _), fun h r _ s _ => (h r).trans (h s).symm⟩
 
-/-- The 5-word bridge: `agree_header` succeeds iff every rank sent the same words. -/
+/-- The 5-word bridge: `agree_words` succeeds iff every rank sent the same words. -/
 theorem agreed_iff [NeZero n] (w : Fin n → Fin 5 → ℕ) (bound : ∀ r i, w r i < 2 ^ 64) :
     Agreed w ↔ ∀ r, w r = w 0 := by
   rw [← pairwise_eq_iff_eq_zero, ← agreeHeader_complement_iff 64 univ_nonempty 5 w
@@ -151,12 +154,12 @@ namespace RankCall
 def opWord (c : RankCall) : ℕ :=
   (operationWord (opcode c.collection c.inPlace c.dir) c.timing c.overlap).toNat
 
-/-- `distributed.rs::agree_plan_header` with the descriptor length. -/
+/-- `crates/pencil-fft/src/distributed.rs::agree_plan_header` with the descriptor length. -/
 def planWords (c : RankCall) : Fin 5 → ℕ :=
   ![6, c.opWord, countWord c.desc.shape.length, countWord c.desc.grid.length,
     countWord c.desc.words.length]
 
-/-- `begin`'s first header (`collections.rs:79-89`). -/
+/-- `run_members`'s first header (`crates/pencil-fft/src/distributed/unified/collections.rs`). -/
 def headerWords (c : RankCall) : Fin 5 → ℕ :=
   if c.collection then ![6, c.opWord, countWord c.sources, countWord c.destinations, c.family.toNat]
   else c.planWords
@@ -170,7 +173,8 @@ def standaloneHeader (c : RankCall) : StandaloneHeader :=
 
 def run (c : RankCall) (plan : ℕ) : Run := ⟨plan, c.dir, c.inPlace, c.desc.method, c.overlap⟩
 
-/-- `run.validate` (`unified.rs:102-116`), called by `begin_run` and by the collection entry:
+/-- `MpiFftRunOptions::validate` (`crates/pencil-fft/src/distributed/unified.rs`), called by
+`begin_run` and by the collection entry:
 overlap first excludes an in-place run, then every method but point-to-point. -/
 def validateErr (c : RankCall) : Option Error :=
   if c.overlap then
@@ -194,7 +198,7 @@ def Bounded (c : RankCall) : Prop :=
   c.sources < 2 ^ 64 ∧ c.destinations < 2 ^ 64 ∧ c.desc.shape.length < 2 ^ 64 ∧
     c.desc.grid.length < 2 ^ 64
 
-/-- One axis word per dimension (`unified.rs:883-903`). -/
+/-- One axis word per dimension in `build_descriptor` (`crates/pencil-fft/src/distributed/unified.rs`). -/
 def WellFormed (c : RankCall) : Prop := c.desc.axes.length = c.desc.shape.length
 
 theorem opWord_lt (c : RankCall) : c.opWord < 2 ^ 64 := BitVec.isLt _
@@ -242,8 +246,8 @@ theorem collectionHeader_fixes_counts {a b : RankCall} (ha : a.collection = true
   exact ⟨op, hb, countWord_inj ba.1 bb.1 (word 2), countWord_inj ba.2.1 bb.2.1 (word 3),
     BitVec.eq_of_toNat_eq (word 4)⟩
 
-/-- `distributed.rs::agree_descriptor_chunks` compares descriptor words in stack-allocated 64-word
-complemented-MAX chunks. -/
+/-- `distributed.rs::agree_execution_descriptor_ref` compares descriptor words through
+`agree_words` in stack-allocated 64-word complemented-MAX chunks. -/
 def DescriptorAgrees [NeZero n] (calls : Fin n → RankCall) : Prop :=
   ∀ s, (calls s).desc.words = (calls 0).desc.words
 
@@ -273,7 +277,7 @@ private theorem sup_indicator_eq_zero_iff [NeZero n] (p : Fin n → Bool) :
       cases hpq : p q <;> simp [indicator, hpq] at hle ⊢,
     fun hall => Nat.le_zero.mp (Finset.sup'_le _ _ fun q _ => by simp [indicator, hall q])⟩
 
-/-- Bridge between `DescriptorAgrees` and `agree_descriptor_chunks` (`Preflight.pairedChunks` with
+/-- Bridge between `DescriptorAgrees` and `agree_words` (`Preflight.pairedChunks` with
 chunk width 64) after `agree_plan_header` fixes the descriptor word length `len`. -/
 theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall) (len : ℕ)
     (hlen : ∀ r, (calls r).desc.words.length = len)
@@ -285,7 +289,7 @@ theorem descriptorAgrees_iff_pairedChunks [NeZero n] (calls : Fin n → RankCall
 
 /-- Exact model of `distributed.rs::agree_execution_descriptor_and_preflight` for a non-empty
 descriptor of length `len > 0` after `agree_plan_header` passes: prefix chunks run
-`agree_descriptor_chunks`, `validate` and conditional `preflight` run locally, and the final
+`agree_words`, `validate` and conditional `preflight` run locally, and the final
 tail chunk is fused with `wire[0] = u64::from(local.is_err())` into one stack-allocated MAX
 all-reduce. -/
 def fusedDescriptorAndPreflight [NeZero n] {len : ℕ} (_hlen : 0 < len)
@@ -373,7 +377,7 @@ def fusedDescriptorAndPreflightNoDescCheck [NeZero n] {len : ℕ} (_hlen : 0 < l
   | some e => some e
   | none => if reducedFlag ≠ 0 then some ((localErr r).getD .otherPreflight) else none
 
-/-- Collection entry agreement (`collections.rs:72-108`, `unified/collections.rs:41-59`), as seen
+/-- Collection entry agreement (`crates/pencil-fft/src/distributed/unified/collections.rs::run_members`), as seen
 by rank `r`. Descriptor and run-option checks precede engine agreement, which precedes the valid
 zero-member rejection. -/
 def entryAt [NeZero n] (calls : Fin n → RankCall) (r : Fin n) : Option CollectionError :=

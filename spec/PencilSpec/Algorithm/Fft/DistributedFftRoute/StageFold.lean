@@ -20,7 +20,8 @@ def maskBelow (p : Fin N) (v : Fin N → ℕ) (fill : ℕ) : Fin N → ℕ :=
 def maskAbove (p : Fin N) (v : Fin N → ℕ) (fill : ℕ) : Fin N → ℕ :=
   fun q => if p < q then v q else fill
 
-/-- `Fold::new` (`unified.rs:385-405`) at physical slot `p` of the memory shape `ms`. -/
+/-- `Fold::new` (`crates/pencil-fft/src/distributed/unified.rs`) at physical slot `p` of the
+memory shape `ms`. -/
 def foldDims (ms : Fin N → ℕ) (p : Fin N) (extraCount : ℕ) : ℕ × ℕ × ℕ :=
   (∏ q, maskBelow p ms 1 q, ms p, (∏ q, maskAbove p ms 1 q) * extraCount)
 

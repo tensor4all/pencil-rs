@@ -1,8 +1,10 @@
 import PencilSpec.Algorithm.Fft.R2rRequest
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRoute
 
-/-! The rank-local part of the plan constructors: `resolve_request`, `r2r_request`, `dht_request`
-and the geometry checks of `build_route_ordered`. -/
+/-! The rank-local part of the plan constructors: `resolve_request` and `resolve_axes`
+(`crates/pencil-fft/src/distributed/unified.rs`), the request resolution of `MpiFftPlan::r2rn` and
+`MpiFftPlan::dhtn` (`crates/pencil-fft/src/distributed/unified/r2r_stage.rs`), and the geometry
+checks of `build_route_ordered` (`crates/pencil-fft/src/distributed.rs`). -/
 namespace PencilSpec.Algorithm.Fft.PlanRequest
 
 open PencilSpec.Algorithm.Array.TransposeDistributed (Pencil)
@@ -37,7 +39,8 @@ def resolveAxesNoShape (N : ℕ) (axes : List ℤ) (shape : Option (List ℕ)) :
     | none => .error .invalidAxes
     | some listed => .ok listed
 
-/-- `resolve_request`, `r2r_request` and `dht_request` on the input extents `global`. -/
+/-- `resolve_request` and the R2R/DHT request resolution of `MpiFftPlan::r2rn` / `MpiFftPlan::dhtn`
+on the input extents `global`. -/
 def resolveRequest (global : Coord N) (axes : List ℤ) (shape : Option (List ℕ)) :
     Family → Except Error (Request N)
   | .fftn norm => (resolveAxesNoShape N axes shape).map fun l => ⟨l, .c2c norm, global⟩

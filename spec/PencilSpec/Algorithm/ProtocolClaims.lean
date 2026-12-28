@@ -750,15 +750,16 @@ theorem geometryError_eq_inputError (topo : ℕ) (P : Pencil N M) :
   PencilSpec.Algorithm.Fft.PlanRequest.geometryError_eq_inputError topo P
 
 theorem buildCore_ok_iff [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
-    (r : Fin n) (q : Request N) (parts : RouteParts N M) :
-    buildCore calls res r = .ok (q, parts) ↔ CallsAgree calls res ∧
+    (r : Fin n) (q : Request N) (parts : RouteParts N M) (d : DescriptorFields) (b : Provider) :
+    buildCore calls res r = .ok (q, parts, d, b) ↔ CallsAgree calls res ∧
+      TransitionsClear calls res ∧
       (∀ s, ∃ q b parts, RankOk (calls s) res s q b parts) ∧
-      ∃ b, RankOk (calls r) res r q b parts :=
-  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_ok_iff calls res r q parts
+      ∃ b', RankOk (calls r) res r q b' parts ∧ d = descriptor (calls r) q b' ∧ b = b' :=
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_ok_iff calls res r q parts d b
 
 theorem buildCore_valid [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
-    (r : Fin n) (q : Request N) (parts : RouteParts N M) (topo : ℕ)
-    (built : buildCore calls res r = .ok (q, parts)) :
+    (r : Fin n) (q : Request N) (parts : RouteParts N M) (d : DescriptorFields) (b : Provider)
+    (topo : ℕ) (built : buildCore calls res r = .ok (q, parts, d, b)) :
     ∃ (nd : q.listed.Nodup) (ne : q.listed ≠ []),
       let c := calls r
       let p := q.plan nd ne c.extra
@@ -767,18 +768,21 @@ theorem buildCore_valid [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res 
         inputError (specLayout topo c.input) = none ∧
         unifiedBuildRoute (layoutOf c.input) p.axes p.nonempty (orientationOf p.transform)
           (p.full (p.axes.getLast p.nonempty)) c.permuteDims = some parts :=
-  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_valid calls res r q parts topo built
+  PencilSpec.Algorithm.Fft.PlanBuild.buildCore_valid calls res r q parts d b topo built
 
 theorem buildCore_succeeds [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
     (topo : ℕ) (agree : CallsAgree calls res)
     (requests : ∀ s, ∃ q b, (calls s).resolve = .ok (q, b) ∧
       ∀ parts, (calls s).route q none = .ok parts →
-      (calls s).prepare q parts res.usizeMax (res.prepare s) = .ok ())
+      (calls s).prepare q parts res.usizeMax (res.prepareSetup s) (res.prepareWarm s) = .ok ())
     (geometry : ∀ s, inputError (specLayout topo (calls s).input) = none)
-    (routed : ∀ s, res.route s = none) (moved : ∀ s, res.transitions s = none) (r : Fin n) :
+    (routed : ∀ s, res.route s = none)
+    (layouts : ∀ s, res.initialLayouts s = none ∧ res.transitionLayouts s = none ∧
+      res.initialVec s = none ∧ res.routeVec s = none)
+    (moved : ∀ s slot gate, res.transitionFault s slot gate = none) (r : Fin n) :
     ∃ v, buildCore calls res r = .ok v :=
   PencilSpec.Algorithm.Fft.PlanBuild.buildCore_succeeds calls res topo agree requests geometry
-      routed moved r
+      routed layouts moved r
 
 theorem buildCore_header_error [NeZero n] [NeZero N] (calls : Fin n → Call N M) (res : Resources n)
     (r : Fin n) (mixed : ¬ HeaderAgrees calls) : buildCore calls res r = .error .otherPreflight :=
@@ -820,10 +824,15 @@ theorem buildCore_transition_error [NeZero n] [NeZero N] (calls : Fin n → Call
     (requests : ∀ s, ∃ a, (calls s).resolve = .ok a)
     (routes : ∀ s, ∃ parts, rankRoute calls res s = .ok parts)
     (prepared : ∀ s, ∃ u, rankPrepare calls res s = .ok u)
-    (bad : ∃ s e, res.transitions s = some e) :
-    buildCore calls res r = .error ((res.transitions r).getD .otherPreflight) :=
+    (layouts : ∀ s, res.initialLayouts s = none ∧ res.transitionLayouts s = none ∧
+      res.initialVec s = none ∧ res.routeVec s = none)
+    (slot : ℕ) (gate : TransitionGate) (e : Error)
+    (onlyBad : ∀ s slot' gate', (slot', gate') ≠ (slot, gate) →
+      res.transitionFault s slot' gate' = none)
+    (bad : checkGate calls res r slot gate = .error e) :
+    buildCore calls res r = .error e :=
   PencilSpec.Algorithm.Fft.PlanBuild.buildCore_transition_error calls res r agree requests routes
-      prepared bad
+      prepared layouts slot gate e onlyBad bad
 
 theorem entryAt_engineAgreement [NeZero n] (calls : Fin n → RankCall)
     (ok : entryAt calls 0 = none) : EngineAgreement fun r => (calls r).engine :=
