@@ -291,7 +291,7 @@ theorem checkType_chunked_final (code width : Std.U64) :
       PencilSpec.Algorithm.Io.HeaderDecisions.checkType code.val width.val =
         (match statusOfKernel s with
          | .supported => Except.ok ()
-         | .retired => Except.error .unsupportedScalar
+         | .retired => Except.error (.unsupportedScalar code.val)
          | .unknown => Except.error (.failed .invalidFile)) := by
   obtain ⟨w, r, s, hw, hr, hk, hs⟩ := scalarStatusImpl_chunked_final code width
   refine ⟨w, r, s, hw, hr, hk, hs, ?_⟩
@@ -309,7 +309,7 @@ theorem checkType_mpiV1_final (code width : Std.U64) :
       PencilSpec.Algorithm.Io.HeaderDecisions.checkType code.val width.val =
         (match statusOfKernel s with
          | .supported => Except.ok ()
-         | .retired => Except.error .unsupportedScalar
+         | .retired => Except.error (.unsupportedScalar code.val)
          | .unknown => Except.error (.failed .invalidFile)) := by
   obtain ⟨w, r, s, hw, hr, hk, hs⟩ := scalarStatusImpl_mpiV1_final code width
   refine ⟨w, r, s, hw, hr, hk, hs, ?_⟩
