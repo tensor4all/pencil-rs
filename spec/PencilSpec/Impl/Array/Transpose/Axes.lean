@@ -1,5 +1,6 @@
 import Aeneas
 import PencilSpec.Spec.Array.ArrayConstruction
+import PencilSpec.Algorithm.Array.Construction
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.TransposeKernel
 import PencilSpec.Impl.Array.Transpose.Shared
@@ -716,5 +717,104 @@ theorem single_changed_axis_refines_spec (src dst : Slice Std.Usize)
   obtain ⟨o, ho, hp⟩ := wp_spec_to_exists (pa_fsc_spec src dst h)
   rw [ho]
   exact ⟨o, by simp, hp⟩
+
+/-! ## Coverage finals (#445) -/
+
+/-- `validate_axes` on every input: `LengthMismatch` with `seen` unchanged for a wrong scratch
+length, else the first error of `markAxes` from cleared flags. -/
+theorem validate_axes_final (dims : Std.Usize) (axes : Slice Std.Usize) (seen : Slice Bool) :
+    ∃ r seen', validate_axes dims axes seen = ok (r, seen') ∧
+      if seen.length = dims.val then
+        ((∃ u, r = .Ok u) ↔ PencilSpec.Algorithm.Array.Construction.markAxes dims.val
+          (fun _ => false) (vals axes) = none) ∧
+        PencilSpec.Algorithm.Array.Construction.markAxes dims.val (fun _ => false) (vals axes) =
+          validateAxesResultToSpec dims.val r
+      else r = .Err .LengthMismatch ∧ seen' = seen := by
+  by_cases h : seen.length = dims.val
+  · obtain ⟨r, seen', hrun, hiff, hspec, -⟩ :=
+      validate_axes_exact_refines_array_construction dims axes seen h
+    refine ⟨r, seen', hrun, ?_⟩
+    rw [ite_eq_left h, PencilSpec.Algorithm.Array.Construction.markAxes_eq]
+    exact ⟨hiff, hspec⟩
+  · exact ⟨_, _, validate_axes_length_mismatch dims axes seen h, by rw [ite_eq_right h]; simp⟩
+
+/-- `invert_permutation` with scratch and output of the right length (`AxisPermutation::new`
+passes `[false; N]` and `[0; N]`): the error of `validate_axes` as `firstAxisError` reports it,
+and for axes listing a permutation, `inverse'` is `logicalToMemory` of it. -/
+theorem invert_permutation_final (axes : Slice Std.Usize) (seen : Slice Bool)
+    (inverse : Slice Std.Usize) (hs : seen.length = axes.length)
+    (hi : inverse.length = axes.length) :
+    ∃ r seen' inverse', invert_permutation axes seen inverse = ok (r, seen', inverse') ∧
+      PencilSpec.Spec.Array.ArrayConstruction.firstAxisError axes.length (vals axes) =
+        validateAxesResultToSpec axes.length r ∧
+      ∀ perm : Equiv.Perm (Fin axes.length), vals axes = List.ofFn (fun p => (perm p).val) →
+        r = .Ok () ∧ ∀ (out : Fin axes.length → Fin axes.length) (a : Fin axes.length),
+          (vals inverse')[a.val]! =
+            (PencilSpec.Algorithm.Array.Construction.logicalToMemory perm out a).val := by
+  have hvalid : ∀ perm : Equiv.Perm (Fin axes.length),
+      vals axes = List.ofFn (fun p => (perm p).val) →
+      PencilSpec.Spec.Array.ArrayConstruction.firstAxisError axes.length (vals axes) = none := by
+    intro perm hperm
+    rw [PencilSpec.Spec.Array.ArrayConstruction.firstAxisError_none_iff, hperm]
+    refine ⟨fun a ha => ?_, List.nodup_ofFn.2 fun p q h => perm.injective (Fin.ext h)⟩
+    obtain ⟨p, rfl⟩ := List.mem_ofFn.1 ha
+    exact (perm p).isLt
+  obtain ⟨r0, s0, hv, hiff0, hspec0, -⟩ :=
+    validate_axes_exact_refines_array_construction (Slice.len axes) axes seen (by simpa using hs)
+  simp only [Slice.len_val] at hiff0 hspec0
+  cases r0 with
+  | Err e =>
+    refine ⟨_, _, _, invert_permutation_validate_err axes seen inverse hs hi hv, hspec0,
+      fun perm hperm => absurd (hiff0.2 (hvalid perm hperm)) (by simp)⟩
+  | Ok u =>
+    obtain ⟨r, seen', inverse', hrun, -, hacc, hinv⟩ :=
+      invert_permutation_bijection axes seen inverse hs hi
+    have hnone := hiff0.1 ⟨u, rfl⟩
+    have hok : ∃ u, r = .Ok u := hacc.2
+      ((PencilSpec.Spec.Array.ArrayConstruction.firstAxisError_none_iff _ _).1 hnone)
+    obtain ⟨u', rfl⟩ := hok
+    refine ⟨_, _, _, hrun, by rw [hnone]; rfl, fun perm hperm => ⟨rfl, fun out a => ?_⟩⟩
+    rw [PencilSpec.Algorithm.Array.Construction.logicalToMemory_eq]
+    have hax : (vals axes)[(perm.symm a).val]! = a.val := by
+      rw [hperm, getElem!_pos _ _ (by simp), List.getElem_ofFn, Equiv.apply_symm_apply]
+    have := (hinv ⟨u', rfl⟩).1 (perm.symm a).val (perm.symm a).isLt
+    rw [hax] at this
+    rw [this]
+    rfl
+
+/-- `complete_axes` with the axes and values of a decomposition (equal lengths, distinct axes
+below the output length: `Decomposition::new` validates them) writes `Construction.scatter` of the
+values over the default. -/
+theorem complete_axes_final (axes values : Slice Std.Usize) (default : Std.Usize)
+    (out : Slice Std.Usize) (hLen : axes.length = values.length)
+    (hBound : ∀ axis ∈ vals axes, axis < out.length) (hNodup : (vals axes).Nodup) :
+    let decomp : Fin axes.length → Fin out.length := fun t =>
+      ⟨(vals axes)[t.val]'(by simp), hBound _ (List.getElem_mem (by simp))⟩
+    let valuesAt : Fin axes.length → ℕ := fun t =>
+      (vals values)[t.val]'(by rw [vals_length, ← hLen]; exact t.isLt)
+    ∃ output, complete_axes axes values default out = ok (.Ok (), output) ∧
+      output.length = out.length ∧
+      (fun a : Fin out.length => (vals output)[a.val]!) =
+        PencilSpec.Algorithm.Array.Construction.scatter decomp valuesAt (fun _ => default.val) := by
+  intro decomp valuesAt
+  have hinj : Function.Injective decomp := by
+    intro i j hij
+    apply Fin.ext
+    exact (List.Nodup.getElem_inj_iff hNodup).1 (congrArg Fin.val hij)
+  obtain ⟨output, hrun, hlen, hwritten, hdefault⟩ :=
+    complete_axes_refines_spec axes values default out hLen hBound hNodup
+  refine ⟨output, hrun, hlen, funext fun a => ?_⟩
+  by_cases hcut : ∃ t, decomp t = a
+  · obtain ⟨t, rfl⟩ := hcut
+    rw [PencilSpec.Algorithm.Array.Construction.scatter_at decomp hinj]
+    have := hwritten t.val (by simp)
+    rw [getElem!_pos (vals axes) t.val (by simp)] at this
+    rw [show (decomp t).val = (vals axes)[t.val]'(by simp) from rfl, this,
+      getElem!_pos (vals values) t.val (by rw [vals_length, ← hLen]; exact t.isLt)]
+  · rw [PencilSpec.Algorithm.Array.Construction.scatter_off decomp hinj _ _ a
+      fun t h => hcut ⟨t, h⟩]
+    refine hdefault a.val a.isLt fun hmem => hcut ?_
+    obtain ⟨i, hi, hval⟩ := List.mem_iff_getElem.1 hmem
+    exact ⟨⟨i, by simpa using hi⟩, Fin.ext hval⟩
 
 end PencilSpec.Impl.Array.Transpose.Axes

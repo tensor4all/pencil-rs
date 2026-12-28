@@ -2,6 +2,7 @@ import Aeneas
 import PencilSpec.Spec.Array.ArrayConstruction
 import PencilSpec.Algorithm.Array.ArrayOps.Norms
 import PencilSpec.Algorithm.Array.FloatCollectives
+import PencilSpec.Algorithm.Array.Construction
 import PencilSpec.Impl.ArrayControlKernel
 import PencilSpec.Impl.Array.Layout.Arithmetic
 import PencilSpec.Impl.RefinementCommon
@@ -779,5 +780,108 @@ theorem resolve_sum_nonfinite_refines_floatCollectives (nan positive negative : 
   simp only [e]
   cases decide (nan.val ≠ 0) <;> cases decide (positive.val ≠ 0) <;>
     cases decide (negative.val ≠ 0) <;> simp [applyOutcome, sumComponentResolve]
+
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `validate_grid_nonzero` on every input: `Ok` exactly when `zeroFrom` finds no zero extent,
+else `ZeroExtent` at the axis it finds. -/
+theorem validate_grid_nonzero_final (g : Slice Std.Usize) :
+    ∃ r, validate_grid_nonzero g = ok r ∧
+      match r with
+      | .Ok _ => PencilSpec.Algorithm.Array.Construction.zeroFrom 0 (vals g) = none
+      | .Err e => ∃ a : Std.Usize, e = .ZeroExtent a ∧
+          PencilSpec.Algorithm.Array.Construction.zeroFrom 0 (vals g) = some a.val := by
+  obtain ⟨r, hr, hpost⟩ := validate_grid_nonzero_spec g
+  refine ⟨r, hr, ?_⟩
+  cases r with
+  | Ok u =>
+    rw [PencilSpec.Algorithm.Array.Construction.zeroFrom_eq, firstZeroAxis_none_of_no_zero _
+      fun hmem => let ⟨j, hj, hv⟩ := mem_vals g 0 hmem; hpost j hj hv]
+    rfl
+  | Err e =>
+    obtain ⟨a, rfl, ha, h0, hpre⟩ := hpost
+    refine ⟨a, rfl, ?_⟩
+    rw [PencilSpec.Algorithm.Array.Construction.zeroFrom_eq,
+      firstZeroAxis_eq_some_of_first_zero (vals g) a.val (by simpa [vals_length] using ha)
+        (by rwa [vals_get! g _ ha]) (fun j hj => by rw [vals_get! g j (by omega)]; exact hpre j hj)]
+    simp
+
+/-- `MpiTopology::validate_grid`'s three kernel calls on every input, in the wrapper's order:
+`validate_grid_nonzero`, `checked_product`, then `validate_grid_dims_against_comm`; each
+outcome is the one `gridError` specifies. `out` has the grid's length (`[i32; M]`). -/
+theorem validate_grid_final (g : Slice Std.Usize) (c : Std.I32) (out : Slice Std.I32)
+    (hlen : g.length = out.length) :
+    ∃ r, validate_grid_nonzero g = ok r ∧
+      match r with
+      | .Err e => ∃ a : Std.Usize, e = .ZeroExtent a ∧
+          PencilSpec.Algorithm.Array.Construction.gridError Usize.max 2147483647 (vals g) c.val =
+            some (.zeroExtent a.val)
+      | .Ok _ => ∃ p, LayoutKernel.checked_product g = ok p ∧
+        match p with
+        | .Err e => e = .SizeOverflow ∧
+            PencilSpec.Algorithm.Array.Construction.gridError Usize.max 2147483647 (vals g)
+              c.val = some .sizeOverflow
+        | .Ok gs => ∃ res, validate_grid_dims_against_comm g gs c out = ok res ∧
+            PencilSpec.Algorithm.Array.Construction.gridError Usize.max 2147483647 (vals g)
+              c.val = match res.1 with
+                | .Ok _ => none
+                | .Err e => gridErrorToTopologyLocal (.inl e) := by
+  have key : ∀ res, validateGrid g c out = ok res →
+      PencilSpec.Algorithm.Array.Construction.gridError Usize.max 2147483647 (vals g) c.val =
+        match res.1 with
+        | .Ok _ => none
+        | .Err error => gridErrorToTopologyLocal error := fun res h => by
+    obtain ⟨res', h', hp⟩ := validate_grid_refines_spec g c out hlen
+    obtain rfl := Result.ok_injective (h'.symm.trans h)
+    rw [PencilSpec.Algorithm.Array.Construction.gridError_eq _ _ usize_max_pos]
+    exact validate_grid_refines_array_construction g c out res' hp
+  obtain ⟨r, hr, hpost⟩ := validate_grid_nonzero_spec g
+  refine ⟨r, hr, ?_⟩
+  cases r with
+  | Err e =>
+    obtain ⟨a, rfl, -⟩ := hpost
+    refine ⟨a, rfl, ?_⟩
+    have := key _ (by unfold validateGrid; rw [hr, bind_ok])
+    simpa [gridErrorToTopologyLocal] using this
+  | Ok u =>
+    obtain ⟨p, hp, hpp⟩ := checked_product_refines_spec g
+    refine ⟨p, hp, ?_⟩
+    cases p with
+    | Err e =>
+      obtain ⟨-, rfl⟩ := hpp
+      have := key _ (by unfold validateGrid; rw [hr, bind_ok]; dsimp only; rw [hp, bind_ok])
+      exact ⟨rfl, by simpa [gridErrorToTopologyLocal] using this⟩
+    | Ok gs =>
+      obtain ⟨⟨r1, o1⟩, hres, -⟩ := validate_grid_dims_against_comm_spec g gs c out
+      refine ⟨_, hres, ?_⟩
+      cases r1 with
+      | Ok u' =>
+        simpa using key _ (by
+          unfold validateGrid; rw [hr, bind_ok]; dsimp only; rw [hp, bind_ok]; dsimp only
+          rw [hres, bind_ok])
+      | Err e' =>
+        simpa using key _ (by
+          unfold validateGrid; rw [hr, bind_ok]; dsimp only; rw [hp, bind_ok]; dsimp only
+          rw [hres, bind_ok])
+
+/-- `validate_rank_coords` on every input: the length preflight (output buffer included), then
+`coordsError` on the grid and the coordinates. -/
+theorem validate_rank_coords_final (g coords : Slice Std.Usize) (out : Slice Std.I32) :
+    ∃ res, validate_rank_coords g coords out = ok res ∧
+      (if g.length = coords.length ∧ out.length = coords.length then
+        PencilSpec.Algorithm.Array.Construction.coordsError 2147483647 0 (vals g) (vals coords)
+      else some .lengthMismatch) =
+        match res.1 with
+        | .Ok _ => none
+        | .Err error => rankCoordsErrorToTopologyQuery error := by
+  obtain ⟨res, hres, -⟩ := validate_rank_coords_spec g coords out
+  refine ⟨res, hres, ?_⟩
+  rw [← validate_rank_coords_refines_array_construction g coords out res hres]
+  unfold PencilSpec.Spec.Array.ArrayConstruction.validateRankCoordsWithOutputLength
+  by_cases h : g.length = coords.length ∧ out.length = coords.length
+  · have hl : (vals g).length = (vals coords).length := by simpa [vals_length] using h.1
+    rw [ite_eq_left h, ite_eq_left ⟨hl, by simpa [vals_length] using h.2⟩,
+      PencilSpec.Algorithm.Array.Construction.coordsError_eq _ _ _ _ hl.symm]
+  · rw [ite_eq_right h, ite_eq_right (by simpa [vals_length] using h)]
 
 end PencilSpec.Impl.Array.ArrayControlKernelRefinement
