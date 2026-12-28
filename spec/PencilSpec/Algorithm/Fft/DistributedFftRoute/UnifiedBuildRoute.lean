@@ -13,7 +13,7 @@ open DistributedFftRoute.StageRoute
 
 open PencilSpec.Spec.Fft.DistributedFft (ApiDir Transform Plan ValidRequest StageOrder)
 
-/-- `R2rOp::for_direction` (`r2r_stage.rs:13-19`). -/
+/-- `R2rOp::for_direction` (`crates/pencil-fft/src/distributed/unified/r2r_stage.rs`). -/
 def effectiveKind (dir : ApiDir) (kind : R2rKind) : R2rKind :=
   match dir with
   | .forward => kind

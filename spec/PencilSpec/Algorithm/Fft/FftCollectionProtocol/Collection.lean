@@ -1,6 +1,6 @@
 import PencilSpec.Algorithm.Fft.FftCollectionProtocol.SingleRun
 
-/-! The collection protocol of `distributed/collections.rs` and `unified/collections.rs`. -/
+/-! The collection protocol of `crates/pencil-fft/src/distributed/unified/collections.rs`. -/
 namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Collection
 
 open Finset
@@ -28,7 +28,8 @@ def update (b : CBatch n m α) (k : Fin m) (y : Fin n → Member α) (next : Fin
 
 end CBatch
 
-/-- The agreed collection of `run_into` and `run_in_place` (`unified/collections.rs:85-162`). -/
+/-- The agreed collection of `run_into` and `run_in_place`
+(`crates/pencil-fft/src/distributed/unified/collections.rs::run_members`). -/
 structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   calls : Fin n → RankCall
   plan : ℕ
@@ -77,8 +78,8 @@ def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
 
 end Setup
 
-/-- `collections.rs::member_result`: one MIN over the local outcome. A rank that succeeded reports
-its peer's failure. -/
+/-- `unified/collections.rs::member_result`: one MIN over the local outcome. A rank that succeeded
+reports its peer's failure. -/
 def memberResult (index : ℕ) (preflight : Bool) (results : Fin n → Option Error) :
     Option (Fin n → CollectionError) :=
   if ∀ r, results r = none then none

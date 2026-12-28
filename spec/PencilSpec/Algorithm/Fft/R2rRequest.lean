@@ -7,11 +7,13 @@ import PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute
 import PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution
 
 /-! R2R and DHT request validation of `pencil-fft`. An R2R plan validates its options in two
-stages: - `r2rRequestValidate` is `r2r_request` (`real_same.rs`): a given shape is
+stages: - `r2rRequestValidate` models `MpiFftPlan::r2rn`'s request resolution
+(`crates/pencil-fft/src/distributed/unified/r2r_stage.rs`): a given shape is
 `Unsupported`, the signed axes resolve through `Spec.Fft.FftApi.resolveAxes`
 (`InvalidAxes`/`DuplicateAxes`, both `Error.invalidAxes`), the kind count is one or one per
 listed axis (`InvalidKinds`), and kinds bind to axes in listed order
-(`Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds`). -/
+(`Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds`). `dhtRequestValidate` models
+`MpiFftPlan::dhtn`'s request resolution. -/
 
 namespace PencilSpec.Algorithm.Fft.R2rRequest
 
@@ -21,9 +23,9 @@ open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution (bindKinds bind
 
 variable {N : ℕ}
 
-/-! ## Stage 1: `r2r_request` and `dht_request` -/
+/-! ## Stage 1: `MpiFftPlan::r2rn` and `MpiFftPlan::dhtn` request resolution -/
 
-/-- `r2r_request`: the resolved listed axes and the kind bound to each axis. -/
+/-- The `MpiFftPlan::r2rn` request: the resolved listed axes and the kind bound to each axis. -/
 def r2rRequestValidate (N : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ))
     (kinds : List R2rKind) : Except Error (List (Fin N) × (Fin N → Option R2rKind)) :=
   if shape.isSome then .error .unsupported
@@ -33,7 +35,7 @@ def r2rRequestValidate (N : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ)
       if kinds.length ≠ 1 ∧ kinds.length ≠ listed.length then .error .invalidKinds
       else .ok (listed, bindKinds listed kinds)
 
-/-- `dht_request`: the axes the Hartley plan transforms. -/
+/-- The `MpiFftPlan::dhtn` request: the axes the Hartley plan transforms. -/
 def dhtRequestValidate (N : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ)) :
     Except Error (Fin N → Bool) :=
   if shape.isSome then .error .unsupported

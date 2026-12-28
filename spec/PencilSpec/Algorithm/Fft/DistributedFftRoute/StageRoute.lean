@@ -94,7 +94,9 @@ def routeLoop [NeZero N] (permuteDims : Bool) :
     (routeStep permuteDims prev cur axis).bind fun stage =>
       (routeLoop permuteDims (some axis) stage.output rest).map (stage :: ·)
 
-/-- `validate_route_input` is the separate precondition `Canonical`. -/
+/-- `Canonical` is the input layout precondition checked by `build_route`'s geometry check
+(`crates/pencil-fft/src/distributed.rs::build_route_ordered`, modeled by
+`PlanRequest.geometryError`). -/
 def buildRouteOrdered [NeZero N] (input : StageLayout N M) (axes : List (Fin N))
     (permuteDims : Bool) : Option (List (RouteStage N M)) :=
   if axes.Nodup then
@@ -239,7 +241,7 @@ theorem buildRouteOrdered_combinatorial [NeZero N] (hMN : M < N) (input : StageL
       fun s hs => (hall s hs).distributed_iff, fun _ => ⟨hmap, hall, ?_⟩, fun h => by simp at h⟩
     exact chained_previous_local input stages hch fun s hs => (hall s hs).isLocal
 
-/-- The input layout `validate_route_input` accepts. -/
+/-- The input layout `build_route_ordered` accepts. -/
 def Canonical (input : StageLayout N M) : Prop :=
   input.perm = Equiv.refl _ ∧ ∀ t, (input.decomp t).val = N - M + t.val
 
