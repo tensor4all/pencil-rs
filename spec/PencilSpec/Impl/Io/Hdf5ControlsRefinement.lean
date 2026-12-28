@@ -695,4 +695,13 @@ theorem element_count_final (dims : Slice Std.Usize) :
   obtain ⟨-, r, hr, hv, hs⟩ := PencilSpec.Impl.Io.FormatKernelRefinement.element_count_refines_spec dims
   exact ⟨r, hr, hv, hs.trans (zeroFirstProduct_spec _ _).symm⟩
 
+/-- `valid_hdf5_path_bytes` returns exactly `validPathImpl` of the `/` components (#445 final). -/
+theorem valid_hdf5_path_bytes_validPathImpl_final (path : Slice Std.U8)
+    (utf8 : ByteArray.IsValidUTF8 ⟨(toBytes path).toArray⟩) :
+    valid_hdf5_path_bytes path = ok (Hdf5TreeWalk.validPathImpl
+      ((String.fromUTF8 ⟨(toBytes path).toArray⟩ utf8).splitOn "/")) := by
+  have h := validPathBytes_fromUTF8 ⟨(toBytes path).toArray⟩ utf8
+  simp only at h
+  rw [valid_hdf5_path_bytes_spec, h]
+
 end PencilSpec.Impl.Io.Hdf5ControlsRefinement

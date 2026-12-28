@@ -142,9 +142,12 @@ def escape (s : String) : String :=
 def finalType (n : Name) : MetaM String := do
   let some info := (← getEnv).find? n | throwError "missing {n}"
   let fmt ← withOptions (fun o => o |>.setBool `pp.fullNames true |>.setBool `pp.proofs false
-      |>.setBool `pp.universes false |>.setBool `pp.funBinderTypes true |>.setBool `pp.oneline true
+      |>.setBool `pp.universes false |>.setBool `pp.funBinderTypes true
       |>.set `format.width (100000 : Nat)) (ppExpr info.type)
-  return escape (toString fmt)
+  let text := toString fmt
+  -- An elided statement would hide a changed premise from the snapshot and the ratchet.
+  if (text.splitOn "[...]").length > 1 then throwError "the statement of {n} prints elided"
+  return escape text
 
 def mentions (e : Expr) (c : Name) : Bool := (e.find? fun x => x.isConstOf c).isSome
 
