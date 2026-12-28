@@ -21,10 +21,14 @@ theorem shape_and_phase (hr : (protocol p).Reachable s) (r : Fin n) :
         simp [mixed] at h
         exact h r
       simp [observe, eq, h]
-  | rejected | retry | summed => simp [observe, snapshot]
+  | rejected | retry => simp [observe, snapshot]
+  | summed =>
+    simp [observe, snapshot]
+    intro h
+    simp_all
   | _ => simp [Safe, Success] at safe; simp [observe, snapshot, safe.1]
 
-private theorem check_bound (i : ℕ) (h : i < checks p) : i < (trace (p.api 0) p.fault).length := by
+private theorem check_bound (i : ℕ) (h : i < checks p) : i < (trace p.shape (p.api 0) p.fault).length := by
   unfold checks at h
   split at h
   · simp [show i = 0 by omega, trace]
@@ -46,41 +50,69 @@ theorem all_waiting (hr : (protocol p).Reachable s) :
     refine ⟨_, fun r => (shape_and_phase p hr r).1.trans (List.getElem?_eq_getElem h)⟩
   | retry i =>
     left
-    exact ⟨_, fun _ => List.getElem?_eq_getElem (l := trace .sum "none") safe.2⟩
+    exact ⟨_, fun _ => List.getElem?_eq_getElem (l := trace p.shape .sum "none") (by simpa [sumLength] using safe.2)⟩
   | packing => exact Or.inl ⟨values, fun _ => rfl⟩
   | blocks | rejected => right; simp [observe, successors]; split <;> simp
   | _ => right; simp [observe, successors]
 
-/-- For the fixed wire plans, each exchange uses the count matrix after `counts` (prepare) or the
+/-- For the wire plans, each exchange uses the count matrix after `counts` (prepare) or the
 matrix supplied by the prepared plan (apply). -/
-private theorem exchange_has_counts (a : Api) (f : String) (i : ℕ) (c : Call)
-    (obs : (trace a f)[i]? = some c) (exchange : c.phase = "indices" ∨ c.phase = "values") :
-    a = .apply ∨ (a = .prepare ∧ (trace .prepare f).findIdx (fun x => x.phase == "counts") < i) := by
+private theorem exchange_has_counts (shape : WireShape) (a : Api) (f : String) (i : ℕ) (c : Call)
+    (obs : (trace shape a f)[i]? = some c) (exchange : c.phase = "indices" ∨ c.phase = "values") :
+    a = .apply ∨ (a = .prepare ∧
+      (trace shape .prepare f).findIdx (fun x => x.phase == "counts") < i) := by
   have member := List.mem_of_getElem? obs
   cases a with
   | apply => exact Or.inl rfl
   | prepare =>
     right
     refine ⟨rfl, ?_⟩
-    have countIndex : (trace .prepare f).findIdx (fun x => x.phase == "counts") = 25 := rfl
-    rw [countIndex]
+    let counts : Call := ⟨"counts", ⟨"Alltoall", "-", "Count", some 1, "cart"⟩⟩
+    let before : List Call := header :: (
+      chunked shape.chunk "u64" "signChunk" "signWords" shape.n ++
+      [gate "signs", gate "topology", gate "shape", gate "gridWidth"] ++
+      (if shape.m = 0 then [] else compareWords "grid" "u64" shape.m) ++
+      compareWords "size" "u64" 1 ++ [gate "shapeWidth"] ++
+      (if shape.n = 0 then [] else compareWords "extents" "u64" shape.n) ++
+      [gate "descriptorLength", gate "lengthWord"] ++ compareWords "length" "u64" 1 ++
+      [gate "buildDescriptor"] ++ descriptor shape.chunk shape.descriptorWords ++
+      [gate "routes", gate "peerCounts"])
+    have split : trace shape .prepare f = (before ++ [counts]) ++ [gate "receiveLayout",
+        gate "requests", ⟨"indices", ⟨"Alltoallv", "-", "u64", none, "cart"⟩⟩, gate "offsets",
+        gate "payloadLayout", gate "buffers", gate "datatype"] := by
+      simp [before, counts, trace]
+    have clean : (before ++ [counts]).any (fun x => x.phase == "indices" || x.phase == "values") =
+        false ∧ before.any (fun x => x.phase == "counts") = false := by
+      by_cases hg : shape.m = 0 <;> by_cases he : shape.n = 0 <;>
+        simp [before, counts, descriptor, any_chunked, compareWords, gate, reduce, header, hg, he]
+    have first :
+        (trace shape .prepare f).findIdx (fun x => x.phase == "counts") = before.length := by
+      rw [split, List.append_assoc, List.findIdx_append,
+        List.findIdx_eq_length.mpr fun x hx => by simpa using List.any_eq_false.mp clean.2 x hx]
+      simp [counts, List.findIdx_cons]
+    rw [first]
     by_contra le
-    have checked : ∀ j : Fin 26,
-        ((trace .prepare "none")[j.val]?.map Call.phase) ≠ some "indices" ∧
-        ((trace .prepare "none")[j.val]?.map Call.phase) ≠ some "values" := by decide +kernel
-    have h := checked ⟨i, by omega⟩
-    change (trace .prepare "none")[i]? = some c at obs
-    simp [obs] at h
-    tauto
+    rw [split, List.getElem?_append_left (by simp; omega)] at obs
+    have := List.any_eq_false.mp clean.1 c (List.mem_of_getElem? obs)
+    rcases exchange with h | h <;> simp [h] at this
   | gather =>
-    have h : (trace .gather f).all (fun call => call.phase != "indices" && call.phase != "values") := by
-      by_cases h : f = "zst"
-      · subst f; decide
-      · rw [show trace .gather f = trace .gather "none" by simp [trace, h]]; decide
+    have h : (trace shape .gather f).all
+        (fun call => call.phase != "indices" && call.phase != "values") := by
+      by_cases hf : f = "zst"
+      · subst f
+        simp [trace, layout, compareWords, reduce, gate, header]
+      · simp [trace, layout, compareWords, reduce, gate, header, hf]
     have := List.all_eq_true.mp h c member
     simp at this; tauto
   | sum =>
-    have h : (trace .sum "none").all (fun call => call.phase != "indices" && call.phase != "values") := by decide
+    have h : (trace shape .sum f).all
+        (fun call => call.phase != "indices" && call.phase != "values") := by
+      by_cases hf : f = "localSum"
+      · subst f
+        cases hs : shape.scalar <;>
+          simp [trace, sumTrace, layout, compareWords, reduce, gate, header]
+      · cases hs : shape.scalar <;>
+          simp [trace, sumTrace, layout, compareWords, reduce, gate, header, hs, hf]
     have := List.all_eq_true.mp h c member
     simp at this; tauto
 
@@ -91,10 +123,10 @@ theorem alltoallv_count (hr : (protocol p).Reachable s) (a b : Fin n) (c : Call)
   have ht : (snapshot p s).transposed = true := by
     cases s with
     | check i =>
-      have h := exchange_has_counts _ _ _ _ obs exchange
+      have h := exchange_has_counts p.shape (p.api 0) p.fault i c obs exchange
       simpa [snapshot, received] using h
     | retry i =>
-      have h := exchange_has_counts .sum "none" i c obs exchange
+      have h := exchange_has_counts p.shape .sum "none" i c obs exchange
       simp at h
     | packing => rfl
     | _ => contradiction
@@ -118,7 +150,10 @@ theorem rejection_iff (hr : (protocol p).Reachable s) (hf : finished p s = true)
   rw [← failure_iff p v]
   cases s with
   | rejected => simp [finished] at hf; simp [Safe, hf] at safe; simp [snapshot, safe]
-  | summed => simp [snapshot, failure_iff p v, cross_clean p v safe]
+  | summed =>
+    rcases safe with h | h
+    · simpa [snapshot, cross_clean p v h] using failure_iff p v
+    · simp [snapshot, h.2.1]
   | prepared | applied => simp [snapshot, safe.2.1]
   | blocks => simp [snapshot, gatherData, safe.1.2.1]
   | _ => contradiction
@@ -182,6 +217,10 @@ theorem gather_safety (hr : (protocol p).Reachable s) :
     have no : ¬ ∀ i, (gatherData p 0).outcome i ≠ .pending := fun h => NeZero.ne' n (done 0 h)
     exact ⟨by simp [snapshot], sub 0, fun _ h => (no h).elim, fun h => (no h).elim⟩
   | prepared | applied => simp [snapshot, safe.2.2]
+  | summed =>
+    rcases safe with h | h
+    · simp [snapshot, h]
+    · simp [snapshot, h.2.2]
   | _ => simp [snapshot]
 
 omit [NeZero n] in

@@ -117,8 +117,8 @@ def rank (spatial : ℕ) (value : ℕ) : Rank ℕ ℕ :=
   ⟨7, (2, 1), [input [2] value, input [1] 1], spatial, 0, true⟩
 
 def resources : Resources 2 :=
-  ⟨2 ^ 64 - 1, by decide, fun _ => none, fun _ => true, fun _ => none, fun _ _ => none,
-    fun _ => none⟩
+  ⟨2 ^ 64 - 1, by decide, fun _ => none, fun _ => none, fun _ => true, fun _ => none,
+    fun _ _ => none, fun _ => none⟩
 
 def bits (n : ℕ) : List ℕ := [n]
 
@@ -184,6 +184,16 @@ theorem memory_rejected :
     prepareMany bits (fun _ => rank 3 5) { resources with buffers := ![true, false] } 0 =
       .error .preparationFailed := by
   decide +kernel
+
+/-- The `lengths` reservation of `prepare_map_reduce_many` precedes the descriptor-length overflow
+check: when both fail, the allocation error wins. -/
+theorem lengths_before_overflow (r : Fin 2) :
+    prepareMany bits (fun _ => rank 3 5)
+        { resources with usizeMax := 1, usize_lt := (by decide) } r = .error .countOverflow ∧
+    prepareMany bits (fun _ => rank 3 5) { resources with
+        usizeMax := 1, usize_lt := (by decide), lengths := fun _ => some .allocationFailed } r =
+      .error .allocationFailed := by
+  revert r; decide +kernel
 
 /-- The combined descriptors have different lengths, which `map_reduce_many` agrees on its own. -/
 theorem length_rejected (r : Fin 2) :
@@ -271,7 +281,7 @@ end Transpose
 /-! ## Values of a transpose -/
 
 section Values
-open TransposeDistributed TransposeExecution
+open TransposeDistributed TransposeExecution TransposeBuffer TransposeExchange
 
 /-- A `4 × 3` array on two ranks, distributed along the last axis and then along the first. -/
 def pencil (axis : Fin 2) : Pencil 2 1 where
@@ -422,6 +432,26 @@ theorem callback_witness (src : (Fin 1 → ℕ) → ℕ → ℕ) :
   have len : ((pencil 0).layout fun _ => 1).localLen * 2 = 12 := by decide
   rw [len] at values
   exact ⟨expected, spec, values⟩
+
+/-- Rank 0's self segments are nonempty. With distinct workspace sentinels (send `777`, receive
+`888`), out of place the self send segment keeps its sentinel and in place it holds the packed
+value; the self receive segment keeps its sentinel in both modes. -/
+theorem workspace_sentinels (mode : TransportMode) (inPlace : Bool) :
+    let T := setting mode inPlace fun _ => true
+    let d : Buffers ℕ := ⟨fun _ => 0, fun _ => 0, some 7, fun _ => 777, fun _ => 888⟩
+    let wS : PeerSlot 2 2 (sendSize (pencil 1) (pencil 0) 0 fun _ => 0) :=
+      ⟨⟨0, by decide⟩, ⟨0, by decide⟩, ⟨0, by decide⟩⟩
+    let wR : PeerSlot 2 2 (recvSize (pencil 1) (pencil 0) 0 fun _ => 0) :=
+      ⟨⟨0, by decide⟩, ⟨0, by decide⟩, ⟨0, by decide⟩⟩
+    (T.pack before 0 d).send wS.index = (if inPlace then sendBuffer (pencil 1) (pencil 0) 0
+      (fun _ => 0) 2 (T.sources before) (PeerSlot.peerEquiv _ _ _ wS) else 777) ∧
+    (T.exchange before 0 (T.pack before 0 d)).receive wR.index = 888 := by
+  intro T d wS wR
+  refine ⟨?_, T.exchange_receive_self before 0 _ _ (PeerSlot.index_lt_len wR) ?_⟩
+  · cases inPlace
+    · exact T.pack_self_out_of_place before 0 d rfl wS rfl
+    · exact T.pack_in_place before 0 d rfl wS
+  · exact congrArg (fun w => w.1.val) (PeerSlot.peerEquiv_symm_index wR)
 
 end Values
 

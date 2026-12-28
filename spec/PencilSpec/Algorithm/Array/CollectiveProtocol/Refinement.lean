@@ -28,7 +28,7 @@ def view : Stage n → State n
   | .check _ => fresh n 1
   | .rejected => reject n 1
   | .retry _ => fresh n 2
-  | .summed => commit n 2
+  | .summed => commit n (if mixed p then 2 else 1)
   | .prepared => commit n 1
   | .packing left => pack left
   | .applied => applied p
@@ -42,7 +42,7 @@ theorem begin_gather : Step (fresh n 1) (gather p 0) := by
   rw [eq]
   exact .admitCall _ _
 
-theorem after_step (valid : scenario p = true) : Step (fresh n 1) (view p (afterChecks p)) := by
+theorem after_step : Step (fresh n 1) (view p (afterChecks p)) := by
   unfold afterChecks
   rw [mismatch_eq]
   split
@@ -52,7 +52,9 @@ theorem after_step (valid : scenario p = true) : Step (fresh n 1) (view p (after
     | prepare => exact .admitAndCommitAll _
     | apply => exact .admitCall _ _
     | gather => cases hn : needSeed p <;> exact begin_gather p
-    | sum => simp [scenario, ha, show mixed p = false by simp_all] at valid
+    | sum =>
+      simp only [view, show mixed p = false by simp_all]
+      exact .admitAndCommitAll 1
 
 omit [NeZero n] in
 theorem block_step (k : ℕ) (lt : k < n) : Step (gather p k) (gather p (k+1)) := by
@@ -90,13 +92,15 @@ theorem refinement : (protocol p).Refines (contract n) (view p) where
       rw [step.2]
       split
       · exact Or.inr rfl
-      · exact Or.inl (after_step p v)
+      · exact Or.inl (after_step p)
     | retry i =>
       simp [successors] at step
       rw [step.2]
       split
       · exact Or.inr rfl
-      · exact Or.inl (.admitAndCommitAll 2)
+      · have hm : mixed p = true := (reachable_safe p hr).2.1
+        simp only [view, hm]
+        exact Or.inl (.admitAndCommitAll 2)
     | rejected =>
       simp only [successors] at step
       split at step <;> simp at step <;> rw [step.2]

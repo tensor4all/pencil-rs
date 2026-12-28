@@ -24,7 +24,7 @@ inductive Action (n : ℕ) where
 
 variable {n : ℕ} [NeZero n] (p : Inputs n)
 
-def sumLength := (trace .sum "none").length
+def sumLength := (trace p.shape .sum "none").length
 
 def needSeed : Bool :=
   if h : p.nonempty.Nonempty then p.nonempty.min' h != p.root else false
@@ -33,8 +33,8 @@ def needSeed : Bool :=
 collective. A mixed header or a failed gate ends the run early. -/
 def checks : ℕ :=
   if mismatch p then 1
-  else if failed p then firstFailure (p.api 0) p.fault + 1
-  else (trace (p.api 0) p.fault).length - (if p.api 0 = .apply then 1 else 0)
+  else if failed p then firstFailure p.shape (p.api 0) p.fault + 1
+  else (trace p.shape (p.api 0) p.fault).length - (if p.api 0 = .apply then 1 else 0)
 
 def afterChecks : Stage n :=
   if mismatch p || failed p then .rejected
@@ -53,7 +53,7 @@ def finished : Stage n → Bool
 def successors : Stage n → List (Action n × Stage n)
   | .check i => [(.join, if i + 1 < checks p then .check (i+1) else afterChecks p)]
   | .rejected => if mixed p then [(.retry, .retry 0)] else [(.terminated, .rejected)]
-  | .retry i => [(.join, if i + 1 < sumLength then .retry (i+1) else .summed)]
+  | .retry i => [(.join, if i + 1 < sumLength p then .retry (i+1) else .summed)]
   | .packing left => if left = ∅ then [(.join, .applied)] else
       ((List.finRange n).filter (· ∈ left)).map fun r => (.pack r, .packing (left.erase r))
   | .seed => [(.seed, .blocks 0)]
@@ -71,8 +71,8 @@ def Success (a : Api) : Prop := mixed p = false ∧ failed p = false ∧ p.api 0
 def Safe : Stage n → Prop
   | .check i => i < checks p
   | .rejected => mixed p = true ∨ failed p = true
-  | .retry i => mixed p = true ∧ i < sumLength
-  | .summed => mixed p = true
+  | .retry i => mixed p = true ∧ i < sumLength p
+  | .summed => mixed p = true ∨ Success p .sum
   | .prepared => Success p .prepare
   | .packing _ | .applied => Success p .apply
   | .seed => Success p .gather ∧ needSeed p = true
@@ -84,9 +84,14 @@ theorem checks_positive : 0 < checks p := by
   · decide
   split
   · omega
-  cases h : p.api 0 <;> simp [trace]
+  cases h : p.api 0 <;> simp [trace, header]
 
-theorem after_safe (v : scenario p = true) : Safe p (afterChecks p) := by
+omit [NeZero n] in
+theorem sumLength_pos : 0 < sumLength p := by
+  unfold sumLength trace
+  simp
+
+theorem after_safe : Safe p (afterChecks p) := by
   unfold afterChecks
   rw [mismatch_eq]
   split
@@ -95,7 +100,7 @@ theorem after_safe (v : scenario p = true) : Safe p (afterChecks p) := by
     have hm : mixed p = false := by simp_all
     have hf : failed p = false := by simp_all
     cases a : p.api 0 with
-    | sum => simp [scenario, hm, a] at v
+    | sum => simp [Safe, Success, hm, hf, a]
     | gather => cases seed : needSeed p <;> simp [Safe, Success, seed, hm, hf, a]
     | _ => exact ⟨hm, hf, a⟩
 
@@ -112,18 +117,18 @@ theorem reachable_safe {s : Stage n} (h : (protocol p).Reachable s) :
     rw [step.2]
     split
     · assumption
-    · exact after_safe p v
+    · exact after_safe p
   | rejected =>
     simp only [successors] at step
     split at step <;> simp at step <;> rw [step.2]
-    · exact ⟨by assumption, by decide⟩
+    · exact ⟨by assumption, sumLength_pos p⟩
     · exact safe
   | retry i =>
     simp [successors] at step
     rw [step.2]
     split
     · exact ⟨safe.1, by assumption⟩
-    · exact safe.1
+    · exact Or.inl safe.1
   | packing left =>
     simp only [successors] at step
     split at step

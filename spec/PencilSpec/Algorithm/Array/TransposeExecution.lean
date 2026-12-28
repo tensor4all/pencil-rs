@@ -391,21 +391,77 @@ theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.
 
 /-! ### The payload steps -/
 
-/-- `pack_source`: the send buffer up to its required length. -/
+/-- `pack_source`: the send buffer up to its required length. Out of place the self send segment
+is skipped and stays stale (`skip_self = true`); in place it is packed because the self copy reads
+the packed bytes (`alltoallv_transpose.rs:103-110`, `point_to_point_transpose.rs:199-208`). -/
 noncomputable def pack (before : Fin k → RankState α) (r : Fin k) (d : Buffers α) : Buffers α :=
   { d with send := fun i =>
       if hi : i < sendLen T.source T.destination T.axis (T.coords r) T.extra then
-        sendBuffer T.source T.destination T.axis (T.coords r) T.extra (T.sources before) ⟨i, hi⟩
+        if T.inPlace = false ∧
+            ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+              (sendSize T.source T.destination T.axis (T.coords r))).symm ⟨i, hi⟩).1.val =
+              T.coords r T.axis then
+          d.send i
+        else
+          sendBuffer T.source T.destination T.axis (T.coords r) T.extra (T.sources before) ⟨i, hi⟩
       else d.send i }
 
-/-- The exchange: the receive buffer up to its required length. -/
+/-- The exchange: the receive buffer up to its required length. The self receive segment stays
+unchanged in both modes: Alltoallv zeroes the self counts and point-to-point has no self edge. -/
 noncomputable def exchange (before : Fin k → RankState α) (r : Fin k) (d : Buffers α) :
     Buffers α :=
   { d with receive := fun i =>
       if hi : i < recvLen T.source T.destination T.axis (T.coords r) T.extra then
-        exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) T.extra
+        if ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+            (recvSize T.source T.destination T.axis (T.coords r))).symm ⟨i, hi⟩).1.val =
+            T.coords r T.axis then
+          d.receive i
+        else
+          exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) T.extra
             (T.sources before) ⟨i, hi⟩
       else d.receive i }
+
+/-- In place, every send segment is packed, the self segment included. -/
+theorem pack_in_place (before : Fin k → RankState α) (r : Fin k) (d : Buffers α)
+    (h : T.inPlace = true)
+    (w : PeerSlot (T.source.parts T.axis) T.extra
+      (sendSize T.source T.destination T.axis (T.coords r))) :
+    (T.pack before r d).send (PeerSlot.index w) =
+      sendBuffer T.source T.destination T.axis (T.coords r) T.extra (T.sources before)
+        (PeerSlot.peerEquiv _ _ _ w) := by
+  simp only [pack, h]
+  exact dite_eq_left (PeerSlot.index_lt_len w)
+
+/-- Out of place, the self send segment keeps its stale words. -/
+theorem pack_self_out_of_place (before : Fin k → RankState α) (r : Fin k) (d : Buffers α)
+    (h : T.inPlace = false)
+    (w : PeerSlot (T.source.parts T.axis) T.extra
+      (sendSize T.source T.destination T.axis (T.coords r)))
+    (self : w.1.val = T.coords r T.axis) :
+    (T.pack before r d).send (PeerSlot.index w) = d.send (PeerSlot.index w) := by
+  have hi : PeerSlot.index w < sendLen T.source T.destination T.axis (T.coords r) T.extra :=
+    PeerSlot.index_lt_len w
+  simp only [pack, h]
+  rw [dite_eq_left hi]
+  simp [PeerSlot.peerEquiv_symm_index, self]
+
+theorem exchange_receive_self (before : Fin k → RankState α) (r : Fin k) (d : Buffers α)
+    (i : ℕ) (hi : i < recvLen T.source T.destination T.axis (T.coords r) T.extra)
+    (self : ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+        (recvSize T.source T.destination T.axis (T.coords r))).symm ⟨i, hi⟩).1.val =
+        T.coords r T.axis) :
+    (T.exchange before r d).receive i = d.receive i := by
+  simp [exchange, hi, self]
+
+theorem exchange_receive_peer (before : Fin k → RankState α) (r : Fin k) (d : Buffers α)
+    (i : ℕ) (hi : i < recvLen T.source T.destination T.axis (T.coords r) T.extra)
+    (peer : ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+        (recvSize T.source T.destination T.axis (T.coords r))).symm ⟨i, hi⟩).1.val ≠
+        T.coords r T.axis) :
+    (T.exchange before r d).receive i =
+      exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) T.extra
+        (T.sources before) ⟨i, hi⟩ := by
+  simp [exchange, hi, peer]
 
 /-- The self region: from the source out of place, from the send buffer in place. -/
 noncomputable def self (r : Fin k) (d : Buffers α) (e : ℕ) (g : Fin N → ℕ) : α := by
@@ -540,18 +596,24 @@ theorem run_values [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → R
     · cases hp : T.inPlace <;> simp [commit, unpack, exchange, pack, hp]
     have mine : T.sources before (T.coords r) = T.input (before r).data := by
       unfold sources; rw [T.own r]
+    let peers := univ.filter fun j : Fin (T.source.parts T.axis) => j.val ≠ T.coords r T.axis
     have buffer : (fun i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra) =>
         (T.exchange before r (T.pack before r (before r).data)).receive i.val) =
         received T.source T.destination T.axis T.extra (T.sources before) (T.coords r)
-          (valid_of_change T.change (T.valid r) T.axis) univ fun i =>
+          (valid_of_change T.change (T.valid r) T.axis) peers fun i =>
             (before r).data.receive i.val := by
       funext i
-      simp only [exchange, received, mem_univ, ite_true]
-      exact dite_eq_left i.isLt
+      by_cases hs : ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+          (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis
+      · rw [T.exchange_receive_self before r _ i.val i.isLt hs]
+        simp [received, peers, hs, pack]
+      · rw [T.exchange_receive_peer before r _ i.val i.isLt hs]
+        simp [received, peers, hs]
     have values := unpackFrom_values T.source T.destination T.axis T.change T.extra
       (T.sources before) (T.coords r) (T.valid r) spec
-      (T.self r (T.exchange before r (T.pack before r (before r).data))) (fun e he g hg => ?_) univ
-      (fun _ _ _ => mem_univ _) (fun i => (before r).data.receive i.val) (before r).data.storage cap
+      (T.self r (T.exchange before r (T.pack before r (before r).data))) (fun e he g hg => ?_) peers
+      (fun _ hj _ => by simp [peers, hj]) (fun i => (before r).data.receive i.val)
+      (before r).data.storage cap
     · rw [← buffer] at values; exact values
     · unfold self
       cases hp : T.inPlace with
@@ -565,7 +627,8 @@ theorem run_values [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → R
           (T.sources before) (T.coords r) (T.onGrid r) e g he hg]
         unfold selfPacked
         rw [dite_eq_left ⟨he, hg'⟩]
-        exact dite_eq_left (Fin.isLt _)
+        simp only [exchange]
+        exact T.pack_in_place before r (before r).data hp _
 
 end Setting
 

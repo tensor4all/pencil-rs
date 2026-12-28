@@ -65,10 +65,10 @@ def rendezvous (x : Data n) : Option (Message n × Message n) :=
   else none
 
 def received (i : ℕ) := p.api 0 == .apply ||
-  (p.api 0 == .prepare && (trace .prepare p.fault).findIdx (fun c => c.phase == "counts") < i)
+  (p.api 0 == .prepare && (trace p.shape .prepare p.fault).findIdx (fun c => c.phase == "counts") < i)
 
 def gatherData (k : ℕ) : Data n :=
-  { pc := (trace .gather "none").length + 1, duplicated := true, seedSent := needSeed p
+  { pc := (trace p.shape .gather "none").length + 1, duplicated := true, seedSent := needSeed p
     cursor := k, payloads := delivered p k, writes := writesBefore p.nonempty k
     wrote := decide (0 < writesBefore p.nonempty k)
     outcome := fun i => if served p.root k i then .ok else .pending }
@@ -78,13 +78,13 @@ def snapshot : Stage n → Data n
   | .rejected => { pc := 0, rejected := true, transposed := received p (checks p)
                    outcome := fun r => if allocation p r then .allocErr else .err }
   | .retry i => { round := 2, pc := i+1, transposed := p.api 0 == .apply }
-  | .summed => { round := 2, pc := sumLength+1, transposed := p.api 0 == .apply
-                 outcome := fun _ => .ok }
-  | .prepared => { pc := (trace .prepare "none").length + 1, transposed := true
+  | .summed => { round := if mixed p then 2 else 1, pc := sumLength p + 1,
+                 transposed := p.api 0 == .apply, outcome := fun _ => .ok }
+  | .prepared => { pc := (trace p.shape .prepare "none").length + 1, transposed := true
                    outcome := fun _ => .ok }
-  | .packing left => { pc := (trace .apply "none").length, transposed := true
+  | .packing left => { pc := (trace p.shape .apply "none").length, transposed := true
                        packed := Finset.univ \ left }
-  | .applied => { pc := (trace .apply "none").length + 1, transposed := true
+  | .applied => { pc := (trace p.shape .apply "none").length + 1, transposed := true
                   packed := Finset.univ, wrote := p.batches != 0
                   writes := if p.batches = 0 then 0 else 1, outcome := fun _ => .ok }
   | .seed => { gatherData p 0 with seedSent := false }
@@ -92,8 +92,8 @@ def snapshot : Stage n → Data n
 
 def observe (s : Stage n) (i : Fin n) : Option Call :=
   match s with
-  | .check j => (trace (p.api i) p.fault)[j]?
-  | .retry j => (trace .sum "none")[j]?
+  | .check j => (trace p.shape (p.api i) p.fault)[j]?
+  | .retry j => (trace p.shape .sum "none")[j]?
   | .packing _ => some values
   | _ => none
 
@@ -110,9 +110,9 @@ def work (s : Stage n) (x : Data n) (r : Fin n) : Bool :=
   | .blocks _ | .seed => if r = p.root then x.duplicated && x.cursor == n &&
       x.payloads == Finset.univ.erase p.root && (!needSeed p || x.seedSent)
     else x.duplicated && decide (r ∈ x.payloads)
-  | .applied => x.packed == Finset.univ && decide ((trace .apply "none").length < x.pc)
-  | .prepared => decide ((trace .prepare "none").length < x.pc)
-  | .summed => decide (sumLength < x.pc)
+  | .applied => x.packed == Finset.univ && decide ((trace p.shape .apply "none").length < x.pc)
+  | .prepared => decide ((trace p.shape .prepare "none").length < x.pc)
+  | .summed => decide (sumLength p < x.pc)
   | _ => false
 
 def admitted : Stage n → Bool
