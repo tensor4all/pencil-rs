@@ -138,21 +138,28 @@ section Prepare
 variable [NeZero n]
 
 /-- The descriptor steps of `prepare_metadata` on rank `r`, for at least one member: the least
-incompatible index over all ranks, the combined shape, the descriptor, then the decomposition. -/
-noncomputable def prepareMembers [NeZero count] (calls : Fin n → Call N M count) (r : Fin n) :
+incompatible index over all ranks (`u64::MAX` when every member fits), the combined shape, the
+descriptor, then the decomposition. A call with a payload preflight (`preflight = true`) uses
+`agree_prepared`; the HDF5 paths (`preflight = false`, `preflight = None` in Rust) use
+`agree_local`, which returns a failing rank's own error and `collectivePrecondition` elsewhere. -/
+noncomputable def prepareMembers [NeZero count] (preflight : Bool)
+    (calls : Fin n → Call N M count) (r : Fin n) :
     Except CollectionError (List ℕ) := do
   let bad := firstIncompatible fun s => (calls s).compatible
-  if bad ≠ count then throw (.incompatible bad)
-  (agreePrepared (fun s => (calls s).shape) r).mapError .io
+  if bad ≠ 2 ^ 64 - 1 then throw (.incompatible bad)
+  (if preflight then agreePrepared (fun s => (calls s).shape) r
+    else agreeLocal (fun s => (calls s).shape.map fun
+      | .byteLimit => .sizeLimit
+      | .other e => e) r).mapError .io
   (descriptorAgreement (fun s => (calls s).primary) r).mapError .io
   (agreeControls (fun s => (calls s).axes) r).mapError .io
   return (calls r).dims
 
 /-- `header`, then `prepare_metadata`. The five header words, with the count, already agree. -/
-noncomputable def prepare (calls : Fin n → Call N M count) (r : Fin n) :
+noncomputable def prepare (preflight : Bool) (calls : Fin n → Call N M count) (r : Fin n) :
     Except CollectionError (List ℕ) :=
   if h : count = 0 then .error .empty
-  else haveI : NeZero count := ⟨h⟩; prepareMembers calls r
+  else haveI : NeZero count := ⟨h⟩; prepareMembers preflight calls r
 
 /-- The result that `CollectionCheck` speaks about. An I/O error is not one. -/
 def checkResult : Except CollectionError (List ℕ) → Option CollectionResult
@@ -173,42 +180,81 @@ lemma compatible_iff [NeZero count] (c : Call N M count) (i : Fin count) :
 agreement, which makes the combined shape equal on all ranks. -/
 theorem prepare_collectionCheck (calls : Fin n → Call N M count)
     (words : ∀ [NeZero count] s, Words (calls s).primary) (r : Fin n) (result : CollectionResult)
-    (returned : checkResult (prepare calls r) = some result) :
+    (preflight : Bool) (countBound : count < 2 ^ 64)
+    (returned : checkResult (prepare preflight calls r) = some result) :
     CollectionCheck (fun s => (calls s).communicator) (fun s => (calls s).members) result := by
   unfold prepare at returned
   unfold CollectionCheck
-  by_cases none : count = 0
-  · rw [dite_eq_left none] at returned
+  by_cases hzero : count = 0
+  · rw [dite_eq_left hzero] at returned
     rw [dite_eq_right (by omega)]
     exact (Option.some.inj returned).symm
-  have : NeZero count := ⟨none⟩
-  rw [dite_eq_right none] at returned
-  rw [dite_eq_left (Nat.pos_of_ne_zero none)]
+  have : NeZero count := ⟨hzero⟩
+  rw [dite_eq_right hzero] at returned
+  rw [dite_eq_left (Nat.pos_of_ne_zero hzero)]
   dsimp only
-  have first (s : Fin n) : (calls s).members ⟨0, Nat.pos_of_ne_zero none⟩ = (calls s).members 0 :=
+  have first (s : Fin n) : (calls s).members ⟨0, Nat.pos_of_ne_zero hzero⟩ = (calls s).members 0 :=
     rfl
   simp only [first]
   unfold prepareMembers at returned
   dsimp only at returned
-  rcases firstIncompatible_spec (fun s => (calls s).compatible) with
+  rcases firstIncompatible_spec (fun s => (calls s).compatible) countBound with
     ⟨all, good⟩ | ⟨i, hi, bad, prior⟩
   · rw [ite_eq_right (not_not.mpr all)] at returned
-    cases shape : agreePrepared (fun s => (calls s).shape) r with
-    | error _ => rw [shape] at returned; cases returned
-    | ok _ =>
+    have allShape : ∀ s, (calls s).shape = none := by
+      cases hpre : preflight with
+      | true =>
+        simp only [hpre, ite_true] at returned
+        cases shape : agreePrepared (fun s => (calls s).shape) r with
+        | error _ => rw [shape] at returned; cases returned
+        | ok _ =>
+          rw [shape] at returned
+          exact fun s => (agreePrepared_ok _ r).mp shape s
+      | false =>
+        simp only [hpre, Bool.false_eq_true, ite_false] at returned
+        cases shape : agreeLocal (fun s => (calls s).shape.map fun
+            | .byteLimit => .sizeLimit
+            | .other e => e) r with
+        | error _ => rw [shape] at returned; cases returned
+        | ok _ =>
+          rw [shape] at returned
+          have hnone := (agreeLocal_ok _ r).mp shape
+          intro s
+          cases hs : (calls s).shape with
+          | none => rfl
+          | some e =>
+            have hss := hnone s
+            rw [hs] at hss
+            simp at hss
+    have hprep : agreePrepared (fun s => (calls s).shape) r = .ok () :=
+      (agreePrepared_ok _ r).mpr allShape
+    have hlocal : agreeLocal (fun s => (calls s).shape.map fun
+        | .byteLimit => .sizeLimit
+        | .other e => e) r = .ok () := by
+      refine (agreeLocal_ok _ r).mpr fun s => ?_
+      rw [allShape s]
+      rfl
+    have hshape : (if preflight then agreePrepared (fun s => (calls s).shape) r
+        else agreeLocal (fun s => (calls s).shape.map fun
+          | .byteLimit => .sizeLimit
+          | .other e => e) r) = .ok () := by
+      cases preflight <;> simp [hprep, hlocal]
+    rw [hshape] at returned
     cases agreed : descriptorAgreement (fun s => (calls s).primary) r with
-    | error _ => rw [shape, agreed] at returned; cases returned
+    | error _ => rw [agreed] at returned; cases returned
     | ok _ =>
     cases axes : agreeControls (fun s => (calls s).axes) r with
-    | error _ => rw [shape, agreed, axes] at returned; cases returned
+    | error _ => rw [agreed, axes] at returned; cases returned
     | ok _ =>
-    rw [shape, agreed, axes] at returned
+    rw [agreed, axes] at returned
     obtain rfl := (Option.some.inj returned).symm
     have bytes := (agrees_iff_pairwise _).mp ((descriptorAgreement_ok _ r).mp agreed).2.2.2.2
     refine ⟨fun i s => (compatible_iff _ i).mp (good s i), fun s => ?_⟩
     exact extra_of_payload (by simp [Call.primary]) (words r) (words s) (bytes r s)
-  · have stop : firstIncompatible (fun s => (calls s).compatible) ≠ count := by
-      rw [← hi]; exact i.isLt.ne
+  · have stop : firstIncompatible (fun s => (calls s).compatible) ≠ 2 ^ 64 - 1 := by
+      rw [← hi]
+      have := i.isLt
+      omega
     rw [ite_eq_left stop] at returned
     obtain rfl := (Option.some.inj returned).symm
     refine ⟨i, hi, fun all => ?_, fun k hk s => (compatible_iff _ k).mp (prior k hk s)⟩

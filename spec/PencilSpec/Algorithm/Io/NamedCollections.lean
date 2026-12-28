@@ -66,16 +66,18 @@ theorem truncate_violates : ¬ ExclusiveCreateContract (some 1)
 /-! ## Common parts -/
 
 inductive NamedError where
-  | invalidName | duplicateName | invalidTail | notFound
+  | empty | invalidName | duplicateName | invalidTail | notFound
   | io (error : Failure)
   deriving DecidableEq
 
-/-- The agreed results of the steps that this model does not compute. `prepared` covers all steps
-from the name to the open: options, compatibility, descriptor, staging, path. `transfer` covers the
-steps past the target checks: for a read the comparison of type and shape and the payload, for a
-write the record. `opens` decides every open of the call. `image` is what a failed write leaves
-behind, and `cleanup` is the gate at the end. -/
+/-- The agreed results of the steps that this model does not compute. `headerOk` is the agreement
+on the five fixed header words (with the member count), which Rust checks before the count and the
+name; `prepared` covers all steps from the name to the open: options, compatibility, descriptor,
+staging, path. `transfer` covers the steps past the target checks: for a read the comparison of
+type and shape and the payload, for a write the record. `opens` decides every open of the call.
+`image` is what a failed write leaves behind, and `cleanup` is the gate at the end. -/
 structure Steps where
+  headerOk : Bool := true
   prepared : Except Failure Unit := .ok ()
   opens : Bool := true
   transfer : Except Failure Unit := .ok ()
@@ -182,10 +184,13 @@ def MpiFile.checkTarget (file : MpiFile α) (append : Bool) (key : String) :
   else if file.entries.any fun e => e.1 == key then .error .duplicateName
   else .ok ()
 
-/-- `named_write_collection`, for `write_mpi_named_collection` and `append_mpi_named_collection`. A
-transfer that succeeds has committed its record. -/
-def mpiWrite (append : Bool) (key : String) (value : α) (s : Steps) : Program (MpiFile α) Unit := do
-  check (checkName key)
+/-- `named_write_collection`, for `write_mpi_named_collection` and `append_mpi_named_collection`. The
+five header words (including `count`) agree first; a zero count is `Empty`, then `checkName`, then
+the prepared steps. A transfer that succeeds has committed its record. -/
+def mpiWrite (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps) :
+    Program (MpiFile α) Unit := do
+  check (if !s.headerOk then .error (.io .collectiveDescriptorMismatch)
+    else if count = 0 then .error .empty else checkName key)
   check (s.prepared.mapError .io)
   let file ← openFile (mpiFlags (if append then .update else .write)) ⟨[], false⟩ s.opens
   check (file.checkTarget append key)
@@ -199,17 +204,20 @@ def MpiFile.find (file : MpiFile α) (key : String) : Except NamedError α :=
   | some e => .ok e.2
 
 /-- `named_read_collection`. The payload is the value of the record. -/
-def mpiRead (key : String) (s : Steps) : Program (MpiFile α) α := do
-  check (checkName key)
+def mpiRead (count : ℕ) (key : String) (s : Steps) : Program (MpiFile α) α := do
+  check (if !s.headerOk then .error (.io .collectiveDescriptorMismatch)
+    else if count = 0 then .error .empty else checkName key)
   check (s.prepared.mapError .io)
   let file ← openFile (mpiFlags .read) ⟨[], false⟩ s.opens
   let value ← check (file.find key)
   check s.finish
   return value
 
-lemma mpiWrite_run (append : Bool) (key : String) (value : α) (s : Steps)
-    (before : Option (MpiFile α)) : (mpiWrite append key value s).run before =
-      match checkName key, s.prepared with
+lemma mpiWrite_run (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
+    (before : Option (MpiFile α)) : (mpiWrite count append key value s).run before =
+      if !s.headerOk then (.error (.io .collectiveDescriptorMismatch), before)
+      else if count = 0 then (.error .empty, before)
+      else match checkName key, s.prepared with
       | .error e, _ => (.error e, before)
       | .ok _, .error e => (.error (.io e), before)
       | .ok _, .ok _ =>
@@ -221,173 +229,219 @@ lemma mpiWrite_run (append : Bool) (key : String) (value : α) (s : Steps)
               (if s.transfer.isOk then .committed else s.image)))
         | (file, _) => (.error (.io .collectivePrecondition), file) := by
   unfold mpiWrite
-  cases checkName key with
-  | error _ => exact run_error rfl
-  | ok _ =>
-  refine (run_ok rfl).trans ?_
-  cases s.prepared with
-  | error _ => exact run_error rfl
-  | ok _ =>
-  refine (run_ok rfl).trans ?_
-  dsimp only
-  cases opened : nativeOpen (mpiFlags (if append then .update else .write))
-      (⟨[], false⟩ : MpiFile α) s.opens before with
-  | mk file success =>
-  cases file with
-  | none => exact run_error (openFile_error opened (.inl rfl))
-  | some file => cases success with
-    | false => exact run_error (openFile_error opened (.inr rfl))
-    | true =>
-      refine (run_ok (openFile_ok opened)).trans ?_
-      dsimp only
-      cases file.checkTarget append key with
+  cases hh : s.headerOk with
+  | false =>
+    simp only [Bool.not_false, ↓reduceIte]
+    exact run_error rfl
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    by_cases hz : count = 0
+    · simp only [hz, ↓reduceIte]
+      exact run_error rfl
+    · simp only [hz, ↓reduceIte]
+      cases checkName key with
       | error _ => exact run_error rfl
-      | ok _ => rfl
+      | ok _ =>
+      refine (run_ok rfl).trans ?_
+      cases s.prepared with
+      | error _ => exact run_error rfl
+      | ok _ =>
+      refine (run_ok rfl).trans ?_
+      dsimp only
+      cases opened : nativeOpen (mpiFlags (if append then .update else .write))
+          (⟨[], false⟩ : MpiFile α) s.opens before with
+      | mk file success =>
+      cases file with
+      | none => exact run_error (openFile_error opened (.inl rfl))
+      | some file => cases success with
+        | false => exact run_error (openFile_error opened (.inr rfl))
+        | true =>
+          refine (run_ok (openFile_ok opened)).trans ?_
+          dsimp only
+          cases file.checkTarget append key with
+          | error _ => exact run_error rfl
+          | ok _ => rfl
 
 /-- **`NamedCollection`** for both MPI writes. -/
-theorem mpiWrite_contract (append : Bool) (key : String) (value : α) (s : Steps)
+theorem mpiWrite_contract (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (MpiFile α))
-    (ok : (mpiWrite append key value s).run before = (.ok (), after)) :
+    (ok : (mpiWrite count append key value s).run before = (.ok (), after)) :
     NamedCollection (if append then .append else .create) key value (before.map MpiFile.entries)
       (after.map MpiFile.entries) := by
   rw [mpiWrite_run] at ok
-  cases name : checkName key with
-  | error _ => rw [name] at ok; cases congrArg Prod.fst ok
-  | ok _ =>
-  cases prepared : s.prepared with
-  | error _ => rw [name, prepared] at ok; cases congrArg Prod.fst ok
-  | ok _ =>
-  rw [name, prepared] at ok
-  dsimp only at ok
-  cases opened : nativeOpen (mpiFlags (if append then .update else .write))
-      (⟨[], false⟩ : MpiFile α) s.opens before with
-  | mk file success =>
-  rw [opened] at ok
-  cases file with
-  | none => cases congrArg Prod.fst ok
-  | some file => cases success with
-    | false => cases congrArg Prod.fst ok
-    | true =>
-    dsimp only at ok
-    cases target : file.checkTarget append key with
-    | error _ => rw [target] at ok; cases congrArg Prod.fst ok
-    | ok _ =>
-    rw [target] at ok
-    obtain ⟨finished, stored⟩ := Prod.mk.inj ok
-    have transfer : s.transfer.isOk = true := by
-      unfold Steps.finish at finished
-      cases h : s.transfer with
-      | ok _ => rfl
-      | error _ => rw [h] at finished; cases finished
-    rw [transfer] at stored
-    subst stored
-    refine ⟨checkName_ok name, ?_⟩
-    cases append with
-    | false =>
-      obtain ⟨rfl, rfl⟩ := open_new _ _ _ _ opened
-      exact ⟨rfl, rfl⟩
-    | true =>
-      obtain rfl := open_existing _ _ _ _ opened
-      refine ⟨file.entries, rfl, fun mem => ?_, rfl⟩
-      obtain ⟨e, he, eq⟩ := List.mem_map.mp mem
-      unfold MpiFile.checkTarget at target
-      simp only [Bool.not_true, Bool.false_eq_true, ite_false] at target
-      split_ifs at target with _ fresh
-      exact fresh (List.any_eq_true.mpr ⟨e, he, beq_iff_eq.mpr eq⟩)
+  cases hh : s.headerOk with
+  | false =>
+    simp only [hh, Bool.not_false, ↓reduceIte] at ok
+    cases congrArg Prod.fst ok
+  | true =>
+    simp only [hh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok
+    by_cases hz : count = 0
+    · simp only [hz, ↓reduceIte] at ok
+      cases congrArg Prod.fst ok
+    · simp only [hz, ↓reduceIte] at ok
+      cases name : checkName key with
+      | error _ => rw [name] at ok; cases congrArg Prod.fst ok
+      | ok _ =>
+        cases prepared : s.prepared with
+        | error _ => rw [name, prepared] at ok; cases congrArg Prod.fst ok
+        | ok _ =>
+          rw [name, prepared] at ok
+          dsimp only at ok
+          cases opened : nativeOpen (mpiFlags (if append then .update else .write))
+              (⟨[], false⟩ : MpiFile α) s.opens before with
+          | mk file success =>
+          rw [opened] at ok
+          cases file with
+          | none => cases congrArg Prod.fst ok
+          | some file => cases success with
+            | false => cases congrArg Prod.fst ok
+            | true =>
+            dsimp only at ok
+            cases target : file.checkTarget append key with
+            | error _ => rw [target] at ok; cases congrArg Prod.fst ok
+            | ok _ =>
+            rw [target] at ok
+            obtain ⟨finished, stored⟩ := Prod.mk.inj ok
+            have transfer : s.transfer.isOk = true := by
+              unfold Steps.finish at finished
+              cases h : s.transfer with
+              | ok _ => rfl
+              | error _ => rw [h] at finished; cases finished
+            rw [transfer] at stored
+            subst stored
+            refine ⟨checkName_ok name, ?_⟩
+            cases append with
+            | false =>
+              obtain ⟨rfl, rfl⟩ := open_new _ _ _ _ opened
+              exact ⟨rfl, rfl⟩
+            | true =>
+              obtain rfl := open_existing _ _ _ _ opened
+              refine ⟨file.entries, rfl, fun mem => ?_, rfl⟩
+              obtain ⟨e, he, eq⟩ := List.mem_map.mp mem
+              unfold MpiFile.checkTarget at target
+              simp only [Bool.not_true, Bool.false_eq_true, ite_false] at target
+              split_ifs at target with _ fresh
+              exact fresh (List.any_eq_true.mpr ⟨e, he, beq_iff_eq.mpr eq⟩)
 
 /-- A refused target leaves the container as it was. -/
-theorem mpiWrite_refused (append : Bool) (key : String) (value : α) (s : Steps)
+theorem mpiWrite_refused (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (MpiFile α)) (e : NamedError)
-    (refused : e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
-    (failed : (mpiWrite append key value s).run before = (.error e, after)) : after = before := by
+    (refused : e = .empty ∨ e = .invalidName ∨ e = .invalidTail ∨ e = .duplicateName)
+    (failed : (mpiWrite count append key value s).run before = (.error e, after)) :
+    after = before := by
   rw [mpiWrite_run] at failed
-  cases name : checkName key with
-  | error _ => rw [name] at failed; exact (congrArg Prod.snd failed).symm
-  | ok _ =>
-  cases prepared : s.prepared with
-  | error _ => rw [name, prepared] at failed; exact (congrArg Prod.snd failed).symm
-  | ok _ =>
-  rw [name, prepared] at failed
-  dsimp only at failed
-  cases opened : nativeOpen (mpiFlags (if append then .update else .write))
-      (⟨[], false⟩ : MpiFile α) s.opens before with
-  | mk file success =>
-  rw [opened] at failed
-  have io (f : Failure) (h : (Except.error (.io f) : Except NamedError Unit) = .error e) :
-      False := by
-    cases h; rcases refused with h | h | h <;> cases h
-  cases file with
-  | none => exact (io _ (congrArg Prod.fst failed)).elim
-  | some file => cases success with
-    | false => exact (io _ (congrArg Prod.fst failed)).elim
-    | true =>
-    dsimp only at failed
-    cases target : file.checkTarget append key with
-    | ok _ =>
-      rw [target] at failed
-      have h := congrArg Prod.fst failed
-      dsimp only [Steps.finish] at h
-      cases t : s.transfer with
-      | error f => rw [t] at h; exact (io _ h).elim
+  cases hh : s.headerOk with
+  | false =>
+    simp only [hh, Bool.not_false, ↓reduceIte] at failed
+    exact (congrArg Prod.snd failed).symm
+  | true =>
+    simp only [hh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at failed
+    by_cases hz : count = 0
+    · simp only [hz, ↓reduceIte] at failed
+      exact (congrArg Prod.snd failed).symm
+    · simp only [hz, ↓reduceIte] at failed
+      cases name : checkName key with
+      | error _ => rw [name] at failed; exact (congrArg Prod.snd failed).symm
       | ok _ =>
-        cases c : s.cleanup with
-        | error f => rw [t, c] at h; exact (io _ h).elim
-        | ok _ => rw [t, c] at h; cases h
-    | error _ =>
-      rw [target] at failed
-      cases append with
-      | false => cases target
-      | true =>
-        obtain rfl := open_existing _ _ _ _ opened
-        exact (congrArg Prod.snd failed).symm
+        cases prepared : s.prepared with
+        | error _ => rw [name, prepared] at failed; exact (congrArg Prod.snd failed).symm
+        | ok _ =>
+          rw [name, prepared] at failed
+          dsimp only at failed
+          cases opened : nativeOpen (mpiFlags (if append then .update else .write))
+              (⟨[], false⟩ : MpiFile α) s.opens before with
+          | mk file success =>
+          rw [opened] at failed
+          have io (f : Failure) (h : (Except.error (.io f) : Except NamedError Unit) = .error e) :
+              False := by
+            cases h; rcases refused with h | h | h | h <;> cases h
+          cases file with
+          | none => exact (io _ (congrArg Prod.fst failed)).elim
+          | some file => cases success with
+            | false => exact (io _ (congrArg Prod.fst failed)).elim
+            | true =>
+            dsimp only at failed
+            cases target : file.checkTarget append key with
+            | ok _ =>
+              rw [target] at failed
+              have h := congrArg Prod.fst failed
+              dsimp only [Steps.finish] at h
+              cases t : s.transfer with
+              | error f => rw [t] at h; exact (io _ h).elim
+              | ok _ =>
+                cases c : s.cleanup with
+                | error f => rw [t, c] at h; exact (io _ h).elim
+                | ok _ => rw [t, c] at h; cases h
+            | error _ =>
+              rw [target] at failed
+              cases append with
+              | false => cases target
+              | true =>
+                obtain rfl := open_existing _ _ _ _ opened
+                exact (congrArg Prod.snd failed).symm
 
 /-- **`NamedCollection`** for `read_mpi_named_collection`. A damaged tail does not hide a record. -/
-theorem mpiRead_contract (key : String) (value : α) (s : Steps) (before after : Option (MpiFile α))
-    (ok : (mpiRead key s).run before = (.ok value, after)) :
+theorem mpiRead_contract (count : ℕ) (key : String) (value : α) (s : Steps)
+    (before after : Option (MpiFile α)) (ok : (mpiRead count key s).run before = (.ok value, after)) :
     NamedCollection .read key value (before.map MpiFile.entries) (after.map MpiFile.entries) := by
   unfold mpiRead at ok
-  cases name : checkName key with
-  | error _ => rw [name] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
-  | ok _ =>
-  rw [name] at ok
-  replace ok := (check_ok _ _ _).symm.trans ok
-  cases prepared : s.prepared with
-  | error _ => rw [prepared] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
-  | ok _ =>
-  rw [prepared] at ok
-  replace ok := (check_ok _ _ _).symm.trans ok
-  cases opened : nativeOpen (mpiFlags .read) (⟨[], false⟩ : MpiFile α) s.opens before with
-  | mk file success =>
-  cases file with
-  | none => cases congrArg Prod.fst ((run_error (openFile_error opened (.inl rfl))).symm.trans ok)
-  | some file => cases success with
-    | false =>
-      cases congrArg Prod.fst ((run_error (openFile_error opened (.inr rfl))).symm.trans ok)
-    | true =>
-    replace ok := (run_ok (openFile_ok opened)).symm.trans ok
-    obtain rfl := open_existing _ _ _ _ opened
-    cases found : file.find key with
-    | error _ => rw [found] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
-    | ok v =>
-    rw [found] at ok
-    replace ok := (check_ok _ _ _).symm.trans ok
-    cases finished : s.finish with
-    | error _ => rw [finished] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
-    | ok _ =>
-    rw [finished] at ok
-    replace ok := (check_ok _ _ _).symm.trans ok
-    obtain ⟨h, stored⟩ := Prod.mk.inj ok
-    cases h
-    subst stored
-    refine ⟨checkName_ok name, rfl, file.entries, rfl, ?_⟩
-    unfold MpiFile.find at found
-    split at found
-    · cases found
-    · rename_i e hit
-      cases found
-      have key_eq := beq_iff_eq.mp (List.find?_some (p := fun e : String × α => e.1 == key) hit)
-      rw [← key_eq]
-      exact List.mem_of_find?_eq_some hit
+  cases hh : s.headerOk with
+  | false =>
+    simp only [hh, Bool.not_false, ↓reduceIte] at ok
+    cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+  | true =>
+    simp only [hh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok
+    by_cases hz : count = 0
+    · simp only [hz, ↓reduceIte] at ok
+      cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+    · simp only [hz, ↓reduceIte] at ok
+      cases name : checkName key with
+      | error _ => rw [name] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+      | ok _ =>
+        rw [name] at ok
+        replace ok := (check_ok _ _ _).symm.trans ok
+        cases prepared : s.prepared with
+        | error _ =>
+          rw [prepared] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+        | ok _ =>
+          rw [prepared] at ok
+          replace ok := (check_ok _ _ _).symm.trans ok
+          cases opened : nativeOpen (mpiFlags .read) (⟨[], false⟩ : MpiFile α) s.opens before with
+          | mk file success =>
+          cases file with
+          | none =>
+            cases congrArg Prod.fst ((run_error (openFile_error opened (.inl rfl))).symm.trans ok)
+          | some file => cases success with
+            | false =>
+              cases congrArg Prod.fst ((run_error (openFile_error opened (.inr rfl))).symm.trans ok)
+            | true =>
+            replace ok := (run_ok (openFile_ok opened)).symm.trans ok
+            obtain rfl := open_existing _ _ _ _ opened
+            cases found : file.find key with
+            | error _ =>
+              rw [found] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+            | ok v =>
+            rw [found] at ok
+            replace ok := (check_ok _ _ _).symm.trans ok
+            cases finished : s.finish with
+            | error _ =>
+              rw [finished] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+            | ok _ =>
+            rw [finished] at ok
+            replace ok := (check_ok _ _ _).symm.trans ok
+            obtain ⟨h, stored⟩ := Prod.mk.inj ok
+            cases h
+            subst stored
+            refine ⟨checkName_ok name, rfl, file.entries, rfl, ?_⟩
+            unfold MpiFile.find at found
+            split at found
+            · cases found
+            · rename_i e hit
+              cases found
+              have key_eq := beq_iff_eq.mp
+                (List.find?_some (p := fun e : String × α => e.1 == key) hit)
+              rw [← key_eq]
+              exact List.mem_of_find?_eq_some hit
 
 /-! ## HDF5 -/
 
@@ -455,10 +509,12 @@ def checkAbsent (append : Bool) (key : String) (works : Bool) : Program (Hdf5Fil
     check (if file.any fun d => d.link == hexLink key then .error .duplicateName else .ok ())
   else check (.ok ())
 
-/-- `hdf5_named_write`. An append opens the file for update, as `H5F_ACC_RDWR` does. -/
-def hdf5Write (append : Bool) (key : String) (value : α) (s : Steps) :
+/-- `hdf5_named_write`. The five header words with `count` agree first, then a zero count is
+`Empty` and `checkName`; an append opens the file for update, as `H5F_ACC_RDWR` does. -/
+def hdf5Write (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps) :
     Program (Hdf5File α) Unit := do
-  check (checkName key)
+  check (if !s.headerOk then .error (.io .collectiveDescriptorMismatch)
+    else if count = 0 then .error .empty else checkName key)
   check (s.prepared.mapError .io)
   checkAbsent append key s.opens
   let file ← openFile (if append then mpiFlags .update else hdf5CreateFlags) [] s.opens
@@ -477,9 +533,10 @@ def findDataset (file : Hdf5File α) (key : String) : Except NamedError α :=
     else if !d.committed then .error (.io .incompleteFile)
     else .ok d.value
 
-/-- `hdf5_named_read`. -/
-def hdf5Read (key : String) (s : Steps) : Program (Hdf5File α) α := do
-  check (checkName key)
+/-- `hdf5_named_read`. The header agreement, count and name come before the prepared steps. -/
+def hdf5Read (count : ℕ) (key : String) (s : Steps) : Program (Hdf5File α) α := do
+  check (if !s.headerOk then .error (.io .collectiveDescriptorMismatch)
+    else if count = 0 then .error .empty else checkName key)
   check (s.prepared.mapError .io)
   let file ← openFile (mpiFlags .read) [] s.opens
   let value ← check (findDataset file key)
@@ -510,15 +567,25 @@ lemma checkAbsent_run (key : String) (works : Bool) (before : Option (Hdf5File �
 
 /-- **`NamedCollection`** for both HDF5 writes, on a file whose links follow from the names. A new
 file and every write keep that property. -/
-theorem hdf5Write_contract (append : Bool) (key : String) (value : α) (s : Steps)
+theorem hdf5Write_contract (count : ℕ) (append : Bool) (key : String) (value : α) (s : Steps)
     (before after : Option (Hdf5File α)) (linked : ∀ file ∈ before, Linked file)
-    (ok : (hdf5Write append key value s).run before = (.ok (), after)) :
+    (ok : (hdf5Write count append key value s).run before = (.ok (), after)) :
     NamedCollection (if append then .append else .create) key value (before.map entries)
       (after.map entries) ∧ ∀ file ∈ after, Linked file := by
   unfold hdf5Write at ok
-  cases name : checkName key with
-  | error _ => rw [name] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
-  | ok _ =>
+  cases hh : s.headerOk with
+  | false =>
+    simp only [hh, Bool.not_false, ↓reduceIte] at ok
+    cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+  | true =>
+    simp only [hh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok
+    by_cases hz : count = 0
+    · simp only [hz, ↓reduceIte] at ok
+      cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+    · simp only [hz, ↓reduceIte] at ok
+      cases name : checkName key with
+      | error _ => rw [name] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+      | ok _ =>
   rw [name] at ok
   replace ok := (check_ok _ _ _).symm.trans ok
   cases prepared : s.prepared with
@@ -588,13 +655,24 @@ theorem hdf5Write_contract (append : Bool) (key : String) (value : α) (s : Step
       exact extended file old
 
 /-- **`NamedCollection`** for `read_hdf5_named_collection`. -/
-theorem hdf5Read_contract (key : String) (value : α) (s : Steps)
-    (before after : Option (Hdf5File α)) (ok : (hdf5Read key s).run before = (.ok value, after)) :
+theorem hdf5Read_contract (count : ℕ) (key : String) (value : α) (s : Steps)
+    (before after : Option (Hdf5File α))
+    (ok : (hdf5Read count key s).run before = (.ok value, after)) :
     NamedCollection .read key value (before.map entries) (after.map entries) := by
   unfold hdf5Read at ok
-  cases name : checkName key with
-  | error _ => rw [name] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
-  | ok _ =>
+  cases hh : s.headerOk with
+  | false =>
+    simp only [hh, Bool.not_false, ↓reduceIte] at ok
+    cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+  | true =>
+    simp only [hh, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at ok
+    by_cases hz : count = 0
+    · simp only [hz, ↓reduceIte] at ok
+      cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+    · simp only [hz, ↓reduceIte] at ok
+      cases name : checkName key with
+      | error _ => rw [name] at ok; cases congrArg Prod.fst ((check_error _ _ _).symm.trans ok)
+      | ok _ =>
   rw [name] at ok
   replace ok := (check_ok _ _ _).symm.trans ok
   cases prepared : s.prepared with

@@ -367,6 +367,8 @@ key and value bytes. -/
 def optionsDescriptorSize (extraLen : ℕ) (hints : List (ℕ × ℕ)) : ℕ :=
   16 + 8 * extraLen + (hints.map fun kv => 16 + kv.1 + kv.2).sum
 
+/-- Hand-written model (F10) of the `options.rs::agree_controls` size bound, covered only through
+the Lean mirror `descriptorSize`; its ledger row stays pending for 8f. -/
 def optionsControlSize (extraLen : ℕ) (hints : List (ℕ × ℕ)) : Option ℕ :=
   let size := optionsDescriptorSize extraLen hints
   if size ≤ maxOptionsDescriptorBytes then some size else none

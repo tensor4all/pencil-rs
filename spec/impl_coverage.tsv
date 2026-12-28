@@ -1055,6 +1055,8 @@ PencilSpec.Algorithm.Io.HeaderDecisions.Attributes	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Io.HeaderDecisions.Attributes.matchesView	rust	pending	pencil_io::hdf5_schema::Metadata::matches_scalar	result	all			-							8d
 PencilSpec.Algorithm.Io.HeaderDecisions.Attributes.readParallel	proto	pending	pencil_io::hdf5_io::read_schema_metadata	result	all			-							11b
 PencilSpec.Algorithm.Io.HeaderDecisions.Attributes.readSerial	rust	pending	pencil_io::serial_hdf5::validate_metadata	result	all			-							8d
+PencilSpec.Algorithm.Io.HeaderDecisions.CatalogMalformed	vocab	-	-	result	all			-								proof vocabulary: exact public catalog Malformed reasons
+PencilSpec.Algorithm.Io.HeaderDecisions.CatalogMalformed.text	vocab	-	-	result	all			-								proof vocabulary: exact public Malformed reason strings
 PencilSpec.Algorithm.Io.HeaderDecisions.Check	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Io.HeaderDecisions.ChunkedHeader	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Io.HeaderDecisions.ChunkedHeader.read	rust	pending	pencil_io::chunked::scan	result	all			-							8c
@@ -1070,7 +1072,7 @@ PencilSpec.Algorithm.Io.HeaderDecisions.V1File.catalog.identity	rust	pending	pen
 PencilSpec.Algorithm.Io.HeaderDecisions.V1File.defect	vocab	-	-	result	all			-								proof vocabulary: spec defect classification
 PencilSpec.Algorithm.Io.HeaderDecisions.V1File.lengthOk	rust	pending	pencil_io::catalog::read_mpi_catalog	result	all			-							11g	catalog entry
 PencilSpec.Algorithm.Io.HeaderDecisions.V1File.lengthOk	rust	pending	pencil_io::mpi_io::Header::parse_prefix	expected-length	all										8e2	v1_kernels_refine_v1File guards the expected length with ranksOk, which fails on the catalog path of the same entry ((1,0,2) passes v1_ranks_valid with catalog=true); needs a final under the v1_ranks_valid bounds (review of #456)
-PencilSpec.Algorithm.Io.HeaderDecisions.V1File.lengthOk	rust	pending	pencil_io::mpi_io::Header::parse_prefix	result	all			-							8e2	Rust comparison mpi_io.rs:1780-1782; 0b seeds only a narrower expected-length obligation (F18)
+PencilSpec.Algorithm.Io.HeaderDecisions.V1File.lengthOk	rust	pending	pencil_io::mpi_io::Header::parse_prefix	result	all			-							8e2	Rust comparison in mpi_io::Header::parse_prefix (f.header_len against v1_expected_header_len); 0b seeds only a narrower expected-length obligation (F18)
 PencilSpec.Algorithm.Io.HeaderDecisions.V1File.matchesView	rust	pending	pencil_io::mpi_io::Header::matches_view	result	all			-							8e2
 PencilSpec.Algorithm.Io.HeaderDecisions.V1File.parsePrefix	rust	pending	pencil_io::mpi_io::Header::parse_prefix	result	all			-							8e2
 PencilSpec.Algorithm.Io.HeaderDecisions.V1File.ranksOk	rust	pending	pencil_io::mpi_io::Header::parse_prefix	result	all										8e2	parse_prefix_ranks_final fixes catalog=false, but the entry serves both modes ((1,0,2): catalog gate accepts, ranksOk rejects); key a non-catalog row in 8e2 (review of #456)
@@ -1111,7 +1113,7 @@ PencilSpec.Algorithm.Io.IoChunkedRaw.rawComponentWidth	rust	refined	pencil_io::r
 PencilSpec.Algorithm.Io.IoChunkedRaw.rawComponents	vocab	-	-	result	all			-								proof vocabulary: component split
 PencilSpec.Algorithm.Io.IoChunkedRaw.rawFileSizeSufficient	rust	refined	pencil_io::raw::read_raw_inner	result	all	PencilSpec.Impl.MpiProtocolKernel.raw_file_size_sufficient=crates/pencil-io/src/mpi_protocol_kernel.rs::raw_file_size_sufficient	crates/pencil-io/src/raw.rs::read_raw_inner -> crates/pencil-io/src/mpi_protocol_kernel.rs::raw_file_size_sufficient	pencil-io:default	PencilSpec.Impl.Io.RawMpiRefinement.raw_file_size_sufficient_spec				crates/pencil-io/tests/new_options.rs::new_options_and_raw_contracts
 PencilSpec.Algorithm.Io.IoChunkedRaw.rawPayloadBounds	rust	refined	pencil_io::raw::read_raw_inner	result	all	PencilSpec.Impl.MpiProtocolKernel.raw_payload_bounds=crates/pencil-io/src/mpi_protocol_kernel.rs::raw_payload_bounds	crates/pencil-io/src/raw.rs::read_raw_inner -> crates/pencil-io/src/mpi_protocol_kernel.rs::raw_payload_bounds	pencil-io:default	PencilSpec.Impl.Io.RawMpiRefinement.raw_payload_bounds_refines_spec				crates/pencil-io/tests/new_options.rs::new_options_and_raw_contracts
-PencilSpec.Algorithm.Io.IoChunkedRaw.rawRead	rust	pending	pencil_io::raw::read_raw_inner	dst-buffer	all			-							8c	F10 raw_read_refines_spec
+PencilSpec.Algorithm.Io.IoChunkedRaw.rawRead	rust	pending	pencil_io::raw::read_raw_inner	dst-buffer	all			-							8c	F10 raw_read_kernels_compose
 PencilSpec.Algorithm.Io.IoChunkedRaw.rawStage	rust	pending	pencil_io::raw::read_raw_inner	result	all			-							5
 PencilSpec.Algorithm.Io.IoChunkedRaw.resultOf	vocab	-	-	result	all			-								proof vocabulary: chunked file-view projection
 PencilSpec.Algorithm.Io.IoChunkedRaw.reverseChunks	rust	refined	pencil_io::raw::read_raw_inner	result	all	PencilSpec.Impl.MpiProtocolKernel.swap_component_endianness=crates/pencil-io/src/mpi_protocol_kernel.rs::swap_component_endianness	crates/pencil-io/src/raw.rs::read_raw_inner -> crates/pencil-io/src/mpi_protocol_kernel.rs::swap_component_endianness	pencil-io:default	PencilSpec.Impl.Io.RawMpiRefinement.swap_component_endianness_refines_reverseChunks				crates/pencil-io/tests/new_options.rs::new_options_and_raw_contracts
@@ -1132,7 +1134,7 @@ PencilSpec.Algorithm.Io.IoControls.namedStatusToScanStatus	vocab	-	-	result	all	
 PencilSpec.Algorithm.Io.IoControls.optionsControlInput	vocab	-	-	result	all			-								proof vocabulary: spec input view
 PencilSpec.Algorithm.Io.IoControls.optionsControlSize	rust	pending	pencil_io::options::agree_controls	result	all			-							8f	F10: covered only through a Lean mirror
 PencilSpec.Algorithm.Io.IoControls.optionsDescriptorSize	rust	pending	pencil_io::options::agree_controls	result	all			-							8f	F10: covered only through a Lean mirror
-PencilSpec.Algorithm.Io.IoControls.serialHdf5Layout	rust	pending	pencil_io::serial_hdf5::layout	result	all			-							8d	F10: serial_layout_refines_spec is about a Lean mirror
+PencilSpec.Algorithm.Io.IoControls.serialHdf5Layout	rust	pending	pencil_io::serial_hdf5::layout	result	all			-							8d	F10: serial_layout_mirror_matches is about a Lean mirror
 PencilSpec.Algorithm.Io.IoControls.serialHdf5LayoutValid	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Io.IoControls.validComponentBytes	rust	pending	pencil_io::hdf5_io::session::valid_path	result	all										8d	valid_hdf5_path_bytes_final proves the whole-path Boolean, not one component (a/. fails, a passes); use pathk_valid_component_spec with the helper chain and a component mutant (review of #456)
 PencilSpec.Algorithm.Io.IoControls.validPathBytes	rust	refined	pencil_io::hdf5_io::session::valid_path	result	all	PencilSpec.Impl.Hdf5ControlKernel.valid_hdf5_path_bytes=crates/pencil-io/src/hdf5_control_kernel.rs::valid_hdf5_path_bytes	crates/pencil-io/src/hdf5_io/session.rs::valid_path -> crates/pencil-io/src/hdf5_control_kernel.rs::valid_hdf5_path_bytes	pencil-io:system,parallel-hdf5	PencilSpec.Impl.Io.Hdf5ControlsRefinement.valid_hdf5_path_bytes_final				crates/pencil-io/tests/hdf5_session.rs::persistent_native_hierarchy_and_protocol
@@ -1170,7 +1172,7 @@ PencilSpec.Algorithm.Io.IoFormat.firstIncompatible	proto	pending	pencil_io::coll
 PencilSpec.Algorithm.Io.IoFormat.hdf5Retired	rust	pending	pencil_io::hdf5_schema::Metadata::check_retired_scalar	result	all			-							5
 PencilSpec.Algorithm.Io.IoFormat.isPermutationImpl	rust	refined	pencil_io::hdf5_schema::valid_writer_provenance	result	all	PencilSpec.Impl.FormatKernel.is_permutation=crates/pencil-io/src/format_kernel.rs::is_permutation	crates/pencil-io/src/hdf5_schema.rs::valid_writer_provenance -> crates/pencil-io/src/format_kernel.rs::is_permutation	pencil-io:hdf5	PencilSpec.Impl.Io.FormatKernelRefinement.is_permutation_final				crates/pencil-io/tests/serial_hdf5.rs::serial_hdf5_contract
 PencilSpec.Algorithm.Io.IoFormat.localPlan	vocab	-	-	result	all			-								proof vocabulary: noncomputable distribution layout
-PencilSpec.Algorithm.Io.IoFormat.logicalDims	rust	pending	pencil_io::format::prepare_physical_decode_with	result	all			-							5	target by area (canonical_dims_with + rotate_left, format.rs:318,394)
+PencilSpec.Algorithm.Io.IoFormat.logicalDims	rust	pending	pencil_io::format::prepare_physical_decode_with	result	all			-							5	target by area (format::canonical_dims_with + rotate_left in format::prepare_physical_decode_with)
 PencilSpec.Algorithm.Io.IoFormat.metadataGateImpl	proto	pending	pencil_io::hdf5_io::metadata_gate	result	all			-							11b
 PencilSpec.Algorithm.Io.IoFormat.mpiSubarrayDims	rust	pending	pencil_io::format::native_subarray	result	all			-							8a
 PencilSpec.Algorithm.Io.IoFormat.mpiSubarrayLocal	rust	pending	pencil_io::format::native_subarray	result	all			-							8a
@@ -1263,13 +1265,13 @@ PencilSpec.Algorithm.Io.IoSession.NamedScan.chunks	rust	pending	pencil_io::named
 PencilSpec.Algorithm.Io.IoSession.NamedScan.decodeCatalog	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.decodeFrom	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.encodeCatalog	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b
-PencilSpec.Algorithm.Io.IoSession.NamedScan.get	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi.rs:514-595)
+PencilSpec.Algorithm.Io.IoSession.NamedScan.get	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi::encode_catalog / named_mpi::decode_catalog)
 PencilSpec.Algorithm.Io.IoSession.NamedScan.headerWords	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.inspect	rust	pending	pencil_io::named_mpi::scan_root	result	all			-							8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.nextOffset	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b
-PencilSpec.Algorithm.Io.IoSession.NamedScan.put	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi.rs:514-595)
+PencilSpec.Algorithm.Io.IoSession.NamedScan.put	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi::encode_catalog / named_mpi::decode_catalog)
 PencilSpec.Algorithm.Io.IoSession.NamedScan.readEntry	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b
-PencilSpec.Algorithm.Io.IoSession.NamedScan.readWords	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi.rs:514-595)
+PencilSpec.Algorithm.Io.IoSession.NamedScan.readWords	rust	pending	pencil_io::named_mpi::decode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi::encode_catalog / named_mpi::decode_catalog)
 PencilSpec.Algorithm.Io.IoSession.NamedScan.recordLayout	rust	refined	pencil_io::named_mpi::scan_root	result	all	PencilSpec.Impl.MpiProtocolKernel.named_record_layout=crates/pencil-io/src/mpi_protocol_kernel.rs::named_record_layout	crates/pencil-io/src/named_mpi.rs::scan_root -> crates/pencil-io/src/mpi_protocol_kernel.rs::named_record_layout	pencil-io:default	PencilSpec.Impl.Io.MpiProtocolKernelRefinement.named_record_layout_spec				crates/pencil-io/tests/named_mpi.rs::named_mpi_matrix
 PencilSpec.Algorithm.Io.IoSession.NamedScan.scan	rust	pending	pencil_io::named_mpi::scan_root	result	all			-							8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.scanFileBounded	proto	pending	pencil_io::named_mpi::scan_file_bounded	result	all			-							11b	target by area (named scan protocol)
@@ -1277,13 +1279,13 @@ PencilSpec.Algorithm.Io.IoSession.NamedScan.scanRoot	rust	pending	pencil_io::nam
 PencilSpec.Algorithm.Io.IoSession.NamedScan.trace	vocab	-	-	result	all			-								proof vocabulary: collective-count trace observation
 PencilSpec.Algorithm.Io.IoSession.NamedScan.validHeader	rust	refined	pencil_io::named_mpi::scan_root	result	all	PencilSpec.Impl.MpiProtocolKernel.parse_named_record_header=crates/pencil-io/src/mpi_protocol_kernel.rs::parse_named_record_header	crates/pencil-io/src/named_mpi.rs::scan_root -> crates/pencil-io/src/mpi_protocol_kernel.rs::parse_named_record_header	pencil-io:default	PencilSpec.Impl.Io.MpiProtocolKernelRefinement.parse_named_record_header_refines_validHeader			hmv, hres, hname, hml, hpl, htot: the candidate a is the stored 72-byte record header rh that scan_root reads at the cursor; the name length is the declared length from header byte 16; the name body is not read yet	crates/pencil-io/tests/named_mpi.rs::named_mpi_matrix
 PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::hdf5_io::named_link_component	result	all			-							8b	&str site; validName_utf8; target by area
-PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::hdf5_io::read_leaf_metadata	result	all			-							8d	raw-byte site hdf5_io.rs:2290; UTF-8 kernel from 8b
+PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::hdf5_io::read_leaf_metadata	result	all			-							8d	raw-byte site hdf5_io::read_leaf_metadata; UTF-8 kernel from 8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::named_mpi::agree_name	result	all			-							8b	&str site; validName_utf8
-PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::named_mpi::check_record	result	all			-							8b	raw-byte site named_mpi.rs:348; UTF-8 kernel or S(d) exclusion
+PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::named_mpi::check_record	result	all			-							8b	raw-byte site named_mpi::check_record; UTF-8 kernel or S(d) exclusion
 PencilSpec.Algorithm.Io.IoSession.NamedScan.validName	rust	pending	pencil_io::named_mpi::record	result	all			-							8b	&str site; validName_utf8
 PencilSpec.Algorithm.Io.IoSession.NamedScan.wire	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b
 PencilSpec.Algorithm.Io.IoSession.NamedScan.wordMax	vocab	-	-	result	all			-								proof vocabulary: u64 bound constant
-PencilSpec.Algorithm.Io.IoSession.NamedScan.words	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi.rs:514-595)
+PencilSpec.Algorithm.Io.IoSession.NamedScan.words	rust	pending	pencil_io::named_mpi::encode_catalog	result	all			-							8b	little-endian catalog codec step (named_mpi::encode_catalog / named_mpi::decode_catalog)
 PencilSpec.Algorithm.Io.IoSession.NamedScan.writerAccepts	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Io.IoSession.NamedScan.writerCheckedProduct	rust	pending	pencil_io::named_mpi::record	result	all			-							5
 PencilSpec.Algorithm.Io.IoSession.Protocol.Calls	vocab	-	-	result	all			-

@@ -708,10 +708,11 @@ theorem check_named_record_refines_acceptRecord (h64 : System.Platform.numBits =
 def rustScalarStatus (w r : Option Std.Usize) (width : Std.Usize) : Option NamedRecordScalar :=
   if w = some width then some .Supported else if r = some width then some .Retired else none
 
-/-- Bridge to `FormatKernelRefinement.scalar_tables_refines_public`: the status computed from
-the extracted supported and retired tables is `scalarStatusImpl .namedMpi`, so it meets the
-`hstatus` hypothesis above. -/
-theorem named_scalar_status_bridge (code : Std.U64) (width : Std.Usize) :
+/-- Kernel-level bridge (F10) to `FormatKernelRefinement.scalar_tables_refines_public`: the status
+computed by the mirror `rustScalarStatus` from the extracted supported and retired table kernels is
+`scalarStatusImpl .namedMpi`, so it meets the `hstatus` hypothesis above. It is not the
+`ScalarType::decode` wrapper; the row stays pending for PR 2 (F7). -/
+theorem named_scalar_status_kernel_bridge (code : Std.U64) (width : Std.Usize) :
     ∃ w r, PencilSpec.Impl.ScalarCodeKernel.scalar_width code = ok w ∧
       PencilSpec.Impl.FormatKernel.retired_scalar_width code = ok r ∧
       statusOf (rustScalarStatus w r width) = scalarStatusImpl .namedMpi code.val width.val := by
@@ -809,6 +810,7 @@ open PencilSpec.Algorithm.Io.HeaderDecisions (V1File)
 def v1FileOf (pfx : Array Std.U8 96#usize) (size : ℕ) (global extra grid perm : List ℕ) :
     V1File where
   size := size
+  usizeMax := Usize.max
   magicOk := decide ((pfx.val.take 8).map (·.val) = v1Magic)
   version := wordAt pfx.val 8
   commit := wordAt pfx.val 24
@@ -867,8 +869,9 @@ theorem v1_kernels_refine_v1File (pfx : Array Std.U8 96#usize) (size : Std.U64)
 
 /-- With `limit = 2^31 - 1` (what `mpi_io.rs` passes as `c_int::MAX`), the three subarray
 checks are exactly the guards of `Algorithm.Io.IoFormat.buildMpiLayout`, the layout behind
-`mpiIo_roundTrip_refines_spec`: the local byte count within `PublicMpiByteLimit`, the subarray
-rank `N + extra + 1 ≤ 1024`, and every dimension and start within `PublicMpiByteLimit`. -/
+`mpiIo_roundTrip_refines_spec`: the local byte count `localElements * width` within
+`PublicMpiByteLimit`, the subarray rank `N + extra + 1 ≤ 1024`, and every dimension and start within
+`PublicMpiByteLimit`. -/
 theorem mpi_subarray_limits_refines_ioFormat (limit : Std.Usize)
     (hlimit : limit.val = PublicMpiByteLimit) :
     (∀ elements width : Std.Usize, ∃ r, checked_local_byte_count elements width limit = ok r ∧
@@ -880,14 +883,15 @@ theorem mpi_subarray_limits_refines_ioFormat (limit : Std.Usize)
     (∀ value : Std.Usize, ∃ r, checked_mpi_c_int value = ok r ∧
       resultVal (·.val) r = if value.val ≤ PublicMpiByteLimit
         then .Ok (value.val : ℤ) else .Err .IntOverflow) ∧
-    (∀ {N : ℕ} (global spatial starts : Fin N → ℕ) (extra : List ℕ) (width : ℕ),
-      (buildMpiLayout global spatial starts extra width).isSome ↔
-        ((List.ofFn spatial).prod * extra.prod * width ≤ PublicMpiByteLimit ∧
+    (∀ {N : ℕ} (global spatial starts : Fin N → ℕ) (extra : List ℕ) (localElements width : ℕ),
+      (buildMpiLayout global spatial starts extra localElements width).isSome ↔
+        (localElements * width ≤ PublicMpiByteLimit ∧
           N + extra.length + 1 ≤ 1024 ∧
           ∀ x ∈ mpiSubarrayDims (List.ofFn global) extra width ++
               mpiSubarrayLocal (List.ofFn spatial) extra width ++
               mpiSubarrayStarts (List.ofFn starts) extra.length, x ≤ PublicMpiByteLimit)) := by
-  refine ⟨fun e w => ?_, mpi_subarray_rank_spec, checked_mpi_c_int_spec, fun global spatial starts extra width => ?_⟩
+  refine ⟨fun e w => ?_, mpi_subarray_rank_spec, checked_mpi_c_int_spec,
+    fun global spatial starts extra localElements width => ?_⟩
   · rw [← hlimit]; exact checked_local_byte_count_spec e w limit
   · unfold buildMpiLayout
     dsimp only
@@ -901,7 +905,7 @@ theorem mpi_subarray_limits_refines_ioFormat (limit : Std.Usize)
 /-- The named MPI record checks refine `Algorithm.Io.IoSession.NamedScan`: the layout rule
 `recordLayout`; on a 64-bit `usize`, `checkRecord` (with `none` as the declared payload for
 `decode_catalog`) under the caller's name check and the scalar status that
-`named_scalar_status_bridge` derives from the Phase 2 tables; and the progress bound behind
+`named_scalar_status_kernel_bridge` derives from the Phase 2 tables; and the progress bound behind
 `scanRoot_terminates`. `acceptRecord` and `validHeader` are separate theorems. -/
 theorem named_record_refines_namedScan :
     (∀ spatial extra_rank metadata_len : Std.Usize,
@@ -928,7 +932,7 @@ theorem named_record_refines_namedScan :
       cursor.val + 105 ≤ h.end_offset.val ∧ h.end_offset.val ≤ file_size.val ∧
         h.end_offset.val < 2 ^ 63) :=
   ⟨named_record_layout_spec, check_named_record_refines_checkRecord,
-    named_scalar_status_bridge, parse_named_record_header_progress⟩
+    named_scalar_status_kernel_bridge, parse_named_record_header_progress⟩
 
 /-! ## Coverage finals (#445): one theorem per kernel over every input -/
 

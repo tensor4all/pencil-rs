@@ -79,9 +79,11 @@ theorem validate_serial_payload_bytes_spec (elements len width : Std.Usize) :
   · simp only [bne_iff_ne, ne_eq, he, not_false_eq_true, ite_true]
     exact ⟨_, rfl, Or.inl ⟨trivial, rfl⟩⟩
 
-/-- `serial_hdf5.rs::layout` up to its native shape: the rank check, `element_count` of
+/-- Hand-written Lean mirror of `serial_hdf5.rs::layout` (F10): the rank check, `element_count` of
 `global`, the zero short-circuit, `element_count` of `extra` and the combined product, then the
-slice length and payload bytes. -/
+slice length and payload bytes. Its body calls the extracted `validate_serial_rank` and
+`validate_serial_payload_bytes`, but theorem statements name this mirror rather than those calls or
+the production wrapper, so it does not refine the pending ledger row `IoControls.serialHdf5Layout`. -/
 def serialLayout (global extra : Slice Std.Usize) (len width : Std.Usize) :
     Result (Except SerialLayoutError Std.Usize) := do
   let rank ← validate_serial_rank global.len extra.len
@@ -146,7 +148,9 @@ private theorem serial_payload_tail (elements len width : Std.Usize) :
 private theorem except_err_map {ε : Type} (e : ε) :
     (Except.error e : Except ε Std.Usize).map (·.val) = Except.error e := rfl
 
-theorem serial_layout_refines_spec (global extra : Slice Std.Usize) (len width : Std.Usize) :
+/-- Kernel-level (F10): the mirror `serialLayout` matches `Algorithm.Io.IoControls.serialHdf5Layout`
+when the element-count kernel is refined; the ledger row stays pending for 8d. -/
+theorem serial_layout_mirror_matches (global extra : Slice Std.Usize) (len width : Std.Usize) :
     ∃ r, serialLayout global extra len width = ok r ∧
       r.map (·.val) = serialHdf5Layout Usize.max Isize.max.toNat (global.val.map (·.val))
         (extra.val.map (·.val)) len.val width.val := by

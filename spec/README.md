@@ -220,15 +220,19 @@ prove byte and logical-value round trips across independent memory permutations
 (with collection members in consecutive trailing-extra-axis blocks).
 `mpi_write_placement` and `mpiIo_roundTrip_refines_spec` prove cross-distribution
 logical value preservation assuming faithful transfer, while
-`mpiLayout_validated` checks execution integer bounds (including empty ranks).
+`mpiLayout_validated` checks execution integer bounds from the `localElements`
+argument (including empty ranks), `canonicalDimsWith` rejects rank 0 and rank
+above 1024, and `firstBad` uses the `u64::MAX` incompatibility sentinel.
 The collection model computes the first incompatible rank index and combined MPI
-byte limit before staging, separates named from anonymous control checks,
+byte limit before staging, separates named from anonymous control checks, uses
+`agree_prepared` on the MPI preflight path and `agree_local` on the HDF5 path,
 publishes reads only after validation and cleanup, and models HDF5 metadata
-agreement via MIN/MAX of rank success flags. Includes 10 concrete checks (64-bit
+agreement via MIN/MAX of rank success flags. Includes 13 concrete checks (64-bit
 prefix overflow, permutation round-trip, empty-rank bounds, permutation limits,
 scalar lookups, v4 retirement, named retired widths, collection ordering, limit
-scope, and below-limit acceptance), an empty-before-key rejection theorem, and 0
-Spec-only checks.
+scope, below-limit acceptance, the local-element byte bound, canonical rank
+rejection, and the u64 incompatibility sentinel), an empty-before-key rejection
+theorem, and 0 Spec-only checks.
 
 `Algorithm.Io.IoChunkedRaw` models `chunked.rs` and `raw.rs`:
 `chunked_offsets_disjoint_and_cover` proves rank intervals over a bijective
@@ -497,19 +501,26 @@ lengths, and pass `metadata_acceptance`. The parallel HDF5 reader has already ag
 on all ranks. The arrays of a stored MPI v1 file have the lengths that its rank words state;
 `V1File` does not enforce this, so the theorems also cover files that cannot exist. The decision
 theorems are for a file that is right except for its marker and type, because the specification fixes
-no other order. Failed native reads and allocations are not modeled. `Impl` proves that the
+no other order. For the MPI v1 catalog, `V1File.catalog` models the public `CatalogError` outcomes
+over the domain where native reads and allocations succeed: the conversions of the file size and of
+the declared header length to `usize` (`usizeMax`, 32- or 64-bit), and `Malformed`
+reasons `size`, `header`, `header bounds`, `type`, `tail`, `grid`, `shape` and
+`shape/grid/permutation`, plus `UnsupportedScalar` with the original code, in Rust order. Native
+read failures and heap-allocation failures are separate pending domain rows. `Impl` proves that the
 extracted kernels compute the marker (`commit_state_refines_commitState`) and the MPI v1 prefix checks
 (`v1_kernels_refine_v1File`).
 
-`prepare_collectionCheck` covers the first incompatible index, the empty collection, and the combined
-shape. The combined shape is the same on all ranks only because the descriptor agreement compares
-it, so an error of that agreement is not a result of `CollectionCheck`. The five header words, with
-the operation and the member count, already agree, as in the specification; a mismatch there is not
-modeled. Every descriptor word is a `u64`.
+`prepare_collectionCheck` covers the first incompatible index (a `usize` count below `2^64`), the
+empty collection, and the combined shape. The combined shape is the same on all ranks only because
+the descriptor agreement compares it, so an error of that agreement is not a result of
+`CollectionCheck`. The five header words, with the operation and the member count, already agree, as
+in the specification; a mismatch there is not modeled. Every descriptor word is a `u64`.
 
 A named collection is a program over the file: its committed records, and for MPI whether bytes
-follow them. The steps between the name and the open, whether the native open works, the transfer
-with what a failed one leaves behind, and the cleanup are inputs. `nativeOpen` states what is assumed
+follow them. The five-word header agreement comes first (a mismatch is `collectiveDescriptorMismatch`),
+then a zero member count is `Empty`, then `checkName`; the prepared steps between the name and the
+open, whether the native open works, the transfer with what a failed one leaves behind, and the
+cleanup are inputs. `nativeOpen` states what is assumed
 about `MPI_File_open` and `H5Fcreate`: with the exclusive flag, an existing file is refused and not
 changed. An HDF5 append opens the file twice, and one input decides both opens. In an HDF5 read,
 the model reports a mismatch of the scalar attributes (version, ranks, type and width) after the

@@ -62,7 +62,10 @@ def hintSizes : Std.Usize → List (Std.Usize × Std.Usize) →
     | .Ok next => hintSizes next rest
     | .Err e => ok (.Err e)
 
-/-- `options.rs::agree_controls`'s descriptor size: the base, then one step per hint. -/
+/-- Hand-written Lean mirror (F10) of the descriptor size loop of `options.rs::agree_controls`:
+the base kernel, then one hint kernel per hint. Kernel-level for the pending ledger rows
+`IoControls.optionsControlSize` and `Agreement.Controls.size`; not a refinement of the production
+wrapper. -/
 def descriptorSize (extra_len : Std.Usize) (hints : List (Std.Usize × Std.Usize)) :
     Result (core.result.Result Std.Usize MpiProtocolKernelError) := do
   let base ← options_descriptor_base_size extra_len
@@ -102,7 +105,9 @@ private theorem options_hintSizes_spec (size : Std.Usize) (hints : List (Std.Usi
       · omega
       · rfl
 
-theorem options_descriptor_size_bounded (extra_len : Std.Usize)
+/-- Kernel-level (F10): the mirror `descriptorSize`'s base and hint kernels bounded by
+`optionsDescriptorSize`, pending 8f. -/
+theorem descriptor_size_mirror_bounded (extra_len : Std.Usize)
     (hints : List (Std.Usize × Std.Usize)) :
     ∃ r, descriptorSize extra_len hints = ok r ∧
       resultVal (·.val) r =
@@ -127,14 +132,16 @@ theorem options_descriptor_size_bounded (extra_len : Std.Usize)
     · omega
     · rfl
 
-theorem options_descriptor_size_refines_preAgreement (extra_len : Std.Usize)
+/-- Kernel-level (F10): the mirror `descriptorSize` matches the pre-agreement model
+`optionsControlSize`, pending 8f. -/
+theorem descriptor_size_mirror_matches_preAgreement (extra_len : Std.Usize)
     (hints : List (Std.Usize × Std.Usize)) :
     ∃ r, descriptorSize extra_len hints = ok r ∧
       resultVal (·.val) r =
         match optionsControlSize extra_len.val (hints.map fun h => (h.1.val, h.2.val)) with
         | some size => .Ok size
         | none => .Err .DescriptorSizeLimit := by
-  obtain ⟨r, hr, hvalue⟩ := options_descriptor_size_bounded extra_len hints
+  obtain ⟨r, hr, hvalue⟩ := descriptor_size_mirror_bounded extra_len hints
   refine ⟨r, hr, ?_⟩
   rw [hvalue]
   unfold optionsControlSize
@@ -272,7 +279,9 @@ theorem named_catalog_add_entry_len_spec (current : Std.U64)
   apply wp_spec_to_exists; unfold named_catalog_add_entry_len catalogEntryBytes; step*
   all_goals simp_all only [cast_u64_val]; kernel_result_finish [resultVal]
 
-/-- The entry loop of `named_mpi.rs::encode_catalog`. -/
+/-- Hand-written Lean mirror (F10) of the entry loop of `named_mpi.rs::encode_catalog`, calling the
+extracted per-entry length kernel. Kernel-level for the pending ledger row `NamedScan.encodeCatalog`
+(8b), not a refinement of the production wrapper. -/
 def catalogLen : Std.U64 → List (Std.Usize × Std.Usize × Std.Usize) →
     Result (core.result.Result Std.U64 MpiProtocolKernelError)
   | total, [] => ok (.Ok total)
@@ -330,9 +339,10 @@ private theorem catalog_fold (rs : List NamedScan.Record)
       split_ifs at v0 with hle
       simp only [core.result.Result.Err.injEq] at v0
       exact ⟨_, rfl, v0, by omega⟩
-/-- With record ranks within `usize`, the entry fold succeeds exactly when
-`NamedScan.encodeCatalog` does, with the wire length; both fail on the same catalogs. -/
-theorem named_catalog_entry_len_refines_namedScan (rs : List NamedScan.Record)
+/-- Kernel-level (F10): the mirror `catalogLen` succeeds exactly when
+`NamedScan.encodeCatalog` does, with the wire length; both fail on the same catalogs. It does not
+refine `named_mpi::encode_catalog`; the ledger rows stay pending for 8b. -/
+theorem catalog_len_mirror_matches_namedScan (rs : List NamedScan.Record)
     (entries : List (Std.Usize × Std.Usize × Std.Usize))
     (shape : entries.map (fun e => (e.1.val, e.2.1.val, e.2.2.val)) =
       rs.map fun r => (r.fields.name.length, r.fields.global.length, r.fields.extra.length))

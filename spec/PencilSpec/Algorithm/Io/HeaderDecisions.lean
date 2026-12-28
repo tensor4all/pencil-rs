@@ -12,10 +12,28 @@ open PencilSpec.Algorithm.Io.IoSession.NamedScan (wordMax)
 
 variable {n : ℕ}
 
-/-- The errors of a header check. -/
+/-- The public `CatalogError::Malformed` reasons of `read_mpi_catalog`, with the exact public
+strings of `CatalogMalformed.text`. -/
+inductive CatalogMalformed where
+  | size | header | headerBounds | type | tail | grid | shape | shapeGridPermutation
+  deriving DecidableEq
+
+def CatalogMalformed.text : CatalogMalformed → String
+  | .size => "size"
+  | .header => "header"
+  | .headerBounds => "header bounds"
+  | .type => "type"
+  | .tail => "tail"
+  | .grid => "grid"
+  | .shape => "shape"
+  | .shapeGridPermutation => "shape/grid/permutation"
+
+/-- The errors of a header check. A retired scalar keeps its original code; a catalog malformed
+header keeps its exact public reason. -/
 inductive HeaderError where
-  | unsupportedScalar
+  | unsupportedScalar (code : ℕ)
   | failed (failure : Failure)
+  | malformed (reason : CatalogMalformed)
   deriving DecidableEq
 
 abbrev Check := Except HeaderError Unit
@@ -23,17 +41,19 @@ abbrev Check := Except HeaderError Unit
 /-- A failed check as an outcome of `PublicHeaderDecision`. The other failures are not outcomes. -/
 def scalarOutcome : Check → Option ScalarOutcome
   | .ok _ => some .decode
-  | .error .unsupportedScalar => some .unsupportedScalar
+  | .error (.unsupportedScalar _) => some .unsupportedScalar
   | .error (.failed .invalidFile) => some .invalidFile
   | .error (.failed .incompleteFile) => some .incompleteFile
   | .error (.failed .metadataMismatch) => some .metadataMismatch
   | .error _ => none
 
-/-- A check as an outcome of `CommitContract`. An unsupported scalar is not an outcome. -/
+/-- A check as an outcome of `CommitContract`. An unsupported scalar is not an outcome; a
+catalog malformed reason is the catalog's malformed header. -/
 def failureOutcome : Check → Option (Option Failure)
   | .ok _ => some none
   | .error (.failed e) => some (some e)
-  | .error .unsupportedScalar => none
+  | .error (.unsupportedScalar _) => none
+  | .error (.malformed _) => some (some .malformedHeader)
 
 /-- `if !ok { return Err(e) }` -/
 def require (ok : Bool) (e : HeaderError) : Check := if ok then .ok () else .error e
@@ -58,13 +78,13 @@ def acceptCommit (word : ℕ) : Check :=
 /-- `ScalarType::decode`, then `is_retired_scalar_code`, which ignores the width. -/
 def checkType (code width : ℕ) : Check :=
   if supported.lookup code = some width then .ok ()
-  else if (retired.lookup code).isSome then .error .unsupportedScalar
+  else if (retired.lookup code).isSome then .error (.unsupportedScalar code)
   else .error (.failed .invalidFile)
 
 lemma checkType_eq (fmt : Format) (flat : fmt ≠ .namedMpi) (code width : ℕ) :
     checkType code width = match PublicScalarCodes fmt code width with
       | .supported => .ok ()
-      | .retired => .error .unsupportedScalar
+      | .retired => .error (.unsupportedScalar code)
       | .unknown => .error (.failed .invalidFile) := by
   rw [← scalarStatus_refines_spec]
   unfold checkType scalarStatusImpl
@@ -90,6 +110,9 @@ prefix. The reader cuts them by the declared ranks, so in a stored file they hav
 The structure does not enforce that. -/
 structure V1File where
   size : ℕ
+  /-- The target's `usize::MAX`. `read_mpi_catalog` converts the native size to `usize`, and
+  `v1_declared_header_len` the declared header length; a 32-bit target has `2 ^ 32 - 1`. -/
+  usizeMax : ℕ := 2 ^ 64 - 1
   magicOk : Bool
   version : ℕ
   commit : ℕ
@@ -257,43 +280,128 @@ theorem read_fileContract (f : V1File) (view : Requested)
       · simp [head, h, not_lt.mpr h.le, MpiFileContract]
       · simp [head, h, MpiFileContract]
 
-/-- `read_mpi_catalog`: `v1_header_len`, then `decode_v1_catalog`. The type comes before the offset,
-the payload end before the arrays, and every defect except a retired type is `Malformed`. -/
+/-- `read_mpi_catalog`: the file-size conversion, then `v1_header_len` (identity, then the
+declared-length conversion to `usize`, then the declared-length bounds), then `decode_v1_catalog`. In the catalog mode the scalar type comes before
+the payload offset, the payload end before the arrays, and the catalog array validation reports
+writer-grid overflow, then shape overflow, then the combined defect. Every defect is its public
+`CatalogError::Malformed` reason, a retired scalar keeps its code, and the bounds and size errors are
+not collapsed into `Malformed("header")`. The composed wrapper (agreements, native reads and
+allocations) stays pending for 11g. -/
 def catalog (f : V1File) : Check := do
-  require (decide (96 ≤ f.size)) (.failed .malformedHeader)
+  require (decide (f.size ≤ f.usizeMax)) (.malformed .size)
+  require (decide (96 ≤ f.size)) (.malformed .header)
   identity
+  require (decide (f.headerLen ≤ f.usizeMax)) (.malformed .header)
   require (decide (96 ≤ f.headerLen ∧ f.headerLen ≤ 1024 * 1024 ∧ f.headerLen ≤ f.size))
-    (.failed .malformedHeader)
-  identity
+    (.malformed .headerBounds)
   require (decide (f.rank + f.extraRank ≤ 1024 ∧ f.gridRank ≤ 1024 ∧ f.rank ≠ 0 ∧ f.gridRank ≠ 0))
-    (.failed .malformedHeader)
-  require f.lengthOk (.failed .malformedHeader)
+    (.malformed .headerBounds)
+  require (decide (f.headerLen = 96 + 8 * (f.rank + f.extraRank + f.gridRank + f.rank)))
+    (.malformed .headerBounds)
   match checkType f.code f.width with
-    | .error (.failed _) => .error (.failed .malformedHeader)
-    | other => other
-  require (f.payloadOffset == f.headerLen) (.failed .malformedHeader)
-  require f.reservedOk (.failed .malformedHeader)
-  require (decide (f.payloadOffset + f.payloadBytes = f.size)) (.failed .malformedHeader)
-  require f.arraysOk (.failed .malformedHeader)
+    | .ok () => pure ()
+    | .error (.unsupportedScalar code) => throw (.unsupportedScalar code)
+    | .error _ => throw (.malformed .type)
+  require (f.payloadOffset == f.headerLen) (.malformed .tail)
+  require f.reservedOk (.malformed .tail)
+  require (decide (f.payloadOffset + f.payloadBytes = f.size)) (.malformed .tail)
+  let gridOverflow := (checkedPrefixProduct wordMax 1 f.grid).isNone
+  let gridInvalid := f.grid.isEmpty ∨ f.grid.length > f.global.length ∨ 0 ∈ f.grid
+  let globalProduct := elementCountImpl wordMax f.global
+  let payloadProduct := elementCountImpl wordMax (f.global ++ f.extra)
+  let payloadElements := payloadProduct.isNone
+  let globalOverflow := !f.global.isEmpty ∧ 0 ∉ f.global ∧ globalProduct.isNone
+  let payloadMatches := payloadProduct.any fun count =>
+    decide (count * f.width ≤ wordMax ∧ count * f.width = f.payloadBytes)
+  if gridOverflow then throw (.malformed .grid)
+  else if payloadElements ∨ globalOverflow then throw (.malformed .shape)
+  else if (f.global.isEmpty ∨ globalProduct.isNone ∨
+      !isPermutationImpl f.global.length f.perm ∨ gridInvalid ∨ !payloadMatches) then
+    throw (.malformed .shapeGridPermutation)
+  else pure ()
 where
   identity : Check := do
-    require f.magicOk (.failed .malformedHeader)
-    require (f.version == 4) (.failed .malformedHeader)
-    require (commitState f.commit == .committed) (.failed .malformedHeader)
+    require f.magicOk (.malformed .header)
+    require (f.version == 4) (.malformed .header)
+    require (commitState f.commit == .committed) (.malformed .header)
+
+
+/-- A file whose catalog checks all pass, including the array validation, returns `ok ()`. -/
+private theorem catalog_ok_of_arrays (f : V1File) (hsize : f.size ≤ f.usizeMax)
+    (hmagic : f.magicOk = true) (hversion : f.version = 4)
+    (hcommit : commitState f.commit = .committed) (hsize96 : 96 ≤ f.size)
+    (hdecl : 96 ≤ f.headerLen ∧ f.headerLen ≤ 1024 * 1024 ∧ f.headerLen ≤ f.size)
+    (hranks : f.rank + f.extraRank ≤ 1024 ∧ f.gridRank ≤ 1024 ∧ f.rank ≠ 0 ∧ f.gridRank ≠ 0)
+    (hlen : f.headerLen = 96 + 8 * (f.rank + f.extraRank + f.gridRank + f.rank))
+    (htype : checkType f.code f.width = .ok ())
+    (hoff : f.payloadOffset = f.headerLen) (hres : f.reservedOk = true)
+    (htail : f.payloadOffset + f.payloadBytes = f.size)
+    (harrays : f.arraysOk = true) :
+    f.catalog = .ok () := by
+  have hNonempty : f.global.isEmpty = false := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  have hGlobalSome : (elementCountImpl wordMax f.global).isSome = true := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  have hGridNonempty : f.grid.isEmpty = false := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  have hGridLen : f.grid.length ≤ f.global.length := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  have hGridPos : ∀ x ∈ f.grid, 0 < x := by
+    have hall : f.grid.all (fun x => decide (0 < x)) = true := by
+      by_contra h; simp [V1File.arraysOk, h] at harrays
+    simpa [List.all_eq_true] using hall
+  have hGridProd : f.grid.prod ≤ wordMax := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  have hPerm : isPermutationImpl f.global.length f.perm = true := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  have hPayloadAny : (elementCountImpl wordMax (f.global ++ f.extra)).any (fun count =>
+      decide (count * f.width ≤ wordMax) && decide (count * f.width = f.payloadBytes)) = true := by
+    by_contra h; simp [V1File.arraysOk, h] at harrays
+  cases hp : elementCountImpl wordMax (f.global ++ f.extra) with
+  | none => simp [hp] at hPayloadAny
+  | some count =>
+  have hCountOk : count * f.width ≤ wordMax ∧ count * f.width = f.payloadBytes := by
+    simpa [hp] using hPayloadAny
+  cases hg : elementCountImpl wordMax f.global with
+  | none => simp [hg] at hGlobalSome
+  | some g =>
+  have hnz : 0 ∉ f.grid := by
+    intro mem; have := hGridPos 0 mem; omega
+  have hGridCP : checkedPrefixProduct wordMax 1 f.grid = some f.grid.prod := by
+    have hcp := checkedPrefix_eq (cap := wordMax) (acc := 1)
+      (show 1 ≤ wordMax by unfold wordMax; omega) hnz
+    rw [one_mul, ite_eq_left hGridProd] at hcp
+    exact hcp
+  have hTail' : f.headerLen + f.payloadBytes = f.size := by omega
+  have hPayloadFalse : (!(decide (count * f.width ≤ wordMax ∧
+      count * f.width = f.payloadBytes))) = false := by
+    have hd : decide (count * f.width ≤ wordMax ∧ count * f.width = f.payloadBytes) = true :=
+      decide_eq_true hCountOk
+    rw [hd]; rfl
+  have hGridNotGt : ¬ f.grid.length > f.global.length := not_lt.mpr hGridLen
+  unfold catalog catalog.identity
+  simp only [decide_eq_true hsize, decide_eq_true (hdecl.2.2.trans hsize), hmagic, hversion, hcommit, decide_eq_true hsize96,
+    decide_eq_true hdecl, decide_eq_true hranks, decide_eq_true hlen, htype,
+    require_true, hoff, beq_self_eq_true, hres, decide_eq_true hTail',
+    hGridCP, hp, hg, Option.isNone_some, Bool.false_eq_true, ↓reduceIte,
+    Bool.not_false, Bool.not_true, hNonempty, hGridNonempty, hPerm, hGridNotGt,
+    hnz, hPayloadFalse, Option.any_some, or_false, and_false, pure]
+  rfl
 
 /-- **`CommitContract`** for the MPI v1 reader and its catalog: a file that is right except for its
-marker. The catalog also needs a nonzero rank and grid rank. -/
+marker. The catalog also needs a nonzero rank and grid rank and a size that converts to `usize`. -/
 theorem commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     (type : PublicScalarCodes .mpiV1 f.code f.width = .supported)
     (asked : f.matchesView view = true) (ranks : f.rank ≠ 0 ∧ f.gridRank ≠ 0) :
     (∃ o, failureOutcome (f.read view) = some o ∧ CommitContract .mpiV1 (commitState f.commit) o) ∧
-    ∃ o, failureOutcome f.catalog = some o ∧
-      CommitContract .mpiV1Catalog (commitState f.commit) o := by
+    (f.size ≤ f.usizeMax → ∃ o, failureOutcome f.catalog = some o ∧
+      CommitContract .mpiV1Catalog (commitState f.commit) o) := by
   have ok : checkType f.code f.width = .ok () := by rw [checkType_eq .mpiV1 (by decide), type]
   constructor
   · rw [f.read_sound view sound fun _ => asked, ok]
     unfold acceptCommit
     cases commitState f.commit <;> exact ⟨_, rfl, rfl⟩
+  intro sizeFits
   unfold defect at sound
   split_ifs at sound with h1 h2 h3 h4 h5 h6
   simp only [Bool.not_eq_true', Bool.not_eq_false, Bool.and_eq_true] at h2 h4
@@ -304,11 +412,34 @@ theorem commitContract (f : V1File) (view : Requested) (sound : f.defect = none)
     ⟨l.1 ▸ Nat.le_add_right _ _, l.2, not_lt.mp h3⟩
   have bounds : f.rank + f.extraRank ≤ 1024 ∧ f.gridRank ≤ 1024 ∧ f.rank ≠ 0 ∧ f.gridRank ≠ 0 :=
     ⟨r.1, r.2.trans ((Nat.le_add_right _ _).trans r.1), ranks⟩
-  unfold catalog catalog.identity
-  simp only [magic, version, length, offset, h4.1, h4.2, ok, require_true,
-    decide_eq_true (not_lt.mp h1), decide_eq_true declared, decide_eq_true bounds,
-    decide_eq_true (le_antisymm (not_lt.mp h5) (not_lt.mp h6))]
-  cases commitState f.commit <;> exact ⟨_, rfl, rfl⟩
+  have hoff : f.payloadOffset = f.headerLen := by
+    exact beq_iff_eq.mp (by simpa using offset)
+  have hver : f.version = 4 := beq_iff_eq.mp version
+  have htail : f.payloadOffset + f.payloadBytes = f.size := le_antisymm (not_lt.mp h5) (not_lt.mp h6)
+  cases hmark : commitState f.commit with
+  | committed =>
+    have hcat := catalog_ok_of_arrays f sizeFits magic hver hmark (not_lt.mp h1) declared bounds
+      l.1 ok hoff h4.1 htail h4.2
+    rw [hcat]
+    exact ⟨none, rfl, rfl⟩
+  | incomplete =>
+    have hreq : (Marker.incomplete == Marker.committed) = false := by decide
+    have hcat : f.catalog = .error (.malformed .header) := by
+      unfold catalog catalog.identity
+      simp only [decide_eq_true sizeFits, magic, version, decide_eq_true (not_lt.mp h1), require_true,
+        hmark, hreq]
+      rfl
+    rw [hcat]
+    exact ⟨some .malformedHeader, rfl, rfl⟩
+  | invalid =>
+    have hreq : (Marker.invalid == Marker.committed) = false := by decide
+    have hcat : f.catalog = .error (.malformed .header) := by
+      unfold catalog catalog.identity
+      simp only [decide_eq_true sizeFits, magic, version, decide_eq_true (not_lt.mp h1), require_true,
+        hmark, hreq]
+      rfl
+    rw [hcat]
+    exact ⟨some .malformedHeader, rfl, rfl⟩
 
 end V1File
 
@@ -386,7 +517,7 @@ def matchesView (a : Attributes) (view : Requested) : Bool :=
 /-- `serial_hdf5::validate_metadata`: a retired type, the other scalar attributes, the marker, then
 the shapes. -/
 def readSerial (a : Attributes) (view : Requested) : Check := do
-  require (!(a.version == 4 && (retired.lookup a.code).isSome)) .unsupportedScalar
+  require (!(a.version == 4 && (retired.lookup a.code).isSome)) (.unsupportedScalar a.code)
   require (a.matchesView view) (.failed .metadataMismatch)
   acceptCommit a.commit
   require a.shapesOk (.failed .metadataMismatch)
@@ -397,7 +528,7 @@ variable [NeZero n]
 /-- `hdf5_io::read_schema_metadata` on rank `r` of `n`. `agree_bytes` has made the attributes equal
 on all ranks. `metadata_gate` combines the local results. -/
 def readParallel (a : Attributes) (view : Requested) (r : Fin n) : Check := do
-  require (!(a.version == 4 && (retired.lookup a.code).isSome)) .unsupportedScalar
+  require (!(a.version == 4 && (retired.lookup a.code).isSome)) (.unsupportedScalar a.code)
   let scalars := a.matchesView view && decide (a.extraRank ≤ 1024)
   let commit : Option Failure := match acceptCommit a.commit with
     | .error (.failed e) => some e
@@ -430,7 +561,7 @@ theorem readParallel_eq (a : Attributes) (view : Requested) (bound : view.extra.
   unfold readParallel readSerial
   dsimp only
   rw [rank, gate, gate]
-  cases require _ HeaderError.unsupportedScalar with
+  cases require _ (HeaderError.unsupportedScalar a.code) with
   | error _ => rfl
   | ok _ =>
     unfold acceptCommit

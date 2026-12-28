@@ -32,10 +32,10 @@ lemma compatible_self : Compatible 7 (member [2]) (member [2]) :=
 lemma incompatible_extra (extra : List ℕ) (h : extra ≠ [2]) :
     ¬ Compatible 7 (member [2]) (member extra) := fun c => h c.2.2.1.symm
 
-theorem prepare_accepted (r : Fin 2) : prepare (fun _ => call) r = .ok [2, 2] := by
+theorem prepare_accepted (r : Fin 2) : prepare true (fun _ => call) r = .ok [2, 2] := by
   have flags := flags_eq (fun _ => call) (fun _ _ => true)
     fun _ _ => ⟨fun _ => compatible_self, fun _ => rfl⟩
-  change prepareMembers (fun _ => call) r = _
+  change prepareMembers true (fun _ => call) r = _
   unfold prepareMembers
   rw [flags]
   revert r; decide +kernel
@@ -43,12 +43,12 @@ theorem prepare_accepted (r : Fin 2) : prepare (fun _ => call) r = .ok [2, 2] :=
 /-- An empty collection. Member 1 of rank 1 with another extra shape: both ranks report index 1. A
 size limit on rank 1. Another path on rank 1. -/
 theorem prepare_rejected :
-    (∀ r : Fin 2, prepare (fun _ => (⟨81, some [47, 97], 10, 8, 7, Fin.elim0, none, true, true,
+    (∀ r : Fin 2, prepare true (fun _ => (⟨81, some [47, 97], 10, 8, 7, Fin.elim0, none, true, true,
       true⟩ : Call 1 0 0)) r = .error .empty) ∧
-    (∀ r, prepare ![call, { call with members := ![member [2], member [3]] }] r =
+    (∀ r, prepare true ![call, { call with members := ![member [2], member [3]] }] r =
       .error (.incompatible 1)) ∧
-    (∀ r, prepare ![call, { call with shape := some .byteLimit }] r = .error (.io .sizeLimit)) ∧
-    ∀ r, prepare ![call, { call with path := some [47, 98] }] r =
+    (∀ r, prepare true ![call, { call with shape := some .byteLimit }] r = .error (.io .sizeLimit)) ∧
+    ∀ r, prepare true ![call, { call with path := some [47, 98] }] r =
       .error (.io .collectiveDescriptorMismatch) := by
   refine ⟨fun _ => rfl, ?_, ?_, ?_⟩
   · have flags := flags_eq ![call, { call with members := ![member [2], member [3]] }]
@@ -59,24 +59,58 @@ theorem prepare_rejected :
           | exact ⟨fun _ => compatible_self, fun _ => rfl⟩
           | exact ⟨fun h => (by cases h), fun h => (incompatible_extra [3] (by decide) h).elim⟩)
     intro r
-    change prepareMembers _ r = _
+    change prepareMembers true _ r = _
     unfold prepareMembers
     rw [flags]
     revert r; decide +kernel
   · have flags := flags_eq ![call, { call with shape := some .byteLimit }] (fun _ _ => true)
       (by intro s i; fin_cases s <;> exact ⟨fun _ => compatible_self, fun _ => rfl⟩)
     intro r
-    change prepareMembers _ r = _
+    change prepareMembers true _ r = _
     unfold prepareMembers
     rw [flags]
     revert r; decide +kernel
   · have flags := flags_eq ![call, { call with path := some [47, 98] }] (fun _ _ => true)
       (by intro s i; fin_cases s <;> exact ⟨fun _ => compatible_self, fun _ => rfl⟩)
     intro r
-    change prepareMembers _ r = _
+    change prepareMembers true _ r = _
     unfold prepareMembers
     rw [flags]
     revert r; decide +kernel
+
+/-- A payload preflight (`preflight = true`) uses `agree_prepared`, so a byte-limit failure on one
+rank is `sizeLimit` on every rank. The HDF5 branch (`preflight = false`) uses `agree_local`: the
+failing rank keeps its own `sizeLimit`, while a rank without a local failure gets
+`collectivePrecondition`. -/
+theorem prepare_hdf5_local_agreement :
+    prepare false ![call, { call with shape := some .byteLimit }] (0 : Fin 2) =
+      .error (.io .collectivePrecondition) ∧
+    prepare false ![call, { call with shape := some .byteLimit }] (1 : Fin 2) =
+      .error (.io .sizeLimit) ∧
+    prepare true ![call, { call with shape := some .byteLimit }] (0 : Fin 2) =
+      .error (.io .sizeLimit) ∧
+    prepare false (fun _ : Fin 2 => call) (0 : Fin 2) = .ok [2, 2] := by
+  have flags := flags_eq ![call, { call with shape := some .byteLimit }] (fun _ _ => true)
+    (by intro s i; fin_cases s <;> exact ⟨fun _ => compatible_self, fun _ => rfl⟩)
+  have flagsCall := flags_eq (fun _ : Fin 2 => call) (fun _ _ => true)
+    (by intro s i; exact ⟨fun _ => compatible_self, fun _ => rfl⟩)
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · change prepareMembers false ![call, { call with shape := some .byteLimit }] (0 : Fin 2) = _
+    unfold prepareMembers
+    rw [flags]
+    decide +kernel
+  · change prepareMembers false ![call, { call with shape := some .byteLimit }] (1 : Fin 2) = _
+    unfold prepareMembers
+    rw [flags]
+    decide +kernel
+  · change prepareMembers true ![call, { call with shape := some .byteLimit }] (0 : Fin 2) = _
+    unfold prepareMembers
+    rw [flags]
+    decide +kernel
+  · change prepareMembers false (fun _ : Fin 2 => call) (0 : Fin 2) = _
+    unfold prepareMembers
+    rw [flagsCall]
+    decide +kernel
 
 end Prepare
 
@@ -132,41 +166,53 @@ def onMpi {β : Type} (program : Program (MpiFile ℕ) β) (before : Option (Mpi
 def one : Option (MpiFile ℕ) := some ⟨[("a", 1)], false⟩
 
 theorem mpi_accepted :
-    onMpi (mpiWrite false "a" 1 {}) none = (.ok (), some [("a", 1)]) ∧
-    onMpi (mpiWrite true "b" 2 {}) one = (.ok (), some [("a", 1), ("b", 2)]) ∧
-    onMpi (mpiRead "a" {}) one = (.ok 1, some [("a", 1)]) := by
+    onMpi (mpiWrite 2 false "a" 1 {}) none = (.ok (), some [("a", 1)]) ∧
+    onMpi (mpiWrite 2 true "b" 2 {}) one = (.ok (), some [("a", 1), ("b", 2)]) ∧
+    onMpi (mpiRead 2 "a" {}) one = (.ok 1, some [("a", 1)]) := by
   decide +kernel
 
 /-- An empty name, a create over a file, an append without a file, to a damaged tail and under a
 used name, a failed transfer that leaves a tail, a failure after the commit, and a missing name. -/
 theorem mpi_rejected :
-    onMpi (mpiWrite false "" 1 {}) none = (.error .invalidName, none) ∧
-    onMpi (mpiWrite false "a" 2 {}) one =
+    onMpi (mpiWrite 2 false "" 1 {}) none = (.error .invalidName, none) ∧
+    onMpi (mpiWrite 2 false "a" 2 {}) one =
       (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
-    onMpi (mpiWrite true "a" 2 {}) none = (.error (.io .collectivePrecondition), none) ∧
-    onMpi (mpiWrite true "b" 2 {}) (some ⟨[("a", 1)], true⟩) =
+    onMpi (mpiWrite 2 true "a" 2 {}) none = (.error (.io .collectivePrecondition), none) ∧
+    onMpi (mpiWrite 2 true "b" 2 {}) (some ⟨[("a", 1)], true⟩) =
       (.error .invalidTail, some [("a", 1)]) ∧
-    onMpi (mpiWrite true "a" 2 {}) one = (.error .duplicateName, some [("a", 1)]) ∧
-    onMpi (mpiWrite true "b" 2 { transfer := .error .collectivePrecondition, image := .incomplete })
+    onMpi (mpiWrite 2 true "a" 2 {}) one = (.error .duplicateName, some [("a", 1)]) ∧
+    onMpi (mpiWrite 2 true "b" 2 { transfer := .error .collectivePrecondition, image := .incomplete })
       one = (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
-    onMpi (mpiWrite true "b" 2 { cleanup := .error .collectivePrecondition }) one =
+    onMpi (mpiWrite 2 true "b" 2 { cleanup := .error .collectivePrecondition }) one =
       (.error (.io .collectivePrecondition), some [("a", 1), ("b", 2)]) ∧
-    onMpi (mpiRead "b" {}) one = (.error .notFound, some [("a", 1)]) := by
+    onMpi (mpiRead 2 "b" {}) one = (.error .notFound, some [("a", 1)]) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
+/-- The five-word header agreement comes first, then a zero count is `Empty`, then `checkName`;
+each error leaves the file unchanged. -/
+theorem named_order :
+    onMpi (mpiWrite 0 false "" 1 { headerOk := false }) none =
+      (.error (.io .collectiveDescriptorMismatch), none) ∧
+    onMpi (mpiWrite 0 false "" 1 {}) none = (.error .empty, none) ∧
+    onMpi (mpiWrite 1 false "" 1 {}) none = (.error .invalidName, none) ∧
+    onMpi (mpiRead 0 "" {}) one = (.error .empty, some [("a", 1)]) ∧
+    onMpi (mpiRead 1 "a" { headerOk := false }) one =
+      (.error (.io .collectiveDescriptorMismatch), some [("a", 1)]) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
 /-- A read with an empty name, a read of a present record that fails before the open, at the open,
 in the transfer or in the cleanup, and a read without a file. -/
 theorem mpiRead_rejected :
-    onMpi (mpiRead "" {}) one = (.error .invalidName, some [("a", 1)]) ∧
-    onMpi (mpiRead "a" { prepared := .error .sizeLimit }) one =
+    onMpi (mpiRead 2 "" {}) one = (.error .invalidName, some [("a", 1)]) ∧
+    onMpi (mpiRead 2 "a" { prepared := .error .sizeLimit }) one =
       (.error (.io .sizeLimit), some [("a", 1)]) ∧
-    onMpi (mpiRead "a" { opens := false }) one =
+    onMpi (mpiRead 2 "a" { opens := false }) one =
       (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
-    onMpi (mpiRead "a" { transfer := .error .metadataMismatch }) one =
+    onMpi (mpiRead 2 "a" { transfer := .error .metadataMismatch }) one =
       (.error (.io .metadataMismatch), some [("a", 1)]) ∧
-    onMpi (mpiRead "a" { cleanup := .error .collectivePrecondition }) one =
+    onMpi (mpiRead 2 "a" { cleanup := .error .collectivePrecondition }) one =
       (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
-    onMpi (mpiRead "a" {}) none = (.error (.io .collectivePrecondition), none) := by
+    onMpi (mpiRead 2 "a" {}) none = (.error (.io .collectivePrecondition), none) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
 /-- The result and the committed datasets after a call on an HDF5 file. -/
@@ -179,39 +225,48 @@ def dataset : Dataset ℕ := ⟨hexLink "a", "a", true, 1⟩
 
 theorem hdf5_accepted :
     hexLink "a/" = [54, 49, 50, 102] ∧
-    onHdf5 (hdf5Write false "a" 1 {}) none = (.ok (), some [("a", 1)]) ∧
-    onHdf5 (hdf5Write true "b" 2 {}) (some [dataset]) = (.ok (), some [("a", 1), ("b", 2)]) ∧
-    onHdf5 (hdf5Read "a" {}) (some [dataset]) = (.ok 1, some [("a", 1)]) := by
+    onHdf5 (hdf5Write 2 false "a" 1 {}) none = (.ok (), some [("a", 1)]) ∧
+    onHdf5 (hdf5Write 2 true "b" 2 {}) (some [dataset]) = (.ok (), some [("a", 1), ("b", 2)]) ∧
+    onHdf5 (hdf5Read 2 "a" {}) (some [dataset]) = (.ok 1, some [("a", 1)]) := by
   decide +kernel
 
 /-- A create over a file, an append under a used name (also of an uncommitted dataset), a missing
 name, another original name under the link, and an uncommitted dataset. -/
 theorem hdf5_rejected :
-    onHdf5 (hdf5Write false "a" 2 {}) (some [dataset]) =
+    onHdf5 (hdf5Write 2 false "a" 2 {}) (some [dataset]) =
       (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
-    onHdf5 (hdf5Write true "a" 2 {}) (some [dataset]) = (.error .duplicateName, some [("a", 1)]) ∧
-    onHdf5 (hdf5Write true "a" 2 {}) (some [{ dataset with committed := false }]) =
+    onHdf5 (hdf5Write 2 true "a" 2 {}) (some [dataset]) = (.error .duplicateName, some [("a", 1)]) ∧
+    onHdf5 (hdf5Write 2 true "a" 2 {}) (some [{ dataset with committed := false }]) =
       (.error .duplicateName, some []) ∧
-    onHdf5 (hdf5Read "b" {}) (some [dataset]) = (.error .notFound, some [("a", 1)]) ∧
-    onHdf5 (hdf5Read "a" {}) (some [{ dataset with name := "b" }]) =
+    onHdf5 (hdf5Read 2 "b" {}) (some [dataset]) = (.error .notFound, some [("a", 1)]) ∧
+    onHdf5 (hdf5Read 2 "a" {}) (some [{ dataset with name := "b" }]) =
       (.error (.io .metadataMismatch), some [("b", 1)]) ∧
-    onHdf5 (hdf5Read "a" {}) (some [{ dataset with committed := false }]) =
+    onHdf5 (hdf5Read 2 "a" {}) (some [{ dataset with committed := false }]) =
       (.error (.io .incompleteFile), some []) := by
   refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
 
 /-- The steps that `hdf5_rejected` leaves out: an empty name, an append without a file, a failed
 transfer that leaves an uncommitted dataset, a failure after the commit, and a failed read. -/
 theorem hdf5_steps_rejected :
-    onHdf5 (hdf5Write false "" 1 {}) none = (.error .invalidName, none) ∧
-    onHdf5 (hdf5Write true "b" 2 {}) none = (.error (.io .collectivePrecondition), none) ∧
-    onHdf5 (hdf5Write true "b" 2
+    onHdf5 (hdf5Write 2 false "" 1 {}) none = (.error .invalidName, none) ∧
+    onHdf5 (hdf5Write 2 true "b" 2 {}) none = (.error (.io .collectivePrecondition), none) ∧
+    onHdf5 (hdf5Write 2 true "b" 2
       { transfer := .error .collectivePrecondition, image := .incomplete }) (some [dataset]) =
       (.error (.io .collectivePrecondition), some [("a", 1)]) ∧
-    onHdf5 (hdf5Write true "b" 2 { cleanup := .error .collectivePrecondition }) (some [dataset]) =
+    onHdf5 (hdf5Write 2 true "b" 2 { cleanup := .error .collectivePrecondition }) (some [dataset]) =
       (.error (.io .collectivePrecondition), some [("a", 1), ("b", 2)]) ∧
-    onHdf5 (hdf5Read "a" { transfer := .error .metadataMismatch }) (some [dataset]) =
+    onHdf5 (hdf5Read 2 "a" { transfer := .error .metadataMismatch }) (some [dataset]) =
       (.error (.io .metadataMismatch), some [("a", 1)]) := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> decide +kernel
+
+/-- The HDF5 named programs use the same header, count, name order. -/
+theorem named_order_hdf5 :
+    onHdf5 (hdf5Write 0 false "" 1 {}) none = (.error .empty, none) ∧
+    onHdf5 (hdf5Write 1 false "a" 1 { headerOk := false }) none =
+      (.error (.io .collectiveDescriptorMismatch), none) ∧
+    onHdf5 (hdf5Read 0 "" {}) (some [dataset]) =
+      (.error .empty, some [("a", 1)]) := by
+  refine ⟨?_, ?_, ?_⟩ <;> decide +kernel
 
 end Named
 
