@@ -444,4 +444,21 @@ theorem partition_owner_refines_spec
   have ho_eq : owner.val = u := huniq owner.val ⟨hlt_p, hlo, hhi⟩
   exact hc_eq.trans ho_eq.symm
 
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `partition_range_bounds` on every input: the two rejections, else `partStart`/`partEnd`. -/
+theorem partition_range_bounds_final (length parts coordinate : Std.Usize) :
+    ∃ r, partition_range_bounds length parts coordinate = ok r ∧
+      if parts.val = 0 then r = .Err PartitionKernelError.ZeroPartitions
+      else if parts.val ≤ coordinate.val then r = .Err PartitionKernelError.CoordinateOutOfBounds
+      else ∃ start «end» : Std.Usize, r = .Ok (start, «end») ∧
+        start.val = partStart length.val parts.val coordinate.val ∧
+        «end».val = partEnd length.val parts.val coordinate.val := by
+  by_cases h0 : parts.val = 0
+  · exact ⟨_, partition_range_bounds_zero_parts length parts coordinate h0, by simp [h0]⟩
+  by_cases hoob : parts.val ≤ coordinate.val
+  · exact ⟨_, partition_range_bounds_oob length parts coordinate (by omega) hoob, by simp [h0, hoob]⟩
+  obtain ⟨s, e, hok, hs, he⟩ := partition_range_bounds_spec length parts coordinate (by omega) (by omega)
+  exact ⟨_, hok, by simp only [h0, hoob, if_false]; exact ⟨s, e, rfl, hs, he⟩⟩
+
 end PencilSpec.Impl.Array.ScalarKernelRefinement

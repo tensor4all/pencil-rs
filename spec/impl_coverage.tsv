@@ -10,9 +10,9 @@ PencilSpec.Algorithm.Array.ArrayLayout.floorPartition1D	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.ArrayLayout.interEnd	vocab	-	-	result	all			-								proof vocabulary: interval/partition quantity (Rust routing uses Region.inter)
 PencilSpec.Algorithm.Array.ArrayLayout.interLen	vocab	-	-	result	all			-								proof vocabulary: interval/partition quantity (Rust routing uses Region.inter)
 PencilSpec.Algorithm.Array.ArrayLayout.interStart	vocab	-	-	result	all			-								proof vocabulary: interval/partition quantity (Rust routing uses Region.inter)
-PencilSpec.Algorithm.Array.ArrayLayout.partEnd	rust	pending	pencil_array::partition_range	result	all			-							0b
+PencilSpec.Algorithm.Array.ArrayLayout.partEnd	rust	refined	pencil_array::partition_range	result	all	PencilSpec.Impl.ScalarKernel.partition_range_bounds=crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds	crates/pencil-array/src/geometry.rs::partition_range -> crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds	pencil-array:default	PencilSpec.Impl.Array.ScalarKernelRefinement.partition_range_bounds_final				crates/pencil-array/src/tests/geometry.rs::partition_allows_empty_ranges_and_rejects_invalid_parts
 PencilSpec.Algorithm.Array.ArrayLayout.partLen	vocab	-	-	result	all			-								proof vocabulary: derived range length
-PencilSpec.Algorithm.Array.ArrayLayout.partStart	rust	pending	pencil_array::partition_range	result	all			-							0b
+PencilSpec.Algorithm.Array.ArrayLayout.partStart	rust	refined	pencil_array::partition_range	result	all	PencilSpec.Impl.ScalarKernel.partition_range_bounds=crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds	crates/pencil-array/src/geometry.rs::partition_range -> crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds	pencil-array:default	PencilSpec.Impl.Array.ScalarKernelRefinement.partition_range_bounds_final				crates/pencil-array/src/tests/geometry.rs::partition_allows_empty_ranges_and_rejects_invalid_parts
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.Concrete	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.GuardInvariant	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards.GuardLabel	vocab	-	-	result	all			-
