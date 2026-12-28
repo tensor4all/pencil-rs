@@ -9,15 +9,15 @@ variable {n : ℕ} [NeZero n] (p : Inputs n)
 /-- Reserve enough work in round one for either a gather, a packing pass or one complete retry. A
 failed mixed header resets `pc`, but not this budget. -/
 def measure : Stage n → ℕ
-  | .retry i => sumLength - i
-  | .rejected => sumLength + 1
+  | .retry i => sumLength p - i
+  | .rejected => sumLength p + 1
   | .blocks k => n - k
   | .seed => n + 1
   | .packing left => left.card + 1
-  | .check i => n + sumLength + 3 + (checks p - i)
+  | .check i => n + sumLength p + 3 + (checks p - i)
   | _ => 0
 
-private theorem after_bound : measure p (afterChecks p) < n + sumLength + 3 := by
+private theorem after_bound : measure p (afterChecks p) < n + sumLength p + 3 := by
   unfold afterChecks
   split
   · simp [measure]; omega
@@ -51,7 +51,7 @@ private theorem decreases {s t : Stage n} (hr : (protocol p).Reachable s)
     · simp only [measure]; omega
     · exact Nat.lt_of_lt_of_le (after_bound p) (Nat.le_add_right _ _)
   | retry i =>
-    have h : i < sumLength := safe.2
+    have h : i < sumLength p := safe.2
     simp [successors] at step
     rw [step.2]
     right

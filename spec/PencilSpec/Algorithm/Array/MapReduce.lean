@@ -30,12 +30,14 @@ structure Rank (α β : Type) where
   neutral : β
   related : Bool
 
-/-- Allocations that a rank attempts and that fail, with their error: the combined descriptor, the
-broadcast shape, stride table `i` (the inputs in order, then the output) and the rank partials.
-`buffers` says whether the two reduction buffers of `collective_descriptor` are allocated. -/
+/-- Allocations that a rank attempts and that fail, with their error: the `lengths` vector, the
+combined descriptor, the broadcast shape, stride table `i` (the inputs in order, then the output)
+and the rank partials. `buffers` says whether the two reduction buffers of `collective_descriptor`
+are allocated. -/
 structure Resources (k : ℕ) where
   usizeMax : ℕ
   usize_lt : usizeMax < 2 ^ 64
+  lengths : Fin k → Option Error
   descriptor : Fin k → Option Error
   buffers : Fin k → Bool
   shape : Fin k → Option Error
@@ -163,7 +165,7 @@ def prepareFixed (common : Bool) (r : Fin k) : Except Error Unit :=
 def manyLocal (s : Fin k) : Except Error ℕ :=
   let c := ranks s
   if c.inputs = [] then .error .preconditionFailed
-  else match c.expected bits m.usizeMax with
+  else unlessFault (m.lengths s) <| match c.expected bits m.usizeMax with
     | none => .error .countOverflow
     | some expected =>
       unlessFault (m.descriptor s) <| unlessFault (m.shape s) <|

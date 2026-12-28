@@ -176,8 +176,8 @@ local in-place panics are unmodeled).
 | [`PencilSpec/Algorithm/Fft/Reductions/DhtViaC2c.lean`](PencilSpec/Algorithm/Fft/Reductions/DhtViaC2c.lean) | DHT via complex forward DFT + mirror extraction |
 | [`PencilSpec/Algorithm/Fft/Reductions/R2rViaC2c.lean`](PencilSpec/Algorithm/Fft/Reductions/R2rViaC2c.lean) | All 8 R2R transforms via symmetric/antisymmetric embedding + complex forward DFT |
 | [`PencilSpec/Algorithm/Array/Preflight.lean`](PencilSpec/Algorithm/Array/Preflight.lean) | Complemented MAX, fixed header and chunked descriptor agreement, and preflight flags refining `Spec.Array.Collectives` |
-| [`PencilSpec/Algorithm/Array/LayoutPreflight.lean`](PencilSpec/Algorithm/Array/LayoutPreflight.lean), [`Reductions.lean`](PencilSpec/Algorithm/Array/Reductions.lean), [`MapReduce.lean`](PencilSpec/Algorithm/Array/MapReduce.lean) | `prepare_layout`, the norms that use it, and `map_reduce2`, `map_reduce3` and `map_reduce_many` with their preparation, broadcast walk and rank-ordered fold |
-| [`PencilSpec/Algorithm/Array/TransposePreflight.lean`](PencilSpec/Algorithm/Array/TransposePreflight.lean), [`TransposeExecution.lean`](PencilSpec/Algorithm/Array/TransposeExecution.lean) | The fused descriptor and failure-bit reduction of both transports, the local checks with their cached path, and a call after its preflight: state, timing, active slots and tail, and the values that an overlap callback sees |
+| [`PencilSpec/Algorithm/Array/LayoutPreflight.lean`](PencilSpec/Algorithm/Array/LayoutPreflight.lean), [`Reductions.lean`](PencilSpec/Algorithm/Array/Reductions.lean), [`MapReduce.lean`](PencilSpec/Algorithm/Array/MapReduce.lean) | `prepare_layout`, the norms that use it, and `map_reduce2`, `map_reduce3` and `map_reduce_many` with their preparation (including the `lengths` reservation before the descriptor-length overflow check), broadcast walk and rank-ordered fold |
+| [`PencilSpec/Algorithm/Array/TransposePreflight.lean`](PencilSpec/Algorithm/Array/TransposePreflight.lean), [`TransposeExecution.lean`](PencilSpec/Algorithm/Array/TransposeExecution.lean) | The fused descriptor and failure-bit reduction of both transports, the local checks with their cached path, and a call after its preflight: state, timing, active slots and tail, the self workspace segments, and the values that an overlap callback sees |
 | [`PencilSpec/Algorithm/Array/PreflightWitness.lean`](PencilSpec/Algorithm/Array/PreflightWitness.lean) | Named calls of these models that succeed or are rejected |
 | [`PencilSpec/Algorithm/Array/LocalAccess.lean`](PencilSpec/Algorithm/Array/LocalAccess.lean), [`Construction.lean`](PencilSpec/Algorithm/Array/Construction.lean), [`AccessWitness.lean`](PencilSpec/Algorithm/Array/AccessWitness.lean) | The storage check and checked lookups of `view.rs`; the axis, decomposition, topology and pencil constructors with their loops and error order; named calls that succeed or are rejected |
 | [`PencilSpec/Algorithm/Array/Collectives.lean`](PencilSpec/Algorithm/Array/Collectives.lean) | `gather` metadata and unpack, checked signed sums (with grouping-sensitive overflow counterexample), and ordered extrema / Boolean reductions refining `Spec.Array.Collectives` |
@@ -594,11 +594,12 @@ callbacks and faithful transport).
 [`Algorithm/Array/CollectiveProtocol/`](PencilSpec/Algorithm/Array/CollectiveProtocol/)
 models blocking collectives as joint actions across nonempty finite rank sets
 (`preflight.rs` header/chunks, `spatial_remap.rs` request/reply counts, and
-`collectives.rs` seed, rank-ordered gather blocks, and integer-sum retry,
-assuming faithful synchronous transfer, representative descriptor lengths, and
-equal gather block counts while omitting independent arrival times, extra Rust
-sum overflow reductions, and MPI FFI extraction; progress covers follow-up calls
-after mixed header rejections).
+`collectives.rs` seed, rank-ordered gather blocks, integer-sum retry, and integer,
+float and complex sums with the integer failure-path `MAX`, over the actual
+descriptor word counts, chunk size and scalar path, assuming faithful synchronous
+transfer and equal gather block counts while omitting independent arrival times,
+sum values, the norm path's reductions, and MPI FFI extraction; progress covers
+follow-up calls after mixed header rejections).
 [`ProtocolClaims.lean`](PencilSpec/Algorithm/ProtocolClaims.lean) verifies
 theorem statements independently and retains 4 execution witnesses and 11
 contract-breaking traces across both families (Lean does not search finite
