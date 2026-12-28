@@ -549,4 +549,15 @@ theorem set_indices_column_major_refines_colMajorDecode
     rw [h2]
     exact colMajorOffset_decode _ _ hflat
 
+/-! ## Coverage finals (#445): one theorem per kernel over every input -/
+
+/-- `is_permutation` on every input: `isPermutationImpl`, the length and rank-limit checks
+followed by the range and seen-set loop `checkAxes`. -/
+theorem is_permutation_final (values : Slice Std.U64) (n : Std.Usize) :
+    is_permutation values n = ok (isPermutationImpl n.val (values.val.map (·.val))) ∧
+      isPermutationImpl n.val (values.val.map (·.val)) =
+        ((values.val.map (·.val)).length == n.val && decide (n.val ≤ 1024) &&
+          checkAxes n.val [] (values.val.map (·.val))) :=
+  ⟨is_permutation_refines_spec values n, rfl⟩
+
 end PencilSpec.Impl.Io.FormatKernelRefinement
