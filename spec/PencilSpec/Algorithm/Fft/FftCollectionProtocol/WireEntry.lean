@@ -440,7 +440,7 @@ theorem standaloneEntryAt_eq_standaloneEntryError [NeZero n] (calls : Fin n → 
       standalonePlanWords_agree_headers calls bounded hplan]
   all_goals simp [standaloneEntryAt, specDescriptor, standaloneEntryError, single, hplan, hdesc]
 
-private def RankCall.withCollectionFields (c : RankCall) (family : BitVec 64)
+def RankCall.withCollectionFields (c : RankCall) (family : BitVec 64)
     (sources destinations : ℕ) : RankCall :=
   { c with family := family, sources := sources, destinations := destinations }
 

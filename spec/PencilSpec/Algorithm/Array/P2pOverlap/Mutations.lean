@@ -11,7 +11,7 @@ inductive Fault where
   | m5 | m6 | m7 | m7b | m8 | m9
   deriving DecidableEq
 
-private def failed : Plan 3 := { full with preflight := fun _ => false, reserved := fun _ => false }
+def failed : Plan 3 := { full with preflight := fun _ => false, reserved := fun _ => false }
 
 def plan : Fault → Plan 3
   | .m5 | .m8 | .m9 => failed
@@ -25,10 +25,10 @@ def onFailure (m : Fault) : Snapshot 3 := fun i =>
   | .m9 => { x with out := .pending }
   | _ => x
 
-private def jump (x : Snapshot 3) (i : Fin 3) (target : Pc) : Snapshot 3 :=
+def jump (x : Snapshot 3) (i : Fin 3) (target : Pc) : Snapshot 3 :=
   Function.update x i { x i with pc := target }
 
-private def run (x : Snapshot 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapshot 3 :=
+def run (x : Snapshot 3) (i : Fin 3) (o : Callback) (m : Fault) : Snapshot 3 :=
   Function.update x i { x i with
     pc := if m = .m7 then .barrier else .waitSend
     cb := some o

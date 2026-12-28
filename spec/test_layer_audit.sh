@@ -57,7 +57,7 @@ write_mod() {
 }
 
 expect_rejected() {
-  check_rejection "$1" "$2" "$3" "${4:-}" bash verify_lean.sh
+  check_rejection "$1" "$2" "$3" "${4:-}" env SKIP_IMPL_COVERAGE=1 bash verify_lean.sh
 }
 
 expect_static_rejected() {
@@ -133,7 +133,7 @@ end PencilSpec.Algorithm.SpecWrapper
 LEAN
 write_mod "$case_dir" Impl/AlgorithmWrapper \
   $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.AlgorithmWrapper\nend PencilSpec.Impl.AlgorithmWrapper'
-if (cd "$case_dir" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
+if (cd "$case_dir" && SKIP_IMPL_COVERAGE=1 SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) >"$tmp/valid_wrappers.out" 2>&1; then
   printf 'valid_wrappers: accepted by moduleData imports\n'
   rm -rf -- "$case_dir"
 else
@@ -145,6 +145,78 @@ fi
 # 2-4. Reverse and transitive layer dependencies.
 reject_ns spec_to_algorithm Spec/BadSpec 'transitive reverse layer dependency:' \
   'PencilSpec.Spec.BadSpec -> PencilSpec.Algorithm.Array.ArrayLayout' 'import PencilSpec.Algorithm.Array.ArrayLayout' ''
+
+# A private Algorithm definition cannot be named by an Impl theorem, so the coverage audit rejects it.
+case_dir=$(new_case private_algorithm_def)
+cp impl_coverage.tsv impl_coverage_pairs.tsv impl_coverage_finals.tsv impl_coverage_audit.sh \
+  impl_coverage_count.py impl_coverage_fixtures.py "$case_dir/"
+python3 -B - "$case_dir/PencilSpec/Algorithm/Array/ArrayLayout.lean" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+end = "end PencilSpec.Algorithm.Array.ArrayLayout"
+p.write_text(p.read_text().replace(end, "private def hiddenHelper : Nat := 0\n\n" + end))
+PY
+check_rejection private_algorithm_def "$case_dir" 'private definitions in Algorithm' '' bash verify_lean.sh
+
+# A same-name theorem change: the audit rejects the stale statement snapshot, and once the snapshot
+# is regenerated the ratchet asks for a statement-changed entry.
+case_dir=$(new_case final_statement_change)
+cp impl_coverage.tsv impl_coverage_pairs.tsv impl_coverage_finals.tsv impl_coverage_changes.tsv \
+  impl_coverage_audit.sh impl_coverage_count.py ledger_ratchet.py "$case_dir/"
+python3 -B - "$case_dir/impl_coverage.tsv" <<'PY'
+import sys
+p = sys.argv[1]
+decl = "PencilSpec.Algorithm.Array.ArrayLayout.floorPartition1D"
+kernel = ("PencilSpec.Impl.ScalarKernel.partition_range_bounds="
+          "crates/pencil-array/src/scalar_kernel.rs::partition_range_bounds")
+final = "PencilSpec.Impl.Array.ScalarKernelRefinement.partition_range_bounds_refines_spec"
+lines = open(p).read().splitlines()
+cols = lines[0].split("\t")
+out = [lines[0]]
+for line in lines[1:]:
+    cells = line.split("\t") + [""] * (len(cols) - len(line.split("\t")))
+    row = dict(zip(cols, cells))
+    if row["decl"] == decl:
+        row.update({"class": "rust", "status": "refined", "entry": "pencil_array::partition_range",
+                    "observation": "result", "domain": "all", "kernels": kernel, "final": final,
+                    "test": "crates/pencil-array/tests/geometry.rs::fixture", "note": "fixture"})
+    out.append("\t".join(row[c] for c in cols))
+open(p, "w").write("\n".join(out) + "\n")
+PY
+(cd "$case_dir" && bash impl_coverage_audit.sh --update-finals >"$tmp/final_statement_change.out" 2>&1) || {
+  echo "final_statement_change: snapshot generation failed" >&2; tail -20 "$tmp/final_statement_change.out" >&2; exit 1; }
+cp "$case_dir/impl_coverage_finals.tsv" "$tmp/finals.before"
+python3 -B - "$case_dir/PencilSpec/Impl/Array/ScalarKernelRefinement.lean" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+old = ("theorem partition_range_bounds_refines_spec\n    (length parts coordinate : Std.Usize)\n"
+       "    (hparts : 0 < parts.val) (hcoord : coordinate.val < parts.val) :")
+assert old in p.read_text()
+p.write_text(p.read_text().replace(old, old[:-2] + " (_hfix : True) :"))
+PY
+(cd "$case_dir" && lake build PencilSpec >"$tmp/final_statement_change.build" 2>&1) || {
+  echo "final_statement_change: rebuild failed" >&2; tail -20 "$tmp/final_statement_change.build" >&2; exit 1; }
+if (cd "$case_dir" && bash impl_coverage_audit.sh >"$tmp/final_statement_change.out" 2>&1) ||
+    ! grep -F 'impl_coverage_finals.tsv does not match' "$tmp/final_statement_change.out" >/dev/null; then
+  echo "final_statement_change: the stale snapshot was not rejected" >&2; exit 1
+fi
+(cd "$case_dir" && bash impl_coverage_audit.sh --update-finals >/dev/null 2>&1)
+repo="$tmp/final_statement_repo"
+mkdir -p "$repo/spec"
+cp "$case_dir/impl_coverage.tsv" "$case_dir/impl_coverage_pairs.tsv" "$case_dir/impl_coverage_changes.tsv" \
+  "$case_dir/ledger_ratchet.py" "$repo/spec/"
+cp "$tmp/finals.before" "$repo/spec/impl_coverage_finals.tsv"
+(cd "$repo" && git init -q && git -c user.name=t -c user.email=t@t add -A &&
+  git -c user.name=t -c user.email=t@t commit -qm base)
+cp "$case_dir/impl_coverage_finals.tsv" "$repo/spec/impl_coverage_finals.tsv"
+if (cd "$repo" && env -u GITHUB_BASE_REF -u GITHUB_EVENT_BEFORE -u GITHUB_REF \
+    python3 -B spec/ledger_ratchet.py --base HEAD >"$tmp/final_statement_ratchet.out" 2>&1) ||
+    ! grep -F 'statement-changed' "$tmp/final_statement_ratchet.out" >/dev/null; then
+  echo "final_statement_change: the ratchet accepted a changed statement" >&2
+  cat "$tmp/final_statement_ratchet.out" >&2; exit 1
+fi
+printf 'final_statement_change: stale snapshot rejected, ratchet requires statement-changed\n'
+rm -rf -- "$case_dir" "$repo"
 
 case_dir=$(new_case algorithm_to_impl)
 write_mod "$case_dir" Impl/Stub $'import PencilSpec.Algorithm.Array.ArrayLayout\nnamespace PencilSpec.Impl.Stub\nend PencilSpec.Impl.Stub'
@@ -347,7 +419,8 @@ expect_rejected tests_orphan_module "$case_dir" \
 new_mock_repo() {
   local repo="$tmp/$1" path rust_rel lean_rel hash_rel
   mkdir -p "$repo/spec" "$repo/.github/workflows"
-  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh verify_lean.sh "$repo/spec/"
+  cp aeneas_kernels.tsv aeneas_registry.py check_aeneas_manifests.sh impl_coverage_rust.py ledger_ratchet.py \
+    verify_lean.sh "$repo/spec/"
   cp ../.github/workflows/formal-spec.yml "$repo/.github/workflows/"
   while IFS=$'\t' read -r _ rust_rel _ lean_rel hash_rel; do
     for path in "$rust_rel" "$lean_rel" "$hash_rel"; do
@@ -360,7 +433,8 @@ new_mock_repo() {
 
 expect_manifest_accepted() {
   local name=$1 repo=$2 label=$3
-  if ! "$repo/spec/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
+  # Mock repositories carry no ledger; impl_coverage_rust.py is covered by test_impl_coverage_scripts.py.
+  if ! IMPL_COVERAGE_ALLOW_MISSING=1 "$repo/spec/check_aeneas_manifests.sh" >"$tmp/$name.out" 2>&1; then
     printf '%s:\n' "$label" >&2
     tail -30 "$tmp/$name.out" >&2
     exit 1
@@ -389,7 +463,7 @@ rm -rf -- "$mock_repo"
 # 27. Reject omitted Rust entry, tampered digest, orphan/newline manifests, missing workflow path, or missing banner.
 mock_repo=$(new_mock_repo omitted_manifest_entry)
 grep 'ScalarKernel\.lean' PencilSpec/Impl/ScalarKernel.sha256 > "$mock_repo/spec/PencilSpec/Impl/ScalarKernel.sha256"
-if (cd "$mock_repo/spec" && SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
+if (cd "$mock_repo/spec" && SKIP_IMPL_COVERAGE=1 SKIP_LAYER_MUTATIONS=1 bash verify_lean.sh) >"$tmp/omitted_manifest_entry.out" 2>&1; then
   printf 'verify_lean.sh accepted ScalarKernel.sha256 with omitted Rust entry\n' >&2
   exit 1
 fi
@@ -457,7 +531,7 @@ bad_registry() {
   repo=$(new_mock_repo "$name")
   printf '%b' "$content" > "$repo/spec/aeneas_kernels.tsv"
   expect_manifest_rejected "$name" "$repo" "$diagnostic"
-  if (cd "$repo/spec" && SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
+  if (cd "$repo/spec" && SKIP_IMPL_COVERAGE=1 SKIP_LAYER_MUTATIONS=1 SKIP_RUST_HASH_CHECK=1 bash verify_lean.sh) \
     >"$tmp/$name.verify.out" 2>&1 || ! grep -F -- "$diagnostic" "$tmp/$name.verify.out" >/dev/null; then
     printf 'verify_lean.sh Step A did not reject registry %s:\n' "$name" >&2
     tail -30 "$tmp/$name.verify.out" >&2

@@ -127,7 +127,7 @@ private theorem owner_eq {N M ranks : ℕ} (p : Pencil N M) (order : RankOrder p
   apply Subtype.ext
   exact (p.owns_existsUnique g.val.val g.val.prop).unique (owner_owns p order g.val) g.prop
 
-private noncomputable def coordinateOwner {N M ranks : ℕ} (p : Pencil N M)
+noncomputable def coordinateOwner {N M ranks : ℕ} (p : Pencil N M)
     (order : RankOrder p ranks) : Global p ≃ (Σ r, Local p order r) where
   toFun g := ⟨owner p order g, ⟨g, owner_owns p order g⟩⟩
   invFun r := r.2.val
@@ -269,7 +269,7 @@ abbrev replyCount (s : Fin ranks) (d : ℕ) : ℕ := if h : d < ranks then route
 @[simp] theorem replyCount_at (s d : Fin ranks) : routes.replyCount s d = routes.count d s := by
   simp [replyCount, d.isLt]
 
-private def requestValue (word : ∀ d, Fin (dstLen d) → ℕ) (d : Fin ranks)
+def requestValue (word : ∀ d, Fin (dstLen d) → ℕ) (d : Fin ranks)
     (w : PeerSlot ranks 1 (routes.reqCount d)) : ℕ :=
   word d (routes.order d w.1 (Fin.cast (routes.reqCount_at d w.1) w.2.2)).val
 
@@ -279,7 +279,7 @@ noncomputable def requestBuffer (word : ∀ d, Fin (dstLen d) → ℕ) (d : Fin 
     Fin (PeerSlot.len ranks 1 (routes.reqCount d)) → ℕ := fun i =>
   routes.requestValue word d ((PeerSlot.peerEquiv ranks 1 (routes.reqCount d)).symm i)
 
-private def originalRequest (s : Fin ranks) (w : PeerSlot ranks 1 (routes.replyCount s)) :
+def originalRequest (s : Fin ranks) (w : PeerSlot ranks 1 (routes.replyCount s)) :
     PeerSlot ranks 1 (routes.reqCount w.1) := ⟨s, 0, Fin.cast (by simp) w.2.2⟩
 
 /-- Request-count Alltoall transposes the count matrix. -/

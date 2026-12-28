@@ -249,3 +249,20 @@ LEAN
 
 audit_root PencilSpec "$EXPECTED_PATHS"
 audit_root PencilSpecTests "$EXPECTED_TEST_PATHS"
+
+# Coverage ledger (issue #445): the real ledger and every fixture in one Lean process. The layer
+# mutation cases copy only the Lean libraries and skip it.
+if [[ "${SKIP_IMPL_COVERAGE:-0}" != 1 ]]; then
+  FIXTURES="$(mktemp -d "${TMPDIR:-/tmp}/pencil-impl-coverage.XXXXXX")"
+  trap 'rm -rf -- "$BUILD_LOG" "$LEAN_PATHS" "$FIXTURES"' EXIT
+  python3 -B impl_coverage_fixtures.py "$FIXTURES" > "$FIXTURES/list"
+  fixture_dirs=()
+  while IFS= read -r fixture; do
+    [[ -n "$fixture" ]] && fixture_dirs+=("$fixture")
+  done < "$FIXTURES/list"
+  if [[ ${#fixture_dirs[@]} -lt 30 ]]; then
+    echo "error: impl_coverage_fixtures.py produced ${#fixture_dirs[@]} fixtures" >&2
+    exit 1
+  fi
+  bash impl_coverage_audit.sh . "${fixture_dirs[@]}"
+fi

@@ -87,7 +87,7 @@ theorem iterStep_spec (i : ℕ) (hi : i < L.localLen) :
 
 variable (P : Pencil N M) (c : Fin M → ℕ) (hc : P.Valid c)
 
-private def spatialSlot (g : Spatial P.toPencilDist c) : Fin (P.layout c).localLen :=
+def spatialSlot (g : Spatial P.toPencilDist c) : Fin (P.layout c).localLen :=
   ⟨(P.layout c).off g.val, (P.layout c).off_lt_localLen _ ((P.toPencilDist_owns_iff c _).mp g.property).2⟩
 
 include hc in
@@ -371,7 +371,7 @@ theorem complete_overwrite {raw : RustLayoutState k} {i : Fin k} {before after :
 
 /-- Splitting the singleton axis leaves rank zero empty. Splitting the other axis instead gives it
 one element and hence a real inactive tail. -/
-private def samplePencil (axis : Fin 2) : TransposeDistributed.Pencil 2 1 where
+def samplePencil (axis : Fin 2) : TransposeDistributed.Pencil 2 1 where
   globalShape a := a.val + 1
   parts _ := 2
   parts_pos _ := by decide

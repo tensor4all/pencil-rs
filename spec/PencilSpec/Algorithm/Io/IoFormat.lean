@@ -535,7 +535,7 @@ theorem mpiIo_roundTrip_refines_spec (PW : PencilDist N Mw) (PR : PencilDist N M
 
 /-! ## Rank and scalar metadata -/
 
-private def checkAxes (n : ℕ) : List ℕ → List ℕ → Bool
+def checkAxes (n : ℕ) : List ℕ → List ℕ → Bool
   | _, [] => true
   | seen, x :: xs => decide (x < n ∧ x ∉ seen) && checkAxes n (x :: seen) xs
 
@@ -825,7 +825,7 @@ theorem namedMpiCollection_byteLimit_refines_spec (c : Checks ranks count)
       c.run .namedMpi = (.sizeLimit, false) ∧ c.read .namedMpi before staged = before) :=
   mpi_limit _ _ (.inr rfl) header nonempty (fun _ => ⟨name, options⟩) compatible before staged
 
-private def exampleChecks : Checks 2 2 :=
+def exampleChecks : Checks 2 2 :=
   ⟨true, true, true, fun _ _ => true, fun r => if r = 0 then 0 else 2^28, 4, true, true, true⟩
 
 theorem collection_order :
