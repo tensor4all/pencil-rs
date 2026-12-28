@@ -1916,12 +1916,16 @@ fn read_schema_metadata(
         }
         SchemaReadMode::Catalog { kind, phases } => {
             let version_only = Metadata::version_only();
-            let version_ok = version_only.check_retired_scalar(&version, type_code[0])?;
+            let version_ok = version_only.matches(Attribute::Version, &version);
             let (supported, retired) = crate::format::scalar_table_widths(type_code[0]);
             let scalar_result = match crate::mpi_protocol_kernel::scalar_status(
                 supported, retired, width[0], false,
             ) {
                 StoredScalarStatus::Supported => ScalarType::from_code(type_code[0]),
+                // Only a current-version leaf reports a retired scalar; older leaves fail agreement.
+                StoredScalarStatus::Retired if version_ok => {
+                    return Err(IoError::UnsupportedScalar { code: type_code[0] });
+                }
                 StoredScalarStatus::Retired | StoredScalarStatus::Unknown => None,
             };
             if matches!(kind, LeafCatalogKind::Parallel) {

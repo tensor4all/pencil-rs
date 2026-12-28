@@ -105,8 +105,8 @@ private lemma scalar_status_eval (sw rw width : Std.U64) (strict : Bool) (a b : 
         simp only [hrw, ↓reduceIte]
         by_cases hwb : width.val = b
         · have hba : ¬ b = a := by omega
-          by_cases hs : strict <;> simp [hsa, hw, hsb, hs, hwb, hb, hba, u64_eq_iff]
-        · by_cases hs : strict <;> simp [hsa, hw, hsb, hs, hwb, hb, u64_eq_iff]
+          by_cases hs : strict <;> simp [hsa, hsb, hs, hwb, hb, hba, u64_eq_iff]
+        · by_cases hs : strict <;> simp [hsa, hw, hsb, hs, hwb, hb]
 
 /-- `scalar_status` against the extracted width tables: `strict` classifies named MPI records
 (retired widths must match), otherwise the flat readers (`chunked`, `mpiV1`, `parallelHdf5`,
@@ -163,38 +163,37 @@ theorem scalar_status_refines_tables (code swidth rwidth width : Std.U64) (stric
     by_cases hw : width.val = x
     · refine ⟨.Supported, ?_, ?_⟩
       · rw [scalar_status_eval swidth rwidth width strict x ((retired.lookup code.val).getD 0) ha hrw']
-        simp [hx0, hw]; try omega
+        simp [hx0, hw]
       · unfold scalarStatusImpl; simp [hsup, statusOfKernel, hw]
     · cases hret : retired.lookup code.val with
       | none =>
         have hb0 : rwidth.val = 0 := by simpa [hret] using hrw'
         refine ⟨.Unknown, ?_, ?_⟩
-        · rw [scalar_status_eval swidth rwidth width strict x 0 ha hb0]; simp [hx0, hw]; try omega
+        · rw [scalar_status_eval swidth rwidth width strict x 0 ha hb0]; simp [hx0, hw]
         · unfold scalarStatusImpl
-          simp [hsup, hret, statusOfKernel, hw, Ne.symm hw]
+          simp [hsup, hret, statusOfKernel, Ne.symm hw]
       | some y =>
         have hy0 : y ≠ 0 := retired_lookup_ne_zero _ _ hret
         have hb : rwidth.val = y := by simpa [hret] using hrw'
         cases strict with
         | false =>
           refine ⟨.Retired, ?_, ?_⟩
-          · rw [scalar_status_eval swidth rwidth width false x y ha hb]; simp [hx0, hw, hy0]; try omega
+          · rw [scalar_status_eval swidth rwidth width false x y ha hb]; simp [hx0, hw, hy0]
           · unfold scalarStatusImpl
-            simp [hsup, hret, statusOfKernel, hw, Ne.symm hw]
+            simp [hsup, hret, statusOfKernel, Ne.symm hw]
         | true =>
           by_cases hwy : width.val = y
           · refine ⟨.Retired, ?_, ?_⟩
             · rw [scalar_status_eval swidth rwidth width true x y ha hb]
-              simp [hx0, hw, hy0, hwy]; try omega; try omega
+              simp [hx0, hy0, hwy]; omega
             · have hxy : x ≠ y := by omega
-              have hyx : y ≠ x := by omega
               unfold scalarStatusImpl
-              simp [hsup, hret, statusOfKernel, hw, Ne.symm hw, hwy, hxy, hyx]
+              simp [hsup, hret, statusOfKernel, hwy, hxy]
           · refine ⟨.Unknown, ?_, ?_⟩
             · rw [scalar_status_eval swidth rwidth width true x y ha hb]
-              simp [hx0, hw, hy0, hwy]; try omega; try omega
+              simp [hx0, hw, hy0, hwy]
             · unfold scalarStatusImpl
-              simp [hsup, hret, statusOfKernel, hw, Ne.symm hw, hwy]
+              simp [hsup, hret, statusOfKernel, Ne.symm hw, hwy]
 
 private lemma scalarStatusImpl_nonNamed (fmt : Format) (h : fmt ≠ .namedMpi) (code width : ℕ) :
     scalarStatusImpl fmt code width = scalarStatusImpl .chunked code width := by
@@ -244,7 +243,8 @@ theorem scalarStatusImpl_mpiV1_final (code width : Std.U64) :
   rw [scalarStatusImpl_nonNamed .mpiV1 (by decide) code.val width.val]
   simpa using hs
 
-/-- The kernel status for `hdf5_io::read_schema_metadata` is `scalarStatusImpl .parallelHdf5`. -/
+/-- The kernel status for `hdf5_io::read_leaf_metadata` (the catalog branch of
+`read_schema_metadata`, on every version) is `scalarStatusImpl .parallelHdf5`. -/
 theorem scalarStatusImpl_parallelHdf5_final (code width : Std.U64) :
     ∃ w r s,
       PencilSpec.Impl.ScalarCodeKernel.scalar_width code = ok w ∧
@@ -324,15 +324,15 @@ theorem catalogScalarOutcome_chunked_final (code width : Std.U64) :
       PencilSpec.Impl.FormatKernel.retired_scalar_width code = ok r ∧
       scalar_status (widthU64 w) (widthU64 r) width false = ok s ∧
       statusOfKernel s = scalarStatusImpl .chunked code.val width.val ∧
-      catalogScalarOutcome .chunked code.val width.val true =
+      ∀ valid : Bool, catalogScalarOutcome .chunked code.val width.val valid =
         (match statusOfKernel s with
          | .supported => .accept
          | .retired => .unsupportedScalar
          | .unknown => .invalidFile) := by
   obtain ⟨w, r, s, hw, hr, hk, hs⟩ := scalarStatusImpl_chunked_final code width
-  refine ⟨w, r, s, hw, hr, hk, hs, ?_⟩
+  refine ⟨w, r, s, hw, hr, hk, hs, fun valid => ?_⟩
   unfold catalogScalarOutcome
-  rw [ite_eq_right (by decide), CatalogKind.format, ← hs]
+  rw [ite_eq_right (by simp), CatalogKind.format, ← hs]
   cases statusOfKernel s <;> rfl
 
 /-- `IoFormat.catalogScalarOutcome .mpiV1` from the kernel status. -/
@@ -342,15 +342,15 @@ theorem catalogScalarOutcome_mpiV1_final (code width : Std.U64) :
       PencilSpec.Impl.FormatKernel.retired_scalar_width code = ok r ∧
       scalar_status (widthU64 w) (widthU64 r) width false = ok s ∧
       statusOfKernel s = scalarStatusImpl .mpiV1 code.val width.val ∧
-      catalogScalarOutcome .mpiV1 code.val width.val true =
+      ∀ valid : Bool, catalogScalarOutcome .mpiV1 code.val width.val valid =
         (match statusOfKernel s with
          | .supported => .accept
          | .retired => .unsupportedScalar
          | .unknown => .malformedType) := by
   obtain ⟨w, r, s, hw, hr, hk, hs⟩ := scalarStatusImpl_mpiV1_final code width
-  refine ⟨w, r, s, hw, hr, hk, hs, ?_⟩
+  refine ⟨w, r, s, hw, hr, hk, hs, fun valid => ?_⟩
   unfold catalogScalarOutcome
-  rw [ite_eq_right (by decide), CatalogKind.format, ← hs]
+  rw [ite_eq_right (by simp), CatalogKind.format, ← hs]
   cases statusOfKernel s <;> rfl
 
 /-- `IoFormat.catalogScalarOutcome` on the named MPI kinds from the kernel status. -/
@@ -386,7 +386,10 @@ theorem catalogScalarOutcome_namedMpi_final (code : Std.U64) (width : Std.Usize)
     rw [ite_eq_left hc]
     simp
 
-/-- `IoFormat.catalogScalarOutcome` on the parallel HDF5 kinds from the kernel status. -/
+/-- `IoFormat.catalogScalarOutcome` on the parallel HDF5 kinds from the kernel status, on the
+version-4 domain (`scalarStatusImpl` models HDF5's v4 branch): `read_schema_metadata`'s catalog
+branch returns `UnsupportedScalar` for `Retired` only when the version attribute is current, and
+fails scalar or metadata agreement (`CollectivePrecondition`) for `Unknown`. -/
 theorem catalogScalarOutcome_parallelHdf5_final (code width : Std.U64) :
     ∃ w r s,
       PencilSpec.Impl.ScalarCodeKernel.scalar_width code = ok w ∧

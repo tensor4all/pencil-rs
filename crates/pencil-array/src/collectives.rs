@@ -384,7 +384,17 @@ macro_rules! impl_float_scalar {
             #[inline(never)]
             fn record_nonfinite_slow(flags: &mut [u32; 6], value: $ty) {
                 if !value.is_finite() {
-                    *flags = merge_nonfinite_flags(*flags, value.nonfinite_flags());
+                    // All-NaN input lands here per element; merge only while the value's flag is clear.
+                    let slot = if value.is_nan() {
+                        0
+                    } else if value > 0.0 {
+                        1
+                    } else {
+                        2
+                    };
+                    if flags[slot] == 0 {
+                        *flags = merge_nonfinite_flags(*flags, value.nonfinite_flags());
+                    }
                 }
             }
         }
