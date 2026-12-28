@@ -275,4 +275,54 @@ theorem assign_dht_axes_refines_dhtRequest {N : ℕ} (rawAxes : List ℤ) (resol
       exact ⟨fun ⟨b, hb, hba⟩ => Fin.ext hba ▸ hb, fun h => ⟨a, h, rfl⟩⟩
     simp only [hv, hN, List.getElem?_map, List.getElem?_range a.isLt, Option.map_some, hmem]
 
+/-! ## Coverage finals (#445) -/
+
+/-- `assign_r2r_kind_indices` on distinct listed axes below `N` (as `r2rn` passes the resolved
+axes), with `r2rn`'s `kinds[index]` lookup: `InvalidKinds` with the output unchanged, else every
+axis gets the kind `bindKinds` binds to it. -/
+theorem assign_r2r_kind_indices_bindKinds_final {N : ℕ} (kinds : List PencilSpec.Spec.Fft.Dft.R2rKind)
+    (resolved : List (Fin N)) (listed : Slice Std.Usize) (kinds_len : Std.Usize)
+    (out : Slice (Option Std.Usize)) (hnd : resolved.Nodup)
+    (hl : vals listed = resolved.map (·.val)) (hk : kinds_len.val = kinds.length)
+    (hN : out.length = N) :
+    ∃ r out', assign_r2r_kind_indices listed kinds_len out = ok (r, out') ∧
+      if kinds.length ≠ 1 ∧ kinds.length ≠ resolved.length then
+        r = .Err (.InvalidKinds (Slice.len listed) kinds_len) ∧ out' = out
+      else r = .Ok () ∧ out'.length = N ∧ ∀ a : Fin N,
+        (((kvals out')[a.val]?).getD none).bind (kinds[·]?) =
+          PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds resolved kinds a := by
+  obtain ⟨hlnd, hlen, hin⟩ := vals_resolved hl hnd
+  obtain ⟨r, out', he, hs⟩ := assign_r2r_kind_indices_spec listed kinds_len out
+  refine ⟨r, out', he, ?_⟩
+  have hex : ¬ ∃ a ∈ vals listed, out.length ≤ a := by
+    rintro ⟨a, ha, hle⟩
+    exact absurd (hin a ha) (by omega)
+  by_cases hbad : kinds.length ≠ 1 ∧ kinds.length ≠ resolved.length
+  · rw [ite_eq_left (show kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length by omega)] at hs
+    rw [ite_eq_left hbad]
+    exact hs
+  · rw [ite_eq_right (show ¬ (kinds_len.val ≠ 1 ∧ kinds_len.val ≠ listed.length) by omega),
+      ite_eq_right hex] at hs
+    obtain ⟨hr, hol, hcontent⟩ := hs
+    obtain ⟨hset, hrest⟩ := hcontent hlnd
+    rw [ite_eq_right hbad]
+    refine ⟨hr, hol.trans hN, fun a => ?_⟩
+    have hlen' : kinds.length = 1 ∨ kinds.length = resolved.length := by omega
+    by_cases ha : a ∈ resolved
+    · obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp ha
+      have hj' : j < listed.length := by omega
+      have hv : (vals listed)[j]'(by simpa using hj') = resolved[j].val := by simp [hl]
+      rw [PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds_getElem resolved hnd kinds
+        hlen' j hj, ← hv, hset j hj', hk]
+      rfl
+    · have hna : a.val ∉ vals listed := by
+        rw [hl]
+        intro h
+        obtain ⟨b, hb, hba⟩ := List.mem_map.1 h
+        exact ha (Fin.ext hba ▸ hb)
+      rw [hrest a.val (hN ▸ a.isLt) hna]
+      simp only [Option.getD_some, Option.bind_none,
+        PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution.bindKinds]
+      rw [List.idxOf?_eq_none_iff.mpr ha, Option.bind_none]
+
 end PencilSpec.Impl.Fft.FftRoute.R2rAndDht
