@@ -438,4 +438,79 @@ theorem route_step_decomp_refines_spec {N M : ℕ} [NeZero N] (hMN : M < N) (pd 
   rw [hs] at hpost
   exact ⟨s, d', hs, hv, hpost.1 ▸ hm, hpost.2⟩
 
+/-! ## Coverage finals (#445) -/
+
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute in
+/-- One iteration of `build_route_ordered` is `routeStep`: `route_step_decomp` decides the
+outcome, the distributed flag and the new decomposition, and with `permute_dims`
+`move_to_front_perm` writes the new permutation (the identity otherwise). -/
+theorem routeStep_final {N M : ℕ} [NeZero N] (pd : Bool) (prev : Option (Fin N))
+    (cur : StageLayout N M) (a : Fin N) (rank stage_index axis prev_axis : Std.Usize)
+    (decomp prevAxes out : Slice Std.Usize)
+    (hrank : rank.val = N) (haxis : axis.val = a.val)
+    (hstage : stage_index.val = 0 ↔ prev = none)
+    (hprevAxis : ∀ p ∈ prev, prev_axis.val = p.val)
+    (hdecomp : vals decomp = List.ofFn (fun t => (cur.decomp t).val))
+    (hperm : vals prevAxes = List.ofFn (fun i => (cur.perm i).val))
+    (hout : out.length = prevAxes.length) :
+    ∃ r d', route_step_decomp rank stage_index axis prev_axis decomp = ok (r, d') ∧
+      match routeStep pd prev cur a with
+      | none => r = .Err .PreparationFailed ∧ d' = decomp
+      | some s => r = .Ok s.distributed ∧ vals d' = List.ofFn (fun t => (s.output.decomp t).val) ∧
+          s.axis = a ∧ s.source = cur ∧
+          if pd then ∃ out', move_to_front_perm prevAxes axis out = ok (.Ok (), out') ∧
+              vals out' = List.ofFn (fun i => (s.output.perm i).val)
+          else s.output.perm = Equiv.refl _ := by
+  obtain ⟨r, d', hm, hpost⟩ := route_step_decomp_refines_routeStep pd prev cur a rank stage_index
+    axis prev_axis decomp hrank haxis hstage hprevAxis hdecomp
+  refine ⟨r, d', hm, ?_⟩
+  have hshape : ∀ s, routeStep pd prev cur a = some s → s.axis = a ∧ s.source = cur ∧
+      s.output.perm = if pd then moveToFrontPerm cur.perm a else Equiv.refl _ := by
+    intro s hs
+    unfold routeStep at hs
+    cases pd <;> simp only [Bool.false_eq_true, ↓reduceIte] at hs <;>
+      repeat' (first | (cases hs; done) | (cases hs; exact ⟨rfl, rfl, by simp⟩) | split at hs)
+  cases hs : routeStep pd prev cur a with
+  | none => rw [hs] at hpost; exact hpost
+  | some s =>
+    rw [hs] at hpost
+    obtain ⟨hax, hsrc, hp⟩ := hshape s hs
+    refine ⟨hpost.1, hpost.2, hax, hsrc, ?_⟩
+    cases pd
+    · simpa using hp
+    · obtain ⟨out', hm', hv⟩ := move_to_front_perm_refines_spec cur.perm a prevAxes out axis hperm
+        haxis hout
+      simp only [↓reduceIte] at hp ⊢
+      exact ⟨out', hm', by rw [hp]; exact hv⟩
+
+open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageRoute in
+/-- At stage `0` (`index == 0` in `build_route_ordered`) a local stage axis keeps the
+decomposition, and a decomposed one hands its slot to `freeAxis`, or fails without one. -/
+theorem route_step_decomp_freeAxis_final {N M : ℕ} [NeZero N] (cur : StageLayout N M) (a : Fin N)
+    (rank stage_index axis prev_axis : Std.Usize) (decomp : Slice Std.Usize)
+    (hrank : rank.val = N) (haxis : axis.val = a.val) (hstage : stage_index.val = 0)
+    (hdecomp : vals decomp = List.ofFn (fun t => (cur.decomp t).val)) :
+    ∃ r d', route_step_decomp rank stage_index axis prev_axis decomp = ok (r, d') ∧
+      match (List.finRange M).find? (fun t => cur.decomp t = a) with
+      | none => r = .Ok false ∧ vals d' = vals decomp
+      | some slot =>
+        match freeAxis cur.decomp with
+        | none => r = .Err .PreparationFailed ∧ d' = decomp
+        | some c => r = .Ok true ∧
+            vals d' = List.ofFn (fun t => (Function.update cur.decomp slot c t).val) := by
+  obtain ⟨r, d', hm, hpost⟩ := route_step_decomp_refines_routeStep false none cur a rank stage_index
+    axis prev_axis decomp hrank haxis (by simp [hstage]) (by simp) hdecomp
+  refine ⟨r, d', hm, ?_⟩
+  unfold routeStep at hpost
+  cases hslot : (List.finRange M).find? (fun t => cur.decomp t = a) with
+  | none => simp only [hslot] at hpost; exact ⟨hpost.1, hpost.2.trans hdecomp.symm⟩
+  | some slot =>
+    simp only [hslot, Option.none_or] at hpost
+    cases hf : freeAxis cur.decomp with
+    | none => simp only [hf] at hpost; exact hpost
+    | some c =>
+      have hc : c ∉ List.ofFn cur.decomp := by simpa using List.find?_some hf
+      simp only [hf, hc, ↓reduceIte] at hpost
+      exact hpost
+
 end PencilSpec.Impl.Fft.FftRoute.Step
