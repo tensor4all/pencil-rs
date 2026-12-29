@@ -344,15 +344,9 @@ theorem sourceOffset_final (ps pd : Pencil N M) (rank : RankOrder ps ranks)
     obtain ⟨rfl, ho⟩ := hacc hA
     rw [hshape, ← ofFn_finColDecode] at ho
     let g : Global ps := ⟨finColDecode N ps.globalShape word.val, finColDecode_lt N _ hG _ hwG⟩
-    refine ⟨g, o, hdec, ho, finColOff_finColDecode N _ hG _ hwG, fun h => ?_, fun h => ?_⟩
-    · exact Coords.local_source_offset_localSlot ps rank s ⟨g, h⟩ o lo hi perm mem ho hlo hhi
-        hperm hmem hlocal
-    · refine ⟨_, Coords.local_source_offset_structural o lo hi perm mem fun hb =>
-        h ⟨(rank s).prop, fun a => ?_⟩⟩
-      obtain ⟨-, -, -, -, hall⟩ := hb
-      have := hall a.val (by rw [vals_length, ← vals_length, ho, List.length_ofFn]; exact a.isLt)
-      rw [ho, hlo, hhi, list_ofFn_get_fin, list_ofFn_get_fin, list_ofFn_get_fin] at this
-      exact ⟨this.1, this.2.1⟩
+    have hfin := Coords.local_source_offset_final ps rank s g o lo hi perm mem ho hlo hhi hperm
+      hmem hlocal
+    exact ⟨g, o, hdec, ho, finColOff_finColDecode N _ hG _ hwG, hfin.1, fun h => ⟨_, hfin.2 h⟩⟩
   have part2 : globalLen.val ≤ word.val →
       ∃ out', decode_global_coordinate word globalLen shape out0 =
         ok (.Err .StructuralInconsistency, out') := by

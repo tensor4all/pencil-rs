@@ -182,40 +182,7 @@ theorem sorted_routes_permutation {ranks : ℕ} {srcLen dstLen : Fin ranks → �
   · rw [hget k]; exact hroute (σ k)
   · simp only [hget]; exact hmono hab
 
-open Finset in
-/-- In a monotone sequence, the indices whose value is below `s` are the first `card` indices. -/
-private lemma lt_iff_lt_card {n : ℕ} {f : Fin n → ℕ} (hf : Monotone f) (s : ℕ) (k : Fin n) :
-    f k < s ↔ k.val < (univ.filter fun j => f j < s).card := by
-  constructor
-  · intro hk
-    have hsub : Iic k ⊆ univ.filter fun j => f j < s := fun j hj => by
-      simp only [mem_filter, mem_univ, true_and]; exact (hf (mem_Iic.1 hj)).trans_lt hk
-    have h := card_le_card hsub
-    rw [Fin.card_Iic] at h; omega
-  · intro hk
-    by_contra hns
-    have hsub : (univ.filter fun j => f j < s) ⊆ Iio k := fun j hj => by
-      simp only [mem_filter, mem_univ, true_and] at hj
-      exact mem_Iio.2 (lt_of_not_ge fun hkj => hns ((hf hkj).trans_lt hj))
-    have h := card_le_card hsub
-    rw [Fin.card_Iio] at h; omega
-
-open Finset in
-private lemma card_lt_succ {n : ℕ} (f : Fin n → ℕ) (s : ℕ) :
-    (univ.filter fun j => f j < s + 1).card =
-      (univ.filter fun j => f j < s).card + (univ.filter fun j => f j = s).card := by
-  rw [← card_union_of_disjoint (disjoint_filter.2 fun j _ h1 h2 => by omega)]
-  congr 1; ext j; simp only [mem_filter, mem_univ, true_and, mem_union]; omega
-
-open Finset in
-/-- The `k`-th element of an interval `[m, m + card)` of `Fin n` is `m + k`. -/
-private lemma orderEmbOfFin_interval {n m : ℕ} (S : Finset (Fin n)) (hle : m + S.card ≤ n)
-    (hS : ∀ j : Fin n, j ∈ S ↔ m ≤ j.val ∧ j.val < m + S.card) (k : Fin S.card) :
-    (S.orderEmbOfFin rfl k).val = m + k.val := by
-  have h := orderEmbOfFin_unique (s := S) rfl
-    (f := fun k : Fin S.card => (⟨m + k.val, by omega⟩ : Fin n))
-    (fun k => (hS _).2 ⟨by simp, by simp [k.isLt]⟩) (fun a b hab => by simpa using hab)
-  rw [← h]
+open RequestBuffer (lt_iff_lt_card card_lt_succ orderEmbOfFin_interval)
 
 private lemma prefixSum_succ (c : List ℤ) (p : ℕ) :
     Partition.prefixSum c (p + 1) = Partition.prefixSum c p + c[p]! := by
@@ -311,19 +278,19 @@ the sorted route at displacement `disp s + k` serves the slot `order d s k`. -/
 theorem count_owners_ofPermutation_final {ranks : ℕ} {srcLen dstLen : Fin ranks → ℕ}
     {address : Addresses ranks srcLen dstLen} (permutation : ∀ d, Equiv.Perm (Fin (dstLen d)))
     (d : Fin ranks) (routes : Slice PencilSpec.Impl.SpatialRemapKernel.RequestRoute)
-    (counts disps : Slice Std.I32) (hlen : routes.length = dstLen d)
+    (counts : Slice Std.I32) (hlen : routes.length = dstLen d)
     (hroute : ∀ k : Fin (dstLen d),
       (routes.val[k.val]!).owner.val = (address ⟨d, permutation d k⟩).1.val ∧
       (routes.val[k.val]!).destination_offset.val = (permutation d k).val)
     (hsorted : Monotone fun k : Fin (dstLen d) => (routes.val[k.val]!).owner.val)
-    (hcounts : counts.length = ranks) (hzero : ∀ i < ranks, (ivals counts)[i]! = 0)
-    (hdisps : disps.length = ranks) :
+    (hcounts : counts.length = ranks) (hzero : ∀ i < ranks, (ivals counts)[i]! = 0) :
     ∃ r counts', PencilSpec.Impl.SpatialRemapKernel.count_owners routes counts = ok (r, counts') ∧
       ((∀ s : Fin ranks,
           (Routes.ofPermutation (address := address) permutation).count d s ≤ I32.max) →
         r = .Ok () ∧
         (∀ s : Fin ranks, (ivals counts')[s.val]! =
           (Routes.ofPermutation (address := address) permutation).count d s) ∧
+        ∀ disps : Slice Std.I32, disps.length = ranks →
         ∃ r' disps', PencilSpec.Impl.SpatialRemapKernel.prefix_displacements counts' disps =
             ok (r', disps') ∧
           ((∀ s : Fin ranks, PeerSlot.disp
@@ -379,7 +346,7 @@ theorem count_owners_ofPermutation_final {ranks : ℕ} {srcLen dstLen : Fin rank
   · have := hfit ⟨s, hs⟩; rw [← hcnt ⟨s, hs⟩] at this; dsimp only at this; omega
   have hcv : ∀ s : Fin ranks, (ivals counts')[s.val]! = (R.count d s : ℤ) := fun s => by
     rw [hval s s.isLt, hcnt]
-  refine ⟨hok, hcv, ?_⟩
+  refine ⟨hok, hcv, fun disps hdisps => ?_⟩
   -- Sorted segments of the routes (as in `RequestBuffer.requestBuffer_final`).
   let f : Fin (dstLen d) → ℕ := fun k => (address ⟨d, permutation d k⟩).1.val
   have hf : Monotone f := fun a b hab => by
