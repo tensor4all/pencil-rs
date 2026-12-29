@@ -1,6 +1,6 @@
 use std::{iter::FusedIterator, ops::Range};
 
-use crate::{LocalGridError, Pencil, layout_kernel};
+use crate::{LocalGridError, Pencil, checked::checked_product, layout_kernel};
 
 /// Borrowed global coordinate axes for one pencil's local spatial domain.
 ///
@@ -46,7 +46,8 @@ impl<'a, C, const N: usize> LocalGrid<'a, C, N> {
 
         let logical_shape = pencil.local_shape_logical();
         let memory_shape = pencil.local_shape_memory();
-        let len = pencil.local_len();
+        // `LocalGridIter` relies on `remaining` starting at the product of `memory_shape`.
+        let len = checked_product(&memory_shape).expect("the pencil's local length fits usize");
 
         let axes = std::array::from_fn(|axis| {
             let range: Range<usize> = pencil.local_ranges()[axis].clone();
@@ -125,15 +126,12 @@ impl<'a, C, const N: usize> Iterator for LocalGridIter<'a, C, N> {
     // Without the hint LLVM can outline `next` once the kernel step is inlined, a call per item.
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
-            return None;
-        }
-
+        let (left, advance) = layout_kernel::grid_step(self.remaining)?;
         let item = std::array::from_fn(|logical_axis| {
             &self.axes[logical_axis][self.memory_indices[self.logical_to_memory[logical_axis]]]
         });
-        self.remaining -= 1;
-        if self.remaining != 0 {
+        self.remaining = left;
+        if advance {
             self.advance_memory_indices();
         }
         Some(item)

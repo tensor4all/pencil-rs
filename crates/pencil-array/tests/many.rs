@@ -92,6 +92,25 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
         registry(vec![Arc::clone(&base), duplicate], 0, Vec::new()).unwrap_err(),
         ArrayError::IncompatiblePencils,
     );
+    // Only the last global extent differs and the layouts are distinct: only the shared check rejects.
+    let reshaped = redistributed.with_global_shape([3, 7, 6]).unwrap();
+    assert_eq!(
+        registry(vec![Arc::clone(&base), reshaped], 0, Vec::new()).unwrap_err(),
+        ArrayError::IncompatiblePencils,
+    );
+    // Distinct layouts that agree on the first decomposition and permutation word.
+    let layouts = [
+        Arc::clone(&base),
+        base.with_decomposition([0, 2]).unwrap(),
+        base.with_permutation(AxisPermutation::new([0, 2, 1]).unwrap())
+            .unwrap(),
+    ];
+    let len = layouts
+        .iter()
+        .map(|pencil| pencil.local_len())
+        .max()
+        .unwrap();
+    assert!(registry(layouts.to_vec(), 2, vec![0; len]).is_ok());
 
     let extra_shape = ExtraShape::new([2]).unwrap();
     let required = base.local_len().max(redistributed.local_len()) * 2;

@@ -1550,6 +1550,67 @@ fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
     }
 }
 
+fn run_registry_validation_allocations(topology: &Arc<MpiTopology<1>>) {
+    // 18 distinct layouts (the reviewed head spilled its row tables to the heap past 14): validation
+    // reads the pencils in place and allocates on no outcome (pencils boxed, storage sized beforehand).
+    let permutations = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let layouts: Vec<Arc<Pencil<3, 1>>> = (0..3)
+        .flat_map(|axis| permutations.map(|logical_to_memory| (axis, logical_to_memory)))
+        .map(|(axis, logical_to_memory)| {
+            Pencil::new(Arc::clone(topology), [4, 5, 6], [axis])
+                .unwrap()
+                .with_permutation(AxisPermutation::new(logical_to_memory).unwrap())
+                .unwrap()
+        })
+        .collect();
+    let required = layouts
+        .iter()
+        .map(|pencil| pencil.local_len())
+        .max()
+        .unwrap();
+    let mut duplicated = layouts.clone();
+    duplicated[17] = Arc::clone(&layouts[0]);
+    let invalid_active = ArrayError::InvalidActiveLayout {
+        index: 18,
+        layout_count: 18,
+    };
+    for (pencils, active, expected) in [
+        (layouts.clone(), 17, None),
+        (layouts.clone(), 18, Some(invalid_active)),
+        (duplicated, 0, Some(ArrayError::IncompatiblePencils)),
+    ] {
+        let pencils = pencils.into_boxed_slice();
+        let (extra, storage) = (ExtraShape::scalar(), vec![0_u64; required]);
+        let mut result = None;
+        let count = allocations(|| {
+            result = Some(ManyPencilArray::from_vec_preserving(
+                pencils, active, extra, storage,
+            ));
+        });
+        assert_eq!(count, 0, "registry validation allocated ({expected:?})");
+        match (result.unwrap(), expected) {
+            (Ok(array), None) => {
+                assert!(std::ptr::eq(
+                    array.active_pencil().unwrap(),
+                    layouts[17].as_ref()
+                ));
+            }
+            (Err((error, storage)), Some(expected)) => {
+                assert_eq!(error, expected);
+                assert_eq!(storage.len(), required);
+            }
+            (outcome, expected) => panic!("{:?} instead of {expected:?}", outcome.err()),
+        }
+    }
+}
+
 /// Seventy extra axes spread the execution descriptor over three 64-word
 /// agreement chunks. Every rank reports a difference confined to the first or
 /// to the last chunk as a descriptor mismatch and leaves the destination
@@ -1887,6 +1948,7 @@ fn alltoallv_transpose_integration() {
     #[cfg(target_pointer_width = "64")]
     run_metadata_only_count_limits(&topology_1d);
     run_steady_state_allocations(&topology_1d);
+    run_registry_validation_allocations(&topology_1d);
     run_chunked_descriptor_agreement(&topology_1d);
     run_reentrant_datatype_lookup(&topology_1d);
     run_cross_api_and_constructor_failures(&topology_1d, &topology_2d);

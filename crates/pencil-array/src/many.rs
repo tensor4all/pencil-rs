@@ -3,8 +3,9 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::{
-    ArrayError, ExtraShape, Pencil, PencilArrayView, PencilArrayViewMut,
-    checked::{check_storage_len, local_storage_len, pencil_storage_len, try_array_vec},
+    ArrayError, ExtraShape, GeometryError, Pencil, PencilArrayView, PencilArrayViewMut,
+    array_control_kernel::{self, LayoutState, ManyKernelError, RegistryRows},
+    checked::{check_storage_len, pencil_storage_len, try_array_vec},
 };
 
 #[derive(Debug, Error)]
@@ -17,12 +18,6 @@ pub enum OverwriteError<E> {
     /// The writer returned its own error after the array had been poisoned.
     #[error("overwrite closure failed")]
     Writer(E),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LayoutState {
-    Valid(usize),
-    Poisoned,
 }
 
 #[derive(Debug)]
@@ -202,10 +197,7 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
     }
 
     pub(crate) fn active_index(&self) -> Result<usize, ArrayError> {
-        match self.state {
-            LayoutState::Valid(index) => check_layout_index(index, self.pencils.len()),
-            LayoutState::Poisoned => Err(ArrayError::Poisoned),
-        }
+        array_control_kernel::active_layout(self.state, self.pencils.len()).map_err(many_error)
     }
 
     pub(crate) fn find_layout(&self, pencil: &Pencil<N, M>) -> Option<usize> {
@@ -217,12 +209,14 @@ impl<T, const N: usize, const M: usize> ManyPencilArray<T, N, M> {
     pub(crate) fn begin_in_place_write(
         &mut self,
     ) -> Result<LayoutWriteGuard<'_, T, N, M>, ArrayError> {
-        self.active_index()?;
-        Ok(LayoutWriteGuard::new(self))
+        self.state = array_control_kernel::begin_write(self.state, self.pencils.len())
+            .map_err(many_error)?;
+        Ok(LayoutWriteGuard { array: self })
     }
 
     fn layout_len(&self, index: usize) -> Result<usize, ArrayError> {
-        let index = check_layout_index(index, self.pencils.len())?;
+        let index = array_control_kernel::check_layout_index(index, self.pencils.len())
+            .map_err(many_error)?;
         pencil_storage_len(&self.pencils[index], &self.extra_shape)
     }
 }
@@ -243,18 +237,49 @@ impl<'a, T, const N: usize, const M: usize> LayoutWriteGuard<'a, T, N, M> {
     }
 
     pub(crate) fn commit(self, index: usize) -> Result<(), ArrayError> {
-        self.array.state = LayoutState::Valid(check_layout_index(index, self.array.pencils.len())?);
+        self.array.state = array_control_kernel::commit_layout(index, self.array.pencils.len())
+            .map_err(many_error)?;
         Ok(())
     }
 }
 
-fn check_layout_index(index: usize, layout_count: usize) -> Result<usize, ArrayError> {
-    (index < layout_count)
-        .then_some(index)
-        .ok_or(ArrayError::InvalidActiveLayout {
+#[inline]
+pub(crate) fn many_error(error: ManyKernelError) -> ArrayError {
+    match error {
+        ManyKernelError::IncompatiblePencils => ArrayError::IncompatiblePencils,
+        ManyKernelError::InvalidActiveLayout {
             index,
             layout_count,
-        })
+        } => ArrayError::InvalidActiveLayout {
+            index,
+            layout_count,
+        },
+        ManyKernelError::Poisoned => ArrayError::Poisoned,
+        ManyKernelError::SizeOverflow => GeometryError::SizeOverflow.into(),
+        ManyKernelError::StorageLengthMismatch { required, actual } => {
+            ArrayError::StorageLengthMismatch { required, actual }
+        }
+    }
+}
+
+// Columns: topology address (`Arc::ptr_eq` compares addresses), global shape, decomposition,
+// `logical_to_memory`.
+impl<const N: usize, const M: usize> RegistryRows for &[Arc<Pencil<N, M>>] {
+    #[inline]
+    fn word(&self, row: usize, column: usize) -> usize {
+        let pencil = &self[row];
+        match column {
+            0 => Arc::as_ptr(pencil.topology()) as usize,
+            c if c <= N => pencil.global_shape()[c - 1],
+            c if c <= N + M => pencil.decomposition()[c - 1 - N].index(),
+            c => pencil.permutation().logical_to_memory()[c - 1 - N - M],
+        }
+    }
+
+    #[inline]
+    fn local_len(&self, row: usize) -> usize {
+        self[row].local_len()
+    }
 }
 
 fn validate_registry<const N: usize, const M: usize>(
@@ -262,32 +287,13 @@ fn validate_registry<const N: usize, const M: usize>(
     active: usize,
     extra_shape: &ExtraShape,
 ) -> Result<usize, ArrayError> {
-    let first = pencils.first().ok_or(ArrayError::IncompatiblePencils)?;
-    check_layout_index(active, pencils.len())?;
-
-    if pencils
-        .iter()
-        .skip(1)
-        .any(|pencil| !first.same_topology(pencil) || first.global_shape() != pencil.global_shape())
-    {
-        return Err(ArrayError::IncompatiblePencils);
-    }
-    for (index, pencil) in pencils.iter().enumerate() {
-        if pencils[..index]
-            .iter()
-            .any(|registered| registered.same_layout(pencil))
-        {
-            return Err(ArrayError::IncompatiblePencils);
-        }
-    }
-
-    let max_local_len = pencils
-        .iter()
-        .map(|pencil| pencil.local_len())
-        .max()
-        .expect("non-empty registry was checked");
-    Ok(local_storage_len(
-        max_local_len,
+    array_control_kernel::registry_storage_len(
+        &pencils,
+        pencils.len(),
+        active,
+        N + 1,
+        2 * N + M + 1,
         extra_shape.element_count(),
-    )?)
+    )
+    .map_err(many_error)
 }

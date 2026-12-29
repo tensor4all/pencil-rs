@@ -43,12 +43,18 @@ fn assert_grid<const N: usize, const M: usize>(
     pencil: &Pencil<N, M>,
     grid: &LocalGrid<'_, Coordinate, N>,
 ) {
-    assert_eq!(
-        grid.iter()
-            .map(|point| point.map(|coordinate| coordinate.0))
-            .collect::<Vec<_>>(),
-        expected_memory_points(pencil),
-    );
+    // Step `next` by hand: every point in memory order, then a fused end.
+    let expected = expected_memory_points(pencil);
+    let mut points = grid.iter();
+    for (index, point) in expected.iter().enumerate() {
+        let next = points
+            .next()
+            .map(|next| next.map(|coordinate| coordinate.0));
+        assert_eq!(next.as_ref(), Some(point));
+        assert_eq!(points.len(), expected.len() - index - 1);
+    }
+    assert!(points.next().is_none());
+    assert!(points.next().is_none());
     assert_eq!(grid.iter().len(), pencil.local_len());
     assert!(grid.axis(N).is_none());
     assert!(grid.axis(usize::MAX).is_none());

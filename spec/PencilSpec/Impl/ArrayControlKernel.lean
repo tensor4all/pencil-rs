@@ -347,8 +347,387 @@ def validate_subcomm_axis
       topology_axis dimensions))
   else ok (core.result.Result.Ok ())
 
+/-- [array_control_kernel::LayoutState]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 152:0-155:1
+    Visibility: public -/
+@[discriminant isize]
+inductive LayoutState where
+| Valid : Std.Usize → LayoutState
+| Poisoned : LayoutState
+
+/-- [array_control_kernel::{impl core::fmt::Debug for array_control_kernel::LayoutState}::fmt]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:9-151:14
+    Visibility: public -/
+def LayoutState.Insts.CoreFmtDebug.fmt
+  (self : LayoutState) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | LayoutState.Valid __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugUsize) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Valid") __self_01
+  | LayoutState.Poisoned => core.fmt.Formatter.write_str f (toStr "Poisoned")
+
+/-- Trait implementation: [array_control_kernel::{impl core::fmt::Debug for array_control_kernel::LayoutState}]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:9-151:14 -/
+@[reducible]
+def LayoutState.Insts.CoreFmtDebug : core.fmt.Debug LayoutState := {
+  fmt := LayoutState.Insts.CoreFmtDebug.fmt
+}
+
+/-- [array_control_kernel::{impl core::clone::Clone for array_control_kernel::LayoutState}::clone]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:16-151:21
+    Visibility: public -/
+def LayoutState.Insts.CoreCloneClone.clone
+  (self : LayoutState) : Result LayoutState := do
+  ok self
+
+/-- Trait implementation: [array_control_kernel::{impl core::clone::Clone for array_control_kernel::LayoutState}]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:16-151:21 -/
+@[reducible]
+def LayoutState.Insts.CoreCloneClone : core.clone.Clone LayoutState := {
+  clone := LayoutState.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [array_control_kernel::{impl core::marker::Copy for array_control_kernel::LayoutState}]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:23-151:27 -/
+@[reducible]
+def LayoutState.Insts.CoreMarkerCopy : core.marker.Copy LayoutState := {
+  cloneInst := LayoutState.Insts.CoreCloneClone
+}
+
+/-- [array_control_kernel::ManyKernelError]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 157:0-163:1
+    Visibility: public -/
+@[discriminant isize]
+inductive ManyKernelError where
+| IncompatiblePencils : ManyKernelError
+| InvalidActiveLayout : Std.Usize → Std.Usize → ManyKernelError
+| Poisoned : ManyKernelError
+| SizeOverflow : ManyKernelError
+| StorageLengthMismatch : Std.Usize → Std.Usize → ManyKernelError
+
+/-- [array_control_kernel::check_layout_index]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 167:0-176:1
+    Visibility: public -/
+def check_layout_index
+  (index : Std.Usize) (layout_count : Std.Usize) :
+  Result (core.result.Result Std.Usize ManyKernelError)
+  := do
+  if index < layout_count
+  then ok (core.result.Result.Ok index)
+  else
+    ok (core.result.Result.Err (ManyKernelError.InvalidActiveLayout index
+      layout_count))
+
+/-- [array_control_kernel::active_layout]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 180:0-185:1
+    Visibility: public -/
+def active_layout
+  (state : LayoutState) (layout_count : Std.Usize) :
+  Result (core.result.Result Std.Usize ManyKernelError)
+  := do
+  match state with
+  | LayoutState.Valid index => check_layout_index index layout_count
+  | LayoutState.Poisoned =>
+    ok (core.result.Result.Err ManyKernelError.Poisoned)
+
+/-- [array_control_kernel::begin_write]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 189:0-195:1
+    Visibility: public -/
+def begin_write
+  (state : LayoutState) (layout_count : Std.Usize) :
+  Result (core.result.Result LayoutState ManyKernelError)
+  := do
+  let r ← active_layout state layout_count
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    ok (core.result.Result.Ok LayoutState.Poisoned)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      LayoutState (core.convert.FromSame ManyKernelError) residual
+
+/-- [array_control_kernel::commit_layout]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 199:0-202:1
+    Visibility: public -/
+def commit_layout
+  (index : Std.Usize) (layout_count : Std.Usize) :
+  Result (core.result.Result LayoutState ManyKernelError)
+  := do
+  let r ← check_layout_index index layout_count
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    ok (core.result.Result.Ok (LayoutState.Valid val))
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      LayoutState (core.convert.FromSame ManyKernelError) residual
+
+/-- [array_control_kernel::check_storage_len]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 206:0-212:1
+    Visibility: public -/
+def check_storage_len
+  (required : Std.Usize) (actual : Std.Usize) :
+  Result (core.result.Result Unit ManyKernelError)
+  := do
+  if actual = required
+  then ok (core.result.Result.Ok ())
+  else
+    ok (core.result.Result.Err (ManyKernelError.StorageLengthMismatch required
+      actual))
+
+/-- Trait declaration: [array_control_kernel::RegistryRows]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 217:0-220:1
+    Visibility: public -/
+structure RegistryRows (Self : Type _) where
+  word : Self → Std.Usize → Std.Usize → Result Std.Usize
+  local_len : Self → Std.Usize → Result Std.Usize
+
+/-- [array_control_kernel::rows_equal]: loop body 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 231:4-238:1 -/
+@[rust_loop_body]
+def rows_equal_loop.body
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (first : Std.Usize) (second : Std.Usize) («end» : Std.Usize)
+  (column : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if column < «end»
+  then
+    let i ← RegistryRowsInst.word rows first column
+    let i1 ← RegistryRowsInst.word rows second column
+    if i != i1
+    then ok (done false)
+    else let column1 ← column + 1#usize
+         ok (cont column1)
+  else ok (done true)
+
+/-- [array_control_kernel::rows_equal]: loop 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 231:4-238:1 -/
+@[rust_loop]
+def rows_equal_loop
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (first : Std.Usize) (second : Std.Usize) («end» : Std.Usize)
+  (column : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun column1 => rows_equal_loop.body RegistryRowsInst rows first second
+      «end» column1)
+    column
+
+/-- [array_control_kernel::rows_equal]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 223:0-238:1 -/
+@[reducible]
+def rows_equal
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (first : Std.Usize) (second : Std.Usize) (start : Std.Usize)
+  («end» : Std.Usize) :
+  Result Bool
+  := do
+  rows_equal_loop RegistryRowsInst rows first second «end» start
+
+/-- [array_control_kernel::rows_match_first]: loop body 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 242:4-249:1 -/
+@[rust_loop_body]
+def rows_match_first_loop.body
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) («end» : Std.Usize) (row : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if row < count
+  then
+    let b ← rows_equal RegistryRowsInst rows row 0#usize 0#usize «end»
+    if b
+    then let row1 ← row + 1#usize
+         ok (cont row1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [array_control_kernel::rows_match_first]: loop 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 242:4-249:1 -/
+@[rust_loop]
+def rows_match_first_loop
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) («end» : Std.Usize) (row : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun row1 => rows_match_first_loop.body RegistryRowsInst rows count «end»
+      row1)
+    row
+
+/-- [array_control_kernel::rows_match_first]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 240:0-249:1 -/
+@[reducible]
+def rows_match_first
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) («end» : Std.Usize) :
+  Result Bool
+  := do
+  rows_match_first_loop RegistryRowsInst rows count «end» 1#usize
+
+/-- [array_control_kernel::matches_earlier_row]: loop body 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 253:4-260:1 -/
+@[rust_loop_body]
+def matches_earlier_row_loop.body
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R) (row : Std.Usize)
+  (start : Std.Usize) («end» : Std.Usize) (earlier : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if earlier < row
+  then
+    let b ← rows_equal RegistryRowsInst rows earlier row start «end»
+    if b
+    then ok (done true)
+    else let earlier1 ← earlier + 1#usize
+         ok (cont earlier1)
+  else ok (done false)
+
+/-- [array_control_kernel::matches_earlier_row]: loop 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 253:4-260:1 -/
+@[rust_loop]
+def matches_earlier_row_loop
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R) (row : Std.Usize)
+  (start : Std.Usize) («end» : Std.Usize) (earlier : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun earlier1 => matches_earlier_row_loop.body RegistryRowsInst rows row
+      start «end» earlier1)
+    earlier
+
+/-- [array_control_kernel::matches_earlier_row]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 251:0-260:1 -/
+@[reducible]
+def matches_earlier_row
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R) (row : Std.Usize)
+  (start : Std.Usize) («end» : Std.Usize) :
+  Result Bool
+  := do
+  matches_earlier_row_loop RegistryRowsInst rows row start «end» 0#usize
+
+/-- [array_control_kernel::has_equal_rows]: loop body 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 264:4-271:1 -/
+@[rust_loop_body]
+def has_equal_rows_loop.body
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) (start : Std.Usize) («end» : Std.Usize)
+  (row : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if row < count
+  then
+    let b ← matches_earlier_row RegistryRowsInst rows row start «end»
+    if b
+    then ok (done true)
+    else let row1 ← row + 1#usize
+         ok (cont row1)
+  else ok (done false)
+
+/-- [array_control_kernel::has_equal_rows]: loop 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 264:4-271:1 -/
+@[rust_loop]
+def has_equal_rows_loop
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) (start : Std.Usize) («end» : Std.Usize)
+  (row : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun row1 => has_equal_rows_loop.body RegistryRowsInst rows count start
+      «end» row1)
+    row
+
+/-- [array_control_kernel::has_equal_rows]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 262:0-271:1 -/
+@[reducible]
+def has_equal_rows
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) (start : Std.Usize) («end» : Std.Usize) :
+  Result Bool
+  := do
+  has_equal_rows_loop RegistryRowsInst rows count start «end» 0#usize
+
+/-- [array_control_kernel::max_local_len]: loop body 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 276:4-282:5 -/
+@[rust_loop_body]
+def max_local_len_loop.body
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) (max : Std.Usize) (row : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  if row < count
+  then
+    let len ← RegistryRowsInst.local_len rows row
+    let max1 ← if len > max
+                 then ok len
+                 else ok max
+    let row1 ← row + 1#usize
+    ok (cont (max1, row1))
+  else ok (done max)
+
+/-- [array_control_kernel::max_local_len]: loop 0:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 276:4-282:5 -/
+@[rust_loop]
+def max_local_len_loop
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) (max : Std.Usize) (row : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (max1, row1) => max_local_len_loop.body RegistryRowsInst rows count
+      max1 row1)
+    (max, row)
+
+/-- [array_control_kernel::max_local_len]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 273:0-284:1 -/
+@[reducible]
+def max_local_len
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) :
+  Result Std.Usize
+  := do
+  max_local_len_loop RegistryRowsInst rows count 0#usize 0#usize
+
+/-- [array_control_kernel::registry_storage_len]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 291:0-312:1
+    Visibility: public -/
+def registry_storage_len
+  {R : Type _} (RegistryRowsInst : RegistryRows R) (rows : R)
+  (count : Std.Usize) (active : Std.Usize) (shared_end : Std.Usize)
+  (row_end : Std.Usize) (extra_count : Std.Usize) :
+  Result (core.result.Result Std.Usize ManyKernelError)
+  := do
+  if count = 0#usize
+  then ok (core.result.Result.Err ManyKernelError.IncompatiblePencils)
+  else
+    let r ← check_layout_index active count
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let b ← rows_match_first RegistryRowsInst rows count shared_end
+      if b
+      then
+        let b1 ←
+          has_equal_rows RegistryRowsInst rows count shared_end row_end
+        if b1
+        then ok (core.result.Result.Err ManyKernelError.IncompatiblePencils)
+        else
+          let i ← max_local_len RegistryRowsInst rows count
+          let o ← lift (Usize.checked_mul i extra_count)
+          match o with
+          | none => ok (core.result.Result.Err ManyKernelError.SizeOverflow)
+          | some len => ok (core.result.Result.Ok len)
+      else ok (core.result.Result.Err ManyKernelError.IncompatiblePencils)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.Usize (core.convert.FromSame ManyKernelError) residual
+
 /-- [array_control_kernel::merge_nonfinite_flags]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 153:4-160:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 318:4-325:5
     Visibility: public -/
 @[rust_loop_body]
 def merge_nonfinite_flags_loop.body
@@ -370,7 +749,7 @@ def merge_nonfinite_flags_loop.body
   else ok (done left)
 
 /-- [array_control_kernel::merge_nonfinite_flags]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 153:4-160:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 318:4-325:5
     Visibility: public -/
 @[rust_loop]
 def merge_nonfinite_flags_loop
@@ -383,7 +762,7 @@ def merge_nonfinite_flags_loop
     (left, index)
 
 /-- [array_control_kernel::merge_nonfinite_flags]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:0-162:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 316:0-327:1
     Visibility: public -/
 @[reducible]
 def merge_nonfinite_flags
@@ -393,7 +772,7 @@ def merge_nonfinite_flags
   merge_nonfinite_flags_loop left right 0#usize
 
 /-- [array_control_kernel::resolve_sum_nonfinite]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 166:0-176:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 331:0-341:1
     Visibility: public -/
 def resolve_sum_nonfinite
   (nan : Std.U32) (positive : Std.U32) (negative : Std.U32) :
@@ -422,7 +801,7 @@ def resolve_sum_nonfinite
         else ok SumNonFiniteOutcome.UseReduced
 
 /-- [array_control_kernel::extreme_outcome]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 181:0-189:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 346:0-354:1
     Visibility: public -/
 def extreme_outcome
   (global_count : Std.Usize) (nan : Std.U32) : Result ExtremeOutcome := do
@@ -434,7 +813,7 @@ def extreme_outcome
     else ok ExtremeOutcome.UseReduced
 
 /-- [array_control_kernel::local_first]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 194:0-196:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 359:0-361:1
     Visibility: public -/
 def local_first
   (count : Std.Usize) (rank : Std.Usize) (size : Std.Usize) :

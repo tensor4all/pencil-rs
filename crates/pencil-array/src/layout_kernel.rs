@@ -328,6 +328,17 @@ fn broadcast_linear_sum(
     Ok(linear)
 }
 
+/// `LocalGridIter::next` decision: `None` once exhausted, else the count left after this item and
+/// whether the odometer must advance (not after the last item).
+#[inline]
+pub fn grid_step(remaining: usize) -> Option<(usize, bool)> {
+    if remaining == 0 {
+        return None;
+    }
+    let left = remaining - 1;
+    Some((left, left != 0))
+}
+
 /// Steps the first-axis-fastest odometer `memory_indices` within `memory_shape` (`Ok(true)` on
 /// wrap; validates visited axes before the first write so `Err` preserves `memory_indices`).
 #[inline]
