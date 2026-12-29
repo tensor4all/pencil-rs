@@ -1550,13 +1550,9 @@ fn run_steady_state_allocations(topology: &Arc<MpiTopology<1>>) {
     }
 }
 
-/// Seventy extra axes spread the execution descriptor over three 64-word
-/// agreement chunks. Every rank reports a difference confined to the first or
-/// to the last chunk as a descriptor mismatch and leaves the destination
-/// untouched.
 fn run_registry_validation_allocations(topology: &Arc<MpiTopology<1>>) {
-    // 18 distinct layouts, more than a 128-word row table holds: validation reads the pencils in
-    // place and allocates on no outcome (the pencils are boxed and the storage sized beforehand).
+    // 18 distinct layouts (the reviewed head spilled its row tables to the heap past 14): validation
+    // reads the pencils in place and allocates on no outcome (pencils boxed, storage sized beforehand).
     let permutations = [
         [0, 1, 2],
         [0, 2, 1],
@@ -1615,6 +1611,10 @@ fn run_registry_validation_allocations(topology: &Arc<MpiTopology<1>>) {
     }
 }
 
+/// Seventy extra axes spread the execution descriptor over three 64-word
+/// agreement chunks. Every rank reports a difference confined to the first or
+/// to the last chunk as a descriptor mismatch and leaves the destination
+/// untouched.
 fn run_chunked_descriptor_agreement(topology: &Arc<MpiTopology<1>>) {
     fn execute<T: Equivalence + Copy + PartialEq + Debug>(
         [source_pencil, destination_pencil]: &[Arc<Pencil<2, 1>>; 2],
