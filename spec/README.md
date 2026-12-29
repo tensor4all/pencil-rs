@@ -474,7 +474,8 @@ reported because clock values are free.
 storage, active layout, send and receive buffer, and the key that the plan caches. The headers agree
 first. The local preflight then reads this state and may change the key, the ranks agree, and only
 after that the program packs, exchanges, unpacks and commits. The peer table comes from the two
-pencils and the coordinates of the rank (`planPeers_wellFormed`). `observe` reads the result, the
+pencils, the coordinates of the rank and the coordinate that `rank_to_coordinates_into` returns for
+each sub-communicator rank (`planPeers_wellFormed`, under `RankIsCoord`). `observe` reads the result, the
 data and the clocks of that program, and which ranks passed their own checks.
 
 `AgreementEntry.entry` is `write_mpi_inner` or `read_mpi_inner` as a program over the state of the
@@ -547,6 +548,10 @@ stand for the layouts compared by `same_layout`. The remaining hypotheses are th
   lengths, and the position of the rank itself among the peers. The peer table of `Setting` marks
   every region as in bounds, because each is an intersection with the local box.
 - `agreePlan_offsets`: signs are `i8` values. An overflow of the descriptor length is not modeled.
+- `planPeers_wellFormed`, `common_wellFormed`, `callback_boundary`: a rank of a 1-D
+  sub-communicator is its one coordinate (`RankIsCoord`), and `callback_boundary` also needs the
+  embedding of that sub-communicator into the Cartesian communicator (`embeds`). MPI guarantees
+  both (MPI 4.1 §9.2, §9.5.7).
 - `callback_boundary`: a completed receive has delivered its segment. MPI guarantees this.
 - `fromSlice_contract`, `view_publicLocalAccess`, `view_write`: a slice has at most `usize::MAX`
   elements.
@@ -589,8 +594,12 @@ under weak fairness with finite delays, and the
 contracts stay scheduler-, peer-order-, and wire-agnostic.
 [`Algorithm/Array/P2pOverlap/`](PencilSpec/Algorithm/Array/P2pOverlap/) covers arbitrary
 positive rank counts and directed peer graphs (receive/send order, callbacks,
-synchronous send completion, and final status reduction assuming terminating
-callbacks and faithful transport).
+standard-mode send completion, and final status reduction assuming terminating
+callbacks and faithful transport). The agreements run on the Cartesian
+communicator and the posts on each rank's 1-D sub-communicator (`Fibres`).
+Safety holds for every buffering predicate `sendReady`, progress under
+rendezvous, and an eager completion never leaves a state without a move that
+rendezvous allows (`eager_progress`).
 [`Algorithm/Array/CollectiveProtocol/`](PencilSpec/Algorithm/Array/CollectiveProtocol/)
 models blocking collectives as joint actions across nonempty finite rank sets
 (`preflight.rs` header/chunks, `spatial_remap.rs` request/reply counts, and
@@ -601,7 +610,7 @@ transfer and equal gather block counts while omitting independent arrival times,
 sum values, the norm path's reductions, and MPI FFI extraction; progress covers
 follow-up calls after mixed header rejections).
 [`ProtocolClaims.lean`](PencilSpec/Algorithm/ProtocolClaims.lean) verifies
-theorem statements independently and retains 4 execution witnesses and 11
+theorem statements independently and retains 6 execution witnesses and 11
 contract-breaking traces across both families (Lean does not search finite
 graphs automatically like TLC; see the
 [migration record](https://github.com/tensor4all/pencil-rs/blob/c63c5ac7eb864625d3f65a15e16e75f5bf0b1308/docs/worklogs/protocol-migration.md)

@@ -5,40 +5,40 @@ namespace PencilSpec.Algorithm.Array.P2pOverlap.Refinement
 open PencilSpec.Algorithm.Array.P2pOverlap.Model PencilSpec.Algorithm.Array.P2pOverlap.WellFormed
 open PencilSpec.Algorithm.Array.P2pOverlap.Safety PencilSpec.Spec.Array.P2pTransposeContract
 
-variable {n : ℕ} (p : Plan n)
+variable {k m : ℕ} (p : Plan k m) (sendReady : SendReady k m)
 
-def posted (r : Fin n) (q : Phase n) : Bool :=
+def posted (r : Fin k) (q : Phase m) : Bool :=
   let x := requests p r q
   decide (x.postedRecv ≠ ∅ ∨ x.postedSend ≠ ∅)
 
-def started (a : Ranks n) : Bool := decide (∃ i, posted p i (a i) = true)
+def started (a : Ranks k m) : Bool := decide (∃ i, posted p i (a i) = true)
 
 def ready : RankState := { recvDone := true }
 
-def ran (r : Fin n) (o : Callback) (drained : Bool) : RankState :=
+def ran (r : Fin k) (o : Callback) (drained : Bool) : RankState :=
   { ready with cbDone := true, result := some o, waiting := (input p).sends r, sendDone := drained }
 
-def observe (r : Fin n) : Phase n → RankState
+def observe (r : Fin k) : Phase m → RankState
   | .postRecv _ | .postSend _ => {}
   | .waitRecv a => { recvDone := decide (a = ∅) }
   | .run => ready
   | .waitSend o a => ran p r o (decide (a = ∅))
   | .barrier o => ran p r o true
 
-def live (a : Ranks n) : State n := ⟨started p a, fun r => observe p r (a r)⟩
+def live (a : Ranks k m) : State k := ⟨started p a, fun r => observe p r (a r)⟩
 
-def view : Machine n → State n
-  | .enter => initial n
-  | .rejected => finish (initial n) (abortOutcome p)
+def view : Machine k m → State k
+  | .enter => initial k
+  | .rejected => finish (initial k) (abortOutcome p)
   | .active a => live p a
   | .done f => finish (live p fun r => .barrier (f r)) (statusOutcome f)
 
-theorem pending (a : Ranks n) : Pending (live p a) := by
+theorem pending (a : Ranks k m) : Pending (live p a) := by
   intro r
   simp only [live]
   cases a r <;> exact ⟨rfl, rfl⟩
 
-private theorem update_live (a : Ranks n) (r : Fin n) (q : Phase n)
+private theorem update_live (a : Ranks k m) (r : Fin k) (q : Phase m)
     (same : posted p r (a r) = posted p r q) :
     live p (Function.update a r q) = change (live p a) r (observe p r q) := by
   have h : (fun i => posted p i (Function.update a r q i)) = fun i => posted p i (a i) := by
@@ -56,7 +56,7 @@ private theorem update_live (a : Ranks n) (r : Fin n) (q : Phase n)
     · subst i; simp
     · simp [Function.update_of_ne e]
 
-private theorem quiet_step [NeZero n] (a : Ranks n) (r : Fin n) (q : Phase n)
+private theorem quiet_step [NeZero k] (a : Ranks k m) (r : Fin k) (q : Phase m)
     (hp : posted p r (a r) = posted p r q) (ho : observe p r (a r) = observe p r q) :
     (contract (input p)).Allowed (live p a) (live p (Function.update a r q)) := by
   right
@@ -64,7 +64,7 @@ private theorem quiet_step [NeZero n] (a : Ranks n) (r : Fin n) (q : Phase n)
   unfold change
   rw [show observe p r (a r) = (live p a).rank r from rfl, Function.update_eq_self]
 
-private theorem post_step [NeZero n] (a : Ranks n) (r : Fin n) (q : Phase n)
+private theorem post_step [NeZero k] (a : Ranks k m) (r : Fin k) (q : Phase m)
     (ok : Admitted (input p)) (hp : posted p r q = true)
     (ho : observe p r (a r) = observe p r q) :
     (contract (input p)).Allowed (live p a) (live p (Function.update a r q)) := by
@@ -83,14 +83,14 @@ private theorem post_step [NeZero n] (a : Ranks n) (r : Fin n) (q : Phase n)
   | false => exact Or.inl (Step.start ok e (pending p a))
   | true => right; cases h : live p a; simp_all
 
-private theorem has_post (a : Ranks n) (r : Fin n) (hp : posted p r (a r) = true) :
+private theorem has_post (a : Ranks k m) (r : Fin k) (hp : posted p r (a r) = true) :
     (live p a).started = true := by
   apply decide_eq_true
   exact ⟨r, hp⟩
 
-variable [NeZero n]
+variable [NeZero k]
 
-private theorem mark_receive (a : Ranks n) (r : Fin n) (q : Phase n)
+private theorem mark_receive (a : Ranks k m) (r : Fin k) (q : Phase m)
     (ok : Admitted (input p)) (hp : posted p r (a r) = posted p r q)
     (h : observe p r (a r) = {}) (t : observe p r q = ready)
     (comm : (input p).receives r = true → (live p a).started = true) :
@@ -99,15 +99,15 @@ private theorem mark_receive (a : Ranks n) (r : Fin n) (q : Phase n)
   rw [update_live p a r q hp, t, show ready = { (live p a).rank r with recvDone := true } by rw [hr]; rfl]
   exact Or.inl (Step.receive r ok comm (by rw [hr]) (by rw [hr]))
 
-omit [NeZero n] in
-private theorem new_post {left peers : Finset (Fin n)} (sub : left ⊆ peers) {i} (h : i ∈ left) :
+omit [NeZero k] in
+private theorem new_post {left peers : Finset (Fin m)} (sub : left ⊆ peers) {i} (h : i ∈ left) :
     peers \ left.erase i ≠ ∅ := by
   intro eq
   exact Finset.notMem_erase _ _ (Finset.sdiff_eq_empty_iff_subset.mp eq (sub h))
 
-private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Action n)
+private theorem local_step (a : Ranks k m) (r : Fin k) (q t : Phase m) (event : Action k m)
     (ok : Admitted (input p)) (eq : a r = q) (valid : Valid p r q)
-    (step : (event, t) ∈ choices p a r q) :
+    (step : (event, t) ∈ choices p sendReady a r q) :
     (contract (input p)).Allowed (live p a) (live p (Function.update a r t)) := by
   cases q with
   | postRecv left =>
@@ -119,7 +119,7 @@ private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Ac
   | postSend left =>
     unfold choices at step
     rcases mem_visit_cases step with ⟨h, rfl⟩ | ⟨rfl, rfl⟩
-    · exact post_step p a r _ ok (decide_eq_true (Or.inr (new_post valid (sendPeer_mem r h))))
+    · exact post_step p a r _ ok (decide_eq_true (Or.inr (new_post valid (sendPeer_mem (p.index r) h))))
         (by rw [eq]; rfl)
     · have hp : posted p r (a r) = posted p r (.waitRecv (incoming p r)) := by
         simp [eq, posted, requests]
@@ -146,7 +146,7 @@ private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Ac
   | waitSend o left =>
     unfold choices at step
     rcases mem_visit_cases step with ⟨h, rfl⟩ | ⟨rfl, rfl⟩
-    · by_cases empty : left.erase (sendPeer r left h) = ∅
+    · by_cases empty : left.erase (sendPeer (p.index r) left h) = ∅
       · have nonempty : outgoing p r ≠ ∅ := (h.mono valid).ne_empty
         have sender : (input p).sends r = true := decide_eq_true nonempty
         have comm := has_post p a r (eq ▸ decide_eq_true (Or.inr nonempty))
@@ -159,8 +159,8 @@ private theorem local_step (a : Ranks n) (r : Fin n) (q t : Phase n) (event : Ac
     · exact quiet_step p a r _ (by rw [eq]; rfl) (by simp [eq, observe])
   | barrier => simp [choices] at step
 
-omit [NeZero n] in
-private theorem barrier_step (a : Ranks n) (ok : Admitted (input p))
+omit [NeZero k] in
+private theorem barrier_step (a : Ranks k m) (ok : Admitted (input p))
     (all : ∀ i, atBarrier (a i) = true) :
     Step (input p) (live p a) (view p (.done (outcomes a))) := by
   have eq (i) : Phase.barrier (outcomes a i) = a i := by
@@ -179,7 +179,9 @@ private theorem barrier_step (a : Ranks n) (ok : Admitted (input p))
   rw [← eq i]
   exact ⟨rfl, rfl, rfl⟩
 
-theorem refinement : (protocol p).Refines (contract (input p)) (view p) where
+/-- Safety for every buffering predicate: the simulation never reads when a send completes, so it
+covers eager completion as well as rendezvous. -/
+theorem refinement : (protocol p sendReady).Refines (contract (input p)) (view p) where
   initial := by
     intro a ha
     change a = .enter at ha
@@ -201,7 +203,7 @@ theorem refinement : (protocol p).Refines (contract (input p)) (view p) where
         exact Step.abort (mt (passed_iff p).mpr bad) rfl (fun _ => ⟨rfl, rfl⟩)
           (fun _ => ⟨rfl, rfl, rfl, rfl⟩)
     | active a =>
-      obtain ⟨ok, valid⟩ := reachable_safe p hr
+      obtain ⟨ok, valid⟩ := reachable_safe p sendReady hr
       have hstep := step
       simp only [successors] at step
       split at step
@@ -210,14 +212,14 @@ theorem refinement : (protocol p).Refines (contract (input p)) (view p) where
         rw [step.2]
         exact Or.inl (barrier_step p a ((passed_iff p).mp ok) all)
       · rename_i notAll
-        obtain ⟨r, q, hq, rfl⟩ := mem_active_successors p notAll hstep
-        exact local_step p a r _ q event ((passed_iff p).mp ok) rfl (valid r) hq
+        obtain ⟨r, q, hq, rfl⟩ := mem_active_successors p sendReady notAll hstep
+        exact local_step p sendReady a r _ q event ((passed_iff p).mp ok) rfl (valid r) hq
     | rejected | done =>
       simp [successors] at step
       right
       rw [step.2]
 
-theorem trace_refines {x : ℕ → Machine n} (h : (protocol p).Trace x) :
-    (contract (input p)).Trace (view p ∘ x) := (protocol p).map_trace (refinement p) h
+theorem trace_refines {x : ℕ → Machine k m} (h : (protocol p sendReady).Trace x) :
+    (contract (input p)).Trace (view p ∘ x) := (protocol p sendReady).map_trace (refinement p sendReady) h
 
 end PencilSpec.Algorithm.Array.P2pOverlap.Refinement

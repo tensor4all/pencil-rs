@@ -301,11 +301,15 @@ PencilSpec.Algorithm.Array.MapReduce.unlessFault	vocab	-	-	result	all			-							
 PencilSpec.Algorithm.Array.MapReduce.visits	rust	pending	-	trace	all			-							7c	for_each_fixed_plan!/for_each_many callback loop
 PencilSpec.Algorithm.Array.MapReduce.withError	vocab	-	-	result	all			-								proof vocabulary: derived shape quantity, spec visit order or fault combinator
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Action	vocab	-	-	result	all			-
+PencilSpec.Algorithm.Array.P2pOverlap.Model.Fibres	vocab	-	-	result	all			-
+PencilSpec.Algorithm.Array.P2pOverlap.Model.Fibres.single	vocab	-	-	result	all			-								test fixture: one sub-communicator that is the whole communicator
+PencilSpec.Algorithm.Array.P2pOverlap.Model.Legal	vocab	-	-	result	all			-								proof vocabulary: buffering predicates between rendezvous and eager completion (F3)
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Machine	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Phase	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Plan	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Ranks	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.Requests	vocab	-	-	result	all			-
+PencilSpec.Algorithm.Array.P2pOverlap.Model.SendReady	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.afterCheck	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.allDone	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
@@ -328,6 +332,8 @@ PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::Po
 PencilSpec.Algorithm.Array.P2pOverlap.Model.passed	rust	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	result	all			-							10c	admission
 PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c
 PencilSpec.Algorithm.Array.P2pOverlap.Model.protocol	proto	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c
+PencilSpec.Algorithm.Array.P2pOverlap.Model.rendezvous	native	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	trace	all			-							10c	expected trusted:mpi-native (conservative enabling condition for a standard-mode MPI_Isend wait; completion is eventual, MPI 4.1 §4.7, §4.7.4; F3)
+PencilSpec.Algorithm.Array.P2pOverlap.Model.rendezvous	native	pending	pencil_array::PointToPointTransposePlan::execute_views_with_callback	trace	all			-							10c	expected trusted:mpi-native (conservative enabling condition for a standard-mode MPI_Isend wait; completion is eventual, MPI 4.1 §4.7, §4.7.4; F3)
 PencilSpec.Algorithm.Array.P2pOverlap.Model.requests	vocab	-	-	result	all			-								proof vocabulary: derived model quantity / contract input map
 PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place_with_callback	result	all			-							10c	post orders precomputed in the plan
 PencilSpec.Algorithm.Array.P2pOverlap.Model.sendPeer	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c	post orders precomputed in the plan
@@ -382,9 +388,12 @@ PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.allAt	vocab	-	-	result	all			-		
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.early	vocab	-	-	result	all			-								test fixture: witness
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.edges	vocab	-	-	result	all			-								test fixture: witness
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.full	vocab	-	-	result	all			-								test fixture: witness
+PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.grid	vocab	-	-	result	all			-								test fixture: witness
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.idle	vocab	-	-	result	all			-								test fixture: witness
+PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.pair	vocab	-	-	result	all			-								test fixture: witness
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.partialSweep	vocab	-	-	result	all			-								test fixture: witness
 PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.scenario	vocab	-	-	result	all			-								test fixture: witness
+PencilSpec.Algorithm.Array.P2pOverlap.Witnesses.split	vocab	-	-	result	all			-								test fixture: witness
 PencilSpec.Algorithm.Array.Preflight.Agreement	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.Preflight.agreePreflight	proto	pending	-	result	all			-							10a	gate_outcome
 PencilSpec.Algorithm.Array.Preflight.agreeWords	proto	pending	pencil_array::SpatialRemapPlan::prepare	result	all			-							10b	words_agreed
@@ -583,6 +592,7 @@ PencilSpec.Algorithm.Array.TransposeExchange.unpackSlot	proto	pending	pencil_arr
 PencilSpec.Algorithm.Array.TransposeExecution.Buffers	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.TransposeExecution.Expected	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.TransposeExecution.Local	vocab	-	-	result	all			-
+PencilSpec.Algorithm.Array.TransposeExecution.RankIsCoord	vocab	-	-	result	all			-								F4 premise: sub-communicator rank equals its coordinate; MpiSemantics premise in 10a
 PencilSpec.Algorithm.Array.TransposeExecution.RankState	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.TransposeExecution.Setting	vocab	-	-	result	all			-
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.CacheOk	vocab	-	-	result	all			-
@@ -598,7 +608,7 @@ PencilSpec.Algorithm.Array.TransposeExecution.Setting.exchange	native	pending	pe
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.exchange	native	pending	pencil_array::PointToPointTransposePlan::execute_views	state	all			-							10c	expected trusted:mpi-native (point-to-point posts)
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.input	vocab	-	-	result	all			-								proof vocabulary: derived state/observation quantity of the execution model
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.pack	rust	pending	-	state	all			-							6b	self send segment per F13
-PencilSpec.Algorithm.Array.TransposeExecution.Setting.peers	rust	pending	-	result	all			-							6b	build_peer_metadata; model changed by F4 in PR 1
+PencilSpec.Algorithm.Array.TransposeExecution.Setting.peers	rust	pending	-	result	all			-							6b	build_peer_metadata in sub-communicator rank order; coordinate-order sizes and displacements under RankIsCoord (F4 premise)
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.program	proto	pending	pencil_array::AllToAllvTransposePlan::execute_in_place	trace	all			-							10d
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.program	proto	pending	pencil_array::AllToAllvTransposePlan::execute_views	trace	all			-							10d
 PencilSpec.Algorithm.Array.TransposeExecution.Setting.program	proto	pending	pencil_array::PointToPointTransposePlan::execute_in_place	trace	all			-							10c
@@ -642,7 +652,7 @@ PencilSpec.Algorithm.Array.TransposeExecution.operations	rust	pending	pencil_arr
 PencilSpec.Algorithm.Array.TransposeExecution.operations	rust	pending	pencil_array::PointToPointTransposePlan::execute_in_place	result	all			-							10d	target by area: P2P operation words with the timing APIs
 PencilSpec.Algorithm.Array.TransposeExecution.operations	rust	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10d	target by area: P2P operation words with the timing APIs
 PencilSpec.Algorithm.Array.TransposeExecution.plan	proto	pending	pencil_array::PointToPointTransposePlan::execute_views	result	all			-							10c
-PencilSpec.Algorithm.Array.TransposeExecution.planPeers	rust	pending	-	result	all			-							6b	build_peer_metadata; model changed by F4 in PR 1
+PencilSpec.Algorithm.Array.TransposeExecution.planPeers	rust	pending	-	result	all			-							6b	build_peer_metadata in sub-communicator rank order; coordinate-order sizes and displacements under RankIsCoord (F4 premise)
 PencilSpec.Algorithm.Array.TransposeExecution.points	vocab	-	-	result	all			-								proof vocabulary: derived state/observation quantity of the execution model
 PencilSpec.Algorithm.Array.TransposeExecution.received	vocab	-	-	result	all			-								proof vocabulary: derived state/observation quantity of the execution model
 PencilSpec.Algorithm.Array.TransposeExecution.record	rust	pending	pencil_array::AllToAllvTransposePlan::execute_views_with_timing	result	all			-							10d	transport branch; the in-place timed entry shares it

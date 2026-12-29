@@ -51,36 +51,58 @@ namespace P2P
 open PencilSpec.Algorithm.Array.P2pOverlap PencilSpec.Algorithm.Array.P2pOverlap.Model
 open PencilSpec.Spec.Array.P2pTransposeContract
 
-variable {n : ℕ} [NeZero n] (p : Plan n)
+variable {k m : ℕ} [NeZero k] (p : Plan k m)
 
-theorem initial (l : Witnesses.Layout) (mask : Fin 27) :
-    (protocol (Witnesses.scenario l mask)).init .enter := Witnesses.scenario_initial l mask
+theorem initial (l : Witnesses.Layout) (mask : Fin 27) (sendReady : SendReady 3 3) :
+    (protocol (Witnesses.scenario l mask) sendReady).init .enter :=
+  Witnesses.scenario_initial l mask sendReady
 
-theorem simulation : (protocol p).Refines (contract (input p)) (Refinement.view p) :=
-  Refinement.refinement p
+/-- Safety holds for every buffering predicate, eager completion included. -/
+theorem simulation (sendReady : SendReady k m) :
+    (protocol p sendReady).Refines (contract (input p)) (Refinement.view p) :=
+  Refinement.refinement p sendReady
 
-theorem trace {x : ℕ → Machine n} (h : (protocol p).Trace x) :
-    (contract (input p)).Trace (Refinement.view p ∘ x) := Refinement.trace_refines p h
+theorem trace (sendReady : SendReady k m) {x : ℕ → Machine k m}
+    (h : (protocol p sendReady).Trace x) :
+    (contract (input p)).Trace (Refinement.view p ∘ x) := Refinement.trace_refines p sendReady h
 
-omit [NeZero n] in
-theorem projection {s : Machine n} (h : (protocol p).Reachable s) :
-    Observation.project p (Observation.snapshot p s) = Refinement.view p s := Observation.agrees p h
+omit [NeZero k] in
+theorem projection (sendReady : SendReady k m) {s : Machine k m}
+    (h : (protocol p sendReady).Reachable s) :
+    Observation.project p (Observation.snapshot p s) = Refinement.view p s :=
+  Observation.agrees p sendReady h
 
-omit [NeZero n] in
-theorem progress {s : Machine n} (h : (protocol p).Reachable s) (u : allDone s ≠ true) :
-    ∃ t, (protocol p).next s t ∧ s ≠ t := Progress.deadlock_free p h u
+omit [NeZero k] in
+theorem progress {s : Machine k m} (h : (protocol p (rendezvous p)).Reachable s)
+    (u : allDone s ≠ true) : ∃ t, (protocol p (rendezvous p)).next s t ∧ s ≠ t :=
+  Progress.deadlock_free p h u
 
-omit [NeZero n] in
-theorem liveness {x : ℕ → Machine n} (h : (protocol p).Trace x) (wf : weakFair (protocol p) x) :
-    ∃ i, ∀ j ≥ i, allDone (x j) = true :=
+omit [NeZero k] in
+theorem liveness {x : ℕ → Machine k m} (h : (protocol p (rendezvous p)).Trace x)
+    (wf : weakFair (protocol p (rendezvous p)) x) : ∃ i, ∀ j ≥ i, allDone (x j) = true :=
   Progress.eventually_done p h ((fair_semantics _ _).mpr wf)
 
-omit [NeZero n] in
-theorem admission {m : Machine n} (h : (protocol p).Reachable m) (fail : passed p = false) :
-    m = .enter ∨ m = .rejected := Safety.no_comm_on_failure p h fail
+omit [NeZero k] in
+/-- Sends that complete before their receives never leave a state without a move that rendezvous
+allows. -/
+theorem eager_progress (sendReady : SendReady k m) {s : Machine k m}
+    (h : (protocol p sendReady).Reachable s) (u : allDone s ≠ true) :
+    ∃ t, (protocol p (rendezvous p)).next s t ∧ s ≠ t :=
+  Progress.eager_progress p sendReady h u
 
-omit [NeZero n] in
-theorem requests_in_order (r : Fin n) (q : Phase n) :
+omit [NeZero k] in
+theorem eager_liveness {sendReady : SendReady k m} (legal : Legal p sendReady)
+    {x : ℕ → Machine k m} (h : (protocol p sendReady).Trace x)
+    (wf : weakFair (protocol p sendReady) x) : ∃ i, ∀ j ≥ i, allDone (x j) = true :=
+  System.eventually_done _ (Progress.terminatesWith p legal) h ((fair_semantics _ _).mpr wf)
+
+omit [NeZero k] in
+theorem admission (sendReady : SendReady k m) {s : Machine k m}
+    (h : (protocol p sendReady).Reachable s) (fail : passed p = false) :
+    s = .enter ∨ s = .rejected := Safety.no_comm_on_failure p sendReady h fail
+
+omit [NeZero k] in
+theorem requests_in_order (r : Fin k) (q : Phase m) :
     let x := requests p r q
     x.completedRecv ⊆ x.postedRecv ∧ x.completedSend ⊆ x.postedSend ∧
     x.postedRecv ⊆ incoming p r ∧ x.postedSend ⊆ outgoing p r ∧
@@ -89,31 +111,43 @@ theorem requests_in_order (r : Fin n) (q : Phase n) :
     (x.completedSend ≠ ∅ → callback q ≠ none) ∧
     (atBarrier q = true → x.completedSend = outgoing p r) := Safety.request_order p r q
 
-omit [NeZero n] in
-theorem before_wait (o : Callback) (left : Finset (Fin n)) :
+omit [NeZero k] in
+theorem before_wait (o : Callback) (left : Finset (Fin m)) :
     callback (.waitSend o left) = some o := Safety.callback_before_wait o left
 
-omit [NeZero n] in
-theorem outcomes_agree (m : Machine n) (h : allDone m = true) :
-    (∀ r, (Observation.snapshot p m r).out = .ok) ∨ (∀ r, (Observation.snapshot p m r).out ≠ .ok) :=
-  Observation.outcome_agreement p m h
+omit [NeZero k] in
+theorem outcomes_agree (s : Machine k m) (h : allDone s = true) :
+    (∀ r, (Observation.snapshot p s r).out = .ok) ∨ (∀ r, (Observation.snapshot p s r).out ≠ .ok) :=
+  Observation.outcome_agreement p s h
 
-omit [NeZero n] in
-theorem failure_order (r : Fin n) :
+omit [NeZero k] in
+theorem failure_order (r : Fin k) :
     Safety.abortOutcome p r = PencilSpec.Spec.Array.P2pTransposeContract.failure (input p) r :=
   Safety.preflight_precedence p r
 
-omit [NeZero n] in
-theorem status_order (f : Fin n → Callback) (s : State n)
-    (seen : ∀ i, (s.rank i).result = some (f i)) (r : Fin n) :
+omit [NeZero k] in
+theorem status_order (f : Fin k → Callback) (s : State k)
+    (seen : ∀ i, (s.rank i).result = some (f i)) (r : Fin k) :
     Safety.statusOutcome f r = result s r := Safety.callback_precedence f s seen r
 
-theorem success : ∃ f, (protocol Witnesses.full).Reachable (.done f) ∧
+theorem success : ∃ f, (protocol Witnesses.full (rendezvous Witnesses.full)).Reachable (.done f) ∧
     ∀ i, Safety.statusOutcome f i = .ok := Witnesses.p2p_ok
 
-theorem panic : ∃ f, (protocol Witnesses.full).Reachable (.done f) ∧
+theorem panic : ∃ f, (protocol Witnesses.full (rendezvous Witnesses.full)).Reachable (.done f) ∧
     Safety.statusOutcome f 0 = .panic ∧ Safety.statusOutcome f 1 = .peerPanicked :=
   Witnesses.p2p_panic_precedence
+
+theorem eager_send :
+    let a : Ranks 2 2 := fun r => if r = 0 then .waitSend .ok {1} else .waitRecv {0}
+    (protocol Witnesses.pair (rendezvous Witnesses.pair)).Reachable (.active a) ∧
+      choices Witnesses.pair (rendezvous Witnesses.pair) a 0 (a 0) = [] ∧
+      (protocol Witnesses.pair fun _ _ _ => true).Reachable
+        (.active fun r => if r = 0 then .barrier .ok else .waitRecv {0}) :=
+  Witnesses.eager_send
+
+theorem split_fibres :
+    (protocol Witnesses.split (rendezvous Witnesses.split)).Reachable (.done fun _ => .ok) :=
+  Witnesses.split_ok
 
 theorem bad_traces (m : Mutations.Fault) :
     ∃ x y, Relation.ReflTransGen (Mutations.Edge m) (Observation.snapshot (Mutations.plan m) .enter) x ∧
@@ -1108,32 +1142,34 @@ variable {N M : ℕ} {α : Type} (PS PD : Pencil N M) (t : Fin M) (h : DecompCha
 open PencilSpec.Algorithm.Array.TransposeExchange (valid_of_change)
 open PencilSpec.Algorithm.Array
 
-theorem callback_boundary (c : Fin M → ℕ) (hc : PD.Valid c) {expected : ℕ → α}
-    (spec : Expected PS PD extra src c expected) (preflight reserved : Fin (PS.parts t) → Bool)
-    (ranks : P2pOverlap.Model.Ranks (PS.parts t)) (inPlace : Bool)
-    (running : ranks ⟨c t, valid_of_change h hc t⟩ = .run)
-    (stale : Fin (recvLen PS PD t c extra) → α) (before : ℕ → α) :
-    PreCallbackValueBoundary ((PD.layout c).localLen * extra)
-      (unpackFrom PS PD t h extra c hc
-        (if inPlace then selfPacked PS PD t extra src c (valid_of_change h hc t)
-          else selfCopy PS src c)
-        (received PS PD t extra src c (valid_of_change h hc t)
-          (P2pOverlap.Model.requests (plan PS PD t extra c preflight reserved)
-            ⟨c t, valid_of_change h hc t⟩ (ranks ⟨c t, valid_of_change h hc t⟩)).completedRecv
+theorem callback_boundary {k : ℕ} (F : P2pOverlap.Model.Fibres k (PS.parts t))
+    (coords : Fin k → Fin M → ℕ) (lookup : Fin (PS.parts t) → ℕ) (rankIsCoord : RankIsCoord lookup)
+    (r : Fin k) (hc : PD.Valid (coords r))
+    (embeds : ∀ j, coords (F.peer r j) = Function.update (coords r) t (lookup j))
+    {expected : ℕ → α} (spec : Expected PS PD extra src (coords r) expected)
+    (preflight reserved : Fin k → Bool) (ranks : P2pOverlap.Model.Ranks k (PS.parts t))
+    (inPlace : Bool) (running : ranks r = .run)
+    (stale : Fin (recvLen PS PD t (coords r) extra) → α) (before : ℕ → α) :
+    PreCallbackValueBoundary ((PD.layout (coords r)).localLen * extra)
+      (unpackFrom PS PD t h extra (coords r) hc
+        (if inPlace then selfPacked PS PD t extra src (coords r) (valid_of_change h hc t)
+          else selfCopy PS src (coords r))
+        (received PS PD t extra src (coords r) (valid_of_change h hc t)
+          (P2pOverlap.Model.requests (plan PS PD t extra F coords lookup preflight reserved) r
+            (ranks r)).completedRecv
           stale)
         before) expected :=
-  PencilSpec.Algorithm.Array.TransposeExecution.callback_boundary PS PD t h extra src c hc spec
-      preflight reserved
-    ranks inPlace running stale before
+  PencilSpec.Algorithm.Array.TransposeExecution.callback_boundary PS PD t h extra src F coords lookup
+    rankIsCoord r hc embeds spec preflight reserved ranks inPlace running stale before
 
 end Values
 
 section Call
 variable {N M k : ℕ} {α : Type} (T : Setting N M k)
 
-theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.cache) :
-    (T.common r s).WellFormed :=
-  T.common_wellFormed r s cache
+theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.cache)
+    (rankIsCoord : RankIsCoord T.lookup) : (T.common r s).WellFormed :=
+  T.common_wellFormed r s cache rankIsCoord
 
 theorem cached_ok [NeZero k] (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (ok : T.CacheOk r (before r).cache) : T.CacheOk r (T.cached calls before r) :=

@@ -97,11 +97,19 @@ lemma sum_sendSize (c : Fin M → ℕ) (hc : PD.Valid c) :
   rw [← h.parts] at this
   exact this
 
-/-- `build_peer_metadata`: one entry for each rank along the changed axis, in coordinate order. -/
-def planPeers (c : Fin M → ℕ) : List PlanPeerDescriptor :=
-  List.ofFn fun j : Fin (PS.parts t) => ⟨j.val, j.val,
-    ⟨sendSize PS PD t c j.val, recvSize PS PD t c j.val, sendDisp PS PD t c j.val,
-      recvDisp PS PD t c j.val⟩, true⟩
+/-- **F4 premise.** A rank of a 1-D sub-communicator of the Cartesian communicator is its one
+coordinate, the value that `rank_to_coordinates_into` returns for it (MPI 4.1 §9.2 and §9.5.7;
+`topology.rs` keeps one axis in `MPI_Cart_sub`). PR 10a states it in `MpiSemantics`. -/
+def RankIsCoord {m : ℕ} (lookup : Fin m → ℕ) : Prop := ∀ j, lookup j = j.val
+
+/-- `build_peer_metadata`: one entry for each rank `j` of the sub-communicator along the changed
+axis, in rank order, with the coordinate `lookup j` that `rank_to_coordinates_into` returns for it.
+Sizes and displacements are those of that coordinate, in coordinate order, which is the order of
+Rust's running sums under `RankIsCoord`. -/
+def planPeers (c : Fin M → ℕ) (lookup : Fin (PS.parts t) → ℕ) : List PlanPeerDescriptor :=
+  List.ofFn fun j : Fin (PS.parts t) => ⟨j.val, lookup j,
+    ⟨sendSize PS PD t c (lookup j), recvSize PS PD t c (lookup j), sendDisp PS PD t c (lookup j),
+      recvDisp PS PD t c (lookup j)⟩, true⟩
 
 lemma take_sum (size : ℕ → ℕ) (n i : ℕ) (hi : i ≤ n) :
     ((List.ofFn fun j : Fin n => size j.val).take i).sum = PeerSlot.disp size i := by
@@ -113,9 +121,11 @@ lemma take_sum (size : ℕ → ℕ) (n i : ℕ) (hi : i ≤ n) :
     simp
 
 include h in
-theorem planPeers_wellFormed (c : Fin M → ℕ) (hc : PD.Valid c) :
+theorem planPeers_wellFormed (c : Fin M → ℕ) (hc : PD.Valid c) (lookup : Fin (PS.parts t) → ℕ)
+    (rankIsCoord : RankIsCoord lookup) :
     WellFormedPlanPeers (PS.parts t) (PS.layout c).localLen (PD.layout c).localLen (c t)
-      (planPeers PS PD t c) := by
+      (planPeers PS PD t c lookup) := by
+  obtain rfl : lookup = fun j => j.val := funext rankIsCoord
   refine ⟨by simp [planPeers], valid_of_change h hc t, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro i hi
     simp only [planPeers, List.map_ofFn, List.length_ofFn, Function.comp_def] at hi ⊢
@@ -133,14 +143,18 @@ theorem planPeers_wellFormed (c : Fin M → ℕ) (hc : PD.Valid c) :
     rw [Fin.sum_ofFn]; exact sum_recvSize PS PD t h c hc
   · simp [planPeers]
 
-/-- The point-to-point plan of the ranks along axis `t`: an edge for each nonzero count to another
-rank. -/
-def plan (c : Fin M → ℕ) (preflight reserved : Fin (PS.parts t) → Bool) :
-    P2pOverlap.Model.Plan (PS.parts t) where
-  edge s d := decide (s ≠ d) &&
-    decide (sendSize PS PD t (Function.update c t s.val) d.val * extra ≠ 0)
-  preflight := preflight
-  reserved := reserved
+/-- The point-to-point plan of a transpose on a Cartesian communicator of `k` ranks with coordinates
+`coords`, whose sub-communicators along `t` embed by `F`: rank `r` sends to rank `j` of its
+sub-communicator when `j` has another coordinate `lookup j` and the count is nonzero. The
+agreements run on all `k` ranks. -/
+def plan (F : P2pOverlap.Model.Fibres k (PS.parts t)) (coords : Fin k → Fin M → ℕ)
+    (lookup : Fin (PS.parts t) → ℕ) (preflight reserved : Fin k → Bool) :
+    P2pOverlap.Model.Plan k (PS.parts t) :=
+  { F with
+    edge := fun r j => decide (lookup j ≠ coords r t) &&
+      decide (sendSize PS PD t (coords r) (lookup j) * extra ≠ 0)
+    preflight := preflight
+    reserved := reserved }
 
 /-- The receive buffer when the receives from `done` have completed. The rest is stale. -/
 noncomputable def received (c : Fin M → ℕ) (hct : c t < PS.parts t)
@@ -241,33 +255,43 @@ theorem unpackFrom_values (c : Fin M → ℕ) (hc : PD.Valid c) {expected : ℕ 
     unfold unpackFrom
     exact dite_eq_right (not_lt.mpr beyond)
 
-/-- **`PreCallbackValueBoundary`.** When rank `c` is about to run its callback, its completed
-receives are all that the unpacking reads, so the callback sees the transposed values. `inPlace`
-selects where the self region comes from. -/
-theorem callback_boundary (c : Fin M → ℕ) (hc : PD.Valid c) {expected : ℕ → α}
-    (spec : Expected PS PD extra src c expected) (preflight reserved : Fin (PS.parts t) → Bool)
-    (ranks : P2pOverlap.Model.Ranks (PS.parts t)) (inPlace : Bool)
-    (running : ranks ⟨c t, valid_of_change h hc t⟩ = .run)
-    (stale : Fin (recvLen PS PD t c extra) → α) (before : ℕ → α) :
-    PreCallbackValueBoundary ((PD.layout c).localLen * extra)
-      (unpackFrom PS PD t h extra c hc
-        (if inPlace then selfPacked PS PD t extra src c (valid_of_change h hc t)
-          else selfCopy PS src c)
-        (received PS PD t extra src c (valid_of_change h hc t)
-          (P2pOverlap.Model.requests (plan PS PD t extra c preflight reserved)
-            ⟨c t, valid_of_change h hc t⟩ (ranks ⟨c t, valid_of_change h hc t⟩)).completedRecv
+/-- **`PreCallbackValueBoundary`.** When rank `r` is about to run its callback, its completed
+receives are all that the unpacking reads, so the callback sees the transposed values. `embeds`
+says that rank `j` of the sub-communicator of `r` has the coordinates of `r` with `lookup j` on
+axis `t`; with `RankIsCoord` the completed ranks are coordinates. `inPlace` selects where the self
+region comes from. -/
+theorem callback_boundary (F : P2pOverlap.Model.Fibres k (PS.parts t))
+    (coords : Fin k → Fin M → ℕ) (lookup : Fin (PS.parts t) → ℕ) (rankIsCoord : RankIsCoord lookup)
+    (r : Fin k) (hc : PD.Valid (coords r))
+    (embeds : ∀ j, coords (F.peer r j) = Function.update (coords r) t (lookup j))
+    {expected : ℕ → α} (spec : Expected PS PD extra src (coords r) expected)
+    (preflight reserved : Fin k → Bool) (ranks : P2pOverlap.Model.Ranks k (PS.parts t))
+    (inPlace : Bool) (running : ranks r = .run)
+    (stale : Fin (recvLen PS PD t (coords r) extra) → α) (before : ℕ → α) :
+    PreCallbackValueBoundary ((PD.layout (coords r)).localLen * extra)
+      (unpackFrom PS PD t h extra (coords r) hc
+        (if inPlace then selfPacked PS PD t extra src (coords r) (valid_of_change h hc t)
+          else selfCopy PS src (coords r))
+        (received PS PD t extra src (coords r) (valid_of_change h hc t)
+          (P2pOverlap.Model.requests (plan PS PD t extra F coords lookup preflight reserved) r
+            (ranks r)).completedRecv
           stale)
         before) expected := by
-  refine (unpackFrom_values PS PD t h extra src c hc spec _ (fun e he g hg => ?_) _
+  refine (unpackFrom_values PS PD t h extra src (coords r) hc spec _ (fun e he g hg => ?_) _
     (fun j other size => ?_) stale before 0).1
   · cases inPlace
     · rfl
-    · exact selfPacked_eq PS PD t extra src c _ e g he hg
-  · rw [running]
+    · exact selfPacked_eq PS PD t extra src (coords r) _ e g he hg
+  · have self : lookup (F.index r) = coords r t := by
+      have := congrFun (embeds (F.index r)) t
+      rwa [F.peer_index, Function.update_self, eq_comm] at this
+    have peer : coords (F.peer r j) = Function.update (coords r) t j.val := by
+      rw [embeds, rankIsCoord]
+    rw [running]
     simp only [P2pOverlap.Model.requests, P2pOverlap.Model.incoming, plan, mem_filter, mem_univ,
-      true_and, Bool.and_eq_true, decide_eq_true_eq]
-    refine ⟨fun eq => other (congrArg Fin.val eq), ?_⟩
-    show (sendRegion PS PD t (Function.update c t j.val) (c t)).size * extra ≠ 0
+      true_and, Bool.and_eq_true, decide_eq_true_eq, self, peer, Function.update_self]
+    refine ⟨fun eq => other eq.symm, ?_⟩
+    show (sendRegion PS PD t (Function.update (coords r) t j.val) (coords r t)).size * extra ≠ 0
     rw [sendRegion_of_recv]; exact size
 
 include t h in
@@ -325,6 +349,9 @@ structure Setting (N M k : ℕ) where
   valid : ∀ r, destination.Valid (coords r)
   rankAt : (Fin M → ℕ) → Fin k
   own : ∀ r, rankAt (coords r) = r
+  /-- The coordinate that `rank_to_coordinates_into` returns for each rank of a sub-communicator
+  along `axis`. -/
+  lookup : Fin (source.parts axis) → ℕ
   mode : TransportMode
   inPlace : Bool
   locals : Fin k → Local
@@ -333,10 +360,11 @@ namespace Setting
 
 variable {N M : ℕ} {α : Type} (T : Setting N M k)
 
-/-- `build_peer_metadata`: the ranks along the changed axis in coordinate order, with the sizes and
-prefix sums of their regions. The regions lie in the local boxes by construction. -/
+/-- `build_peer_metadata`: the ranks of the sub-communicator along the changed axis, with the sizes
+and prefix sums of the regions of their coordinates. The regions lie in the local boxes by
+construction. -/
 def peers (r : Fin k) : List PlanPeerDescriptor :=
-  planPeers T.source T.destination T.axis (T.coords r)
+  planPeers T.source T.destination T.axis (T.coords r) T.lookup
 
 /-- The input of `prepare_common`: the plan, the storage lengths and the key cached in this
 state. -/
@@ -383,10 +411,10 @@ def CacheOk (r : Fin k) (cache : Option (ℕ × ℕ × ℕ)) : Prop :=
 
 /-- The plan and storage of a call are well formed, so `prepareViews_eq_spec` and
 `prepareInPlace_eq_spec` apply to `check`. -/
-theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.cache) :
-    (T.common r s).WellFormed where
+theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.cache)
+    (rankIsCoord : RankIsCoord T.lookup) : (T.common r s).WellFormed where
   peers := ⟨_, _, _, planPeers_wellFormed T.source T.destination T.axis T.change (T.coords r)
-    (T.valid r), rfl, rfl⟩
+    (T.valid r) T.lookup rankIsCoord, rfl, rfl⟩
   cached := cache
 
 /-! ### The payload steps -/

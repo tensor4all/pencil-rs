@@ -4,15 +4,15 @@ namespace PencilSpec.Algorithm.Array.P2pOverlap.WellFormed
 
 open PencilSpec.Algorithm.Array.P2pOverlap.Model
 
-variable {n : ℕ} (p : Plan n)
+variable {k m : ℕ} (p : Plan k m) (sendReady : SendReady k m)
 
-def Valid (r : Fin n) : Phase n → Prop
+def Valid (r : Fin k) : Phase m → Prop
   | .postRecv a | .waitRecv a => a ⊆ incoming p r
   | .postSend a | .waitSend _ a => a ⊆ outgoing p r
   | _ => True
 
-theorem choice_valid {a : Ranks n} {r : Fin n} {q t : Phase n} {event : Action n}
-    (hv : Valid p r q) (h : (event, t) ∈ choices p a r q) : Valid p r t := by
+theorem choice_valid {a : Ranks k m} {r : Fin k} {q t : Phase m} {event : Action k m}
+    (hv : Valid p r q) (h : (event, t) ∈ choices p sendReady a r q) : Valid p r t := by
   cases q with
   | run =>
     simp only [choices, List.mem_map, Prod.mk.injEq] at h
@@ -31,14 +31,15 @@ theorem choice_valid {a : Ranks n} {r : Fin n} {q t : Phase n} {event : Action n
       rw [h.2]
       simp [Valid]
 
-def Safe : Machine n → Prop
+def Safe : Machine k m → Prop
   | .enter => True
   | .rejected => passed p = false
   | .active a => passed p = true ∧ ∀ r, Valid p r (a r)
   | .done _ => passed p = true
 
-theorem reachable_safe {s : Machine n} (h : (protocol p).Reachable s) : Safe p s := by
-  refine (protocol p).invariant (I := Safe p) ?_ ?_ h
+/-- Safety holds for every buffering predicate: it never reads when a send completes. -/
+theorem reachable_safe {s : Machine k m} (h : (protocol p sendReady).Reachable s) : Safe p s := by
+  refine (protocol p sendReady).invariant (I := Safe p) ?_ ?_ h
   · intro s hs
     change s = .enter at hs
     subst s
@@ -62,7 +63,7 @@ theorem reachable_safe {s : Machine n} (h : (protocol p).Reachable s) : Safe p s
       by_cases hi : i = r
       · subst i
         rw [Function.update_self]
-        exact choice_valid p (valid r) hq
+        exact choice_valid p sendReady (valid r) hq
       · rw [Function.update_of_ne hi]
         exact valid i
   | rejected | done =>
@@ -70,7 +71,7 @@ theorem reachable_safe {s : Machine n} (h : (protocol p).Reachable s) : Safe p s
     rw [step.2]
     exact hs
 
-theorem reachable_valid (a : Ranks n) (h : (protocol p).Reachable (.active a)) :
-    ∀ r, Valid p r (a r) := (reachable_safe p h).2
+theorem reachable_valid (a : Ranks k m) (h : (protocol p sendReady).Reachable (.active a)) :
+    ∀ r, Valid p r (a r) := (reachable_safe p sendReady h).2
 
 end PencilSpec.Algorithm.Array.P2pOverlap.WellFormed
