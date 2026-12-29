@@ -17,12 +17,13 @@ use super::{
 };
 #[cfg(test)]
 use crate::Complex;
-use crate::distributed::{
-    DESCRIPTOR_SCHEMA, FftError, INVALID_WORD, TransformTiming, agree_execution_descriptor_ref,
-    agree_result, agree_words, collective_valid,
-};
 #[cfg(test)]
 use crate::distributed::{DistributedLayout, FftnOptions, MpiFftPlan};
+use crate::distributed::{
+    FftError, TransformTiming, agree_execution_descriptor_ref, agree_result, agree_words,
+    collective_valid,
+};
+use crate::route_kernel;
 #[cfg(test)]
 use pencil_array::{ExtraShape, MpiTopology, Pencil};
 use tenferro_cpu::CpuEngine;
@@ -114,13 +115,7 @@ pub(super) fn run_members<S, const N: usize, const M: usize>(
     let operation = run.operation_word(direction.collection_operation(in_place));
     if !agree_words(
         communicator,
-        &[
-            DESCRIPTOR_SCHEMA,
-            operation,
-            u64::try_from(sources_len).unwrap_or(INVALID_WORD),
-            u64::try_from(destinations_len).unwrap_or(INVALID_WORD),
-            family,
-        ],
+        &route_kernel::collection_header_words(operation, sources_len, destinations_len, family),
     ) {
         return Err(CollectionError::HeaderMismatch);
     }

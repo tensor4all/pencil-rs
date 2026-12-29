@@ -521,6 +521,10 @@ for n in 1 4 6; do
     cargo test -p pencil-fft --features system --lib --locked \
       distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison \
       -- --exact --ignored --nocapture --test-threads=1
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --lib --locked \
+      distributed::unified::tests::collection_words_and_options_follow_the_wire_format \
+      -- --exact --ignored --nocapture --test-threads=1
 done
 
 # Keep timeouts on noncollective local_transpose too so deadlocks fail fast.
