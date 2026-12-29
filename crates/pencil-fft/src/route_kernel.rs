@@ -1,4 +1,5 @@
-//! Standalone distributed FFT axis, route, and fold kernels (`PencilSpec.Impl.FftRouteKernel`).
+//! Standalone distributed FFT axis, route, fold, wire-word and descriptor kernels
+//! (`PencilSpec.Impl.FftRouteKernel`).
 
 pub enum RouteKernelError {
     InvalidAxis { axis: isize },
@@ -8,6 +9,77 @@ pub enum RouteKernelError {
     InvalidKinds { axes: usize, actual: usize },
     InvalidAxisIndex,
 }
+
+/// Why a run's options are rejected.
+pub enum RunOptionsKernelError {
+    InPlaceOverlap,
+    OverlapWithoutPointToPoint,
+}
+
+/// Why a caller's engine is rejected.
+pub enum EngineKernelError {
+    Broken,
+    MultiThreadedFftw,
+    UnknownProvider,
+}
+
+/// Which endpoint of a real plan is the caller's canonical input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Orientation {
+    /// `rfftn`: the real input is canonical and the real axis is transformed
+    /// first.
+    R2c,
+    /// `irfftn`: the complex input is canonical and the real axis is
+    /// transformed last.
+    C2r,
+}
+
+/// The transport of one stage transition.
+pub enum TransitionKind {
+    Identity,
+    Local,
+    Distributed,
+}
+
+/// The FFT provider a plan records: the CPU, or FFTW with its planning rigor
+/// and thread count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BackendSpec {
+    pub fftw: bool,
+    pub measure: bool,
+    pub threads: usize,
+}
+
+/// The descriptor record of one logical axis.
+#[derive(Clone, Copy)]
+pub enum AxisTransform {
+    Untransformed,
+    /// A complex FFT, including the real axis of an R2C or C2R plan.
+    Fourier,
+    /// A real-to-real transform; the payload is the `tenferro_fft::R2rKind`
+    /// discriminant.
+    R2r(u64),
+    Hartley,
+}
+
+/// The descriptor words after the axis words, before `fill_descriptor` derives
+/// the value words from `orientation` and `complex`.
+#[derive(Clone, Copy)]
+pub struct DescriptorOptions {
+    pub orientation: Option<Orientation>,
+    /// Whether an R2R or DHT plan transforms complex values.
+    pub complex: bool,
+    pub real_axis: usize,
+    pub real_len: usize,
+    pub norm: u64,
+    pub method: u64,
+    pub permute: bool,
+    pub backend: [u64; 3],
+    pub tag: u64,
+}
+
+// Schema 5 ranks return early on empty collections, before engine agreement.
+pub const DESCRIPTOR_SCHEMA: u64 = 6;
 
 /// Resolves one signed axis against `rank` axes; negative axes count from `rank`.
 pub fn resolve_axis(rank: usize, axis: isize) -> Option<usize> {
@@ -159,6 +231,338 @@ pub fn operation_word(operation: u32, timing: bool, overlap: bool) -> u64 {
     (operation as u64)
         | (if timing { 1u64 << 32 } else { 0 })
         | (if overlap { 1u64 << 33 } else { 0 })
+}
+
+/// The operation of one execution: `140` forward and `142` inverse out of place, `143` and
+/// `145` in place; a collection uses `146`, `147`, `148` and `149` instead.
+pub fn operation_code(collection: bool, in_place: bool, inverse: bool) -> u32 {
+    if collection {
+        if inverse {
+            if in_place { 149 } else { 147 }
+        } else if in_place {
+            148
+        } else {
+            146
+        }
+    } else if inverse {
+        if in_place { 145 } else { 142 }
+    } else if in_place {
+        143
+    } else {
+        140
+    }
+}
+
+/// Rejects overlap for an in-place run first, then for a transport other than
+/// point-to-point.
+pub fn validate_run(
+    overlap: bool,
+    in_place: bool,
+    point_to_point: bool,
+) -> Result<(), RunOptionsKernelError> {
+    if overlap {
+        if in_place {
+            return Err(RunOptionsKernelError::InPlaceOverlap);
+        }
+        if !point_to_point {
+            return Err(RunOptionsKernelError::OverlapWithoutPointToPoint);
+        }
+    }
+    Ok(())
+}
+
+/// `count` as a word; a count above `u64::MAX` saturates to `u64::MAX`.
+pub fn count_word(count: usize) -> u64 {
+    if count as u128 <= u64::MAX as u128 {
+        count as u64
+    } else {
+        u64::MAX
+    }
+}
+
+/// The header of a single plan call: the schema, the operation word, `N`, `M` and the
+/// descriptor length, `u64::MAX` when the length is unknown.
+pub fn plan_header_words(operation: u64, n: usize, m: usize, len: Option<usize>) -> [u64; 5] {
+    let len = match len {
+        Some(len) => count_word(len),
+        None => u64::MAX,
+    };
+    [
+        DESCRIPTOR_SCHEMA,
+        operation,
+        count_word(n),
+        count_word(m),
+        len,
+    ]
+}
+
+/// The header of a collection call: the schema, the operation word, the source and
+/// destination counts and the plan family.
+pub fn collection_header_words(
+    operation: u64,
+    sources: usize,
+    destinations: usize,
+    family: u64,
+) -> [u64; 5] {
+    [
+        DESCRIPTOR_SCHEMA,
+        operation,
+        count_word(sources),
+        count_word(destinations),
+        family,
+    ]
+}
+
+/// The descriptor word of a transport: `0` for `AllToAllv`, `1` for point-to-point.
+pub fn method_word(point_to_point: bool) -> u64 {
+    if point_to_point { 1 } else { 0 }
+}
+
+/// The descriptor words `[kind, planning, threads]` of a provider: zeros for the CPU,
+/// `[1, measure, threads]` for FFTW.
+pub fn backend_words(backend: BackendSpec) -> [u64; 3] {
+    if backend.fftw {
+        [
+            1,
+            if backend.measure { 1 } else { 0 },
+            count_word(backend.threads),
+        ]
+    } else {
+        [0, 0, 0]
+    }
+}
+
+/// Classifies a caller's engine: a broken engine first, then installed FFTW with more than
+/// one thread on a multi-threaded engine, then a provider that is not installed FFTW. Returns
+/// the installed provider, or the CPU.
+pub fn classify_backend(
+    broken: bool,
+    installed: Option<BackendSpec>,
+    engine_threads: usize,
+    has_provider: bool,
+) -> Result<BackendSpec, EngineKernelError> {
+    if broken {
+        return Err(EngineKernelError::Broken);
+    }
+    match installed {
+        Some(backend) => {
+            if backend.threads > 1 && engine_threads > 1 {
+                Err(EngineKernelError::MultiThreadedFftw)
+            } else {
+                Ok(backend)
+            }
+        }
+        None => {
+            if has_provider {
+                Err(EngineKernelError::UnknownProvider)
+            } else {
+                Ok(BackendSpec {
+                    fftw: false,
+                    measure: false,
+                    threads: 0,
+                })
+            }
+        }
+    }
+}
+
+/// The transition between two route stages: distributed first, then identity
+/// when the layouts match, a local transpose otherwise.
+pub fn transition_kind(distributed: bool, same_layout: bool) -> TransitionKind {
+    if distributed {
+        TransitionKind::Distributed
+    } else if same_layout {
+        TransitionKind::Identity
+    } else {
+        TransitionKind::Local
+    }
+}
+
+// Requires `out` to have room for every selected axis other than `skip` from `start` on.
+fn push_ascending(mask: &[bool], skip: usize, out: &mut [usize], start: usize) -> usize {
+    let mut count = start;
+    let mut axis = 0;
+    while axis < mask.len() {
+        if mask[axis] && axis != skip {
+            out[count] = axis;
+            count += 1;
+        }
+        axis += 1;
+    }
+    count
+}
+
+// Requires `out` to have room for every selected axis other than `skip`.
+fn push_descending(mask: &[bool], skip: usize, out: &mut [usize]) -> usize {
+    let mut count = 0;
+    let mut axis = mask.len();
+    while axis > 0 {
+        axis -= 1;
+        if mask[axis] && axis != skip {
+            out[count] = axis;
+            count += 1;
+        }
+    }
+    count
+}
+
+/// Writes the stage axes of a route to `out` and returns how many it wrote: the selected
+/// axes ascending; for R2C the real axis first, then the others ascending; for C2R the
+/// others descending, then the real axis. `out` must hold `mask.len()` axes and a real
+/// plan's `real_axis` must be below `mask.len()`; `out` is unchanged on `Err`.
+pub fn route_axes(
+    mask: &[bool],
+    orientation: Option<Orientation>,
+    real_axis: usize,
+    out: &mut [usize],
+) -> Result<usize, RouteKernelError> {
+    if out.len() != mask.len() {
+        return Err(RouteKernelError::LengthMismatch);
+    }
+    let orientation = match orientation {
+        Some(orientation) => orientation,
+        None => return Ok(push_ascending(mask, mask.len(), out, 0)),
+    };
+    if real_axis >= mask.len() {
+        return Err(RouteKernelError::InvalidAxisIndex);
+    }
+    match orientation {
+        Orientation::R2c => {
+            out[0] = real_axis;
+            Ok(push_ascending(mask, real_axis, out, 1))
+        }
+        Orientation::C2r => {
+            let count = push_descending(mask, real_axis, out);
+            out[count] = real_axis;
+            Ok(count + 1)
+        }
+    }
+}
+
+/// The descriptor length `2 * n + m + extra_rank + 13`, or `None` on overflow.
+// Pinned Aeneas does not model `?` on `Option`.
+#[allow(clippy::question_mark)]
+pub fn descriptor_len(n: usize, m: usize, extra_rank: usize) -> Option<usize> {
+    let shape_and_grid = match n.checked_add(m) {
+        Some(len) => len,
+        None => return None,
+    };
+    let with_extra = match shape_and_grid.checked_add(extra_rank) {
+        Some(len) => len,
+        None => return None,
+    };
+    let with_axes = match with_extra.checked_add(n) {
+        Some(len) => len,
+        None => return None,
+    };
+    with_axes.checked_add(13)
+}
+
+fn axis_word(axis: AxisTransform) -> u64 {
+    match axis {
+        AxisTransform::Untransformed => 0,
+        AxisTransform::Fourier => 1,
+        AxisTransform::R2r(kind) => 2 + kind,
+        AxisTransform::Hartley => 10,
+    }
+}
+
+// A complex value keeps the input length and a real one does not: `1` complex and `2` real for
+// an FFT endpoint, `2` complex and `1` real for both endpoints of an R2R or DHT plan.
+fn value_words(orientation: Option<Orientation>, complex: bool) -> [u64; 2] {
+    match orientation {
+        Some(Orientation::R2c) => [2, 1],
+        Some(Orientation::C2r) => [1, 2],
+        None => {
+            if complex {
+                [2, 2]
+            } else {
+                [1, 1]
+            }
+        }
+    }
+}
+
+// Requires `at + values.len() <= out.len()`.
+fn copy_counts(values: &[usize], out: &mut [u64], at: usize) -> usize {
+    let mut index = 0;
+    while index < values.len() {
+        out[at + index] = values[index] as u64;
+        index += 1;
+    }
+    at + values.len()
+}
+
+// Requires `at + axes.len() <= out.len()` and every R2R kind at most `u64::MAX - 2`.
+fn copy_axis_words(axes: &[AxisTransform], out: &mut [u64], at: usize) -> usize {
+    let mut index = 0;
+    while index < axes.len() {
+        out[at + index] = axis_word(axes[index]);
+        index += 1;
+    }
+    at + axes.len()
+}
+
+// Requires `at + 11 <= out.len()`.
+fn copy_trailing(options: DescriptorOptions, out: &mut [u64], at: usize) {
+    let values = value_words(options.orientation, options.complex);
+    let words = [
+        values[0],
+        values[1],
+        options.real_axis as u64,
+        options.real_len as u64,
+        options.norm,
+        options.method,
+        if options.permute { 1 } else { 0 },
+        options.backend[0],
+        options.backend[1],
+        options.backend[2],
+        options.tag,
+    ];
+    let mut index = 0;
+    while index < 11 {
+        out[at + index] = words[index];
+        index += 1;
+    }
+}
+
+/// Writes a plan descriptor to `out` in push order: the global shape, the process grid, the
+/// extra rank and extents, the scalar width, one word per axis, the value words, the real
+/// axis and length, the norm, method and permutation words, the backend words and the tag.
+/// `axes` needs one entry per shape extent and `out` exactly `descriptor_len` words; `out` is
+/// unchanged on `Err`. Every `usize` fits a `u64` on supported targets.
+pub fn fill_descriptor(
+    shape: &[usize],
+    grid: &[usize],
+    extra: &[usize],
+    scalar_width: usize,
+    axes: &[AxisTransform],
+    options: DescriptorOptions,
+    out: &mut [u64],
+) -> Result<(), RouteKernelError> {
+    if axes.len() != shape.len() {
+        return Err(RouteKernelError::LengthMismatch);
+    }
+    let len = match descriptor_len(shape.len(), grid.len(), extra.len()) {
+        Some(len) => len,
+        None => return Err(RouteKernelError::LengthMismatch),
+    };
+    if len != out.len() {
+        return Err(RouteKernelError::LengthMismatch);
+    }
+    let at = copy_counts(shape, out, 0);
+    let at = copy_counts(grid, out, at);
+    out[at] = extra.len() as u64;
+    let at = copy_counts(extra, out, at + 1);
+    out[at] = scalar_width as u64;
+    let at = copy_axis_words(axes, out, at + 1);
+    copy_trailing(options, out, at);
+    Ok(())
+}
+
+/// Whether a fold holds no element.
+pub fn fold_is_empty(dims: [usize; 3]) -> bool {
+    dims[0] == 0 || dims[1] == 0 || dims[2] == 0
 }
 
 fn count_occurrences(values: &[usize], value: usize) -> usize {

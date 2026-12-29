@@ -521,6 +521,10 @@ for n in 1 4 6; do
     cargo test -p pencil-fft --features system --lib --locked \
       distributed::unified::tests::collective_agreement_rank_asymmetry_and_in_place_poison \
       -- --exact --ignored --nocapture --test-threads=1
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system --lib --locked \
+      distributed::unified::tests::collection_words_and_options_follow_the_wire_format \
+      -- --exact --ignored --nocapture --test-threads=1
 done
 
 # Keep timeouts on noncollective local_transpose too so deadlocks fail fast.
@@ -565,6 +569,12 @@ done
 # and the thread runtime must be installed.
 cargo test -p pencil-fft --features system,fftw --test fftw_local --locked \
   -- --ignored --test-threads=1
+# Engine classification and the run's engine check on installed FFTW engines,
+# including the rejection of two thread pools.
+for test in engine_classification_orders_its_rejections execution_engine_must_match_the_plan_backend; do
+  cargo test -p pencil-fft --features system,fftw --lib --locked \
+    "distributed::unified::tests::$test" -- --exact --test-threads=1
+done
 ```
 
 `main` is protected by a GitHub ruleset. The ruleset enforces pull requests,

@@ -26,32 +26,14 @@ use super::{
     build_route_ordered, build_transitions, collective_descriptor, execute_transition_timed,
     initialized_vec, pencil_column, registered_pencils, zero_complex,
 };
-use crate::route_kernel::{self, RouteKernelError};
+use crate::route_kernel::{
+    self, AxisTransform, BackendSpec, DescriptorOptions, EngineKernelError, Orientation,
+    RouteKernelError, RunOptionsKernelError,
+};
 use crate::{Complex, FftReal};
 
 const OPERATION_PLAN: u64 = 138;
 const OPERATION_PREPARE: u64 = 139;
-
-// Descriptor words for the value kinds and the backend. A complex value keeps
-// the input length; a real value does not.
-const VALUE_COMPLEX: u64 = 1;
-const VALUE_REAL: u64 = 2;
-const R2R_REAL: u64 = 1;
-const R2R_COMPLEX: u64 = 2;
-const BACKEND_CPU: u64 = 0;
-#[cfg(feature = "fftw")]
-const BACKEND_FFTW: u64 = 1;
-
-/// Which endpoint of a real plan is the caller's canonical input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Orientation {
-    /// `rfftn`: the real input is canonical and the real axis is transformed
-    /// first.
-    R2c,
-    /// `irfftn`: the complex input is canonical and the real axis is
-    /// transformed last.
-    C2r,
-}
 
 fn norm_word(norm: FftNorm) -> u64 {
     match norm {
@@ -100,19 +82,21 @@ impl MpiFftRunOptions {
     /// Both the option and the transport method are agreed values, so every
     /// rank rejects or accepts together and no rank enters a collective alone.
     fn validate(self, in_place: bool, method: TransposeMethod) -> Result<(), MpiFftError> {
-        if self.overlap {
-            if in_place {
-                return Err(MpiFftError::Unsupported(
-                    "MpiFftRunOptions::overlap with an in-place run",
-                ));
-            }
-            if method != TransposeMethod::PointToPoint {
-                return Err(MpiFftError::Unsupported(
+        match route_kernel::validate_run(
+            self.overlap,
+            in_place,
+            method == TransposeMethod::PointToPoint,
+        ) {
+            Ok(()) => Ok(()),
+            Err(RunOptionsKernelError::InPlaceOverlap) => Err(MpiFftError::Unsupported(
+                "MpiFftRunOptions::overlap with an in-place run",
+            )),
+            Err(RunOptionsKernelError::OverlapWithoutPointToPoint) => {
+                Err(MpiFftError::Unsupported(
                     "MpiFftRunOptions::overlap without point-to-point transitions",
-                ));
+                ))
             }
         }
-        Ok(())
     }
 }
 
@@ -218,40 +202,30 @@ fn map_array(error: ArrayError) -> MpiFftError {
     MpiFftError::Fft(error.into())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BackendSpec {
-    kind: u64,
-    planning: u64,
-    threads: u64,
-}
-
 impl BackendSpec {
-    const CPU: Self = Self {
-        kind: BACKEND_CPU,
-        planning: 0,
-        threads: 0,
-    };
-
     fn words(self) -> [u64; 3] {
-        [self.kind, self.planning, self.threads]
+        route_kernel::backend_words(self)
     }
 }
 
 // Empty ranks must reject an unrecognized provider or broken engine even
 // though they do not enter the backend during warm-up.
 fn classify_engine(engine: &CpuEngine) -> Result<BackendSpec, MpiFftError> {
-    if engine.is_broken() {
-        return Err(MpiFftError::BrokenEngine);
-    }
-    if let Some(backend) = installed_backend(engine)? {
-        return Ok(backend);
-    }
-    if engine.fft_provider().is_some() {
-        return Err(MpiFftError::Unsupported(
+    match route_kernel::classify_backend(
+        engine.is_broken(),
+        installed_backend(engine),
+        engine.num_threads(),
+        engine.fft_provider().is_some(),
+    ) {
+        Ok(backend) => Ok(backend),
+        Err(EngineKernelError::Broken) => Err(MpiFftError::BrokenEngine),
+        Err(EngineKernelError::MultiThreadedFftw) => Err(MpiFftError::Unsupported(
+            "a CpuEngine combining multi-threaded workers and multi-threaded FFTW",
+        )),
+        Err(EngineKernelError::UnknownProvider) => Err(MpiFftError::Unsupported(
             "a CpuEngine carrying an FFT provider this build cannot identify",
-        ));
+        )),
     }
-    Ok(BackendSpec::CPU)
 }
 
 fn check_execution_engine(engine: &CpuEngine, expected: BackendSpec) -> Result<(), MpiFftError> {
@@ -264,29 +238,20 @@ fn check_execution_engine(engine: &CpuEngine, expected: BackendSpec) -> Result<(
 }
 
 #[cfg(feature = "fftw")]
-fn installed_backend(engine: &CpuEngine) -> Result<Option<BackendSpec>, MpiFftError> {
-    let Some(fftw) = Fftw::installed(engine) else {
-        return Ok(None);
-    };
-    if fftw.threads().get() > 1 && engine.num_threads() > 1 {
-        return Err(MpiFftError::Unsupported(
-            "a CpuEngine combining multi-threaded workers and multi-threaded FFTW",
-        ));
-    }
-    let planning = match fftw.planning() {
-        FftwPlanning::Estimate => 0,
-        FftwPlanning::Measure => 1,
-    };
-    Ok(Some(BackendSpec {
-        kind: BACKEND_FFTW,
-        planning,
-        threads: u64::try_from(fftw.threads().get()).unwrap_or(u64::MAX),
-    }))
+fn installed_backend(engine: &CpuEngine) -> Option<BackendSpec> {
+    Fftw::installed(engine).map(|fftw| BackendSpec {
+        fftw: true,
+        measure: match fftw.planning() {
+            FftwPlanning::Estimate => false,
+            FftwPlanning::Measure => true,
+        },
+        threads: fftw.threads().get(),
+    })
 }
 
 #[cfg(not(feature = "fftw"))]
-fn installed_backend(_engine: &CpuEngine) -> Result<Option<BackendSpec>, MpiFftError> {
-    Ok(None)
+fn installed_backend(_engine: &CpuEngine) -> Option<BackendSpec> {
+    None
 }
 
 /// The direction of one execution.
@@ -302,18 +267,12 @@ enum RunDirection {
 
 impl RunDirection {
     fn operation(self, in_place: bool) -> u32 {
-        (match self {
-            Self::Forward => [140, 143],
-            Self::Inverse => [142, 145],
-        })[usize::from(in_place)]
+        route_kernel::operation_code(false, in_place, self == Self::Inverse)
     }
 
     /// The collection word of this direction. It is never a single-call word.
     fn collection_operation(self, in_place: bool) -> u32 {
-        (match self {
-            Self::Forward => [146, 148],
-            Self::Inverse => [147, 149],
-        })[usize::from(in_place)]
+        route_kernel::operation_code(true, in_place, self == Self::Inverse)
     }
 }
 
@@ -374,7 +333,7 @@ impl Fold {
     }
 
     fn is_empty(self) -> bool {
-        self.dims.contains(&0)
+        route_kernel::fold_is_empty(self.dims)
     }
 }
 
@@ -737,14 +696,12 @@ fn resolve_axes<const N: usize>(
 }
 
 fn descriptor_len<const N: usize, const M: usize>(extra_shape: &ExtraShape) -> Option<usize> {
-    N.checked_add(M)?
-        .checked_add(1 + extra_shape.dimensions().len())?
-        .checked_add(N + 12)
+    route_kernel::descriptor_len(N, M, extra_shape.dimensions().len())
 }
 
 /// Include the real length because one half-spectrum extent admits two real lengths.
 fn build_descriptor<const N: usize, const M: usize>(
-    topology: &MpiTopology<M>,
+    process_grid: &[usize; M],
     global_shape: [usize; N],
     extra_shape: &ExtraShape,
     request: &Request<N>,
@@ -756,61 +713,55 @@ fn build_descriptor<const N: usize, const M: usize>(
     // A rank-local allocation failure here would return before the next
     // agreement and leave the peers inside it, so this allocates normally:
     // resource failures are not converted into rank-local errors.
-    let to_word = |v: usize| -> Result<u64, MpiFftError> {
-        u64::try_from(v).map_err(|_| FftError::PreparationFailed.into())
-    };
-    let mut descriptor = Vec::with_capacity(length);
-    let extra_rank = extra_shape.dimensions().len();
-    let extents = global_shape
-        .iter()
-        .chain(topology.process_grid().iter())
-        .chain(std::iter::once(&extra_rank))
-        .chain(extra_shape.dimensions().iter())
-        .chain(std::iter::once(&scalar_width));
-    for &extent in extents {
-        descriptor.push(to_word(extent)?);
-    }
-    let (axes, values, norm_word) = match request {
-        Request::Fft {
-            mask,
-            norm,
-            boundary,
-        } => {
-            let values = match boundary.map(|boundary| boundary.orientation) {
-                None => [VALUE_COMPLEX, VALUE_COMPLEX],
-                Some(Orientation::R2c) => [VALUE_REAL, VALUE_COMPLEX],
-                Some(Orientation::C2r) => [VALUE_COMPLEX, VALUE_REAL],
-            };
-            ((*mask).map(u64::from), values, norm_word(*norm))
-        }
+    let mut descriptor = vec![0; length];
+    let (axes, complex, norm) = match request {
+        Request::Fft { mask, norm, .. } => (
+            (*mask).map(|selected| {
+                if selected {
+                    AxisTransform::Fourier
+                } else {
+                    AxisTransform::Untransformed
+                }
+            }),
+            false,
+            norm_word(*norm),
+        ),
         Request::RealSame {
             axes,
             norm,
             complex,
         } => (
             (*axes).map(|op| match op {
-                None => 0,
-                Some(r2r_stage::R2rOp::R2r(kind)) => 2 + kind as u64,
-                Some(r2r_stage::R2rOp::Dht) => 10,
+                None => AxisTransform::Untransformed,
+                Some(r2r_stage::R2rOp::R2r(kind)) => AxisTransform::R2r(kind as u64),
+                Some(r2r_stage::R2rOp::Dht) => AxisTransform::Hartley,
             }),
-            [if *complex { R2R_COMPLEX } else { R2R_REAL }; 2],
+            *complex,
             u64::from(*norm == R2rNorm::Inverse),
         ),
     };
-    descriptor.extend(axes);
-    descriptor.extend(values);
-    let (real_axis, real_len) = request.boundary().map_or((0, 0), |b| (b.axis, b.n));
-    for word in [real_axis, real_len] {
-        descriptor.push(to_word(word)?);
-    }
-    descriptor.push(norm_word);
-    descriptor.push(layout.transpose_method.descriptor_word());
-    descriptor.push(u64::from(layout.permute_dims));
-    descriptor.extend(backend.words());
-    descriptor.push(TENFERRO_REVISION_TAG);
-    if descriptor.len() != length {
-        return Err(FftError::PreparationFailed.into());
-    }
+    let boundary = request.boundary();
+    let (real_axis, real_len) = boundary.map_or((0, 0), |b| (b.axis, b.n));
+    let options = DescriptorOptions {
+        orientation: boundary.map(|b| b.orientation),
+        complex,
+        real_axis,
+        real_len,
+        norm,
+        method: layout.transpose_method.descriptor_word(),
+        permute: layout.permute_dims,
+        backend: backend.words(),
+        tag: TENFERRO_REVISION_TAG,
+    };
+    map_fold_err(route_kernel::fill_descriptor(
+        &global_shape,
+        process_grid,
+        extra_shape.dimensions(),
+        scalar_width,
+        &axes,
+        options,
+        &mut descriptor,
+    ))?;
     Ok(descriptor)
 }
 
@@ -1116,14 +1067,18 @@ fn build_route<const N: usize, const M: usize>(
         Request::Fft { mask, .. } => *mask,
         Request::RealSame { axes, .. } => (*axes).map(|op| op.is_some()),
     };
-    let transverse = |real_axis: Option<usize>| {
-        (0..N).filter(move |&axis| mask[axis] && Some(axis) != real_axis)
-    };
-    let (route, initial_target, real_pencil) = match request.boundary() {
+    let boundary = request.boundary();
+    let mut axes = [0; N];
+    let count = map_fold_err(route_kernel::route_axes(
+        &mask,
+        boundary.map(|b| b.orientation),
+        boundary.map_or(0, |b| b.axis),
+        &mut axes,
+    ))?;
+    let axes = &axes[..count];
+    let (route, initial_target, real_pencil) = match boundary {
         None => {
-            let axes: Vec<usize> = transverse(None).collect();
-            let route =
-                build_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+            let route = build_route_ordered(Ok(input), topology, global_shape, axes, permute_dims)?;
             let initial_target = Arc::clone(&route.stages[0].output);
             (route, initial_target, None)
         }
@@ -1132,22 +1087,19 @@ fn build_route<const N: usize, const M: usize>(
             axis,
             n,
         }) => {
-            let axes: Vec<usize> = std::iter::once(axis)
-                .chain(transverse(Some(axis)))
-                .collect();
             let mut complex_shape = global_shape;
             complex_shape[axis] = route_kernel::half_spectrum_len(n);
             let real_route = build_route_ordered(
                 Ok(Arc::clone(&input)),
                 topology,
                 global_shape,
-                &axes,
+                axes,
                 permute_dims,
             )?;
             let complex_input =
                 Pencil::new_default(Arc::clone(topology), complex_shape).map_err(FftError::Pencil);
             let mut route =
-                build_route_ordered(complex_input, topology, complex_shape, &axes, permute_dims)?;
+                build_route_ordered(complex_input, topology, complex_shape, axes, permute_dims)?;
             // Stage 0 reads the real input after the real initial transition;
             // every later stage and transition is the complex route's.
             route.stages[0].source = input;
@@ -1160,12 +1112,7 @@ fn build_route<const N: usize, const M: usize>(
             axis,
             n,
         }) => {
-            let axes: Vec<usize> = transverse(Some(axis))
-                .rev()
-                .chain(std::iter::once(axis))
-                .collect();
-            let route =
-                build_route_ordered(Ok(input), topology, global_shape, &axes, permute_dims)?;
+            let route = build_route_ordered(Ok(input), topology, global_shape, axes, permute_dims)?;
             let boundary = &route.stages[route.stages.len() - 1].output;
             let mut real_shape = global_shape;
             real_shape[axis] = n;
@@ -1288,7 +1235,7 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
 
     let descriptor = expected_len.and_then(|_| {
         build_descriptor::<N, M>(
-            &topology,
+            topology.process_grid(),
             global_shape,
             &extra,
             &request,
@@ -1956,4 +1903,4 @@ mod same_type;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]
-mod tests;
+pub(super) mod tests;

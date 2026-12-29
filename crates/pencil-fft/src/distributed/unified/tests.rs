@@ -6,6 +6,32 @@ use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use super::*;
 use crate::distributed::{CollectionError, FftError, MPI_TEST_LOCK, TransposeMethod};
 use crate::{Complex, DistributedLayout, FftNorm, FftnOptions};
+use tenferro_fft::R2rKind;
+
+thread_local! {
+    /// The word lists this thread passed to `agree_words` since recording began.
+    static AGREED_WORDS: std::cell::RefCell<Option<Vec<Vec<u64>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The test hook of `agree_words`: copies `words` only while this thread records.
+pub(crate) fn record_agreed_words(words: &[u64]) {
+    AGREED_WORDS.with(|agreed| {
+        if let Some(agreed) = agreed.borrow_mut().as_mut() {
+            agreed.push(words.to_vec());
+        }
+    });
+}
+
+/// Returns the word lists recorded on this thread since the last call and
+/// records from now on, until `stop_recording_words`.
+fn take_agreed_words() -> Vec<Vec<u64>> {
+    AGREED_WORDS.with(|agreed| agreed.replace(Some(Vec::new())).unwrap_or_default())
+}
+
+fn stop_recording_words() {
+    AGREED_WORDS.with(|agreed| agreed.replace(None));
+}
 
 #[test]
 fn pinned_backend_revision_matches_the_manifest() {
@@ -25,6 +51,350 @@ fn pinned_backend_revision_matches_the_manifest() {
                 .any(|line| line.starts_with(&key) && line.contains(&pin)),
             "expected {name} with {pin} in Cargo.toml"
         );
+    }
+}
+
+#[test]
+fn fold_is_empty_finds_any_zero_extent() {
+    for (dims, empty) in [
+        ([2, 3, 4], false),
+        ([0, 3, 4], true),
+        ([2, 0, 4], true),
+        ([2, 3, 0], true),
+    ] {
+        assert_eq!(Fold { dims }.is_empty(), empty, "{dims:?}");
+    }
+}
+
+#[test]
+fn run_operations_and_options_follow_the_wire_format() {
+    for (direction, in_place, single, collection) in [
+        (RunDirection::Forward, false, 140, 146),
+        (RunDirection::Forward, true, 143, 148),
+        (RunDirection::Inverse, false, 142, 147),
+        (RunDirection::Inverse, true, 145, 149),
+    ] {
+        assert_eq!(direction.operation(in_place), single);
+        assert_eq!(direction.collection_operation(in_place), collection);
+    }
+    let overlap = MpiFftRunOptions {
+        timing: false,
+        overlap: true,
+    };
+    assert!(
+        overlap
+            .validate(false, TransposeMethod::PointToPoint)
+            .is_ok()
+    );
+    assert!(matches!(
+        overlap.validate(true, TransposeMethod::PointToPoint),
+        Err(MpiFftError::Unsupported(
+            "MpiFftRunOptions::overlap with an in-place run"
+        ))
+    ));
+    assert!(matches!(
+        overlap.validate(true, TransposeMethod::AllToAllv),
+        Err(MpiFftError::Unsupported(
+            "MpiFftRunOptions::overlap with an in-place run"
+        ))
+    ));
+    assert!(matches!(
+        overlap.validate(false, TransposeMethod::AllToAllv),
+        Err(MpiFftError::Unsupported(
+            "MpiFftRunOptions::overlap without point-to-point transitions"
+        ))
+    ));
+    for method in [TransposeMethod::AllToAllv, TransposeMethod::PointToPoint] {
+        for in_place in [false, true] {
+            assert!(
+                MpiFftRunOptions::default()
+                    .validate(in_place, method)
+                    .is_ok()
+            );
+        }
+    }
+}
+
+#[test]
+fn engine_classification_orders_its_rejections() {
+    let fftw = |measure, threads| BackendSpec {
+        fftw: true,
+        measure,
+        threads,
+    };
+    assert_eq!(fftw(true, 3).words(), [1, 1, 3]);
+    assert_eq!(fftw(false, 1).words(), [1, 0, 1]);
+
+    let cpu = classify_engine(&CpuEngine::serial())
+        .expect("a serial engine without a provider is the CPU");
+    assert_eq!(cpu.words(), [0, 0, 0]);
+    let unknown = engine_with_unknown_provider();
+    assert!(matches!(
+        classify_engine(&unknown),
+        Err(MpiFftError::Unsupported(
+            "a CpuEngine carrying an FFT provider this build cannot identify"
+        ))
+    ));
+    assert!(matches!(
+        classify_engine(&broken_engine(unknown)),
+        Err(MpiFftError::BrokenEngine)
+    ));
+
+    #[cfg(feature = "fftw")]
+    {
+        let one_worker = fftw_engine(FftwPlanning::Measure, 3, 1);
+        assert_eq!(classify_engine(&one_worker).expect("FFTW"), fftw(true, 3));
+        let one_thread = fftw_engine(FftwPlanning::Estimate, 1, 2);
+        assert_eq!(classify_engine(&one_thread).expect("FFTW"), fftw(false, 1));
+        assert!(matches!(
+            classify_engine(&fftw_engine(FftwPlanning::Estimate, 2, 2)),
+            Err(MpiFftError::Unsupported(TWO_THREAD_POOLS))
+        ));
+        assert!(matches!(
+            classify_engine(&broken_engine(fftw_engine(FftwPlanning::Estimate, 2, 2))),
+            Err(MpiFftError::BrokenEngine)
+        ));
+    }
+}
+
+/// `check_execution_engine` alone, so its classification is the first one a
+/// mutant of the kernel can fail.
+#[test]
+fn execution_engine_must_match_the_plan_backend() {
+    let cpu = BackendSpec {
+        fftw: false,
+        measure: false,
+        threads: 0,
+    };
+    let serial = CpuEngine::serial();
+    assert!(check_execution_engine(&serial, cpu).is_ok());
+    let fftw = BackendSpec {
+        fftw: true,
+        measure: false,
+        threads: 1,
+    };
+    assert!(matches!(
+        check_execution_engine(&serial, fftw),
+        Err(MpiFftError::Unsupported(
+            "a CpuEngine whose FFT provider does not match the plan"
+        ))
+    ));
+    let unknown = engine_with_unknown_provider();
+    assert!(matches!(
+        check_execution_engine(&unknown, cpu),
+        Err(MpiFftError::Unsupported(
+            "a CpuEngine carrying an FFT provider this build cannot identify"
+        ))
+    ));
+    assert!(matches!(
+        check_execution_engine(&broken_engine(unknown), cpu),
+        Err(MpiFftError::BrokenEngine)
+    ));
+
+    #[cfg(feature = "fftw")]
+    {
+        let fftw = BackendSpec {
+            fftw: true,
+            measure: false,
+            threads: 2,
+        };
+        let one_worker = fftw_engine(FftwPlanning::Estimate, 2, 1);
+        assert!(check_execution_engine(&one_worker, fftw).is_ok());
+        for other in [
+            cpu,
+            BackendSpec {
+                measure: true,
+                ..fftw
+            },
+            BackendSpec { threads: 1, ..fftw },
+        ] {
+            assert!(matches!(
+                check_execution_engine(&one_worker, other),
+                Err(MpiFftError::Unsupported(
+                    "a CpuEngine whose FFT provider does not match the plan"
+                ))
+            ));
+        }
+        // Two thread pools are rejected before the plan's spec is compared.
+        assert!(matches!(
+            check_execution_engine(&fftw_engine(FftwPlanning::Estimate, 2, 2), fftw),
+            Err(MpiFftError::Unsupported(TWO_THREAD_POOLS))
+        ));
+        assert!(matches!(
+            check_execution_engine(
+                &broken_engine(fftw_engine(FftwPlanning::Estimate, 2, 2)),
+                cpu
+            ),
+            Err(MpiFftError::BrokenEngine)
+        ));
+    }
+}
+
+#[cfg(feature = "fftw")]
+const TWO_THREAD_POOLS: &str =
+    "a CpuEngine combining multi-threaded workers and multi-threaded FFTW";
+
+/// An engine with `workers` threads and an installed FFTW with `threads`
+/// threads.
+#[cfg(feature = "fftw")]
+fn fftw_engine(planning: FftwPlanning, threads: usize, workers: usize) -> CpuEngine {
+    let threads = std::num::NonZeroUsize::new(threads).expect("a positive FFTW thread count");
+    let fftw = Fftw::load(planning, threads)
+        .expect("the fftw feature needs both FFTW precisions and their thread runtime");
+    let mut engine = if workers == 1 {
+        CpuEngine::serial()
+    } else {
+        let pool = tenferro_cpu::Pool::builder()
+            .threads(workers)
+            .build()
+            .expect("worker pool");
+        CpuEngine::try_new(pool).expect("reserve the worker threads")
+    };
+    assert_eq!(engine.num_threads(), workers);
+    fftw.install(&mut engine);
+    engine
+}
+
+fn engine_with_unknown_provider() -> CpuEngine {
+    let mut engine = CpuEngine::serial();
+    engine.set_fft_provider(Arc::new(7_u32));
+    engine
+}
+
+fn broken_engine(mut engine: CpuEngine) -> CpuEngine {
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        engine.with_exec(|_| panic!("breaks the engine"))
+    }));
+    assert!(unwind.is_err() && engine.is_broken());
+    engine
+}
+
+/// The descriptor words of every family in push order (`build_descriptor`).
+#[test]
+fn descriptor_words_follow_the_push_order() {
+    let extra = ExtraShape::new(vec![3, 5]).expect("extra");
+    let fftw = BackendSpec {
+        fftw: true,
+        measure: true,
+        threads: 2,
+    };
+    let layout = DistributedLayout {
+        transpose_method: TransposeMethod::PointToPoint,
+        permute_dims: false,
+    };
+    let fft = |norm, boundary| Request::Fft {
+        mask: [true, false, true],
+        norm,
+        boundary,
+    };
+    let boundary = |orientation, n| {
+        Some(RequestedBoundary {
+            orientation,
+            axis: 2,
+            n,
+        })
+    };
+    let real_same = |complex| Request::RealSame {
+        axes: [
+            Some(r2r_stage::R2rOp::R2r(R2rKind::DstII)),
+            None,
+            Some(r2r_stage::R2rOp::Dht),
+        ],
+        norm: R2rNorm::Inverse,
+        complex,
+    };
+    let tag = TENFERRO_REVISION_TAG;
+    let prefix = [4, 6, 8, 2, 1, 2, 3, 5, 16];
+    for (request, layout, backend, tail) in [
+        (
+            fft(FftNorm::Backward, None),
+            DistributedLayout::default(),
+            BackendSpec {
+                fftw: false,
+                measure: true,
+                threads: 4,
+            },
+            [1, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, tag],
+        ),
+        (
+            fft(FftNorm::Forward, boundary(Orientation::R2c, 8)),
+            layout,
+            fftw,
+            [1, 0, 1, 2, 1, 2, 8, 1, 1, 0, 1, 1, 2, tag],
+        ),
+        (
+            fft(FftNorm::Ortho, boundary(Orientation::C2r, 15)),
+            layout,
+            fftw,
+            [1, 0, 1, 1, 2, 2, 15, 2, 1, 0, 1, 1, 2, tag],
+        ),
+        (
+            real_same(false),
+            layout,
+            fftw,
+            [7, 0, 10, 1, 1, 0, 0, 1, 1, 0, 1, 1, 2, tag],
+        ),
+        (
+            real_same(true),
+            layout,
+            fftw,
+            [7, 0, 10, 2, 2, 0, 0, 1, 1, 0, 1, 1, 2, tag],
+        ),
+    ] {
+        let words =
+            build_descriptor::<3, 2>(&[2, 1], [4, 6, 8], &extra, &request, layout, 16, backend)
+                .expect("descriptor");
+        assert_eq!(words.len(), descriptor_len::<3, 2>(&extra).unwrap());
+        assert_eq!(words[..prefix.len()], prefix);
+        assert_eq!(words[prefix.len()..], tail);
+    }
+}
+
+/// `R2rKind as u64` and `R2rKind::inverse_kind` are tenferro's; the descriptor
+/// sends `2 + kind`, so this pins both before a tenferro upgrade can change them.
+#[test]
+fn r2r_kind_discriminants_are_pinned() {
+    let kinds = [
+        R2rKind::DctI,
+        R2rKind::DctII,
+        R2rKind::DctIII,
+        R2rKind::DctIV,
+        R2rKind::DstI,
+        R2rKind::DstII,
+        R2rKind::DstIII,
+        R2rKind::DstIV,
+    ];
+    assert_eq!(kinds.map(|kind| kind as u64), [0, 1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(
+        kinds.map(|kind| kind.inverse_kind() as u64),
+        [0, 2, 1, 3, 4, 6, 5, 7]
+    );
+    let extra = ExtraShape::scalar();
+    for pair in kinds.chunks(2) {
+        let request = Request::RealSame {
+            axes: [
+                Some(r2r_stage::R2rOp::R2r(pair[0])),
+                Some(r2r_stage::R2rOp::R2r(pair[1])),
+            ],
+            norm: R2rNorm::None,
+            complex: false,
+        };
+        let words = build_descriptor::<2, 1>(
+            &[1],
+            [4, 4],
+            &extra,
+            &request,
+            DistributedLayout::default(),
+            8,
+            BackendSpec {
+                fftw: false,
+                measure: false,
+                threads: 0,
+            },
+        )
+        .expect("descriptor");
+        assert_eq!(words[5..7], [2 + pair[0] as u64, 2 + pair[1] as u64]);
+        assert_eq!(words[11], 0, "R2rNorm::None");
     }
 }
 
@@ -308,6 +678,217 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         real_same_failures_are_agreed(&topology, rank);
         collections_are_indexed(&topology, rank, ranks);
         overlap_runs_the_next_stage_inside_the_transport(&topology, rank, ranks);
+        single_call_words_follow_the_wire_format(&topology, ranks);
+    }
+}
+
+/// A plan whose agreed words the wire-format tests pin, and its descriptor.
+fn wire_plan(
+    topology: &Arc<MpiTopology<1>>,
+    ranks: usize,
+    engine: &mut CpuEngine,
+) -> (MpiFftPlan<Complex<f64>, Complex<f64>, 2, 1>, Vec<u64>) {
+    let shape = [2 * ranks, ranks.max(2)];
+    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+        Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+        ExtraShape::scalar(),
+        &FftnOptions::default(),
+        DistributedLayout::default(),
+        Ok(engine),
+    )
+    .expect("plan");
+    let word = |value: usize| u64::try_from(value).expect("count fits u64");
+    #[rustfmt::skip]
+    let descriptor = vec![
+        word(shape[0]), word(shape[1]), word(ranks), 0, 8, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0,
+        TENFERRO_REVISION_TAG,
+    ];
+    (plan, descriptor)
+}
+
+/// The single-call header of `wire_plan`: schema, operation, `N`, `M` and the
+/// descriptor length.
+fn wire_header(operation: u64) -> Vec<u64> {
+    vec![6, operation, 2, 1, 18]
+}
+
+const TIMING_BIT: u64 = 1 << 32;
+
+/// The plan and preparation headers, the descriptor, and the headers of single
+/// calls in both directions and modes, word for word.
+fn single_call_words_follow_the_wire_format(topology: &Arc<MpiTopology<1>>, ranks: usize) {
+    let mut engine = CpuEngine::serial();
+    let extra = ExtraShape::scalar();
+    take_agreed_words();
+    let (plan, descriptor) = wire_plan(topology, ranks, &mut engine);
+    let built = take_agreed_words();
+    assert_eq!(plan.core.descriptor[..], descriptor[..]);
+    // The input already has stage 0's layout, so the initial transition is
+    // the identity and needs no local transpose plans or workspace.
+    assert!(matches!(
+        plan.core.initial_transition,
+        StageTransition {
+            forward: Transition::Identity,
+            backward: Transition::Identity,
+        }
+    ));
+
+    let zero = Complex::new(0.0, 0.0);
+    let source = elem_array(
+        plan.input_pencil(),
+        &extra,
+        Complex::new(1.0, 0.0),
+        "source",
+    );
+    let mut destination = elem_array(plan.output_pencil(), &extra, zero, "destination");
+    let mut restored = elem_array(plan.input_pencil(), &extra, zero, "restored");
+    let mut workspace = plan.allocate_workspace().expect("workspace");
+    let mut carrier = plan.allocate_in_place().expect("carrier");
+    let run = MpiFftRunOptions::default();
+    let timed = MpiFftRunOptions {
+        timing: true,
+        overlap: false,
+    };
+    plan.forward_into(
+        &source,
+        &mut destination,
+        &mut workspace,
+        &timed,
+        &mut engine,
+    )
+    .expect("forward");
+    assert_eq!(take_agreed_words(), [wire_header(140 | TIMING_BIT), vec![]]);
+    plan.inverse_into(
+        &destination,
+        &mut restored,
+        &mut workspace,
+        &run,
+        &mut engine,
+    )
+    .expect("inverse");
+    assert_eq!(take_agreed_words(), [wire_header(142), vec![]]);
+    plan.forward_in_place(&mut carrier, &mut workspace, &run, &mut engine)
+        .expect("forward in place");
+    assert_eq!(take_agreed_words(), [wire_header(143), vec![]]);
+    plan.inverse_in_place(&mut carrier, &mut workspace, &timed, &mut engine)
+        .expect("inverse in place");
+    assert_eq!(take_agreed_words(), [wire_header(145 | TIMING_BIT), vec![]]);
+    stop_recording_words();
+    // After the run headers, so that a header mutant fails on a run first:
+    // `build_core`'s headers carry no run operation.
+    assert_eq!(
+        built,
+        [wire_header(138), descriptor.clone(), wire_header(139)]
+    );
+}
+
+/// Collection headers and run options, in a process of its own so that a
+/// collection call is the first to send its words and validate its options.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn collection_words_and_options_follow_the_wire_format() {
+    let _lock = MPI_TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    {
+        let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+        let topology = MpiTopology::<1>::new(&world, [ranks]).expect("one-dimensional grid");
+        let mut engine = CpuEngine::serial();
+        let extra = ExtraShape::scalar();
+        let (plan, descriptor) = wire_plan(&topology, ranks, &mut engine);
+        take_agreed_words();
+
+        let zero = Complex::new(0.0, 0.0);
+        let sources = [1.0, 2.0].map(|value| {
+            elem_array(
+                plan.input_pencil(),
+                &extra,
+                Complex::new(value, 0.0),
+                "source",
+            )
+        });
+        let mut destinations =
+            [(); 2].map(|()| elem_array(plan.output_pencil(), &extra, zero, "destination"));
+        let restored = elem_array(plan.input_pencil(), &extra, zero, "restored");
+        let mut workspace = plan.allocate_workspace().expect("workspace");
+        let mut carriers = [(); 2].map(|()| plan.allocate_in_place().expect("carrier"));
+        let run = MpiFftRunOptions::default();
+        let timed = MpiFftRunOptions {
+            timing: true,
+            overlap: false,
+        };
+        plan.forward_many_into(
+            &sources,
+            &mut destinations,
+            &mut workspace,
+            &timed,
+            &mut engine,
+        )
+        .expect("collection");
+        let operation = 146 | TIMING_BIT;
+        assert_eq!(
+            take_agreed_words()[..3],
+            [
+                vec![6, operation, 2, 2, 1],
+                wire_header(operation),
+                descriptor.clone()
+            ]
+        );
+        let mismatch = plan.inverse_many_into(
+            &destinations,
+            &mut [restored],
+            &mut workspace,
+            &run,
+            &mut engine,
+        );
+        assert!(matches!(
+            mismatch,
+            Err(CollectionError::CountMismatch {
+                sources: 2,
+                destinations: 1
+            })
+        ));
+        assert_eq!(take_agreed_words(), [vec![6, 147, 2, 1, 1]]);
+        plan.forward_many_in_place(&mut carriers, &mut workspace, &run, &mut engine)
+            .expect("collection in place");
+        assert_eq!(
+            take_agreed_words()[..2],
+            [vec![6, 148, 2, 2, 1], wire_header(148)]
+        );
+
+        // A collection validates its run options after the descriptor, as member 0.
+        let overlap = MpiFftRunOptions {
+            timing: false,
+            overlap: true,
+        };
+        for (result, expected) in [
+            (
+                plan.forward_many_into(
+                    &sources,
+                    &mut destinations,
+                    &mut workspace,
+                    &overlap,
+                    &mut engine,
+                ),
+                "MpiFftRunOptions::overlap without point-to-point transitions",
+            ),
+            (
+                plan.forward_many_in_place(&mut carriers, &mut workspace, &overlap, &mut engine),
+                "MpiFftRunOptions::overlap with an in-place run",
+            ),
+        ] {
+            match result {
+                Err(CollectionError::Member {
+                    index: 0,
+                    error: MpiFftError::Unsupported(reason),
+                }) => assert_eq!(reason, expected),
+                other => panic!("collection overlap was not rejected as member 0: {other:?}"),
+            }
+        }
+        stop_recording_words();
     }
 }
 

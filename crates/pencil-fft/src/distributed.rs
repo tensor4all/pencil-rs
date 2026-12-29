@@ -21,20 +21,8 @@ use pencil_array::{
 };
 use thiserror::Error;
 
-use crate::{Complex, FftReal, route_kernel};
-
-// Schema 5 ranks return early on empty collections, before engine agreement.
-const DESCRIPTOR_SCHEMA: u64 = 6;
-const INVALID_WORD: u64 = u64::MAX;
-const METHOD_ALL_TO_ALLV: u64 = 0;
-const METHOD_POINT_TO_POINT: u64 = 1;
-const HEADER_WORDS: usize = 5;
-
-#[cfg(test)]
-const _: () = {
-    assert!(DESCRIPTOR_SCHEMA == 6);
-    assert!(HEADER_WORDS == 5);
-};
+use crate::route_kernel::{self, TransitionKind};
+use crate::{Complex, FftReal};
 
 /// Timing aggregated into one fixed route-stage slot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,10 +220,7 @@ pub enum TransposeMethod {
 
 impl TransposeMethod {
     fn descriptor_word(self) -> u64 {
-        match self {
-            Self::AllToAllv => METHOD_ALL_TO_ALLV,
-            Self::PointToPoint => METHOD_POINT_TO_POINT,
-        }
+        route_kernel::method_word(self == Self::PointToPoint)
     }
 }
 
@@ -441,46 +426,51 @@ fn build_transitions<const N: usize, const M: usize>(
         } else {
             (&mut transpose_send_len, &mut transpose_receive_len)
         };
-        if is_distributed {
-            let (forward, fwd_req) = build_one_distributed(
-                communicator,
-                Arc::clone(&source),
-                Arc::clone(&destination),
-                extra_shape,
-                method,
-            )?;
-            let (backward, bwd_req) =
-                build_one_distributed(communicator, destination, source, extra_shape, method)?;
-            *send_slot = (*send_slot).max(fwd_req.send_len.max(bwd_req.send_len));
-            *receive_slot = (*receive_slot).max(fwd_req.receive_len.max(bwd_req.receive_len));
-            transitions.push(StageTransition { forward, backward });
-        } else if source.same_layout(destination.as_ref()) {
-            transitions.push(StageTransition {
+        match route_kernel::transition_kind(
+            is_distributed,
+            source.same_layout(destination.as_ref()),
+        ) {
+            TransitionKind::Distributed => {
+                let (forward, fwd_req) = build_one_distributed(
+                    communicator,
+                    Arc::clone(&source),
+                    Arc::clone(&destination),
+                    extra_shape,
+                    method,
+                )?;
+                let (backward, bwd_req) =
+                    build_one_distributed(communicator, destination, source, extra_shape, method)?;
+                *send_slot = (*send_slot).max(fwd_req.send_len.max(bwd_req.send_len));
+                *receive_slot = (*receive_slot).max(fwd_req.receive_len.max(bwd_req.receive_len));
+                transitions.push(StageTransition { forward, backward });
+            }
+            TransitionKind::Identity => transitions.push(StageTransition {
                 forward: Transition::Identity,
                 backward: Transition::Identity,
-            });
-        } else {
-            let local = (|| {
-                let forward =
-                    LocalTransposePlan::new(Arc::clone(&source), Arc::clone(&destination))?;
-                let backward =
-                    LocalTransposePlan::new(Arc::clone(&destination), Arc::clone(&source))?;
-                let send_len = source
-                    .local_len()
-                    .max(destination.local_len())
-                    .checked_mul(extra_count)
-                    .ok_or(FftError::PreparationFailed)?;
-                Ok::<_, FftError>((
-                    StageTransition {
-                        forward: Transition::Local(forward),
-                        backward: Transition::Local(backward),
-                    },
-                    send_len,
-                ))
-            })();
-            let (transition, send_len) = agree_result(communicator, local)?;
-            *send_slot = (*send_slot).max(send_len);
-            transitions.push(transition);
+            }),
+            TransitionKind::Local => {
+                let local = (|| {
+                    let forward =
+                        LocalTransposePlan::new(Arc::clone(&source), Arc::clone(&destination))?;
+                    let backward =
+                        LocalTransposePlan::new(Arc::clone(&destination), Arc::clone(&source))?;
+                    let send_len = source
+                        .local_len()
+                        .max(destination.local_len())
+                        .checked_mul(extra_count)
+                        .ok_or(FftError::PreparationFailed)?;
+                    Ok::<_, FftError>((
+                        StageTransition {
+                            forward: Transition::Local(forward),
+                            backward: Transition::Local(backward),
+                        },
+                        send_len,
+                    ))
+                })();
+                let (transition, send_len) = agree_result(communicator, local)?;
+                *send_slot = (*send_slot).max(send_len);
+                transitions.push(transition);
+            }
         }
     }
 
@@ -624,6 +614,8 @@ fn paired_equal(maxima: &[u64], complemented_minima: &[u64]) -> bool {
 }
 
 fn agree_words<C: CommunicatorCollectives>(comm: &C, words: &[u64]) -> bool {
+    #[cfg(test)]
+    unified::tests::record_agreed_words(words);
     let mut equal = true;
     for chunk in words.chunks(WORD_CHUNK) {
         let count = 2 * chunk.len();
@@ -646,15 +638,7 @@ fn agree_plan_header<const N: usize, const M: usize>(
     operation: u64,
     expected_len: Option<usize>,
 ) -> Result<(), FftError> {
-    let header: [u64; HEADER_WORDS] = [
-        DESCRIPTOR_SCHEMA,
-        operation,
-        u64::try_from(N).unwrap_or(INVALID_WORD),
-        u64::try_from(M).unwrap_or(INVALID_WORD),
-        expected_len
-            .and_then(|length| u64::try_from(length).ok())
-            .unwrap_or(INVALID_WORD),
-    ];
+    let header = route_kernel::plan_header_words(operation, N, M, expected_len);
     if !agree_words(communicator, &header) {
         return Err(FftError::CollectiveDescriptorMismatch);
     }
