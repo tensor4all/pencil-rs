@@ -408,18 +408,6 @@ private theorem zero_mem_of_count {cap : ℕ} {global extra : List ℕ} {g e : �
   · exact List.mem_append_left _ (key hg hz)
   · exact List.mem_append_right _ (key he hz)
 
-/-- `NamedScan.writerCheckedProduct` at the cap `cap` instead of `NamedScan.wordMax`. -/
-def writerProductAt (cap : ℕ) (global extra : List ℕ) : Option ℕ := do
-  let x ← IoFormat.elementCountImpl cap global
-  let y ← IoFormat.elementCountImpl cap extra
-  guard (x * y ≤ cap)
-  if x * y = 0 then checkedPrefixProduct cap 1 (global ++ extra) else some (x * y)
-
-/-- The value of a `writer_checked_product` result. -/
-def writerVal : core.result.Result Std.Usize MpiProtocolKernel.WriterProductError → Option ℕ
-  | .Ok n => some n.val
-  | .Err _ => none
-
 private theorem checked_product_spec (start : Std.Usize) (values : Slice Std.Usize) :
     ∃ r, MpiProtocolKernel.checked_product start values = ok r ∧
       r.map (·.val) = checkedPrefixProduct Usize.max start.val (vals values) := by
@@ -427,94 +415,88 @@ private theorem checked_product_spec (start : Std.Usize) (values : Slice Std.Usi
   unfold MpiProtocolKernel.checked_product
   exact IoCommon.checked_product_loop_spec values start
 
-private theorem writer_checked_product_spec (global extra : Slice Std.Usize) (g e : Std.Usize) :
-    ∃ r, MpiProtocolKernel.writer_checked_product global extra g e = ok r ∧
-      writerVal r = (do
-        guard (g.val * e.val ≤ Usize.max)
-        if g.val * e.val = 0 then
-          (checkedPrefixProduct Usize.max 1 (vals global ++ vals extra)).map fun _ => 0
-        else some (g.val * e.val)) := by
-  apply wp_spec_to_exists
-  unfold MpiProtocolKernel.writer_checked_product
-  wp_checked_mul' hn | z hz hle
-  · wp_ok (by simp [writerVal, guard, not_le.2 hn])
-  · by_cases h0 : g.val * e.val = 0
-    · have hz0 : z = 0#usize := UScalar.eq_of_val_eq (by simp; omega)
-      simp only [hz0, ↓reduceIte]
-      obtain ⟨p, hp, hpv⟩ := checked_product_spec 1#usize global
-      have h1 : (1#usize : Std.Usize).val = 1 := rfl
-      rw [h1] at hpv
-      rw [hp, bind_ok, checkedPrefixProduct_append]
-      cases p with
-      | none =>
-        simp only [Option.map_none] at hpv
-        dsimp only
-        rw [bind_ok]
-        simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-        wp_ok (by simp [writerVal, guard, h0, ← hpv])
-      | some p =>
-        simp only [Option.map_some] at hpv
-        obtain ⟨q, hq, hqv⟩ := checked_product_spec p extra
-        dsimp only
-        rw [hq, bind_ok]
-        cases q with
-        | none =>
-          simp only [Option.map_none] at hqv
-          simp only [core.option.Option.is_none, Option.isNone_none, ↓reduceIte]
-          wp_ok (by simp [writerVal, guard, h0, ← hpv, ← hqv])
-        | some q =>
-          simp only [Option.map_some] at hqv
-          simp only [core.option.Option.is_none, Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
-          wp_ok (by simp [writerVal, guard, h0, ← hpv, ← hqv])
-    · have hz0 : ¬ z = 0#usize := fun h => h0 (by rw [← hz, h]; rfl)
-      simp only [hz0, ↓reduceIte]
-      wp_ok (by simp [writerVal, guard, hle, h0, hz])
+private theorem zero_record_prefix_ok_spec (n : Std.Usize) (global extra : Slice Std.Usize) :
+    MpiProtocolKernel.zero_record_prefix_ok n global extra = ok (decide (n.val ≠ 0) ||
+      (checkedPrefixProduct Usize.max 1 (vals global ++ vals extra)).isSome) := by
+  unfold MpiProtocolKernel.zero_record_prefix_ok
+  by_cases h0 : n = 0#usize
+  · simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    obtain ⟨p, hp, hpv⟩ := checked_product_spec 1#usize global
+    have h1 : (1#usize : Std.Usize).val = 1 := rfl
+    rw [h1] at hpv
+    rw [hp, bind_ok, checkedPrefixProduct_append]
+    cases p with
+    | none =>
+      simp only [Option.map_none] at hpv
+      simp [← hpv]
+    | some p =>
+      simp only [Option.map_some] at hpv
+      obtain ⟨q, hq, hqv⟩ := checked_product_spec p extra
+      dsimp only
+      rw [hq, bind_ok]
+      cases q <;> simp [← hpv, ← hqv]
+  · have hv : n.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq (by simpa using h))
+    have hb : (n != 0#usize) = true := by simpa using h0
+    simp [hb, hv]
 
-/-- `named_mpi::record`'s payload element count: the two zero-first `element_count`s (their
-overflow is `SizeLimit "element count"`), then `writer_checked_product` (`"global elements"`,
-`"global element count"`) computes `writerProductAt usize::MAX`, which is
-`NamedScan.writerCheckedProduct` on a 64-bit `usize`. -/
+/-- `named_mpi::record`'s payload element count on a target whose `usize::MAX` is `Usize.max`
+(a 32- or 64-bit `usize`): the two zero-first `element_count`s (overflow is
+`SizeLimit "element count"`) and their `checked_element_product` (`"global elements"`); after the
+payload, metadata, record end and header allocation checks, `zero_record_prefix_ok` of that count
+(`"global element count"`). Together they compute `NamedScan.writerCheckedProduct Usize.max`. -/
 theorem writerCheckedProduct_final (global extra : Slice Std.Usize) :
     ∃ rg re, FormatKernel.element_count global = ok rg ∧ FormatKernel.element_count extra = ok re ∧
-      (match rg, re with
-       | .Ok g, .Ok e => ∃ r, MpiProtocolKernel.writer_checked_product global extra g e = ok r ∧
-           writerVal r = writerProductAt Usize.max (vals global) (vals extra)
-       | _, _ => writerProductAt Usize.max (vals global) (vals extra) = none) ∧
-      (System.Platform.numBits = 64 → writerProductAt Usize.max (vals global) (vals extra) =
-        IoSession.NamedScan.writerCheckedProduct (vals global) (vals extra)) := by
+      match rg, re with
+      | .Ok g, .Ok e => ∃ p, MpiProtocolKernel.checked_element_product g e = ok p ∧
+          match p with
+          | none =>
+            IoSession.NamedScan.writerCheckedProduct Usize.max (vals global) (vals extra) = none
+          | some n => ∃ b, MpiProtocolKernel.zero_record_prefix_ok n global extra = ok b ∧
+              IoSession.NamedScan.writerCheckedProduct Usize.max (vals global) (vals extra) =
+                if b then some n.val else none
+      | _, _ => IoSession.NamedScan.writerCheckedProduct Usize.max (vals global) (vals extra) = none := by
   obtain ⟨rg, hrg, hvg⟩ := wp_spec_to_exists (FormatKernelRefinement.element_count_spec global)
   obtain ⟨re, hre, hve⟩ := wp_spec_to_exists (FormatKernelRefinement.element_count_spec extra)
-  refine ⟨rg, re, hrg, hre, ?_, fun h64 => ?_⟩
-  · unfold writerProductAt
-    cases rg with
+  refine ⟨rg, re, hrg, hre, ?_⟩
+  unfold IoSession.NamedScan.writerCheckedProduct
+  cases rg with
+  | Err _ =>
+    simp only [FormatKernelRefinement.okVal] at hvg
+    simp [vals, ← hvg]
+  | Ok g =>
+    simp only [FormatKernelRefinement.okVal] at hvg
+    cases re with
     | Err _ =>
-      simp only [FormatKernelRefinement.okVal] at hvg
-      simp [vals, ← hvg]
-    | Ok g =>
-      simp only [FormatKernelRefinement.okVal] at hvg
-      cases re with
-      | Err _ =>
-        simp only [FormatKernelRefinement.okVal] at hve
-        simp [vals, ← hvg, ← hve]
-      | Ok e =>
-        simp only [FormatKernelRefinement.okVal] at hve
-        obtain ⟨r, hr, hv⟩ := writer_checked_product_spec global extra g e
-        refine ⟨r, hr, ?_⟩
-        rw [hv]
-        have hzero : g.val = 0 ∨ e.val = 0 →
-            (checkedPrefixProduct Usize.max 1 (vals global ++ vals extra)).map (fun _ => 0) =
-              checkedPrefixProduct Usize.max 1 (vals global ++ vals extra) := fun hz =>
-          checkedPrefixProduct_map_zero (zero_mem_of_count hvg hve hz)
-        simp only [vals] at hzero
-        simp [vals, ← hvg, ← hve]
-        congr 1
-        funext _
-        split_ifs with hz
-        · exact hzero hz
-        · rfl
-  · have : Usize.max = IoSession.NamedScan.wordMax := by
-      simp [Usize.max, Usize.numBits, h64, IoSession.NamedScan.wordMax]
-    rw [this]; rfl
+      simp only [FormatKernelRefinement.okVal] at hve
+      simp [vals, ← hvg, ← hve]
+    | Ok e =>
+      simp only [FormatKernelRefinement.okVal] at hve
+      refine ⟨_, rfl, ?_⟩
+      have hc := Usize.checked_mul_bv_spec g e
+      cases hm : Usize.checked_mul g e with
+      | none =>
+        rw [hm] at hc
+        simp [vals, ← hvg, ← hve, guard, not_le.2 hc]
+      | some z =>
+        rw [hm] at hc
+        obtain ⟨hle, hz, -⟩ := hc
+        refine ⟨_, zero_record_prefix_ok_spec z global extra, ?_⟩
+        have hg' : IoFormat.elementCountImpl Usize.max (vals global) = some g.val := hvg.symm
+        have he' : IoFormat.elementCountImpl Usize.max (vals extra) = some e.val := hve.symm
+        rw [hg', he']
+        by_cases h0 : g.val * e.val = 0
+        · have hmap := checkedPrefixProduct_map_zero (cap := Usize.max) (a := 1)
+            (zero_mem_of_count hg'.symm he'.symm (Nat.mul_eq_zero.1 h0))
+          have hz0 : z.val = 0 := hz.trans h0
+          have h0' := Nat.mul_eq_zero.1 h0
+          cases hp : checkedPrefixProduct Usize.max 1 (vals global ++ vals extra) with
+          | none => simp [guard, hle, h0', hz0]
+          | some q =>
+            rw [hp] at hmap
+            simp only [Option.map_some, Option.some.injEq] at hmap
+            simp [guard, hle, h0', hz0, ← hmap]
+        · have h0' : g.val ≠ 0 ∧ e.val ≠ 0 := by simpa [Nat.mul_eq_zero, not_or] using h0
+          simp [guard, hle, h0', hz]
 
 /-! ## Sessions -/
 

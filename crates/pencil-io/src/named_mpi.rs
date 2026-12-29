@@ -30,7 +30,7 @@ use crate::mpi_protocol_kernel::{
     STATUS_ALLOCATION, STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER,
     STATUS_CONTAINER_SIZE, STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION,
     STATUS_METADATA_READ, STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, StoredScalarStatus,
-    WriterProductError, decode_named_report, encode_named_report, named_record_layout, read_u64_le,
+    decode_named_report, encode_named_report, named_record_layout, read_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -764,7 +764,7 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
     Ok((records, tail, size.unwrap_or(0)))
 }
 
-fn record<T: IoElement, const N: usize, const M: usize>(
+pub(crate) fn record<T: IoElement, const N: usize, const M: usize>(
     comm: &impl CommunicatorCollectives,
     name: &str,
     view: &PencilArrayView<'_, T, N, M>,
@@ -789,18 +789,11 @@ fn record<T: IoElement, const N: usize, const M: usize>(
         {
             return Err(NamedIoError::InvalidName);
         }
-        let elems = mpi_protocol_kernel::writer_checked_product(
-            global,
-            extra,
+        let elems = mpi_protocol_kernel::checked_element_product(
             element_count(global)?,
             element_count(extra)?,
         )
-        .map_err(|error| {
-            lim(match error {
-                WriterProductError::ElementProduct => "global elements",
-                WriterProductError::PrefixProduct => "global element count",
-            })
-        })?;
+        .ok_or_else(|| lim("global elements"))?;
         let payload = elems.checked_mul(T::WIDTH).ok_or_else(|| lim("payload"))?;
         let meta_len = rank
             .checked_mul(8)
@@ -822,6 +815,9 @@ fn record<T: IoElement, const N: usize, const M: usize>(
             })
             .ok_or_else(|| lim("record"))?;
         let mut h = try_vec_cap(header_len)?;
+        if !mpi_protocol_kernel::zero_record_prefix_ok(elems, global, extra) {
+            return Err(lim("global element count"));
+        }
         h.extend_from_slice(&RECORD_MAGIC);
         for w in [
             VERSION,

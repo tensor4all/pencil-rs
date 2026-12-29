@@ -1113,35 +1113,22 @@ pub fn catalog_chunk_count(len: usize, chunk: usize) -> usize {
     if len == 0 { 1 } else { (len - 1) / chunk + 1 }
 }
 
-/// Which product of a named record writer overflowed.
-pub enum WriterProductError {
-    ElementProduct,
-    PrefixProduct,
+/// The payload element count of a named record: the checked product of the zero-first counts of
+/// its `global` and `extra` dims.
+pub fn checked_element_product(global_elements: usize, extra_elements: usize) -> Option<usize> {
+    global_elements.checked_mul(extra_elements)
 }
 
-/// The payload element count of a named record from the zero-first counts of `global` and
-/// `extra`: their checked product. A zero count also requires the checked wire-order prefix product
-/// of `global` then `extra`, as the scanner reads it.
-pub fn writer_checked_product(
-    global: &[usize],
-    extra: &[usize],
-    global_elements: usize,
-    extra_elements: usize,
-) -> Result<usize, WriterProductError> {
-    let elements = match global_elements.checked_mul(extra_elements) {
-        Some(elements) => elements,
-        None => return Err(WriterProductError::ElementProduct),
-    };
-    if elements == 0 {
-        let prefix = match checked_product(1, global) {
-            Some(prefix) => checked_product(prefix, extra),
-            None => None,
-        };
-        if prefix.is_none() {
-            return Err(WriterProductError::PrefixProduct);
-        }
+/// Whether a named record of `elements` payload elements has a checked wire-order prefix product
+/// of `global` then `extra`, as the scanner reads it; only a zero count can hide an overflow.
+pub fn zero_record_prefix_ok(elements: usize, global: &[usize], extra: &[usize]) -> bool {
+    if elements != 0 {
+        return true;
     }
-    Ok(elements)
+    match checked_product(1, global) {
+        Some(prefix) => checked_product(prefix, extra).is_some(),
+        None => false,
+    }
 }
 
 /// The next value of the process-wide session counter, or `None` when it is exhausted.

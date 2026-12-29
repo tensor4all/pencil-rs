@@ -483,6 +483,13 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
         crate::named_mpi::session::test_native_cleanup_child(&directory, &source);
     }
 
+    // The named record header of the 4x5 `i32` view at offset 32: its payload word is 20 * 4
+    // bytes and its end is the header, the payload and the 8-byte commit marker.
+    let (head, end) = crate::named_mpi::record(&world, "field", &source.view(), 32, "record")
+        .expect("named record header");
+    let payload = u64::from_le_bytes(head[32..40].try_into().unwrap());
+    assert_eq!((payload, end), (80, 32 + head.len() + 80 + 8));
+
     // #193: a zero extent anywhere makes the element count zero first, so
     // both an overflowing prefix before the zero and a leading zero decode as
     // an empty payload. A zero-less shape keeps the checked overflow
@@ -1421,6 +1428,16 @@ fn assert_i32_values(array: &PencilArray<i32, 2, 2>) {
             );
         }
     }
+}
+
+#[test]
+fn ensure_complete_tail_accepts_only_a_tail_at_the_file_size() {
+    use crate::named_mpi::ensure_complete_tail;
+    assert!(matches!(ensure_complete_tail(40, 40), Ok(40)));
+    assert!(matches!(
+        ensure_complete_tail(32, 40),
+        Err(NamedIoError::InvalidTail)
+    ));
 }
 
 #[test]
