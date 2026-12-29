@@ -1360,9 +1360,9 @@ fn prepare_broadcast_plan<const K: usize, const N: usize, const M: usize>(
             .cloned();
         return Err(err.unwrap_or(CollectiveError::CollectivePreconditionFailed));
     }
-    let count = extra.and_then(|e| pencil.local_len().checked_mul(e));
-    let global_count = extra.and_then(|e| pencil.global_len().checked_mul(e));
-    if !collective_valid(c, count.is_some() && global_count.is_some()) {
+    let global_count = extra
+        .and_then(|e| layout_kernel::plan_counts(e, pencil.local_len(), pencil.global_len()).ok());
+    if !collective_valid(c, global_count.is_some()) {
         return Err(CollectiveError::CountOverflow);
     }
     Ok(MapPlan {
@@ -1496,18 +1496,68 @@ fn broadcast_bases<const K: usize>(
     linear: usize,
 ) -> [usize; K] {
     let mut bases = [0usize; K];
-    for axis in 0..plan.shape.len() {
-        let index = (linear / plan.output_strides[axis]) % plan.shape[axis];
-        for q in 0..K {
-            if dims[q][axis] != 1 {
-                bases[q] += index * plan.strides[q][axis];
-            }
-        }
-    }
-    for base in &mut bases {
-        *base *= plan.spatial;
-    }
+    layout_kernel::block_bases(
+        linear,
+        plan.spatial,
+        &plan.shape,
+        &plan.output_strides,
+        &FixedInputs {
+            dims,
+            strides: &plan.strides,
+        },
+        &mut bases,
+    );
     bases
+}
+
+/// The inputs of a fixed-arity mapped reduction.
+struct FixedInputs<'a, const K: usize> {
+    dims: [&'a [usize]; K],
+    strides: &'a [Vec<usize>; K],
+}
+
+impl<const K: usize> layout_kernel::BroadcastInputs for FixedInputs<'_, K> {
+    fn dims(&self, input: usize) -> &[usize] {
+        self.dims[input]
+    }
+
+    fn strides(&self, input: usize) -> &[usize] {
+        &self.strides[input]
+    }
+}
+
+/// The inputs of a slice mapped reduction.
+struct ManyInputs<'a, 'v, T, const N: usize, const M: usize> {
+    inputs: &'a [PencilArrayView<'v, T, N, M>],
+    strides: &'a [Vec<usize>],
+}
+
+impl<T, const N: usize, const M: usize> layout_kernel::BroadcastInputs
+    for ManyInputs<'_, '_, T, N, M>
+{
+    fn dims(&self, input: usize) -> &[usize] {
+        self.inputs[input].extra_shape().dimensions()
+    }
+
+    fn strides(&self, input: usize) -> &[usize] {
+        &self.strides[input]
+    }
+}
+
+/// The inputs of a mapped reduction, each compared with the first.
+struct ManyAlignment<'a, 'v, T, C, const N: usize, const M: usize> {
+    communicator: &'a C,
+    inputs: &'a [PencilArrayView<'v, T, N, M>],
+}
+
+impl<T, C: Communicator, const N: usize, const M: usize> layout_kernel::InputAlignment
+    for ManyAlignment<'_, '_, T, C, N, M>
+{
+    fn aligned(&self, index: usize) -> bool {
+        let pencil = self.inputs[index].pencil();
+        pencil.same_layout(self.inputs[0].pencil())
+            && is_congruent(self.communicator, pencil.topology().communicator())
+    }
 }
 
 fn prepare_map_reduce_many<T, U, C, const N: usize, const M: usize>(
@@ -1561,8 +1611,9 @@ where
         let mut shape = reserved_vec(inputs[0].extra_shape().dimensions().len())?;
         shape.extend_from_slice(inputs[0].extra_shape().dimensions());
         for input in &inputs[1..] {
-            shape = broadcast_shape_dims(&shape, input.extra_shape().dimensions())?
-                .ok_or(CollectiveError::CollectivePreconditionFailed)?;
+            if !layout_kernel::broadcast_shape_into(&mut shape, input.extra_shape().dimensions()) {
+                return Err(CollectiveError::CollectivePreconditionFailed);
+            }
         }
         let extra = extra_count(&shape)?;
         let (strides, output_strides) = if extra == 0 {
@@ -1575,14 +1626,9 @@ where
             (strides, strides_for_dims(&shape)?)
         };
         let spatial = inputs[0].pencil().local_len();
-        spatial
-            .checked_mul(extra)
-            .ok_or(CollectiveError::CountOverflow)?;
-        let global_count = inputs[0]
-            .pencil()
-            .global_len()
-            .checked_mul(extra)
-            .ok_or(CollectiveError::CountOverflow)?;
+        let global_count =
+            layout_kernel::plan_counts(extra, spatial, inputs[0].pencil().global_len())
+                .map_err(|_| CollectiveError::CountOverflow)?;
         Ok((
             descriptor,
             expected,
@@ -1625,10 +1671,13 @@ where
         offsets,
     ) = prepared.expect("collective many preparation succeeded");
     collective_descriptor(c, Some(descriptor), Some(expected))?;
-    let layout_ok = inputs.iter().all(|i| {
-        i.pencil().same_layout(inputs[0].pencil())
-            && is_congruent(c, i.pencil().topology().communicator())
-    });
+    let layout_ok = layout_kernel::all_aligned(
+        &ManyAlignment {
+            communicator: c,
+            inputs,
+        },
+        inputs.len(),
+    );
     if !collective_valid(c, layout_ok) {
         return Err(CollectiveError::CollectivePreconditionFailed);
     }
@@ -1668,16 +1717,19 @@ fn for_each_many<'v, T, F, const N: usize, const M: usize>(
             }
         }};
     }
+    let block_inputs = ManyInputs {
+        inputs,
+        strides: &p.strides,
+    };
     for linear in 0..p.extra {
-        p.offsets.fill(0);
-        for axis in 0..p.shape.len() {
-            let x = (linear / p.output_strides[axis]) % p.shape[axis];
-            for (q, input) in inputs.iter().enumerate() {
-                if input.extra_shape().dimensions()[axis] != 1 {
-                    p.offsets[q] += x * p.strides[q][axis] * spatial;
-                }
-            }
-        }
+        layout_kernel::block_bases(
+            linear,
+            spatial,
+            &p.shape,
+            &p.output_strides,
+            &block_inputs,
+            &mut p.offsets,
+        );
         match inputs {
             [i0] => fixed_zip!(i0: 0),
             [i0, i1] => fixed_zip!(i0: 0, i1: 1),
@@ -1818,17 +1870,8 @@ fn broadcast_shape_dims(
         return Ok(None);
     }
     let mut shape = reserved_vec(left.len())?;
-    for (&a, &b) in left.iter().zip(right) {
-        let dimension = if a == b || b == 1 {
-            a
-        } else if a == 1 {
-            b
-        } else {
-            return Ok(None);
-        };
-        shape.push(dimension);
-    }
-    Ok(Some(shape))
+    shape.extend_from_slice(left);
+    Ok(layout_kernel::broadcast_shape_into(&mut shape, right).then_some(shape))
 }
 
 fn extra_count(shape: &[usize]) -> Result<usize, CollectiveError> {
@@ -2514,6 +2557,10 @@ fn unpack_block<T: Copy, const N: usize, const M: usize>(
         destination[global_offset] = physical_value;
     }
 }
+
+#[cfg(test)]
+#[path = "tests/map_reduce.rs"]
+mod map_reduce_tests;
 
 #[cfg(test)]
 mod tests {
