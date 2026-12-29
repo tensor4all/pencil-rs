@@ -110,6 +110,9 @@ import PencilSpec.Impl.Fft.FftRoute.Axis
 import PencilSpec.Impl.Fft.FftRoute.Step
 import PencilSpec.Impl.Fft.FftRoute.Fold
 import PencilSpec.Impl.Fft.FftRoute.R2rAndDht
+import PencilSpec.Impl.Fft.FftRoute.Words
+import PencilSpec.Impl.Fft.FftRoute.Route
+import PencilSpec.Impl.Fft.FftRoute.Descriptor
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.Io.SchemaKernelRefinement
 import PencilSpec.Impl.TransposeKernel

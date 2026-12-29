@@ -279,4 +279,40 @@ theorem fold_len_final (dims : Array Std.Usize 3#usize) :
   rw [hav]
   exact ⟨r, hr, hs⟩
 
+/-- `Fold::is_empty`: whether any of the three fold extents is zero, which for the dims
+`Fold::new` takes from `fold_dims` is `foldEmpty`. -/
+theorem fold_is_empty_foldEmpty_final (dims : Array Std.Usize 3#usize) :
+    ∃ b, fold_is_empty dims = ok b ∧ (b = true ↔ 0 ∈ avals dims) ∧
+      ∀ {N : ℕ} (ms : Fin N → ℕ) (p : Fin N) (extra : ℕ),
+        avals dims = [(PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra).1,
+          (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra).2.1,
+          (PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldDims ms p extra).2.2] →
+        (b = true ↔ PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldEmpty ms p extra) := by
+  obtain ⟨a, b, c, hd⟩ := array3_eq dims
+  have hav : avals dims = [a.val, b.val, c.val] := by simp [avals, hd]
+  have hr : fold_is_empty dims = ok (a.val = 0 ∨ b.val = 0 ∨ c.val = 0 : Bool) := by
+    apply eq_ok_of_spec
+    unfold fold_is_empty
+    wp_arr3 dims a b c hd 0#usize a
+    by_cases ha : a.val = 0
+    · simp [show a = 0#usize from UScalar.eq_of_val_eq ha]
+    · simp only [show ¬ a = 0#usize from fun h => ha (by simp [h]), ↓reduceIte]
+      wp_arr3 dims a b c hd 1#usize b
+      by_cases hb : b.val = 0
+      · simp [show b = 0#usize from UScalar.eq_of_val_eq hb, ha]
+      · simp only [show ¬ b = 0#usize from fun h => hb (by simp [h]), ↓reduceIte]
+        wp_arr3 dims a b c hd 2#usize c
+        by_cases hc : c.val = 0
+        · simp [show c = 0#usize from UScalar.eq_of_val_eq hc, ha, hb]
+        · have hc' : ¬ c = 0#usize := fun h => hc (by simp [h])
+          apply (WP.spec_ok _).2
+          simp only [hc', decide_false, ha, hb, hc, or_self]
+  refine ⟨_, hr, ?_, fun ms p extra hdims => ?_⟩
+  · rw [hav]; simp only [decide_eq_true_eq, List.mem_cons, List.not_mem_nil, or_false]
+    constructor <;> intro h <;> omega
+  · rw [hav] at hdims
+    simp only [List.cons.injEq, and_true] at hdims
+    obtain ⟨h0, h1, h2⟩ := hdims
+    simp [PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold.foldEmpty, ← h0, ← h1, ← h2]
+
 end PencilSpec.Impl.Fft.FftRoute.Fold
