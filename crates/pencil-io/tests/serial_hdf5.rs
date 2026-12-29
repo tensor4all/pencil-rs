@@ -830,8 +830,8 @@ fn serial_hdf5_contract() {
     }
     let error = reject_bad(&base, &|file| {
         let ds = file.dataset(DATA).unwrap();
-        attribute(&ds, "pencil_io_type", &[1], &[2]);
-        attribute(&ds, "pencil_io_version", &[1], &[3]);
+        attribute(&ds, "pencil_io_type", &[1], &[2u64]);
+        attribute(&ds, "pencil_io_version", &[1], &[3u64]);
     });
     assert!(
         matches!(error, IoError::MetadataMismatch { .. }),

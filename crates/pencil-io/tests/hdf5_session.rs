@@ -288,7 +288,10 @@ fn persistent_native_hierarchy_and_protocol() {
         .unwrap();
     session.close().unwrap();
     session.close().unwrap();
-    assert!(session.catalog().is_err());
+    assert!(matches!(
+        session.catalog(),
+        Err(Hdf5SessionError::Invalid("closed or poisoned"))
+    ));
     drop(session);
 
     let assert_session_open_err =

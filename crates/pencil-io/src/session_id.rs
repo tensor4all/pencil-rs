@@ -13,10 +13,11 @@ pub(crate) static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_session_id<C: CommunicatorCollectives>(comm: &C) -> Option<u64> {
     let mut id = 0;
     if comm.rank() == 0 {
-        id = NEXT_ID
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .unwrap_or(0);
+        let previous = NEXT_ID.try_update(Ordering::Relaxed, Ordering::Relaxed, |counter| {
+            crate::mpi_protocol_kernel::next_session_counter(counter)
+        });
+        id = previous.unwrap_or(0);
     }
     comm.process_at_rank(0).broadcast_into(&mut id);
-    (id != 0).then_some(id)
+    crate::mpi_protocol_kernel::agreed_session_id(id)
 }

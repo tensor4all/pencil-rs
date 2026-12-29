@@ -1880,8 +1880,8 @@ fn read_schema_metadata(
     let commit = read_attr(Attribute::Commit, 0, 0)?;
     let nvals = read_attr(Attribute::Rank, 0, 0)?;
     let type_code = read_attr(Attribute::TypeCode, 0, 0)?;
-    if let SchemaReadMode::Read { expected, .. } = &mode {
-        expected.check_retired_scalar(&version, type_code[0])?;
+    if let SchemaReadMode::Read { .. } = &mode {
+        Metadata::check_retired_scalar(&version, type_code[0])?;
     }
     let width = read_attr(Attribute::Width, 0, 0)?;
     let erank = read_attr(Attribute::ExtraRank, 0, 0)?;

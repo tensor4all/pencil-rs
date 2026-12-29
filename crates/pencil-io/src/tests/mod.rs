@@ -221,7 +221,13 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
             "session byte view reset",
         )
     });
+    // A failed write after the payload mutation poisons the session. Check after close: an
+    // open session aborts on drop.
+    let poisoned = writer.catalog();
     writer.close().unwrap();
+    every_rank(&world, || {
+        matches!(poisoned, Err(super::MpiSessionError::Poisoned))
+    });
 
     let mut writer = create_session("session-header-flush.pio");
     crate::ffi::FAIL_FILE_SYNC.with(|fault| fault.set(is_root));
@@ -279,6 +285,7 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
             .unwrap();
     set_byte_reset(2);
     let cleanup_error = writer.write_named("data", source.view());
+    writer.close().unwrap();
     every_rank(&world, || {
         matches!(
             session_io(&cleanup_error),
@@ -287,7 +294,6 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
             })
         )
     });
-    writer.close().unwrap();
     let mut reader =
         super::MpiFileSession::open_read(comm, &post_commit_path, &super::MpiIoOptions::default())
             .unwrap();
@@ -324,7 +330,12 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
         1,
         "the injected reset failure must happen after the native payload read"
     );
+    // A failed view reset poisons the session even without a mutation.
+    let poisoned = reader.catalog();
     reader.close().unwrap();
+    every_rank(&world, || {
+        matches!(poisoned, Err(super::MpiSessionError::Poisoned))
+    });
 
     // #164: the raw payload view sits at the option byte offset, so the
     // zero-displacement reset fault reaches MPI_File_set_view itself.

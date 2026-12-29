@@ -132,15 +132,17 @@ fn read_raw_inner<P: AsRef<Path>, T: IoElement, const N: usize, const M: usize>(
                 },
             )
             .map_err(read_payload_error)?;
-            if options.endian.effective() == RawByteOrder::Big {
-                let Ok(width) = mpi_protocol_kernel::raw_component_width(T::CODE, T::WIDTH) else {
-                    unreachable!("every scalar width is positive and a complex width is even")
-                };
-                let Ok(()) = mpi_protocol_kernel::swap_component_endianness(&mut staging, width)
-                else {
-                    unreachable!("the staging length is a multiple of the scalar width")
-                };
-            }
+            let Ok(()) = mpi_protocol_kernel::stage_raw_payload(
+                &mut staging,
+                options.endian.effective() == RawByteOrder::Big,
+                T::CODE,
+                T::WIDTH,
+            ) else {
+                unreachable!(
+                    "scalar widths are positive, complex widths even, and the staging length a \
+                     multiple of the scalar width"
+                )
+            };
             let plan = agree_local(
                 comm,
                 prepare_physical_decode(&view, &staging),

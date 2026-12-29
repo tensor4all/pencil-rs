@@ -1,4 +1,5 @@
 use super::*;
+use crate::mpi_protocol_kernel::SessionEntry;
 use mpi::collective::Root;
 use mpi::topology::CartesianCommunicator;
 
@@ -197,10 +198,16 @@ impl<'c> Hdf5FileSession<'c> {
         self.comm.process_at_rank(0).broadcast_into(&mut root);
         agree_phase(self.comm, root == local, "session identity and state")?;
         agree_session_descriptor(self.comm, self.path.as_bytes())?;
-        if op != 0x708 && (self.file.is_none() || self.poisoned) {
-            return Err(Hdf5SessionError::Invalid("closed or poisoned"));
+        match crate::mpi_protocol_kernel::session_entry(
+            op == 0x708,
+            self.file.is_none(),
+            self.poisoned,
+        ) {
+            SessionEntry::Proceed => Ok(()),
+            SessionEntry::Closed | SessionEntry::Poisoned => {
+                Err(Hdf5SessionError::Invalid("closed or poisoned"))
+            }
         }
-        Ok(())
     }
     fn check_hints(&self, settings: Hdf5Settings<'_>) -> Result<(), IoError> {
         agree_phase(
