@@ -4,7 +4,7 @@ use thiserror::Error;
 
 use crate::{
     ArrayError, ExtraShape, GeometryError, Pencil, PencilArrayView, PencilArrayViewMut,
-    array_control_kernel::{self, LayoutState, ManyKernelError},
+    array_control_kernel::{self, LayoutState, ManyKernelError, RegistryRows},
     checked::{check_storage_len, pencil_storage_len, try_array_vec},
 };
 
@@ -259,7 +259,26 @@ pub(crate) fn many_error(error: ManyKernelError) -> ArrayError {
         ManyKernelError::StorageLengthMismatch { required, actual } => {
             ArrayError::StorageLengthMismatch { required, actual }
         }
-        ManyKernelError::LengthMismatch => unreachable!("every registry row has its width"),
+    }
+}
+
+// Columns: topology address (`Arc::ptr_eq` compares addresses), global shape, decomposition,
+// `logical_to_memory`.
+impl<const N: usize, const M: usize> RegistryRows for &[Arc<Pencil<N, M>>] {
+    #[inline]
+    fn word(&self, row: usize, column: usize) -> usize {
+        let pencil = &self[row];
+        match column {
+            0 => Arc::as_ptr(pencil.topology()) as usize,
+            c if c <= N => pencil.global_shape()[c - 1],
+            c if c <= N + M => pencil.decomposition()[c - 1 - N].index(),
+            c => pencil.permutation().logical_to_memory()[c - 1 - N - M],
+        }
+    }
+
+    #[inline]
+    fn local_len(&self, row: usize) -> usize {
+        self[row].local_len()
     }
 }
 
@@ -268,39 +287,12 @@ fn validate_registry<const N: usize, const M: usize>(
     active: usize,
     extra_shape: &ExtraShape,
 ) -> Result<usize, ArrayError> {
-    // One row per pencil in three tables: [topology address, global shape], [decomposition,
-    // logical_to_memory], [local_len]; `Arc::ptr_eq` compares the topology addresses.
-    let (shared_len, layouts_len) = (pencils.len() * (N + 1), pencils.len() * (M + N));
-    let words = shared_len + layouts_len + pencils.len();
-    // Typical registries fit on the stack; larger ones take an infallible heap allocation.
-    let mut stack = [0; 128];
-    let mut heap = Vec::new();
-    let tables = if words <= stack.len() {
-        &mut stack[..words]
-    } else {
-        heap.resize(words, 0);
-        &mut heap[..]
-    };
-    let (shared, rest) = tables.split_at_mut(shared_len);
-    let (layouts, local_lens) = rest.split_at_mut(layouts_len);
-    for (index, pencil) in pencils.iter().enumerate() {
-        let row = &mut shared[index * (N + 1)..][..N + 1];
-        row[0] = Arc::as_ptr(pencil.topology()) as usize;
-        row[1..].copy_from_slice(pencil.global_shape());
-        let row = &mut layouts[index * (M + N)..][..M + N];
-        for (word, axis) in row[..M].iter_mut().zip(pencil.decomposition()) {
-            *word = axis.index();
-        }
-        row[M..].copy_from_slice(pencil.permutation().logical_to_memory());
-        local_lens[index] = pencil.local_len();
-    }
     array_control_kernel::registry_storage_len(
-        shared,
-        N + 1,
-        layouts,
-        M + N,
-        local_lens,
+        &pencils,
+        pencils.len(),
         active,
+        N + 1,
+        2 * N + M + 1,
         extra_shape.element_count(),
     )
     .map_err(many_error)

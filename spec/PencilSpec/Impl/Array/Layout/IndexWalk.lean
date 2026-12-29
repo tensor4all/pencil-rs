@@ -749,4 +749,53 @@ theorem iterStep_final {α : Type} (shape idx : Slice Std.Usize) (remaining : St
     · simp only at hoff'
       omega
 
+open PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards (advanceMemoryIndices) in
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal (finColOff) in
+/-- **`GridAndGuards.advanceMemoryIndices`** through `LocalGridIter::next`, on every path of
+`next` (premises as in `iterStep_final`: `iterStep_init` establishes them for `LocalGrid::iter`'s
+start state and `iterStep_final` preserves them). `grid_step` returns `None` on an exhausted
+iterator, an empty grid included, and `Some (0, false)` on the last item; on both paths `next`
+does not call `advance_memory_indices` and the indices stay. Otherwise it returns
+`Some (left, true)`, and `advance_memory_indices` returns `Ok false` with the indices of
+`advanceMemoryIndices`. -/
+theorem advanceMemoryIndices_final (shape idx : Slice Std.Usize) (remaining : Std.Usize)
+    (hlen : shape.length = idx.length)
+    (hinv : remaining.val ≠ 0 →
+      (∀ a < shape.length, (vals idx).getD a 0 < (vals shape).getD a 0) ∧
+      finColOff shape.length (fun a => (vals shape).getD a 0) (fun a => (vals idx).getD a 0) +
+        remaining.val = ∏ a : Fin shape.length, (vals shape).getD a 0) :
+    ∃ o, grid_step remaining = ok o ∧
+      match o with
+      | none => remaining.val = 0
+      | some (left, false) => remaining.val = 1 ∧ left.val = 0
+      | some (_, true) => ∃ idx',
+          advance_memory_indices shape idx = ok (.Ok false, idx') ∧ idx'.length = idx.length ∧
+          (fun a : Fin shape.length => (vals idx').getD a 0) =
+            advanceMemoryIndices (fun a : Fin shape.length => (vals shape).getD a 0)
+              (fun a : Fin shape.length => (vals idx).getD a 0) := by
+  obtain ⟨o, ho, hspec⟩ := grid_step_spec remaining
+  refine ⟨o, ho, ?_⟩
+  match o, hspec with
+  | none, h0 => exact h0
+  | some (left, false), ⟨h0, hl, hadv⟩ =>
+    have hl0 : left.val = 0 := by simpa using hadv
+    exact ⟨by omega, hl0⟩
+  | some (left, true), ⟨h0, hl, hadv⟩ =>
+    have hl0 : left.val ≠ 0 := by simpa using hadv
+    obtain ⟨hvalid, hoff⟩ := hinv h0
+    obtain ⟨w, idx', hami, hl', hmodel, -, hwrap⟩ :=
+      advance_memory_indices_refines_spec shape idx hlen
+        (fun a ha => ⟨Nat.zero_lt_of_lt (hvalid a ha), hvalid a ha⟩)
+    have hc : ∀ j : Fin shape.length, (vals idx).getD j 0 < (vals shape).getD j 0 :=
+      fun j => hvalid j j.isLt
+    have hw : w = false := by
+      cases w
+      · rfl
+      · have hlast := hwrap.mp rfl
+        have := finColOff_all_last shape.length (fun a => (vals shape).getD a 0)
+          (fun a => (vals idx).getD a 0) (fun a => by have := hlast a a.isLt; have := hc a; omega)
+        omega
+    subst hw
+    exact ⟨idx', hami, by omega, hmodel⟩
+
 end PencilSpec.Impl.Array.Layout.IndexWalk

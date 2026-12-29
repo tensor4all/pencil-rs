@@ -160,7 +160,6 @@ pub enum ManyKernelError {
     Poisoned,
     SizeOverflow,
     StorageLengthMismatch { required: usize, actual: usize },
-    LengthMismatch,
 }
 
 /// Accepts `index` when it names one of `layout_count` registered layouts.
@@ -212,18 +211,25 @@ pub fn check_storage_len(required: usize, actual: usize) -> Result<(), ManyKerne
     }
 }
 
-// Each early-returning loop below is its own function (pinned Aeneas).
-fn rows_fit(len: usize, rows: usize, width: usize) -> bool {
-    match rows.checked_mul(width) {
-        Some(words) => words == len,
-        None => false,
-    }
+/// A `ManyPencilArray` registry read in place: row `row` is pencil `row`. Its columns are the
+/// topology identity and global shape (the shared columns), then the decomposition and
+/// `logical_to_memory` (the layout columns).
+pub trait RegistryRows {
+    fn word(&self, row: usize, column: usize) -> usize;
+    fn local_len(&self, row: usize) -> usize;
 }
 
-fn rows_equal(words: &[usize], width: usize, first: usize, second: usize) -> bool {
-    let mut column = 0;
-    while column < width {
-        if words[first * width + column] != words[second * width + column] {
+// Each early-returning loop below is its own function (pinned Aeneas).
+fn rows_equal<R: RegistryRows>(
+    rows: &R,
+    first: usize,
+    second: usize,
+    start: usize,
+    end: usize,
+) -> bool {
+    let mut column = start;
+    while column < end {
+        if rows.word(first, column) != rows.word(second, column) {
             return false;
         }
         column += 1;
@@ -231,10 +237,10 @@ fn rows_equal(words: &[usize], width: usize, first: usize, second: usize) -> boo
     true
 }
 
-fn rows_match_first(words: &[usize], width: usize, rows: usize) -> bool {
+fn rows_match_first<R: RegistryRows>(rows: &R, count: usize, end: usize) -> bool {
     let mut row = 1;
-    while row < rows {
-        if !rows_equal(words, width, row, 0) {
+    while row < count {
+        if !rows_equal(rows, row, 0, 0, end) {
             return false;
         }
         row += 1;
@@ -242,10 +248,10 @@ fn rows_match_first(words: &[usize], width: usize, rows: usize) -> bool {
     true
 }
 
-fn matches_earlier_row(words: &[usize], width: usize, row: usize) -> bool {
+fn matches_earlier_row<R: RegistryRows>(rows: &R, row: usize, start: usize, end: usize) -> bool {
     let mut earlier = 0;
     while earlier < row {
-        if rows_equal(words, width, earlier, row) {
+        if rows_equal(rows, earlier, row, start, end) {
             return true;
         }
         earlier += 1;
@@ -253,10 +259,10 @@ fn matches_earlier_row(words: &[usize], width: usize, row: usize) -> bool {
     false
 }
 
-fn has_equal_rows(words: &[usize], width: usize, rows: usize) -> bool {
+fn has_equal_rows<R: RegistryRows>(rows: &R, count: usize, start: usize, end: usize) -> bool {
     let mut row = 0;
-    while row < rows {
-        if matches_earlier_row(words, width, row) {
+    while row < count {
+        if matches_earlier_row(rows, row, start, end) {
             return true;
         }
         row += 1;
@@ -264,45 +270,42 @@ fn has_equal_rows(words: &[usize], width: usize, rows: usize) -> bool {
     false
 }
 
-fn max_value(values: &[usize]) -> usize {
+fn max_local_len<R: RegistryRows>(rows: &R, count: usize) -> usize {
     let mut max = 0;
-    let mut index = 0;
-    while index < values.len() {
-        if values[index] > max {
-            max = values[index];
+    let mut row = 0;
+    while row < count {
+        let len = rows.local_len(row);
+        if len > max {
+            max = len;
         }
-        index += 1;
+        row += 1;
     }
     max
 }
 
-/// Checks a registry of `local_lens.len()` pencils and returns the storage length of its largest
-/// layout. Pencil `i` owns row `i` of `shared` (topology identity and global shape,
-/// `shared_width` words) and of `layouts` (decomposition and permutation, `layout_width` words).
-/// Order: no pencil, `active` out of range, a `shared` row unlike the first, two equal `layouts`
-/// rows, storage-length overflow.
-pub fn registry_storage_len(
-    shared: &[usize],
-    shared_width: usize,
-    layouts: &[usize],
-    layout_width: usize,
-    local_lens: &[usize],
+/// Checks a registry of `count` pencils and returns the storage length of its largest layout.
+/// Every row must equal the first on columns `0..shared_end`, and no two rows may be equal on
+/// columns `shared_end..row_end`. Order: no pencil, `active` out of range, a shared mismatch, two
+/// equal layouts, storage-length overflow. Nothing is copied.
+#[inline]
+pub fn registry_storage_len<R: RegistryRows>(
+    rows: &R,
+    count: usize,
     active: usize,
+    shared_end: usize,
+    row_end: usize,
     extra_count: usize,
 ) -> Result<usize, ManyKernelError> {
-    let rows = local_lens.len();
-    if !rows_fit(shared.len(), rows, shared_width) || !rows_fit(layouts.len(), rows, layout_width) {
-        return Err(ManyKernelError::LengthMismatch);
-    }
-    if rows == 0 {
+    if count == 0 {
         return Err(ManyKernelError::IncompatiblePencils);
     }
-    check_layout_index(active, rows)?;
-    if !rows_match_first(shared, shared_width, rows) || has_equal_rows(layouts, layout_width, rows)
+    check_layout_index(active, count)?;
+    if !rows_match_first(rows, count, shared_end)
+        || has_equal_rows(rows, count, shared_end, row_end)
     {
         return Err(ManyKernelError::IncompatiblePencils);
     }
-    match max_value(local_lens).checked_mul(extra_count) {
+    match max_local_len(rows, count).checked_mul(extra_count) {
         Some(len) => Ok(len),
         None => Err(ManyKernelError::SizeOverflow),
     }
