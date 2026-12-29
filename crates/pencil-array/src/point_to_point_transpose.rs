@@ -35,6 +35,7 @@ use mpi::{datatype::Equivalence, request::scope, traits::*};
 use crate::{
     ExtraShape, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
     preflight::{DescriptorAgreement, agree_descriptor_and_bits},
+    preflight_kernel::{PreflightOutcome, preflight_outcome},
     transpose::{
         CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
@@ -281,23 +282,26 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<Transp
 ) -> Result<T, E> {
     let preflight_ok = local.is_ok();
     let reservation_ok = preflight_ok && reserved;
-    let [preflight_failed, reservation_failed] = agree_descriptor_and_bits(
+    let reduced = agree_descriptor_and_bits(
         comm,
         agreement,
         [u64::from(!preflight_ok), u64::from(!reservation_ok)],
-    )
-    .ok_or(TransposeError::CollectiveDescriptorMismatch)?;
-    if preflight_failed != 0 {
-        return Err(local.err().unwrap_or(peer_error));
+    );
+    let [preflight_failed, reservation_failed] = reduced.unwrap_or_default();
+    match preflight_outcome(
+        reduced.is_some(),
+        preflight_failed,
+        reservation_failed,
+        reservation_ok,
+    ) {
+        PreflightOutcome::DescriptorMismatch => {
+            Err(TransposeError::CollectiveDescriptorMismatch.into())
+        }
+        PreflightOutcome::PreflightFailed => Err(local.err().unwrap_or(peer_error)),
+        PreflightOutcome::PeerReservationFailed => Err(peer_error),
+        PreflightOutcome::LocalReservationFailed => Err(local_reservation_error),
+        PreflightOutcome::Proceed => local,
     }
-    if reservation_failed != 0 {
-        return Err(if reservation_ok {
-            peer_error
-        } else {
-            local_reservation_error
-        });
-    }
-    local
 }
 
 #[allow(clippy::too_many_arguments)]

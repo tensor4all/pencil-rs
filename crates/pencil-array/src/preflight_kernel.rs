@@ -4,6 +4,40 @@ pub enum PreflightKernelError {
     LengthMismatch,
 }
 
+/// How a transpose finishes its fused descriptor and preflight agreement.
+pub enum PreflightOutcome {
+    DescriptorMismatch,
+    PreflightFailed,
+    PeerReservationFailed,
+    LocalReservationFailed,
+    Proceed,
+}
+
+/// Decides the fused agreement from the descriptor comparison and the MAX-reduced failure bits.
+/// A mismatch wins over a preflight failure, which wins over a reservation failure; this rank's
+/// own reservation result picks which reservation error it reports. Alltoallv passes no
+/// reservation bit (`0`).
+pub fn preflight_outcome(
+    descriptors_equal: bool,
+    preflight_failed: u64,
+    reservation_failed: u64,
+    local_reservation_ok: bool,
+) -> PreflightOutcome {
+    if !descriptors_equal {
+        PreflightOutcome::DescriptorMismatch
+    } else if preflight_failed != 0 {
+        PreflightOutcome::PreflightFailed
+    } else if reservation_failed != 0 {
+        if local_reservation_ok {
+            PreflightOutcome::PeerReservationFailed
+        } else {
+            PreflightOutcome::LocalReservationFailed
+        }
+    } else {
+        PreflightOutcome::Proceed
+    }
+}
+
 /// Writes `[values, !values]` into `paired`, which must hold exactly `2 * values.len()` words.
 pub fn expand_for_max(values: &[u64], paired: &mut [u64]) -> Result<(), PreflightKernelError> {
     let len = values.len();

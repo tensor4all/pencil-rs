@@ -2,7 +2,11 @@
 
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
 
-use crate::{MpiTopology, preflight_kernel, transpose::collective_valid};
+use crate::{
+    MpiTopology,
+    preflight_kernel::{self, PreflightOutcome},
+    transpose::collective_valid,
+};
 
 /// Words in the fixed header agreed before any variable-length metadata.
 pub(crate) const HEADER_WORDS: usize = 5;
@@ -173,12 +177,14 @@ pub(crate) fn agree_descriptor_and_preflight<C: CommunicatorCollectives, T, E>(
     mismatch_error: E,
     peer_error: E,
 ) -> Result<T, E> {
-    let [failed] = agree_descriptor_and_bits(comm, agreement, [u64::from(local.is_err())])
-        .ok_or(mismatch_error)?;
-    if failed != 0 {
-        return Err(local.err().unwrap_or(peer_error));
+    let reduced = agree_descriptor_and_bits(comm, agreement, [u64::from(local.is_err())]);
+    let [failed] = reduced.unwrap_or_default();
+    match preflight_kernel::preflight_outcome(reduced.is_some(), failed, 0, true) {
+        PreflightOutcome::DescriptorMismatch => Err(mismatch_error),
+        PreflightOutcome::PreflightFailed => Err(local.err().unwrap_or(peer_error)),
+        // Without a reservation bit only `Proceed` remains.
+        _ => local,
     }
-    local
 }
 
 /// Performs one Cartesian-communicator reduction returning whether all ranks

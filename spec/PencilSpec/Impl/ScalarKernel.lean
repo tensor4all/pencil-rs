@@ -19,7 +19,7 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.ScalarKernel
 
 /-- [scalar_kernel::PartitionKernelError]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 3:0-6:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 4:0-7:1
     Visibility: public -/
 @[discriminant isize]
 inductive PartitionKernelError where
@@ -27,15 +27,16 @@ inductive PartitionKernelError where
 | CoordinateOutOfBounds : PartitionKernelError
 
 /-- [scalar_kernel::AffineKernelError]
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 8:0-11:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 9:0-13:1
     Visibility: public -/
 @[discriminant isize]
 inductive AffineKernelError where
 | InvalidExtent : AffineKernelError
 | InvalidSign : AffineKernelError
+| LengthMismatch : AffineKernelError
 
 /-- [scalar_kernel::partition_range_bounds]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 15:0-33:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 17:0-35:1
     Visibility: public -/
 def partition_range_bounds
   (length : Std.Usize) (parts : Std.Usize) (coordinate : Std.Usize) :
@@ -63,7 +64,7 @@ def partition_range_bounds
       ok (core.result.Result.Ok (start, «end»))
 
 /-- [scalar_kernel::rem_euclid_pos]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 39:0-45:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 41:0-47:1
     Visibility: public -/
 def rem_euclid_pos
   (value : Std.I128) (modulus : Std.I128) :
@@ -79,7 +80,7 @@ def rem_euclid_pos
     else ok (core.result.Result.Ok rem)
 
 /-- [scalar_kernel::affine_coordinate_axis]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 49:0-67:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 51:0-69:1
     Visibility: public -/
 def affine_coordinate_axis
   (destination : Std.Usize) (extent : Std.Usize) (sign : Std.I8)
@@ -133,8 +134,84 @@ def affine_coordinate_axis
             Std.Usize (core.convert.FromSame AffineKernelError) residual
       else ok (core.result.Result.Err AffineKernelError.InvalidSign)
 
+/-- [scalar_kernel::affine_coordinate]: loop body 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 86:4-92:1
+    Visibility: public -/
+@[rust_loop_body]
+def affine_coordinate_loop.body
+  (destination : Slice Std.Usize) (shape : Slice Std.Usize)
+  (signs : Slice Std.I8) (offsets : Slice Std.I128) (len : Std.Usize)
+  (source : Slice Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) ((core.result.Result
+    Unit AffineKernelError) × (Slice Std.Usize)))
+  := do
+  if axis < len
+  then
+    let i ← Slice.index_usize destination axis
+    let i1 ← Slice.index_usize shape axis
+    let i2 ← Slice.index_usize signs axis
+    let i3 ← Slice.index_usize offsets axis
+    let r ← affine_coordinate_axis i i1 i2 i3
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← Slice.update source axis val
+      let axis1 ← axis + 1#usize
+      ok (cont (s, axis1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Unit (core.convert.FromSame AffineKernelError) residual
+      ok (done (r1, source))
+  else ok (done (core.result.Result.Ok (), source))
+
+/-- [scalar_kernel::affine_coordinate]: loop 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 86:4-92:1
+    Visibility: public -/
+@[rust_loop]
+def affine_coordinate_loop
+  (destination : Slice Std.Usize) (shape : Slice Std.Usize)
+  (signs : Slice Std.I8) (offsets : Slice Std.I128) (source : Slice Std.Usize)
+  (len : Std.Usize) (axis : Std.Usize) :
+  Result ((core.result.Result Unit AffineKernelError) × (Slice Std.Usize))
+  := do
+  loop
+    (fun (source1, axis1) => affine_coordinate_loop.body destination shape
+      signs offsets len source1 axis1)
+    (source, axis)
+
+/-- [scalar_kernel::affine_coordinate]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 73:0-92:1
+    Visibility: public -/
+def affine_coordinate
+  (destination : Slice Std.Usize) (shape : Slice Std.Usize)
+  (signs : Slice Std.I8) (offsets : Slice Std.I128) (source : Slice Std.Usize)
+  :
+  Result ((core.result.Result Unit AffineKernelError) × (Slice Std.Usize))
+  := do
+  let len := Slice.len source
+  let i := Slice.len destination
+  if i != len
+  then ok (core.result.Result.Err AffineKernelError.LengthMismatch, source)
+  else
+    let i1 := Slice.len shape
+    if i1 != len
+    then ok (core.result.Result.Err AffineKernelError.LengthMismatch, source)
+    else
+      let i2 := Slice.len signs
+      if i2 != len
+      then ok (core.result.Result.Err AffineKernelError.LengthMismatch, source)
+      else
+        let i3 := Slice.len offsets
+        if i3 != len
+        then
+          ok (core.result.Result.Err AffineKernelError.LengthMismatch, source)
+        else
+          affine_coordinate_loop destination shape signs offsets source len
+            0#usize
+
 /-- [scalar_kernel::partition_owner]: loop body 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-96:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-121:1
     Visibility: public -/
 @[rust_loop_body]
 def partition_owner_loop.body
@@ -170,7 +247,7 @@ def partition_owner_loop.body
       PartitionKernelError.CoordinateOutOfBounds))
 
 /-- [scalar_kernel::partition_owner]: loop 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-96:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 1:0-121:1
     Visibility: public -/
 @[rust_loop]
 def partition_owner_loop
@@ -184,7 +261,7 @@ def partition_owner_loop
     (low, high)
 
 /-- [scalar_kernel::partition_owner]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 71:0-96:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 96:0-121:1
     Visibility: public -/
 def partition_owner
   (index : Std.Usize) (extent : Std.Usize) (parts : Std.Usize) :
@@ -200,5 +277,95 @@ def partition_owner
       then
         ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds)
       else partition_owner_loop index extent parts 0#usize parts
+
+/-- [scalar_kernel::checked_add_i32]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 125:0-127:1
+    Visibility: public -/
+def checked_add_i32
+  (acc : Std.I32) (value : Std.I32) : Result (Option Std.I32) := do
+  ok (I32.checked_add acc value)
+
+/-- [scalar_kernel::checked_add_i64]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 131:0-133:1
+    Visibility: public -/
+def checked_add_i64
+  (acc : Std.I64) (value : Std.I64) : Result (Option Std.I64) := do
+  ok (I64.checked_add acc value)
+
+/-- [scalar_kernel::checked_sum_i32]: loop body 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 143:4-151:1
+    Visibility: public -/
+@[rust_loop_body]
+def checked_sum_i32_loop.body
+  (values : Slice Std.I32) (sum : Std.I32) (i : Std.Usize) :
+  Result (ControlFlow (Std.I32 × Std.Usize) (Option Std.I32))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let o ← checked_add_i32 sum i2
+    match o with
+    | none => ok (done none)
+    | some next => let i3 ← i + 1#usize
+                   ok (cont (next, i3))
+  else ok (done (some sum))
+
+/-- [scalar_kernel::checked_sum_i32]: loop 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 143:4-151:1
+    Visibility: public -/
+@[rust_loop]
+def checked_sum_i32_loop
+  (values : Slice Std.I32) (sum : Std.I32) (i : Std.Usize) :
+  Result (Option Std.I32)
+  := do
+  loop
+    (fun (sum1, i1) => checked_sum_i32_loop.body values sum1 i1)
+    (sum, i)
+
+/-- [scalar_kernel::checked_sum_i32]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 140:0-151:1
+    Visibility: public -/
+@[reducible]
+def checked_sum_i32 (values : Slice Std.I32) : Result (Option Std.I32) := do
+  checked_sum_i32_loop values 0#i32 0#usize
+
+/-- [scalar_kernel::checked_sum_i64]: loop body 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 161:4-169:1
+    Visibility: public -/
+@[rust_loop_body]
+def checked_sum_i64_loop.body
+  (values : Slice Std.I64) (sum : Std.I64) (i : Std.Usize) :
+  Result (ControlFlow (Std.I64 × Std.Usize) (Option Std.I64))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let o ← checked_add_i64 sum i2
+    match o with
+    | none => ok (done none)
+    | some next => let i3 ← i + 1#usize
+                   ok (cont (next, i3))
+  else ok (done (some sum))
+
+/-- [scalar_kernel::checked_sum_i64]: loop 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 161:4-169:1
+    Visibility: public -/
+@[rust_loop]
+def checked_sum_i64_loop
+  (values : Slice Std.I64) (sum : Std.I64) (i : Std.Usize) :
+  Result (Option Std.I64)
+  := do
+  loop
+    (fun (sum1, i1) => checked_sum_i64_loop.body values sum1 i1)
+    (sum, i)
+
+/-- [scalar_kernel::checked_sum_i64]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 158:0-169:1
+    Visibility: public -/
+@[reducible]
+def checked_sum_i64 (values : Slice Std.I64) : Result (Option Std.I64) := do
+  checked_sum_i64_loop values 0#i64 0#usize
 
 end PencilSpec.Impl.ScalarKernel

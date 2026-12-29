@@ -25,8 +25,40 @@ namespace PencilSpec.Impl.PreflightKernel
 inductive PreflightKernelError where
 | LengthMismatch : PreflightKernelError
 
+/-- [preflight_kernel::PreflightOutcome]
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:0-14:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PreflightOutcome where
+| DescriptorMismatch : PreflightOutcome
+| PreflightFailed : PreflightOutcome
+| PeerReservationFailed : PreflightOutcome
+| LocalReservationFailed : PreflightOutcome
+| Proceed : PreflightOutcome
+
+/-- [preflight_kernel::preflight_outcome]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 20:0-39:1
+    Visibility: public -/
+def preflight_outcome
+  (descriptors_equal : Bool) (preflight_failed : Std.U64)
+  (reservation_failed : Std.U64) (local_reservation_ok : Bool) :
+  Result PreflightOutcome
+  := do
+  if descriptors_equal
+  then
+    if preflight_failed != 0#u64
+    then ok PreflightOutcome.PreflightFailed
+    else
+      if reservation_failed != 0#u64
+      then
+        if local_reservation_ok
+        then ok PreflightOutcome.PeerReservationFailed
+        else ok PreflightOutcome.LocalReservationFailed
+      else ok PreflightOutcome.Proceed
+  else ok PreflightOutcome.DescriptorMismatch
+
 /-- [preflight_kernel::expand_for_max]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 15:4-19:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 49:4-53:5
     Visibility: public -/
 @[rust_loop_body]
 def expand_for_max_loop.body
@@ -46,7 +78,7 @@ def expand_for_max_loop.body
   else ok (done paired)
 
 /-- [preflight_kernel::expand_for_max]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 15:4-19:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 49:4-53:5
     Visibility: public -/
 @[rust_loop]
 def expand_for_max_loop
@@ -59,7 +91,7 @@ def expand_for_max_loop
     (paired, i)
 
 /-- [preflight_kernel::expand_for_max]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:0-21:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 42:0-55:1
     Visibility: public -/
 def expand_for_max
   (values : Slice Std.U64) (paired : Slice Std.U64) :
@@ -80,7 +112,7 @@ def expand_for_max
       ok (core.result.Result.Ok (), paired1)
 
 /-- [preflight_kernel::split_min_max]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 36:4-40:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 70:4-74:5
     Visibility: public -/
 @[rust_loop_body]
 def split_min_max_loop.body
@@ -102,7 +134,7 @@ def split_min_max_loop.body
   else ok (done (minimum, maximum))
 
 /-- [preflight_kernel::split_min_max]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 36:4-40:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 70:4-74:5
     Visibility: public -/
 @[rust_loop]
 def split_min_max_loop
@@ -116,7 +148,7 @@ def split_min_max_loop
     (minimum, maximum, i)
 
 /-- [preflight_kernel::split_min_max]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 26:0-42:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 60:0-76:1
     Visibility: public -/
 def split_min_max
   (reduced : Slice Std.U64) (minimum : Slice Std.U64) (maximum : Slice Std.U64)
@@ -149,7 +181,7 @@ def split_min_max
         ok (core.result.Result.Ok (), minimum1, maximum1)
 
 /-- [preflight_kernel::paired_max_agrees]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 52:4-59:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 86:4-93:1
     Visibility: public -/
 @[rust_loop_body]
 def paired_max_agrees_loop.body
@@ -169,7 +201,7 @@ def paired_max_agrees_loop.body
   else ok (done true)
 
 /-- [preflight_kernel::paired_max_agrees]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 52:4-59:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 86:4-93:1
     Visibility: public -/
 @[rust_loop]
 def paired_max_agrees_loop
@@ -181,7 +213,7 @@ def paired_max_agrees_loop
     i
 
 /-- [preflight_kernel::paired_max_agrees]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 47:0-59:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 81:0-93:1
     Visibility: public -/
 def paired_max_agrees
   (reduced : Slice Std.U64) (pairs : Std.Usize) :

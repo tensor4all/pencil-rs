@@ -19,7 +19,7 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.ArrayControlKernel
 
 /-- [array_control_kernel::ArrayControlKernelError]
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 3:0-22:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 4:0-23:1
     Visibility: public -/
 @[discriminant isize]
 inductive ArrayControlKernelError where
@@ -38,7 +38,7 @@ inductive ArrayControlKernelError where
 | LengthMismatch : ArrayControlKernelError
 
 /-- [array_control_kernel::SumNonFiniteOutcome]
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 25:0-30:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 26:0-31:1
     Visibility: public -/
 @[discriminant isize]
 inductive SumNonFiniteOutcome where
@@ -47,8 +47,17 @@ inductive SumNonFiniteOutcome where
 | NegInf : SumNonFiniteOutcome
 | Nan : SumNonFiniteOutcome
 
+/-- [array_control_kernel::ExtremeOutcome]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 34:0-38:1
+    Visibility: public -/
+@[discriminant isize]
+inductive ExtremeOutcome where
+| Empty : ExtremeOutcome
+| Nan : ExtremeOutcome
+| UseReduced : ExtremeOutcome
+
 /-- [array_control_kernel::validate_grid_nonzero]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 35:4-42:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 43:4-50:1
     Visibility: public -/
 @[rust_loop_body]
 def validate_grid_nonzero_loop.body
@@ -69,7 +78,7 @@ def validate_grid_nonzero_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [array_control_kernel::validate_grid_nonzero]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 35:4-42:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 43:4-50:1
     Visibility: public -/
 @[rust_loop]
 def validate_grid_nonzero_loop
@@ -81,7 +90,7 @@ def validate_grid_nonzero_loop
     axis
 
 /-- [array_control_kernel::validate_grid_nonzero]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 33:0-42:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 41:0-50:1
     Visibility: public -/
 @[reducible]
 def validate_grid_nonzero
@@ -91,7 +100,7 @@ def validate_grid_nonzero
   validate_grid_nonzero_loop process_grid 0#usize
 
 /-- [array_control_kernel::check_grid_extents_i32]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 46:4-53:1 -/
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 54:4-61:1 -/
 @[rust_loop_body]
 def check_grid_extents_i32_loop.body
   (process_grid : Slice Std.Usize) (axis : Std.Usize) :
@@ -111,7 +120,7 @@ def check_grid_extents_i32_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [array_control_kernel::check_grid_extents_i32]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 46:4-53:1 -/
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 54:4-61:1 -/
 @[rust_loop]
 def check_grid_extents_i32_loop
   (process_grid : Slice Std.Usize) (axis : Std.Usize) :
@@ -122,7 +131,7 @@ def check_grid_extents_i32_loop
     axis
 
 /-- [array_control_kernel::check_grid_extents_i32]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 44:0-53:1 -/
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 52:0-61:1 -/
 @[reducible]
 def check_grid_extents_i32
   (process_grid : Slice Std.Usize) :
@@ -131,7 +140,7 @@ def check_grid_extents_i32
   check_grid_extents_i32_loop process_grid 0#usize
 
 /-- [array_control_kernel::validate_grid_dims_against_comm]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 78:4-81:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 86:4-89:5
     Visibility: public -/
 @[rust_loop_body]
 def validate_grid_dims_against_comm_loop.body
@@ -150,7 +159,7 @@ def validate_grid_dims_against_comm_loop.body
   else ok (done out_dims)
 
 /-- [array_control_kernel::validate_grid_dims_against_comm]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 78:4-81:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 86:4-89:5
     Visibility: public -/
 @[rust_loop]
 def validate_grid_dims_against_comm_loop
@@ -164,7 +173,7 @@ def validate_grid_dims_against_comm_loop
     (out_dims, axis)
 
 /-- [array_control_kernel::validate_grid_dims_against_comm]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 57:0-83:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 65:0-91:1
     Visibility: public -/
 def validate_grid_dims_against_comm
   (process_grid : Slice Std.Usize) (grid_size : Std.Usize)
@@ -204,7 +213,7 @@ def validate_grid_dims_against_comm
           ok (r1, out_dims)
 
 /-- [array_control_kernel::check_rank_coords_valid]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 1:0-106:1 -/
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 1:0-114:1 -/
 @[rust_loop_body]
 def check_rank_coords_valid_loop.body
   (process_grid : Slice Std.Usize) (coords : Slice Std.Usize)
@@ -237,7 +246,7 @@ def check_rank_coords_valid_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [array_control_kernel::check_rank_coords_valid]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 1:0-106:1 -/
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 1:0-114:1 -/
 @[rust_loop]
 def check_rank_coords_valid_loop
   (process_grid : Slice Std.Usize) (coords : Slice Std.Usize)
@@ -249,7 +258,7 @@ def check_rank_coords_valid_loop
     axis
 
 /-- [array_control_kernel::check_rank_coords_valid]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 85:0-106:1 -/
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 93:0-114:1 -/
 @[reducible]
 def check_rank_coords_valid
   (process_grid : Slice Std.Usize) (coords : Slice Std.Usize) :
@@ -258,7 +267,7 @@ def check_rank_coords_valid
   check_rank_coords_valid_loop process_grid coords 0#usize
 
 /-- [array_control_kernel::validate_rank_coords]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 120:4-123:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 128:4-131:5
     Visibility: public -/
 @[rust_loop_body]
 def validate_rank_coords_loop.body
@@ -277,7 +286,7 @@ def validate_rank_coords_loop.body
   else ok (done out_mpi_coords)
 
 /-- [array_control_kernel::validate_rank_coords]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 120:4-123:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 128:4-131:5
     Visibility: public -/
 @[rust_loop]
 def validate_rank_coords_loop
@@ -291,7 +300,7 @@ def validate_rank_coords_loop
     (out_mpi_coords, axis)
 
 /-- [array_control_kernel::validate_rank_coords]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 110:0-125:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 118:0-133:1
     Visibility: public -/
 def validate_rank_coords
   (process_grid : Slice Std.Usize) (coords : Slice Std.Usize)
@@ -326,7 +335,7 @@ def validate_rank_coords
         ok (r1, out_mpi_coords)
 
 /-- [array_control_kernel::validate_subcomm_axis]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 128:0-139:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 136:0-147:1
     Visibility: public -/
 def validate_subcomm_axis
   (topology_axis : Std.Usize) (dimensions : Std.Usize) :
@@ -339,7 +348,7 @@ def validate_subcomm_axis
   else ok (core.result.Result.Ok ())
 
 /-- [array_control_kernel::merge_nonfinite_flags]: loop body 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 145:4-152:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 153:4-160:5
     Visibility: public -/
 @[rust_loop_body]
 def merge_nonfinite_flags_loop.body
@@ -361,7 +370,7 @@ def merge_nonfinite_flags_loop.body
   else ok (done left)
 
 /-- [array_control_kernel::merge_nonfinite_flags]: loop 0:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 145:4-152:5
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 153:4-160:5
     Visibility: public -/
 @[rust_loop]
 def merge_nonfinite_flags_loop
@@ -374,7 +383,7 @@ def merge_nonfinite_flags_loop
     (left, index)
 
 /-- [array_control_kernel::merge_nonfinite_flags]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 143:0-154:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 151:0-162:1
     Visibility: public -/
 @[reducible]
 def merge_nonfinite_flags
@@ -384,7 +393,7 @@ def merge_nonfinite_flags
   merge_nonfinite_flags_loop left right 0#usize
 
 /-- [array_control_kernel::resolve_sum_nonfinite]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 158:0-168:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 166:0-176:1
     Visibility: public -/
 def resolve_sum_nonfinite
   (nan : Std.U32) (positive : Std.U32) (negative : Std.U32) :
@@ -411,5 +420,28 @@ def resolve_sum_nonfinite
         if negative != 0#u32
         then ok SumNonFiniteOutcome.NegInf
         else ok SumNonFiniteOutcome.UseReduced
+
+/-- [array_control_kernel::extreme_outcome]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 181:0-189:1
+    Visibility: public -/
+def extreme_outcome
+  (global_count : Std.Usize) (nan : Std.U32) : Result ExtremeOutcome := do
+  if global_count = 0#usize
+  then ok ExtremeOutcome.Empty
+  else
+    if nan != 0#u32
+    then ok ExtremeOutcome.Nan
+    else ok ExtremeOutcome.UseReduced
+
+/-- [array_control_kernel::local_first]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 194:0-196:1
+    Visibility: public -/
+def local_first
+  (count : Std.Usize) (rank : Std.Usize) (size : Std.Usize) :
+  Result Std.Usize
+  := do
+  if count = 0#usize
+  then ok size
+  else ok rank
 
 end PencilSpec.Impl.ArrayControlKernel

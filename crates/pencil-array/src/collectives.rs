@@ -27,11 +27,14 @@ use num_complex::{Complex32, Complex64};
 
 use crate::{
     CollectiveError, Pencil, PencilArray, PencilArrayView,
-    array_control_kernel::{SumNonFiniteOutcome, merge_nonfinite_flags, resolve_sum_nonfinite},
+    array_control_kernel::{
+        self, ExtremeOutcome, SumNonFiniteOutcome, merge_nonfinite_flags, resolve_sum_nonfinite,
+    },
     checked::{checked_product, try_reserve_vec},
     error::ArrayError,
     layout_kernel::{self, LayoutKernelError},
     preflight::{agree_header, agree_preflight, expand_for_max, split_min_max},
+    scalar_kernel,
     transpose::collective_valid,
 };
 
@@ -98,6 +101,19 @@ mod sealed {
         fn new() -> Self;
         fn push(&mut self, value: T);
         fn finish(self) -> (Result<T, CollectiveError>, [u32; 6]);
+
+        /// `new`, `push` of every value in order, then `finish`.
+        #[inline]
+        fn sum_slice(values: &[T]) -> (Result<T, CollectiveError>, [u32; 6])
+        where
+            T: Copy,
+        {
+            let mut acc = Self::new();
+            for &value in values {
+                acc.push(value);
+            }
+            acc.finish()
+        }
     }
 
     #[derive(Debug)]
@@ -180,11 +196,7 @@ pub trait SupportedScalar: sealed::Scalar + Equivalence + Copy + 'static {
     /// Errors are local; callers must agree them across ranks before entering
     /// a subsequent collective sum.
     fn local_sum(values: &[Self]) -> Result<Self, CollectiveError> {
-        let mut acc = <Self::SumAcc as sealed::SumAccumulator<Self>>::new();
-        for &value in values {
-            sealed::SumAccumulator::push(&mut acc, value);
-        }
-        sealed::SumAccumulator::finish(acc).0
+        <Self::SumAcc as sealed::SumAccumulator<Self>>::sum_slice(values).0
     }
 
     /// Completes a global sum from a locally checked partial.
@@ -295,6 +307,34 @@ fn reduce_sum_and_flags<T: Equivalence + Copy, C: CommunicatorCollectives>(
     (result, collective_flags(communicator, local_flags))
 }
 
+/// The verified checked-sum kernels of each integer scalar.
+trait IntegerSumKernel: Sized {
+    fn checked_step(acc: Self, value: Self) -> Option<Self>;
+    fn checked_fold(values: &[Self]) -> Option<Self>;
+}
+
+impl IntegerSumKernel for i32 {
+    #[inline]
+    fn checked_step(acc: i32, value: i32) -> Option<i32> {
+        scalar_kernel::checked_add_i32(acc, value)
+    }
+    #[inline]
+    fn checked_fold(values: &[i32]) -> Option<i32> {
+        scalar_kernel::checked_sum_i32(values)
+    }
+}
+
+impl IntegerSumKernel for i64 {
+    #[inline]
+    fn checked_step(acc: i64, value: i64) -> Option<i64> {
+        scalar_kernel::checked_add_i64(acc, value)
+    }
+    #[inline]
+    fn checked_fold(values: &[i64]) -> Option<i64> {
+        scalar_kernel::checked_sum_i64(values)
+    }
+}
+
 macro_rules! impl_integer_scalar {
     ($($ty:ty),+ $(,)?) => {$(
         impl sealed::SumAccumulator<$ty> for IntSumAcc<$ty> {
@@ -305,7 +345,7 @@ macro_rules! impl_integer_scalar {
             #[inline]
             fn push(&mut self, value: $ty) {
                 if let Ok(sum) = &mut self.0 {
-                    match sum.checked_add(value) {
+                    match <$ty as IntegerSumKernel>::checked_step(*sum, value) {
                         Some(next) => *sum = next,
                         None => self.0 = Err(CollectiveError::IntegerOverflow),
                     }
@@ -314,6 +354,14 @@ macro_rules! impl_integer_scalar {
             #[inline]
             fn finish(self) -> (Result<$ty, CollectiveError>, [u32; 6]) {
                 (self.0, [0; 6])
+            }
+            #[inline]
+            fn sum_slice(values: &[$ty]) -> (Result<$ty, CollectiveError>, [u32; 6]) {
+                (
+                    <$ty as IntegerSumKernel>::checked_fold(values)
+                        .ok_or(CollectiveError::IntegerOverflow),
+                    [0; 6],
+                )
             }
         }
         impl sealed::Scalar for $ty {
@@ -592,11 +640,7 @@ where
 {
     prepare_layout::<T, T, N, M>(view, OP_GLOBAL_SUM, 0, type_name::<()>())?;
     let communicator = view.pencil().topology().communicator();
-    let mut acc = <T::SumAcc as sealed::SumAccumulator<T>>::new();
-    for &value in view.as_slice() {
-        sealed::SumAccumulator::push(&mut acc, value);
-    }
-    let (local, local_flags) = sealed::SumAccumulator::finish(acc);
+    let (local, local_flags) = <T::SumAcc as sealed::SumAccumulator<T>>::sum_slice(view.as_slice());
     let value = agree_sum_result(communicator, local)?;
     T::collective_sum(communicator, value, local_flags)
 }
@@ -1852,12 +1896,10 @@ impl<U: OrderedScalar> ExtremeState<U> {
     fn finish<C: CommunicatorCollectives>(self, comm: &C, global_count: usize) -> Option<U> {
         let result = U::collective_extreme(comm, self.local, self.minimum);
         let flags = collective_flags(comm, self.flags);
-        if global_count == 0 {
-            None
-        } else if flags[0] != 0 {
-            Some(U::nan_value())
-        } else {
-            Some(result)
+        match array_control_kernel::extreme_outcome(global_count, flags[0]) {
+            ExtremeOutcome::Empty => None,
+            ExtremeOutcome::Nan => Some(U::nan_value()),
+            ExtremeOutcome::UseReduced => Some(result),
         }
     }
 }
@@ -2261,8 +2303,9 @@ where
     )?;
 
     let rank = usize::try_from(communicator.rank()).ok();
-    let local_first =
-        if view.is_empty() { Some(size) } else { rank }.and_then(|v| u64::try_from(v).ok());
+    let local_first = rank
+        .map(|rank| array_control_kernel::local_first(view.len(), rank, size))
+        .and_then(|v| u64::try_from(v).ok());
     let local = rank
         .zip(u64::try_from(view.len()).ok())
         .zip(local_first)
@@ -2391,11 +2434,9 @@ fn build_gather_metadata<T, const N: usize, const M: usize>(
             .ranges_at(coordinates)
             .map_err(|_| CollectiveError::PreparationFailed)?;
         let local_shape = std::array::from_fn(|axis| ranges[axis].len());
-        let spatial_count =
-            checked_product(&local_shape).map_err(|_| CollectiveError::CountOverflow)?;
-        let count = spatial_count
-            .checked_mul(view.extra_shape().element_count())
-            .ok_or(CollectiveError::CountOverflow)?;
+        let (spatial_count, count) =
+            layout_kernel::block_count(&local_shape, view.extra_shape().element_count())
+                .map_err(|_| CollectiveError::CountOverflow)?;
         Count::try_from(count).map_err(|_| CollectiveError::CountOverflow)?;
         slots[rank] = Some(GatherBlock {
             ranges,
@@ -2443,14 +2484,10 @@ fn build_gather_metadata<T, const N: usize, const M: usize>(
 }
 
 fn advance_coordinates<const M: usize>(coordinates: &mut [usize; M], grid: [usize; M]) -> bool {
-    for axis in (0..M).rev() {
-        coordinates[axis] += 1;
-        if coordinates[axis] < grid[axis] {
-            return true;
-        }
-        coordinates[axis] = 0;
-    }
-    false
+    let Ok(advanced) = layout_kernel::advance_last_axis_first(coordinates, &grid) else {
+        unreachable!("coordinates and grid both have M axes")
+    };
+    advanced
 }
 
 fn unpack_block<T: Copy, const N: usize, const M: usize>(

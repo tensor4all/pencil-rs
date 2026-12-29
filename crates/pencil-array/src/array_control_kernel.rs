@@ -1,4 +1,5 @@
-//! Standalone topology validation and non-finite flag kernels (`PencilSpec.Impl.ArrayControlKernel`).
+//! Standalone topology validation, non-finite flag and collective decision kernels
+//! (`PencilSpec.Impl.ArrayControlKernel`).
 
 pub enum ArrayControlKernelError {
     ZeroExtent {
@@ -27,6 +28,13 @@ pub enum SumNonFiniteOutcome {
     PosInf,
     NegInf,
     Nan,
+}
+
+/// How `ExtremeState::finish` resolves a reduced minimum or maximum.
+pub enum ExtremeOutcome {
+    Empty,
+    Nan,
+    UseReduced,
 }
 
 /// Rejects the first zero process-grid extent.
@@ -165,4 +173,24 @@ pub fn resolve_sum_nonfinite(nan: u32, positive: u32, negative: u32) -> SumNonFi
     } else {
         SumNonFiniteOutcome::UseReduced
     }
+}
+
+/// Resolves a reduced minimum or maximum: no global element gives no result, then a global NaN
+/// flag gives NaN, else the reduced value.
+#[inline]
+pub fn extreme_outcome(global_count: usize, nan: u32) -> ExtremeOutcome {
+    if global_count == 0 {
+        ExtremeOutcome::Empty
+    } else if nan != 0 {
+        ExtremeOutcome::Nan
+    } else {
+        ExtremeOutcome::UseReduced
+    }
+}
+
+/// This rank's candidate for the first nonempty gather block: its rank, or `size` when its block
+/// is empty, so the MIN over all ranks is `size` only when every block is empty.
+#[inline]
+pub fn local_first(count: usize, rank: usize, size: usize) -> usize {
+    if count == 0 { size } else { rank }
 }

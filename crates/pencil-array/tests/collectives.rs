@@ -793,6 +793,11 @@ fn run_mapped_reduction_tests<C: CommunicatorCollectives>(
                 && all(&v) == all_by(&v, |x| *x != 0.0),
         );
     }
+    let is_nan = |r: Result<Option<f64>, CollectiveError>| matches!(r, Ok(Some(x)) if x.is_nan());
+    check_all(
+        communicator,
+        is_nan(global_min(&nan.view())) && is_nan(global_max(&nan.view())),
+    );
 }
 
 fn run_zero_final_broadcast_product_tests(topology: &Arc<MpiTopology<2>>, grid: [usize; 2]) {

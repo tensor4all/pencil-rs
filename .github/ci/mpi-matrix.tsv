@@ -8,7 +8,7 @@ rust-hybrid	one	ka:240s	2	pencil-fft	system	distributed_unified_hybrid,distribut
 rust-hybrid	one	ka:240s	2	pencil-fft	system,fftw	distributed_unified_fftw	distributed_unified_fftw_one_mpi_binary	exact,ignored
 rust-contracts	one	ka:240s	1,2,4,6	pencil-io	no-default+system	lib	tests::mpi_payload_limit_precedes_allocation	exact,ignored
 rust-contracts	one	ka:240s	2	pencil-io	system,parallel-hdf5	lib	tests::mpi_payload_limit_precedes_allocation	exact,ignored
-rust-contracts	one	ka:240s	2	pencil-array	system	lib	point_to_point_transpose::tests::fused_descriptor_and_failure_precedence	exact,ignored
+rust-contracts	one	ka:240s	2	pencil-array	system	lib	point_to_point_transpose::tests::fused_descriptor_and_failure_precedence,point_to_point_transpose::tests::alltoallv_execute_views_agreement,point_to_point_transpose::tests::alltoallv_execute_in_place_agreement,point_to_point_transpose::tests::point_to_point_execute_views_agreement,point_to_point_transpose::tests::point_to_point_execute_in_place_agreement	exact,ignored
 rust-contracts	one	ka:240s	2	pencil-fft	system	lib	distributed::agreement_tests::fft_fused_descriptor_chunk_boundaries_and_precedence	exact,ignored
 rust-contracts	one	ka:240s	1,4,6	pencil-array	system	spatial_remap,array_ops,timing_overlap,multi_input,external_views,mapped_reduction_alloc	-	-
 rust-contracts	one	ka:240s	1,4,6	pencil-array	system	lib	spatial_remap::tests::mpi_preflight_failure_preserves_all_plan_state	exact,ignored

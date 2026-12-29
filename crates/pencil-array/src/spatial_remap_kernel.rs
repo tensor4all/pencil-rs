@@ -7,6 +7,38 @@ pub enum SpatialRemapKernelError {
     UnsupportedDatatype,
 }
 
+/// One destination slot's request: the source owner rank, the global source index and the
+/// destination memory offset.
+#[derive(Clone, Copy)]
+pub struct RequestRoute {
+    pub owner: usize,
+    pub global_index: u64,
+    pub destination_offset: usize,
+}
+
+/// Copies each route's global index into `send_indices` and its destination offset into
+/// `destination_offsets`, in route order. `send_indices` holds `max(routes.len(), 1)` words (MPI
+/// needs a nonempty buffer) and `destination_offsets` exactly `routes.len()`; the padding word is
+/// left as it is.
+pub fn fill_request_buffers(
+    routes: &[RequestRoute],
+    send_indices: &mut [u64],
+    destination_offsets: &mut [usize],
+) -> Result<(), SpatialRemapKernelError> {
+    let len = routes.len();
+    let padded = if len == 0 { 1 } else { len };
+    if send_indices.len() != padded || destination_offsets.len() != len {
+        return Err(SpatialRemapKernelError::StructuralInconsistency);
+    }
+    let mut i = 0;
+    while i < len {
+        send_indices[i] = routes[i].global_index;
+        destination_offsets[i] = routes[i].destination_offset;
+        i += 1;
+    }
+    Ok(())
+}
+
 /// The descriptor word of an affine sign: its two's-complement byte.
 pub fn sign_word(sign: i8) -> u64 {
     (sign as u8) as u64

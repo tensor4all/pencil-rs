@@ -30,16 +30,18 @@ impl<'a, C, const N: usize> LocalGrid<'a, C, N> {
         pencil: &Pencil<N, M>,
         coordinates: [&'a [C]; N],
     ) -> Result<Self, LocalGridError> {
-        for (axis, coordinate_axis) in coordinates.iter().enumerate() {
-            let expected = pencil.global_shape()[axis];
-            let actual = coordinate_axis.len();
-            if actual != expected {
+        let expected = pencil.global_shape();
+        let actual = coordinates.map(<[C]>::len);
+        match layout_kernel::first_length_mismatch(expected, &actual) {
+            Ok(None) => {}
+            Ok(Some(axis)) => {
                 return Err(LocalGridError::AxisLengthMismatch {
                     axis,
-                    expected,
-                    actual,
+                    expected: expected[axis],
+                    actual: actual[axis],
                 });
             }
+            Err(_) => unreachable!("expected and actual both have N axes"),
         }
 
         let logical_shape = pencil.local_shape_logical();
