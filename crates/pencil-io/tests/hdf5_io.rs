@@ -877,6 +877,18 @@ fn parallel_hdf5_preserves_logical_order_and_rejects_bad_files() {
             Err(CatalogError::Io(IoError::UnsupportedScalar { code: found })) if found == code
         ));
     }
+    // A retired code in an older leaf fails scalar agreement instead of reporting the scalar.
+    prepare_leaf_case(&world, &baseline_path, &case_path, |dataset| {
+        replace_u64_attr(dataset, "pencil_io_version", &[3])?;
+        replace_u64_attr(dataset, "pencil_io_type", &[8])
+    });
+    assert!(matches!(
+        read_hdf5_catalog(&case_path, catalog_topology.communicator()),
+        Err(CatalogError::Io(IoError::CollectivePrecondition {
+            phase: "HDF5 catalog scalar type"
+        }))
+    ));
+    world.barrier();
 
     for (index, group) in ["pencil_io_v1", "pencil_io_v2", "pencil_io_v3"]
         .into_iter()

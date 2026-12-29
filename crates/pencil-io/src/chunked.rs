@@ -10,8 +10,9 @@ use crate::mpi_io::{
     root_read_broadcast, sync_agreed, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, chunked_header_geometry,
-    chunked_parse_ranks, chunked_parse_scalar_header, chunked_rank_step, chunked_validate_prefix,
+    CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, StoredScalarStatus,
+    chunked_header_geometry, chunked_parse_ranks, chunked_parse_scalar_header, chunked_rank_step,
+    chunked_validate_prefix,
 };
 use crate::options::{InfoGuard, agree_options};
 use crate::{DatasetInfo, IoElement, IoError, MpiIoMode, MpiIoOptions, ScalarType, ffi};
@@ -153,13 +154,12 @@ fn header(
 }
 fn parse(c: &CartesianCommunicator, b: &[u8], size: usize) -> Result<Header, IoError> {
     let (type_code, width) = chunked_parse_scalar_header(b, size).map_err(|_| invalid())?;
-    let typ = ScalarType::decode(type_code, width).ok_or_else(|| {
-        if crate::format::is_retired_scalar_code(type_code) {
-            IoError::UnsupportedScalar { code: type_code }
-        } else {
-            invalid()
-        }
-    })?;
+    let (supported, retired) = crate::format::scalar_table_widths(type_code);
+    let typ = match crate::mpi_protocol_kernel::scalar_status(supported, retired, width, false) {
+        StoredScalarStatus::Supported => ScalarType::from_code(type_code).ok_or_else(invalid)?,
+        StoredScalarStatus::Retired => return Err(IoError::UnsupportedScalar { code: type_code }),
+        StoredScalarStatus::Unknown => return Err(invalid()),
+    };
     let (n, e, m) = chunked_parse_ranks(b).map_err(|_| invalid())?;
     let mut pos = 12;
     let mut take = |len| -> Result<Vec<usize>, IoError> {

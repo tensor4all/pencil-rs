@@ -383,11 +383,16 @@ macro_rules! impl_float_scalar {
             #[cold]
             #[inline(never)]
             fn record_nonfinite_slow(flags: &mut [u32; 6], value: $ty) {
-                if !value.is_finite() {
-                    // `|=` on 0/1 flags matches `merge_nonfinite_flags`'s max.
-                    flags[0] |= u32::from(value.is_nan());
-                    flags[1] |= u32::from(value.is_infinite() && value.is_sign_positive());
-                    flags[2] |= u32::from(value.is_infinite() && value.is_sign_negative());
+                // All-NaN input lands here per element; merge only while the value's flag is clear.
+                let slot = if value.is_nan() {
+                    0
+                } else if value > 0.0 {
+                    1
+                } else {
+                    2
+                };
+                if flags[slot] == 0 {
+                    *flags = merge_nonfinite_flags(*flags, value.nonfinite_flags());
                 }
             }
         }
@@ -402,12 +407,10 @@ macro_rules! impl_float_scalar {
             }
             #[inline]
             fn push(&mut self, value: $ty) {
-                let next = self.sum + value;
-                self.sum = next;
-                // In IEEE-754, `self.sum + value` can only be finite when both
-                // `self.sum` and `value` are finite, so non-finite input flags
-                // only need inspection on the cold path.
-                if !next.is_finite() {
+                self.sum += value;
+                // Testing `value`, not the sum, keeps finite addends after a NaN or
+                // infinite partial sum off the cold path.
+                if !value.is_finite() {
                     Self::record_nonfinite_slow(&mut self.flags, value);
                 }
             }

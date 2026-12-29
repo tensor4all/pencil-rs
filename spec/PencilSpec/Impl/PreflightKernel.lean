@@ -148,4 +148,55 @@ def split_min_max
           split_min_max_loop reduced minimum maximum len 0#usize
         ok (core.result.Result.Ok (), minimum1, maximum1)
 
+/-- [preflight_kernel::paired_max_agrees]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 52:4-59:1
+    Visibility: public -/
+@[rust_loop_body]
+def paired_max_agrees_loop.body
+  (reduced : Slice Std.U64) (pairs : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if i < pairs
+  then
+    let i1 ← Slice.index_usize reduced i
+    let i2 ← pairs + i
+    let i3 ← Slice.index_usize reduced i2
+    let i4 ← lift (~~~ i3)
+    if i1 != i4
+    then ok (done false)
+    else let i5 ← i + 1#usize
+         ok (cont i5)
+  else ok (done true)
+
+/-- [preflight_kernel::paired_max_agrees]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 52:4-59:1
+    Visibility: public -/
+@[rust_loop]
+def paired_max_agrees_loop
+  (reduced : Slice Std.U64) (pairs : Std.Usize) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => paired_max_agrees_loop.body reduced pairs i1)
+    i
+
+/-- [preflight_kernel::paired_max_agrees]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 47:0-59:1
+    Visibility: public -/
+def paired_max_agrees
+  (reduced : Slice Std.U64) (pairs : Std.Usize) :
+  Result (core.result.Result Bool PreflightKernelError)
+  := do
+  let i ← core.num.Usize.MAX / 2#usize
+  if pairs > i
+  then ok (core.result.Result.Err PreflightKernelError.LengthMismatch)
+  else
+    let i1 := Slice.len reduced
+    let i2 ← pairs * 2#usize
+    if i1 != i2
+    then ok (core.result.Result.Err PreflightKernelError.LengthMismatch)
+    else
+      let b ← paired_max_agrees_loop reduced pairs 0#usize
+      ok (core.result.Result.Ok b)
+
 end PencilSpec.Impl.PreflightKernel

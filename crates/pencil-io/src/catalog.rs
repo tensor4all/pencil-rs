@@ -37,16 +37,6 @@ pub enum ScalarType {
     ComplexF64 = 12,
 }
 impl ScalarType {
-    /// Every scalar type this version reads.
-    const ALL: [Self; 6] = [
-        Self::I32,
-        Self::I64,
-        Self::F32,
-        Self::F64,
-        Self::ComplexF32,
-        Self::ComplexF64,
-    ];
-
     /// Return the stable catalog code for this scalar type.
     pub fn code(self) -> u64 {
         self as u64
@@ -63,8 +53,16 @@ impl ScalarType {
         Self::from_code(c).filter(|scalar| scalar.width() as u64 == w)
     }
     /// Maps one on-disk type code back to its variant.
-    fn from_code(code: u64) -> Option<Self> {
-        Self::ALL.into_iter().find(|scalar| scalar.code() == code)
+    pub(crate) fn from_code(code: u64) -> Option<Self> {
+        match code {
+            5 => Some(Self::I32),
+            7 => Some(Self::I64),
+            9 => Some(Self::F32),
+            10 => Some(Self::F64),
+            11 => Some(Self::ComplexF32),
+            12 => Some(Self::ComplexF64),
+            _ => None,
+        }
     }
 }
 /// Metadata for one dataset returned by a catalog reader.

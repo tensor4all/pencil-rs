@@ -1,1 +1,4 @@
 decl	entry	observation	domain	change	reason	pr
+PencilSpec.Algorithm.Array.FloatCollectives.localFlags	pencil_array::global_sum	result	all	downgraded	F6: record_nonfinite_slow calls merge_nonfinite_flags; per-value flagOf is IEEE float behaviour (trusted:ieee754)	2
+PencilSpec.Algorithm.Io.IoFormat.scalarStatusImpl	pencil_io::hdf5_io::read_schema_metadata	result	all	entry-changed	read_schema_metadata reaches scalar_status only in catalog mode (dataset reads compare with the expected type); read_leaf_metadata is that catalog entry	2
+PencilSpec.Algorithm.Io.IoFormat.catalogScalarOutcome	pencil_io::hdf5_io::read_leaf_metadata	result	all	narrowed	the HDF5 catalog outcome is modelled at version 4 only (scalarStatusImpl's v4 branch); older leaves with a retired code fail scalar agreement (CollectivePrecondition), not UnsupportedScalar	2

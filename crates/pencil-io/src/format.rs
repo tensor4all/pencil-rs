@@ -72,7 +72,7 @@ pub(crate) mod code {
 /// A reader that meets one reports [`crate::IoError::UnsupportedScalar`] rather
 /// than a malformed-file error, because the metadata is intact and only the
 /// scalar is gone.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
+#[cfg(feature = "hdf5")]
 pub(crate) fn is_retired_scalar_code(code: u64) -> bool {
     retired_scalar_width(code).is_some()
 }
@@ -81,6 +81,15 @@ pub(crate) fn is_retired_scalar_code(code: u64) -> bool {
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn retired_scalar_width(code: u64) -> Option<usize> {
     crate::format_kernel::retired_scalar_width(code)
+}
+
+/// The 0-sentinel supported and retired table widths passed to
+/// `mpi_protocol_kernel::scalar_status` (0 when the code is absent from that table).
+#[cfg(feature = "mpi")]
+pub(crate) fn scalar_table_widths(code: u64) -> (u64, u64) {
+    let supported = scalar_shape(code).map_or(0, |shape| shape.width as u64);
+    let retired = retired_scalar_width(code).map_or(0, |width| width as u64);
+    (supported, retired)
 }
 
 /// One row of the stable scalar code/width table.

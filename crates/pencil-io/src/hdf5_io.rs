@@ -24,6 +24,7 @@ use crate::mpi_io::{
     descriptor_agreement, duplicate_comm, finish_comm, post_marker_cleanup, post_read_cleanup,
     try_u64_values,
 };
+use crate::mpi_protocol_kernel::StoredScalarStatus;
 use crate::schema_kernel::{combined_rank_in_range, rank_in_range};
 use crate::{
     COMMIT_MARKER, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError, OP_APPEND_HDF5_NAMED,
@@ -1915,8 +1916,18 @@ fn read_schema_metadata(
         }
         SchemaReadMode::Catalog { kind, phases } => {
             let version_only = Metadata::version_only();
-            let version_ok = version_only.check_retired_scalar(&version, type_code[0])?;
-            let scalar_result = ScalarType::decode(type_code[0], width[0]);
+            let version_ok = version_only.matches(Attribute::Version, &version);
+            let (supported, retired) = crate::format::scalar_table_widths(type_code[0]);
+            let scalar_result = match crate::mpi_protocol_kernel::scalar_status(
+                supported, retired, width[0], false,
+            ) {
+                StoredScalarStatus::Supported => ScalarType::from_code(type_code[0]),
+                // Only a current-version leaf reports a retired scalar; older leaves fail agreement.
+                StoredScalarStatus::Retired if version_ok => {
+                    return Err(IoError::UnsupportedScalar { code: type_code[0] });
+                }
+                StoredScalarStatus::Retired | StoredScalarStatus::Unknown => None,
+            };
             if matches!(kind, LeafCatalogKind::Parallel) {
                 agree_phase(comm, scalar_result.is_some(), "HDF5 catalog scalar type")?;
                 let ranks = usize::try_from(nvals[0]).is_ok() && usize::try_from(erank[0]).is_ok();
