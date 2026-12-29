@@ -236,10 +236,12 @@ pub trait BroadcastInputs {
 }
 
 /// Writes the first storage slot that output block `out` reads from each input into `bases`: the
-/// input's broadcast linear index (as `broadcast_linear_index`) times `spatial`. Each output
-/// coordinate is computed once for all inputs. A validated plan is required: `output_strides` and
-/// every input's dimensions and strides have the output's rank, the output extents and strides
-/// are positive, `out` is in range, and every base fits.
+/// input's broadcast linear index (as `broadcast_linear_index`) times `spatial`. The output axes are
+/// visited from the last, whose stride is the largest: one division by the axis's output stride
+/// gives its coordinate and leaves the remainder for the earlier axes, and each coordinate is
+/// computed once for all inputs. A validated plan is required: `output_strides` are the column-major
+/// strides of `output_dims`, every input's dimensions and strides have the output's rank, the output
+/// extents are positive, `out` is in range, and every base fits.
 #[inline]
 pub fn block_bases<I: BroadcastInputs>(
     out: usize,
@@ -250,16 +252,13 @@ pub fn block_bases<I: BroadcastInputs>(
     bases: &mut [usize],
 ) {
     zero_prefix(bases, bases.len());
-    let mut axis = 0usize;
-    while axis < output_dims.len() {
-        add_axis_terms(
-            (out / output_strides[axis]) % output_dims[axis],
-            axis,
-            spatial,
-            inputs,
-            bases,
-        );
-        axis += 1;
+    let mut rest = out;
+    let mut axis = output_dims.len();
+    while axis > 0 {
+        axis -= 1;
+        let stride = output_strides[axis];
+        add_axis_terms(rest / stride, axis, spatial, inputs, bases);
+        rest %= stride;
     }
 }
 
@@ -281,6 +280,7 @@ fn add_axis_terms<I: BroadcastInputs>(
 }
 
 /// Maps the output extra index `out` to the broadcast input's linear index.
+#[inline]
 pub fn broadcast_linear_index(
     out: usize,
     output_dims: &[usize],
@@ -297,6 +297,7 @@ pub fn broadcast_linear_index(
 
 // Pinned Aeneas rejects this loop's early returns when the length check above
 // shares its function, so the loop is separate.
+#[inline]
 fn broadcast_linear_sum(
     out: usize,
     output_dims: &[usize],

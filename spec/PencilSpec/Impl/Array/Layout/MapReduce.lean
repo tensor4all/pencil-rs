@@ -542,17 +542,20 @@ private lemma bb_axis_spec {I : Type} (inst : BroadcastInputs I) (inputs : I)
   · wp_ok ⟨hl, fun q hq => by rw [hv q hq, ite_eq_left (by omega)]⟩
   · exact ⟨rfl, by simp, fun q hq => by simp⟩
 
-/-- `block_bases` on a plan whose output strides have the output rank and are positive like the
-output extents, whose inputs (`dims`/`strides` callbacks answering input `q` with `D q`/`S q`)
-have that rank too, and whose linear indices and bases fit: input `q`'s base is
-`baseLinear * spatial`, each axis adding its term times `spatial`. -/
+/-- `block_bases` on a plan whose output strides are the column-major strides (`extraStrides`) of
+positive output extents, with block `out` in range, whose inputs (`dims`/`strides` callbacks
+answering input `q` with `D q`/`S q`) have the output rank, and whose linear indices and bases fit:
+input `q`'s base is `baseLinear * spatial`. The loop visits the axes from the last; before axis
+`k` the rest of `out` is `out` modulo the stride of axis `k + 1`, so one division by axis `k`'s
+stride gives the axis's coordinate and the next rest. -/
 theorem block_bases_spec {I : Type} (inst : BroadcastInputs I) (inputs : I)
     (out spatial : Std.Usize) (output_dims output_strides bases : Slice Std.Usize)
     (D S : ℕ → Slice Std.Usize)
     (hdims : ∀ i : Std.Usize, i.val < bases.length → inst.dims inputs i = ok (D i.val))
     (hstrides : ∀ i : Std.Usize, i.val < bases.length → inst.strides inputs i = ok (S i.val))
-    (hos : output_strides.length = output_dims.length)
-    (hz : ∀ a < output_dims.length, 0 < (vals output_dims)[a]! ∧ 0 < (vals output_strides)[a]!)
+    (hos : vals output_strides =
+      PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals output_dims))
+    (hz : 0 ∉ vals output_dims) (hout : out.val < (vals output_dims).prod)
     (hrank : ∀ q < bases.length, output_dims.length ≤ (D q).length ∧
       output_dims.length ≤ (S q).length)
     (hfit : ∀ q < bases.length, baseLinear out.val (vals output_dims) (vals output_strides)
@@ -564,80 +567,105 @@ theorem block_bases_spec {I : Type} (inst : BroadcastInputs I) (inputs : I)
       bases'.length = bases.length ∧ ∀ q < bases.length, (vals bases')[q]! =
         baseLinear out.val (vals output_dims) (vals output_strides) (vals (D q)) (vals (S q)) *
           spatial.val := by
-  let L := fun q k => ∑ a ∈ Finset.range k, baseTerm out.val (vals output_dims)
-    (vals output_strides) (vals (D q)) (vals (S q)) a
-  have hmono (q : ℕ) (hq : q < bases.length) (k : ℕ) (hk : k ≤ output_dims.length) :
-      L q k ≤ Usize.max := by
-    have := (hfit q hq).1
-    unfold baseLinear at this
-    rw [vals_length] at this
-    exact (Finset.sum_le_sum_of_subset (Finset.range_subset_range.2 hk)).trans this
-  have hmono' (q : ℕ) (hq : q < bases.length) (k : ℕ) (hk : k ≤ output_dims.length) :
-      L q k * spatial.val ≤ Usize.max := by
-    have := (hfit q hq).2
-    unfold baseLinear at this
-    rw [vals_length] at this
-    exact le_trans (Nat.mul_le_mul_right _
-      (Finset.sum_le_sum_of_subset (Finset.range_subset_range.2 hk))) this
+  let r := output_dims.length
+  let T := fun q a => baseTerm out.val (vals output_dims) (vals output_strides) (vals (D q))
+    (vals (S q)) a
+  let L := fun q k => ∑ a ∈ Finset.Ico k r, T q a
+  let P := fun k => ((vals output_dims).take k).prod
+  have hL0 (q : ℕ) : L q 0 = baseLinear out.val (vals output_dims) (vals output_strides)
+      (vals (D q)) (vals (S q)) := by
+    simp only [L, T, baseLinear, vals_length, Finset.range_eq_Ico, r]
+  have hLle (q : ℕ) (k : ℕ) : L q k ≤ L q 0 :=
+    Finset.sum_le_sum_of_subset (Finset.Ico_subset_Ico_left (Nat.zero_le k))
+  have hLstep (q : ℕ) (k : ℕ) (hk : k < r) : L q k = T q k + L q (k + 1) :=
+    Finset.sum_eq_sum_Ico_succ_bot hk _
+  have hlen : output_strides.length = r := by
+    rw [← vals_length, hos, PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_length,
+      vals_length]
+  have hPpos (k : ℕ) : 0 < P k :=
+    List.prod_pos fun x hx => Nat.pos_of_ne_zero fun h => hz (h ▸ List.mem_of_mem_take hx)
+  have hPsucc (k : ℕ) (hk : k < r) :
+      P (k + 1) = P k * (output_dims.val[k]'hk).val := by
+    simp only [P, List.prod_take_succ (vals output_dims) k (by simpa using hk), vals_getElem]
+  have hstride (k : ℕ) (hk : k < r) :
+      (output_strides.val[k]'(show k < output_strides.length by omega)).val = P k := by
+    rw [← vals_get _ _ (show k < output_strides.length by omega), hos, getElem!_pos _ _ (by simpa using hk),
+      PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_get _ _ (by simpa using hk)]
+  have hT (q : ℕ) (k : ℕ) (hk : k < r) : T q k = if (vals (D q)).getD k 0 = 1 then 0
+      else out.val / P k % (output_dims.val[k]'hk).val * (vals (S q)).getD k 0 := by
+    simp only [T, baseTerm, vals_getD _ _ hk, vals_getD _ _ (show k < output_strides.length by omega),
+      hstride k hk]
   have hloop (b0 : Slice Std.Usize) (hb0 : b0.length = bases.length)
       (hz0 : ∀ q < bases.length, (vals b0)[q]! = 0) :
-      block_bases_loop inst out spatial output_dims output_strides inputs b0 0#usize ⦃ b' =>
-        b'.length = bases.length ∧ ∀ q < bases.length,
-          (vals b')[q]! = L q output_dims.length * spatial.val ⦄ := by
-    wp_slice_loop' block_bases_loop body block_bases_loop.body
-      measure (fun st : Slice Std.Usize × Std.Usize => output_dims.length - st.2.val)
-      inv (fun st : Slice Std.Usize × Std.Usize => st.1.length = bases.length ∧
-        st.2.val ≤ output_dims.length ∧
-        ∀ q < bases.length, (vals st.1)[q]! = L q st.2.val * spatial.val)
-      as ⟨b, k⟩ ⟨hl, hk, hv⟩ if hlt' | hge
-    · have hko : k.val < output_strides.length := by omega
-      obtain ⟨hd0, ho0⟩ := hz k.val hlt'
-      rw [vals_get _ _ hlt'] at hd0
-      rw [vals_get _ _ hko] at ho0
-      wp_idx output_strides k as o rfl
-      wp_bind (Usize.div_spec out (y := output_strides.val[k.val]) (by omega)) => qt hqt
-      wp_idx output_dims k as e rfl
-      wp_bind (Usize.rem_spec qt (y := output_dims.val[k.val]) (by omega)) => r hr
-      have hterm (q : ℕ) : baseTerm out.val (vals output_dims) (vals output_strides) (vals (D q))
-          (vals (S q)) k.val = if (vals (D q)).getD k.val 0 = 1 then 0
-            else r.val * (vals (S q)).getD k.val 0 := by
-        rw [baseTerm, vals_getD _ _ hko, vals_getD _ _ hlt', hr, hqt]
-      wp_bind (bb_axis_spec inst inputs r k spatial b D S (hl ▸ hdims) (hl ▸ hstrides)
-        (fun q hq => ⟨by have := (hrank q (hl ▸ hq)).1; omega,
-          by have := (hrank q (hl ▸ hq)).2; omega⟩)
-        (fun q => baseTerm out.val (vals output_dims) (vals output_strides) (vals (D q))
-          (vals (S q)) k.val * spatial.val)
-        (fun q hq => by rw [hterm]; split_ifs <;> simp)
-        (fun q hq hne => by
-          have h1 := hmono q (hl ▸ hq) (k.val + 1) (by omega)
-          have h2 : baseTerm out.val (vals output_dims) (vals output_strides) (vals (D q))
-              (vals (S q)) k.val ≤ L q (k.val + 1) := by
-            simp only [L, Finset.sum_range_succ]; omega
-          rw [hterm, ite_eq_right hne] at h2
-          omega)
-        (fun q hq => by
-          rw [hv q (hl ▸ hq), ← Nat.add_mul]
-          have h1 := hmono' q (hl ▸ hq) (k.val + 1) (by omega)
-          simpa [L, Finset.sum_range_succ] using h1)) => b2 ⟨hl2, hv2⟩
-      have := slice_len_le_max output_dims
-      wp_add_one k as k1 hk1
-      wp_ok
-      refine ⟨⟨by rw [hl2, hl], by omega, fun q hq => ?_⟩, by omega⟩
-      rw [hv2 q (hl ▸ hq), hv q hq, hk1, ← Nat.add_mul]
-      simp [L, Finset.sum_range_succ]
-    · have hke : k.val = output_dims.length := by omega
-      wp_ok ⟨hl, fun q hq => by rw [hv q hq, hke]⟩
-    · exact ⟨hb0, by simp, fun q hq => by rw [hz0 q hq]; simp [L]⟩
-  have hL (q : ℕ) : L q output_dims.length = baseLinear out.val (vals output_dims)
-      (vals output_strides) (vals (D q)) (vals (S q)) := by
-    simp only [L, baseLinear, vals_length]
+      block_bases_loop inst spatial output_strides inputs b0 out (Slice.len output_dims) ⦃ b' =>
+        b'.length = bases.length ∧ ∀ q < bases.length, (vals b')[q]! = L q 0 * spatial.val ⦄ := by
+    wp_loop block_bases_loop
+      measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => st.2.2.val)
+      inv (fun st : Slice Std.Usize × Std.Usize × Std.Usize => st.1.length = bases.length ∧
+        st.2.2.val ≤ r ∧ st.2.1.val = out.val % P st.2.2.val ∧
+        ∀ q < bases.length, (vals st.1)[q]! = L q st.2.2.val * spatial.val)
+    · rintro ⟨b, rest, k⟩ ⟨hl, hk, hrest, hv⟩
+      dsimp only at hl hk hrest hv ⊢
+      unfold block_bases_loop.body
+      by_cases hpos : k > 0#usize
+      · have hpos' : 0 < k.val := by simpa using hpos
+        simp only [hpos, ↓reduceIte]
+        wp_bind (Usize.sub_spec (x := k) (y := 1#usize) (by simp; omega)) => k1 hk1
+        have hk1' : k1.val = k.val - 1 := by simpa using hk1.1
+        have hkr : k1.val < r := by omega
+        have hko : k1.val < output_strides.length := by omega
+        wp_idx output_strides k1 as o rfl
+        have hP := hPpos k1.val
+        wp_bind (Usize.div_spec rest (y := output_strides.val[k1.val]) (by
+          rw [hstride k1.val hkr]; omega)) => i hi
+        have hPk : P k.val = P k1.val * (output_dims.val[k1.val]'hkr).val := by
+          rw [show k.val = k1.val + 1 by omega]; exact hPsucc k1.val hkr
+        have hiv : i.val = out.val / P k1.val % (output_dims.val[k1.val]'hkr).val := by
+          rw [hi, hstride k1.val hkr, hrest, hPk, Nat.mod_mul_right_div_self]
+        have hsplit (q : ℕ) : L q k1.val = T q k1.val + L q k.val := by
+          rw [hLstep q k1.val hkr, show k1.val + 1 = k.val by omega]
+        wp_bind (bb_axis_spec inst inputs i k1 spatial b D S (hl ▸ hdims) (hl ▸ hstrides)
+          (fun q hq => ⟨by have := (hrank q (hl ▸ hq)).1; omega,
+            by have := (hrank q (hl ▸ hq)).2; omega⟩)
+          (fun q => T q k1.val * spatial.val)
+          (fun q hq => by rw [hT q k1.val hkr, hiv]; split_ifs <;> simp [Nat.mul_assoc])
+          (fun q hq hne => by
+            have h1 := (hfit q (hl ▸ hq)).1
+            rw [← hL0] at h1
+            have h2 : T q k1.val ≤ L q 0 := by
+              have := hLle q k1.val; rw [hsplit q] at this; omega
+            rw [hT q k1.val hkr, ite_eq_right hne, ← hiv] at h2
+            omega)
+          (fun q hq => by
+            rw [hv q (hl ▸ hq), ← Nat.add_mul, Nat.add_comm, ← hsplit q]
+            have h1 := (hfit q (hl ▸ hq)).2
+            rw [← hL0] at h1
+            exact le_trans (Nat.mul_le_mul_right _ (hLle q k1.val)) h1)) => b2 ⟨hl2, hv2⟩
+        wp_bind (Usize.rem_spec rest (y := output_strides.val[k1.val]) (by
+          rw [hstride k1.val hkr]; omega)) => rest1 hrest1
+        wp_ok
+        refine ⟨⟨by rw [hl2, hl], by omega, ?_, fun q hq => ?_⟩, by omega⟩
+        · rw [hrest1, hstride k1.val hkr, hrest, hPk]
+          exact Nat.mod_mod_of_dvd _ (Dvd.intro _ rfl)
+        · rw [hv2 q (hl ▸ hq), hv q hq, hsplit q, Nat.add_mul, Nat.add_comm]
+      · have hk0 : k.val = 0 := by
+          have : ¬ 0 < k.val := fun h => hpos (by simpa using h)
+          omega
+        simp only [hpos, ↓reduceIte]
+        wp_ok ⟨hl, fun q hq => by rw [hv q hq, hk0]⟩
+    · have hr : (Slice.len output_dims).val = r := by simp [r]
+      dsimp only
+      refine ⟨hb0, by omega, ?_, fun q hq => by rw [hz0 q hq, hr]; simp [L]⟩
+      have : P (Slice.len output_dims).val = (vals output_dims).prod := by
+        simp only [P, Slice.len_val, ← vals_length, List.take_length]
+      rw [this, Nat.mod_eq_of_lt hout]
   apply wp_spec_to_exists
   unfold block_bases
   dsimp only
   wp_bind (bb_zero_spec bases) as b1 ⟨hl1, hz1⟩
   apply WP.spec_mono (hloop b1 hl1 hz1)
   rintro b2 ⟨hl2, hv2⟩
-  exact ⟨hl2, fun q hq => by rw [hv2 q hq, hL]⟩
+  exact ⟨hl2, fun q hq => by rw [hv2 q hq, hL0]⟩
 
 /-- On a broadcast plan an input's `baseLinear` is its `inputSlot`. -/
 lemma baseLinear_inputSlot (out : ℕ) {D od : List ℕ} (h : BroadcastCompatible D od) :
@@ -654,11 +682,6 @@ lemma baseLinear_inputSlot (out : ℕ) {D od : List ℕ} (h : BroadcastCompatibl
     List.getD_eq_getElem _ _ (by simp), List.getD_eq_getElem _ _ a.isLt,
     List.getD_eq_getElem _ _ (by simpa using ha)]
   split_ifs <;> simp
-
-private lemma extraStrides_pos {l : List ℕ} (h : 0 ∉ l) (a : ℕ) (ha : a < l.length) :
-    0 < (PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides l)[a]'(by simpa using ha) := by
-  rw [PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides_get l a ha]
-  exact Nat.pos_of_ne_zero fun h' => h (List.mem_of_mem_take (List.prod_eq_zero_iff.1 h'))
 
 /-- **`MapReduce.inputSlot`** for the block bases of `for_each_many` (`map_reduce_many`): on the
 plan of `prepare_map_reduce_many` (inputs broadcast to the shape, `strides_for_dims` tables, a
@@ -687,16 +710,7 @@ theorem inputSlot_final {I : Type} (inst : BroadcastInputs I) (inputs : I)
         inputSlot (vals (D q)) (vals shape) out.val := by
     rw [hos, hs q hq]; exact baseLinear_inputSlot out.val (hcompat q hq)
   obtain ⟨b, hb, hl, hv⟩ := block_bases_spec inst inputs out spatial shape output_strides bases D S
-    hdims hstrides (by rw [← vals_length, hos]; simp)
-    (fun a ha => by
-      have ha' : a < (vals shape).length := by simpa using ha
-      refine ⟨?_, ?_⟩
-      · rw [getElem!_pos (vals shape) a ha']
-        exact Nat.pos_of_ne_zero fun h => hz (h ▸ List.getElem_mem ha')
-      · have ha'' : a < (vals output_strides).length := by rw [hos]; simpa using ha'
-        rw [getElem!_pos (vals output_strides) a ha'']
-        simp only [hos]
-        exact extraStrides_pos hz a ha')
+    hdims hstrides hos hz hout
     (fun q hq => by
       have h1 := (hcompat q hq).length_eq
       have h2 := hs q hq
@@ -731,7 +745,8 @@ theorem visits_final {I : Type} (inst : BroadcastInputs I) (inputs : I) (c : Ran
     (hshapefit : (vals shape).prod ≤ Usize.max) (hbases : bases.length = c.inputs.length)
     (D S : ℕ → Slice Std.Usize)
     (hdims : ∀ i : Std.Usize, i.val < bases.length → inst.dims inputs i = ok (D i.val))
-    (hstrides : ∀ i : Std.Usize, i.val < bases.length → inst.strides inputs i = ok (S i.val))
+    (hstrides : (vals shape).prod ≠ 0 →
+      ∀ i : Std.Usize, i.val < bases.length → inst.strides inputs i = ok (S i.val))
     (hd : ∀ q (hq : q < c.inputs.length), vals (D q) = (c.inputs[q]'hq).call.extra)
     (hos : (vals shape).prod ≠ 0 →
       vals output_strides = PencilSpec.Algorithm.Array.ArrayOps.Pointwise.extraStrides (vals shape))
@@ -753,7 +768,7 @@ theorem visits_final {I : Type} (inst : BroadcastInputs I) (inputs : I) (c : Ran
   refine ⟨fun n hn => ?_, ?_⟩
   · have h0 : (vals shape).prod ≠ 0 := by omega
     obtain ⟨b, hb, -, hv⟩ := inputSlot_final inst inputs n spatial shape output_strides bases D S
-      hdims hstrides (fun q hq => hd q (hbases ▸ hq) ▸ compat q (hbases ▸ hq))
+      hdims (hstrides h0) (fun q hq => hd q (hbases ▸ hq) ▸ compat q (hbases ▸ hq))
       (fun q hq => hs h0 q (hbases ▸ hq)) (hos h0) hn hshapefit
       (fun q hq => by rw [hd q (hbases ▸ hq), hsp]; exact hfit q (hbases ▸ hq))
     exact ⟨b, hb, fun q hq => by rw [hv q (hbases ▸ hq), hd q hq, hsp]⟩
@@ -768,15 +783,16 @@ theorem visits_final {I : Type} (inst : BroadcastInputs I) (inputs : I) (c : Ran
 
 /-! ## The local preparation of `map_reduce_many` -/
 
-/-- **`MapReduce.manyLocal`** for the local preparation of `prepare_map_reduce_many`
-(`map_reduce_many`), in Rust's order: an empty slice is `CollectivePreconditionFailed`; then the
-`lengths` reservation, the descriptor length (`Rank.expected`, owned by the descriptor rows), the
-combined descriptor and the shape reservation (each a fault input), the shape loop of
+/-- Support for `MapReduce.manyLocal` (the local preparation of `prepare_map_reduce_many`,
+`map_reduce_many`), in Rust's order: an empty slice is `CollectivePreconditionFailed`; then the
+`lengths` reservation, the descriptor length (`Rank.expected`, taken from the model here: its
+`descriptor_len` producer is a pending 7f row, so this is not the row's final), the combined
+descriptor and the shape reservation (each a fault input), the shape loop of
 `broadcast_shape_into` (`shape?_final`), `extra_count` (`checked_product`; `CountOverflow`), the
 stride tables when the count is nonzero (`firstStrides_final`: every `write_strides` succeeds, so
 the first failed table reservation decides), then `plan_counts` (`CountOverflow`), and the
 descriptor length on success. -/
-theorem manyLocal_final {k : ℕ} (bits : β → List ℕ) (ranks : Fin k → Rank α β)
+theorem manyLocal_stages {k : ℕ} (bits : β → List ℕ) (ranks : Fin k → Rank α β)
     (m : Resources k) (s : Fin k) (hmax : m.usizeMax = Usize.max) :
     ((ranks s).inputs = [] → manyLocal bits ranks m s = .error .preconditionFailed) ∧
     ∀ (first : Slice Std.Usize) (rest : List (Slice Std.Usize)),

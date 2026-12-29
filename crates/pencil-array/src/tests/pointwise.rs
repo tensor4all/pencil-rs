@@ -124,6 +124,17 @@ fn many_views_validate_and_read_block_bases() {
         |_| -> i64 { panic!("no element to visit") },
     )
     .unwrap();
+
+    // A scalar extra shape is one block: the plan's count is checked_product of no extents.
+    let scalar = ExtraShape::scalar();
+    let (s, mut scalar_out) = (storage(6, spatial), vec![-1_i64; spatial]);
+    pointwise_many_views(
+        &[view(&scalar, &s)],
+        PencilArrayViewMut::new(&pencil, &scalar, &mut scalar_out).unwrap(),
+        |xs| *xs[0],
+    )
+    .unwrap();
+    assert_eq!(scalar_out, s);
 }
 
 #[test]

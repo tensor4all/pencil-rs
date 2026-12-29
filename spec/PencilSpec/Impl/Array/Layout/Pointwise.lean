@@ -274,19 +274,20 @@ theorem readInputs_final {k : ℕ} {A : Fin k → Type} (inputs : Fin k → Oper
 /-! ## The plan -/
 
 /-- **`Pointwise.prepareLoop`** for `OutputPlan::new` (`many_plan` of `pointwise_many_views`): the
-extra count is `checked_product` of the output extents; on a nonzero count the output and input
-stride tables are what `write_strides` writes (`strides` allocates them with the extents'
-lengths); on a zero count both tables stay empty. `apply_many_views` then returns early on an
-empty spatial rank. -/
+extra count is `checked_product` of the output extents; on a zero count both tables stay empty
+(no stride buffer exists); on a nonzero count, with the first input's extents broadcast to the
+output's (`validate_input` passed) and the buffers `strides` allocates with the extents' lengths,
+the output and input stride tables are what `write_strides` writes. `apply_many_views` then
+returns early on an empty spatial rank. -/
 theorem prepareLoop_final (spatial : Std.Usize) (input output : List ℕ)
-    (output_dims dims out_strides in_strides : Slice Std.Usize)
-    (hod : vals output_dims = output) (hd : vals dims = input)
-    (hol : output_dims.length = out_strides.length) (hil : dims.length = in_strides.length)
-    (hcompat : BroadcastCompatible input output) (hodfit : output.prod ≤ Usize.max) :
+    (output_dims dims : Slice Std.Usize) (hod : vals output_dims = output) (hd : vals dims = input)
+    (hodfit : output.prod ≤ Usize.max) :
     ∃ count : Std.Usize, checked_product output_dims = ok (.Ok count) ∧ count.val = output.prod ∧
       (count.val = 0 →
         prepareLoop spatial.val input output = ⟨[], [], spatial.val == 0, count.val⟩) ∧
-      (count.val ≠ 0 → ∃ os is : Slice Std.Usize,
+      (count.val ≠ 0 → BroadcastCompatible input output →
+        ∀ out_strides in_strides : Slice Std.Usize, output_dims.length = out_strides.length →
+          dims.length = in_strides.length → ∃ os is : Slice Std.Usize,
         write_strides output_dims out_strides = ok (.Ok (), os) ∧
         write_strides dims in_strides = ok (.Ok (), is) ∧
         prepareLoop spatial.val input output = ⟨vals os, vals is, spatial.val == 0, count.val⟩) := by
@@ -294,7 +295,7 @@ theorem prepareLoop_final (spatial : Std.Usize) (input output : List ℕ)
   obtain ⟨r, hr, hspec⟩ := Arithmetic.checked_product_refines_spec output_dims
   rcases r with count | e
   · obtain ⟨-, hcount⟩ := hspec
-    refine ⟨count, hr, hcount, fun h0 => ?_, fun h0 => ?_⟩
+    refine ⟨count, hr, hcount, fun h0 => ?_, fun h0 hcompat out_strides in_strides hol hil => ?_⟩
     · simp [prepareLoop, ← hcount, h0]
     · have hz : 0 ∉ vals output_dims := fun h => h0 (hcount.trans (List.prod_eq_zero h))
       have hofit (i : ℕ) : ((vals output_dims).take i).prod ≤ Usize.max :=
@@ -371,22 +372,24 @@ private lemma writes_eq {k : ℕ} {A : Fin k → Type} {β : Type} (count spatia
     · rfl
     · exact ite_eq_right hs
 
-/-- **`Pointwise.execPointwiseMany`** for `apply_many_views`: with the plan of `many_plan`
-(`prepareLoop`: the extra count and the stride tables), every block's `broadcast_linear_index` is
-`inputSlot`, whose product with `spatial` (the block base the wrapper computes) fits, and the
-buffer is unchanged on a validation error, otherwise it is the write loop over those bases. `spatial = 0` returns before the loop, as does a
-zero extra count, whose loop is empty. -/
+/-- **`Pointwise.execPointwiseMany`** for `apply_many_views`: the buffer is unchanged on a
+validation error, otherwise it is the write loop over the block bases; `spatial = 0` returns
+before the loop, as does a zero extra count, whose loop is empty. After validation, with the plan
+of `many_plan` (`prepareLoop`: the stride tables when the extra count is nonzero) and the views'
+storage bound, every block's `broadcast_linear_index` is `inputSlot`, whose product with
+`spatial` (the block base the wrapper computes) fits. -/
 theorem execPointwiseMany_final {k : ℕ} {α β : Type} (inputs : Fin k → Operand N M)
     (output : Operand N M) (spatial : Std.Usize) (src : Fin k → ℕ → α) (dst : ℕ → β)
     (inPlace : Bool) (f : Option β → (Fin k → α) → β)
-    (output_dims output_strides : Slice Std.Usize) (dims strides : Fin k → Slice Std.Usize)
+    (output_dims : Slice Std.Usize) (dims : Fin k → Slice Std.Usize)
     (hod : vals output_dims = output.extra) (hd : ∀ i, vals (dims i) = (inputs i).extra)
-    (hos : output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra)
-    (hs : output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra)
-    (hodfit : output.extra.prod ≤ Usize.max)
-    (hfit : ∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) :
-    (validateIndexed 0 inputs output = none → ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i,
-      ∃ idx : Std.Usize,
+    (hodfit : output.extra.prod ≤ Usize.max) :
+    (validateIndexed 0 inputs output = none →
+      ∀ (output_strides : Slice Std.Usize) (strides : Fin k → Slice Std.Usize),
+      (output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra) →
+      (output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra) →
+      (∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) →
+      ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i, ∃ idx : Std.Usize,
         broadcast_linear_index n output_dims (dims i) (strides i) output_strides = ok (.Ok idx) ∧
         idx.val = PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n.val ∧
         idx.val * spatial.val ≤ Usize.max) ∧
@@ -395,8 +398,9 @@ theorem execPointwiseMany_final {k : ℕ} {α β : Type} (inputs : Fin k → Ope
       else blockWrites (A := fun _ => α) output.extra.prod spatial.val
         (fun n i => PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n *
           spatial.val) src dst inPlace f := by
-  refine ⟨fun hv => bases_of_compat inputs output spatial output_dims output_strides dims strides
-    hod hd hos hs hodfit hfit fun i => ((validateIndexed_ok 0 inputs output).mp hv).2 i |>.2, ?_⟩
+  refine ⟨fun hv output_strides strides hos hs hfit => bases_of_compat inputs output spatial
+    output_dims output_strides dims strides hod hd hos hs hodfit hfit
+    fun i => ((validateIndexed_ok 0 inputs output).mp hv).2 i |>.2, ?_⟩
   cases hv : validateIndexed 0 inputs output with
   | some e => simp [execPointwiseMany, hv]
   | none =>
@@ -412,14 +416,15 @@ the callback `*out = f(refs)`. -/
 theorem execPointwiseManyOut_final {k : ℕ} {α β : Type} (inputs : Fin k → Operand N M)
     (output : Operand N M) (spatial : Std.Usize) (src : Fin k → ℕ → α) (dst : ℕ → β)
     (f : (Fin k → α) → β)
-    (output_dims output_strides : Slice Std.Usize) (dims strides : Fin k → Slice Std.Usize)
+    (output_dims : Slice Std.Usize) (dims : Fin k → Slice Std.Usize)
     (hod : vals output_dims = output.extra) (hd : ∀ i, vals (dims i) = (inputs i).extra)
-    (hos : output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra)
-    (hs : output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra)
-    (hodfit : output.extra.prod ≤ Usize.max)
-    (hfit : ∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) :
-    (validateIndexed 0 inputs output = none → ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i,
-      ∃ idx : Std.Usize,
+    (hodfit : output.extra.prod ≤ Usize.max) :
+    (validateIndexed 0 inputs output = none →
+      ∀ (output_strides : Slice Std.Usize) (strides : Fin k → Slice Std.Usize),
+      (output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra) →
+      (output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra) →
+      (∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) →
+      ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i, ∃ idx : Std.Usize,
         broadcast_linear_index n output_dims (dims i) (strides i) output_strides = ok (.Ok idx) ∧
         idx.val = PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n.val ∧
         idx.val * spatial.val ≤ Usize.max) ∧
@@ -428,22 +433,23 @@ theorem execPointwiseManyOut_final {k : ℕ} {α β : Type} (inputs : Fin k → 
       else blockWrites (A := fun _ => α) output.extra.prod spatial.val
         (fun n i => PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n *
           spatial.val) src dst false fun _ => f :=
-  execPointwiseMany_final inputs output spatial src dst false (fun _ => f) output_dims
-    output_strides dims strides hod hd hos hs hodfit hfit
+  execPointwiseMany_final inputs output spatial src dst false (fun _ => f) output_dims dims hod hd
+    hodfit
 
 /-- **`Pointwise.execPointwiseManyInPlace`** for `pointwise_many_in_place_views`:
 `execPointwiseMany_final` with the callback `*out = f(out, refs)`. -/
 theorem execPointwiseManyInPlace_final {k : ℕ} {α : Type} (inputs : Fin k → Operand N M)
     (output : Operand N M) (spatial : Std.Usize) (src : Fin k → ℕ → α) (dst : ℕ → α)
     (f : α → (Fin k → α) → α)
-    (output_dims output_strides : Slice Std.Usize) (dims strides : Fin k → Slice Std.Usize)
+    (output_dims : Slice Std.Usize) (dims : Fin k → Slice Std.Usize)
     (hod : vals output_dims = output.extra) (hd : ∀ i, vals (dims i) = (inputs i).extra)
-    (hos : output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra)
-    (hs : output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra)
-    (hodfit : output.extra.prod ≤ Usize.max)
-    (hfit : ∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) :
-    (validateIndexed 0 inputs output = none → ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i,
-      ∃ idx : Std.Usize,
+    (hodfit : output.extra.prod ≤ Usize.max) :
+    (validateIndexed 0 inputs output = none →
+      ∀ (output_strides : Slice Std.Usize) (strides : Fin k → Slice Std.Usize),
+      (output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra) →
+      (output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra) →
+      (∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) →
+      ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i, ∃ idx : Std.Usize,
         broadcast_linear_index n output_dims (dims i) (strides i) output_strides = ok (.Ok idx) ∧
         idx.val = PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n.val ∧
         idx.val * spatial.val ≤ Usize.max) ∧
@@ -453,24 +459,27 @@ theorem execPointwiseManyInPlace_final {k : ℕ} {α : Type} (inputs : Fin k →
         (fun n i => PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n *
           spatial.val) src dst true fun left => f (left.getD (dst 0)) :=
   execPointwiseMany_final inputs output spatial src dst true (fun left => f (left.getD (dst 0)))
-    output_dims output_strides dims strides hod hd hos hs hodfit hfit
+    output_dims dims hod hd hodfit
 
 /-- **`PointwiseFixed.runFixed`** for `run_fixed` (`pointwise2_views` and the other
-fixed entries, whose validation is `validationError order`): every block's
-`broadcast_linear_index` is `inputSlot`, whose product with `spatial` fits, and the buffer is
-unchanged on a validation error, otherwise it is the write loop over those bases. -/
+fixed entries, whose validation is `validationError order`): the buffer is unchanged on a
+validation error, otherwise it is the write loop over the block bases. After validation, with the
+plan's stride tables (when the extra count is nonzero) and the views' storage bound, every block's
+`broadcast_linear_index` is `inputSlot`, whose product with `spatial` fits. -/
 theorem runFixed_final {k : ℕ} {A : Fin k → Type} {β : Type} (inputs : Fin k → Operand N M)
     (output : Operand N M) (spatial : Std.Usize) (src : ∀ i, ℕ → A i) (dst : ℕ → β)
     (order : Order) (error : Option PointwiseError)
     (validated : error = validationError order inputs output) (inPlace : Bool)
     (f : Option β → (∀ i, A i) → β)
-    (output_dims output_strides : Slice Std.Usize) (dims strides : Fin k → Slice Std.Usize)
+    (output_dims : Slice Std.Usize) (dims : Fin k → Slice Std.Usize)
     (hod : vals output_dims = output.extra) (hd : ∀ i, vals (dims i) = (inputs i).extra)
-    (hos : output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra)
-    (hs : output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra)
-    (hodfit : output.extra.prod ≤ Usize.max)
-    (hfit : ∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) :
-    (error = none → ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i, ∃ idx : Std.Usize,
+    (hodfit : output.extra.prod ≤ Usize.max) :
+    (error = none →
+      ∀ (output_strides : Slice Std.Usize) (strides : Fin k → Slice Std.Usize),
+      (output.extra.prod ≠ 0 → vals output_strides = extraStrides output.extra) →
+      (output.extra.prod ≠ 0 → ∀ i, vals (strides i) = extraStrides (inputs i).extra) →
+      (∀ i, (inputs i).extra.prod * spatial.val ≤ Usize.max) →
+      ∀ n : Std.Usize, n.val < output.extra.prod → ∀ i, ∃ idx : Std.Usize,
         broadcast_linear_index n output_dims (dims i) (strides i) output_strides = ok (.Ok idx) ∧
         idx.val = PencilSpec.Algorithm.Array.MapReduce.inputSlot (inputs i).extra output.extra n.val ∧
         idx.val * spatial.val ≤ Usize.max) ∧
@@ -483,8 +492,8 @@ theorem runFixed_final {k : ℕ} {A : Fin k → Type} {β : Type} (inputs : Fin 
   have compat (he : error = none) i :=
     (PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed.validation_none order inputs output
       (validated ▸ he)).2 i |>.2
-  refine ⟨fun he => bases_of_compat inputs output spatial output_dims output_strides dims strides
-    hod hd hos hs hodfit hfit (compat he), ?_⟩
+  refine ⟨fun he output_strides strides hos hs hfit => bases_of_compat inputs output spatial
+    output_dims output_strides dims strides hod hd hos hs hodfit hfit (compat he), ?_⟩
   cases he : error with
   | some e => simp [PencilSpec.Algorithm.Array.ArrayOps.PointwiseFixed.runFixed]
   | none =>

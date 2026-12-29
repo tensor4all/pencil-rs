@@ -244,6 +244,7 @@ fn pointwise_error(error: LayoutKernelError) -> PointwiseError {
     }
 }
 
+#[inline]
 fn broadcast_linear(
     out: usize,
     output_dims: &[usize],
