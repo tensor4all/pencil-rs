@@ -1,5 +1,5 @@
-//! Standalone topology validation, non-finite flag and collective decision kernels
-//! (`PencilSpec.Impl.ArrayControlKernel`).
+//! Standalone topology validation, non-finite flag, collective decision and `ManyPencilArray`
+//! registry and layout-state kernels (`PencilSpec.Impl.ArrayControlKernel`).
 
 pub enum ArrayControlKernelError {
     ZeroExtent {
@@ -144,6 +144,168 @@ pub fn validate_subcomm_axis(
         });
     }
     Ok(())
+}
+
+/// The layout state of a `ManyPencilArray`: its active registered layout, or poisoned by an
+/// incomplete write.
+#[derive(Debug, Clone, Copy)]
+pub enum LayoutState {
+    Valid(usize),
+    Poisoned,
+}
+
+pub enum ManyKernelError {
+    IncompatiblePencils,
+    InvalidActiveLayout { index: usize, layout_count: usize },
+    Poisoned,
+    SizeOverflow,
+    StorageLengthMismatch { required: usize, actual: usize },
+    LengthMismatch,
+}
+
+/// Accepts `index` when it names one of `layout_count` registered layouts.
+#[inline]
+pub fn check_layout_index(index: usize, layout_count: usize) -> Result<usize, ManyKernelError> {
+    if index < layout_count {
+        Ok(index)
+    } else {
+        Err(ManyKernelError::InvalidActiveLayout {
+            index,
+            layout_count,
+        })
+    }
+}
+
+/// The active layout of a non-poisoned array.
+#[inline]
+pub fn active_layout(state: LayoutState, layout_count: usize) -> Result<usize, ManyKernelError> {
+    match state {
+        LayoutState::Valid(index) => check_layout_index(index, layout_count),
+        LayoutState::Poisoned => Err(ManyKernelError::Poisoned),
+    }
+}
+
+/// The state during an in-place write: poisoned, entered only from a valid active layout.
+#[inline]
+pub fn begin_write(
+    state: LayoutState,
+    layout_count: usize,
+) -> Result<LayoutState, ManyKernelError> {
+    active_layout(state, layout_count)?;
+    Ok(LayoutState::Poisoned)
+}
+
+/// The state that a completed write publishes: the registered layout `index` becomes active.
+#[inline]
+pub fn commit_layout(index: usize, layout_count: usize) -> Result<LayoutState, ManyKernelError> {
+    let index = check_layout_index(index, layout_count)?;
+    Ok(LayoutState::Valid(index))
+}
+
+/// Accepts a storage of exactly `required` elements.
+#[inline]
+pub fn check_storage_len(required: usize, actual: usize) -> Result<(), ManyKernelError> {
+    if actual == required {
+        Ok(())
+    } else {
+        Err(ManyKernelError::StorageLengthMismatch { required, actual })
+    }
+}
+
+// Each early-returning loop below is its own function (pinned Aeneas).
+fn rows_fit(len: usize, rows: usize, width: usize) -> bool {
+    match rows.checked_mul(width) {
+        Some(words) => words == len,
+        None => false,
+    }
+}
+
+fn rows_equal(words: &[usize], width: usize, first: usize, second: usize) -> bool {
+    let mut column = 0;
+    while column < width {
+        if words[first * width + column] != words[second * width + column] {
+            return false;
+        }
+        column += 1;
+    }
+    true
+}
+
+fn rows_match_first(words: &[usize], width: usize, rows: usize) -> bool {
+    let mut row = 1;
+    while row < rows {
+        if !rows_equal(words, width, row, 0) {
+            return false;
+        }
+        row += 1;
+    }
+    true
+}
+
+fn matches_earlier_row(words: &[usize], width: usize, row: usize) -> bool {
+    let mut earlier = 0;
+    while earlier < row {
+        if rows_equal(words, width, earlier, row) {
+            return true;
+        }
+        earlier += 1;
+    }
+    false
+}
+
+fn has_equal_rows(words: &[usize], width: usize, rows: usize) -> bool {
+    let mut row = 0;
+    while row < rows {
+        if matches_earlier_row(words, width, row) {
+            return true;
+        }
+        row += 1;
+    }
+    false
+}
+
+fn max_value(values: &[usize]) -> usize {
+    let mut max = 0;
+    let mut index = 0;
+    while index < values.len() {
+        if values[index] > max {
+            max = values[index];
+        }
+        index += 1;
+    }
+    max
+}
+
+/// Checks a registry of `local_lens.len()` pencils and returns the storage length of its largest
+/// layout. Pencil `i` owns row `i` of `shared` (topology identity and global shape,
+/// `shared_width` words) and of `layouts` (decomposition and permutation, `layout_width` words).
+/// Order: no pencil, `active` out of range, a `shared` row unlike the first, two equal `layouts`
+/// rows, storage-length overflow.
+pub fn registry_storage_len(
+    shared: &[usize],
+    shared_width: usize,
+    layouts: &[usize],
+    layout_width: usize,
+    local_lens: &[usize],
+    active: usize,
+    extra_count: usize,
+) -> Result<usize, ManyKernelError> {
+    let rows = local_lens.len();
+    if !rows_fit(shared.len(), rows, shared_width) || !rows_fit(layouts.len(), rows, layout_width) {
+        return Err(ManyKernelError::LengthMismatch);
+    }
+    if rows == 0 {
+        return Err(ManyKernelError::IncompatiblePencils);
+    }
+    check_layout_index(active, rows)?;
+    if !rows_match_first(shared, shared_width, rows) || has_equal_rows(layouts, layout_width, rows)
+    {
+        return Err(ManyKernelError::IncompatiblePencils);
+    }
+    match max_value(local_lens).checked_mul(extra_count) {
+        Some(len) => Ok(len),
+        None => Err(ManyKernelError::SizeOverflow),
+    }
 }
 
 /// Elementwise maximum of two non-finite flag sets.

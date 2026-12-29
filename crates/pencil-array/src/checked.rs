@@ -1,6 +1,7 @@
 use crate::{
-    ArrayError, ExtraShape, GeometryError, Pencil,
+    ArrayError, ExtraShape, GeometryError, Pencil, array_control_kernel,
     layout_kernel::{self, LayoutKernelError},
+    many::many_error,
 };
 
 pub(crate) fn checked_product(values: &[usize]) -> Result<usize, GeometryError> {
@@ -28,10 +29,9 @@ pub(crate) fn pencil_storage_len<const N: usize, const M: usize>(
     )?)
 }
 
+#[inline]
 pub(crate) fn check_storage_len(required: usize, actual: usize) -> Result<(), ArrayError> {
-    (actual == required)
-        .then_some(())
-        .ok_or(ArrayError::StorageLengthMismatch { required, actual })
+    array_control_kernel::check_storage_len(required, actual).map_err(many_error)
 }
 
 pub(crate) fn try_reserve_vec<T, E>(len: usize, err: impl FnOnce(usize) -> E) -> Result<Vec<T>, E> {

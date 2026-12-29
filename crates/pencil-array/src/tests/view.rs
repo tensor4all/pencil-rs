@@ -4,9 +4,9 @@ use mpi::traits::*;
 
 use super::{PencilArrayView, PencilArrayViewMut};
 use crate::{
-    ArrayError, AxisPermutation, ExtraShape, LocalTransposeError, LocalTransposePlan,
-    ManyPencilArray, MpiTopology, Pencil, PointToPointTransposePlan, TransposeError,
-    TransposeWorkspace,
+    ArrayError, AxisPermutation, ExtraShape, LocalGridError, LocalTransposeError,
+    LocalTransposePlan, ManyPencilArray, MpiTopology, Pencil, PointToPointTransposePlan,
+    TransposeError, TransposeWorkspace,
     point_to_point_transpose::{test_trace_event, test_trace_finish, test_trace_start},
 };
 
@@ -35,6 +35,81 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
     )
     .unwrap();
     let extra_shape = ExtraShape::new([2]).unwrap();
+    let destination = pencil
+        .with_permutation(AxisPermutation::new([0, 1]).unwrap())
+        .unwrap();
+
+    // `ManyPencilArray` registry and write guards come first, so their kernels are not reached
+    // through another entry before. `from_vec_preserving` returns the storage with every error.
+    let pair = || vec![Arc::clone(&pencil), Arc::clone(&destination)];
+    let preserving = |pencils, active, storage: Vec<i32>| {
+        ManyPencilArray::from_vec_preserving(pencils, active, extra_shape.clone(), storage)
+    };
+    let short: Vec<i32> = (0..11).collect();
+    let (error, returned) = preserving(Vec::new(), 0, short.clone()).unwrap_err();
+    assert_eq!(error, ArrayError::IncompatiblePencils);
+    assert_eq!(returned, short);
+    let (error, returned) = preserving(pair(), 0, short.clone()).unwrap_err();
+    assert_eq!(
+        error,
+        ArrayError::StorageLengthMismatch {
+            required: 12,
+            actual: 11,
+        },
+    );
+    assert_eq!(returned, short);
+    let (error, returned) = preserving(pair(), 2, short.clone()).unwrap_err();
+    assert_eq!(
+        error,
+        ArrayError::InvalidActiveLayout {
+            index: 2,
+            layout_count: 2,
+        },
+    );
+    assert_eq!(returned, short);
+    let reshaped = destination.with_global_shape([3, 3]).unwrap();
+    let (error, returned) =
+        preserving(vec![Arc::clone(&pencil), reshaped], 0, short.clone()).unwrap_err();
+    assert_eq!(error, ArrayError::IncompatiblePencils);
+    assert_eq!(returned, short);
+    let doubled = vec![Arc::clone(&pencil), Arc::clone(&pencil)];
+    let (error, returned) = preserving(doubled, 0, short.clone()).unwrap_err();
+    assert_eq!(error, ArrayError::IncompatiblePencils);
+    assert_eq!(returned, short);
+    let mut tripled = pair();
+    tripled.push(Arc::clone(&pencil));
+    let (error, returned) = preserving(tripled, 0, short.clone()).unwrap_err();
+    assert_eq!(error, ArrayError::IncompatiblePencils);
+    assert_eq!(returned, short);
+    let exact: Vec<i32> = (0..12).collect();
+    let preserved = preserving(pair(), 1, exact.clone()).unwrap();
+    assert_eq!(preserved.active_index().unwrap(), 1);
+    assert_eq!(preserved.into_storage(), exact);
+
+    // `begin_in_place_write` poisons a valid array and rejects a poisoned one; `commit` publishes
+    // a registered layout and keeps the array poisoned otherwise.
+    let mut guarded = preserving(pair(), 0, vec![0; 12]).unwrap();
+    let _ = guarded.begin_in_place_write().unwrap();
+    assert_eq!(guarded.active_index().unwrap_err(), ArrayError::Poisoned);
+    assert_eq!(
+        guarded.begin_in_place_write().unwrap_err(),
+        ArrayError::Poisoned
+    );
+    let mut guarded = preserving(pair(), 0, vec![0; 12]).unwrap();
+    let guard = guarded.begin_in_place_write().unwrap();
+    assert_eq!(
+        guard.commit(2).unwrap_err(),
+        ArrayError::InvalidActiveLayout {
+            index: 2,
+            layout_count: 2,
+        },
+    );
+    assert_eq!(guarded.active_index().unwrap_err(), ArrayError::Poisoned);
+    let mut guarded = preserving(pair(), 0, vec![0; 12]).unwrap();
+    guarded.begin_in_place_write().unwrap().commit(1).unwrap();
+    assert_eq!(guarded.active_index().unwrap(), 1);
+    guarded.begin_in_place_write().unwrap().commit(0).unwrap();
+    assert_eq!(guarded.active_index().unwrap(), 0);
 
     assert_eq!(
         PencilArrayView::new(&pencil, &extra_shape, &[0; 11]).unwrap_err(),
@@ -61,6 +136,31 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
 
     let storage: Vec<_> = (0..12).collect();
     let view = PencilArrayView::new(&pencil, &extra_shape, &storage).unwrap();
+    // `local_grid` reports the first short axis; otherwise its iterator visits the owned
+    // coordinates in memory order (axis 1 fastest here), stepped by hand.
+    let (xs, ys) = ([10, 11], [20, 21, 22]);
+    assert_eq!(
+        view.local_grid([&xs[..1], &ys[..2]]).unwrap_err(),
+        LocalGridError::AxisLengthMismatch {
+            axis: 0,
+            expected: 2,
+            actual: 1,
+        },
+    );
+    assert_eq!(
+        view.local_grid([&xs[..], &ys[..2]]).unwrap_err(),
+        LocalGridError::AxisLengthMismatch {
+            axis: 1,
+            expected: 3,
+            actual: 2,
+        },
+    );
+    let grid = view.local_grid([&xs[..], &ys[..]]).unwrap();
+    let mut points = grid.iter();
+    for expected in [[10, 20], [10, 21], [10, 22], [11, 20], [11, 21], [11, 22]] {
+        assert_eq!(points.next().map(|point| point.map(|c| *c)), Some(expected));
+    }
+    assert!(points.next().is_none());
     assert!(std::ptr::eq(view.pencil(), pencil.as_ref()));
     assert_eq!(view.extra_shape(), &extra_shape);
     assert_eq!(view.local_spatial_shape(), [2, 3]);
@@ -92,11 +192,9 @@ fn views_validate_storage_and_expose_permuted_local_layout() {
     assert_eq!(storage[5], 99);
     assert_eq!(storage[0], 77);
 
-    let destination = pencil
-        .with_permutation(AxisPermutation::new([0, 1]).unwrap())
-        .unwrap();
     let transpose_plan =
         LocalTransposePlan::new(Arc::clone(&pencil), Arc::clone(&destination)).unwrap();
+
     let mut many = ManyPencilArray::from_vec(
         vec![Arc::clone(&pencil), Arc::clone(&destination)],
         0,

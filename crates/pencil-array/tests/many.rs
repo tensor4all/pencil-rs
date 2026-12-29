@@ -92,6 +92,12 @@ fn many_pencil_array_enforces_registry_views_and_transactions() {
         registry(vec![Arc::clone(&base), duplicate], 0, Vec::new()).unwrap_err(),
         ArrayError::IncompatiblePencils,
     );
+    // Only the global shape differs; the layouts are distinct, so the duplicate check cannot reject it.
+    let reshaped = redistributed.with_global_shape([4, 7, 5]).unwrap();
+    assert_eq!(
+        registry(vec![Arc::clone(&base), reshaped], 0, Vec::new()).unwrap_err(),
+        ArrayError::IncompatiblePencils,
+    );
 
     let extra_shape = ExtraShape::new([2]).unwrap();
     let required = base.local_len().max(redistributed.local_len()) * 2;

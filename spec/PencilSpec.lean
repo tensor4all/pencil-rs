@@ -110,6 +110,7 @@ import PencilSpec.Impl.Array.Layout.IndexWalk
 import PencilSpec.Impl.Array.Layout.GatherAndGrid
 import PencilSpec.Impl.Array.Layout.Pointwise
 import PencilSpec.Impl.Array.Layout.MapReduce
+import PencilSpec.Impl.Array.Layout.LocalGrid
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.Fft.FftRoute.Axis
 import PencilSpec.Impl.Fft.FftRoute.Step
@@ -141,6 +142,8 @@ import PencilSpec.Impl.Io.MpiProtocolKernelRefinement
 import PencilSpec.Impl.ArrayControlKernel
 import PencilSpec.Impl.Array.ArrayControlKernelRefinement
 import PencilSpec.Impl.Array.CollectiveDecisionRefinement
+import PencilSpec.Impl.Array.ManyStateRefinement
+import PencilSpec.Impl.Array.ManyRegistryRefinement
 import PencilSpec.Impl.Io.ChunkedRefinement
 import PencilSpec.Impl.Io.RawMpiRefinement
 import PencilSpec.Impl.SerialLayoutKernel

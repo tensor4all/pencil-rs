@@ -12,7 +12,9 @@ import PencilSpec.Impl.RefinementCommon
 - `advance_memory_indices`: `advanceMemoryIndices` and the zero-stride `advanceOuter`; every `Err`
   leaves the indices unchanged.
 - `validate_extents`: `Spec.Array.ArrayOps.extentError`.
-- `broadcast_linear_index`: `broadcastLinearRust`, in bounds for the input. -/
+- `broadcast_linear_index`: `broadcastLinearRust`, in bounds for the input.
+- `grid_step` with `advance_memory_indices`: the state step of `LocalGridIter::next`, which is
+  `GridAndGuards.iterStep` on every iterator state that `LocalGrid::iter` can reach. -/
 namespace PencilSpec.Impl.Array.Layout.IndexWalk
 
 open Aeneas Aeneas.Std Result ControlFlow
@@ -623,5 +625,128 @@ theorem broadcast_linear_index_refines_spec (out : Std.Usize)
   · simpa [broadcast_linear_index, slice_len_eq_false hd, slice_len_eq_false hsl, slice_len_eq_false hol] using hr
   · rw [hv, ← hrange, heq, hslot.1]
   · rw [hv, ← hrange, heq]; exact hslot.2
+
+/-! ## `LocalGridIter::next` -/
+
+/-- `grid_step` stops at `0`; otherwise it returns the count left and whether it is nonzero. -/
+theorem grid_step_spec (remaining : Std.Usize) :
+    ∃ o, grid_step remaining = ok o ∧
+      match o with
+      | none => remaining.val = 0
+      | some (left, advance) => remaining.val ≠ 0 ∧ left.val = remaining.val - 1 ∧
+          (advance = true ↔ left.val ≠ 0) := by
+  unfold grid_step
+  by_cases h : remaining.val = 0
+  · exact ⟨none, by simp [(usize_eq_zero_iff remaining).2 h], h⟩
+  · simp only [show remaining ≠ 0#usize from fun e => h ((usize_eq_zero_iff remaining).1 e),
+      ↓reduceIte]
+    obtain ⟨left, hl, hleft⟩ := wp_spec_to_exists
+      (Usize.sub_spec (x := remaining) (y := 1#usize) (by simp; omega))
+    have hlv : left.val = remaining.val - 1 := by simpa using hleft.1
+    refine ⟨some (left, left != 0#usize), by rw [hl]; simp, h, hlv, ?_⟩
+    simp [show (0#usize : Std.Usize).val = 0 from rfl]
+
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal (finColOff) in
+/-- Every digit at its last value is the last offset. -/
+theorem finColOff_all_last (n : ℕ) (d v : Fin n → ℕ) (h : ∀ a, v a + 1 = d a) :
+    finColOff n d v + 1 = ∏ a, d a := by
+  induction n with
+  | zero => simp [finColOff]
+  | succ n ih =>
+    rw [finColOff, Fin.prod_univ_succ, ← ih (fun i => d i.succ) (fun i => v i.succ)
+      (fun i => h i.succ), ← h 0]
+    ring
+
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal (finColOff) in
+/-- The iterator state that `LocalGrid::iter` builds (`memory_indices = [0; N]`,
+`remaining = local_len`, the product of the memory extents) satisfies `iterStep_final`'s
+invariant. -/
+theorem iterStep_init (shape idx : Slice Std.Usize) (remaining : Std.Usize)
+    (hzero : ∀ a < shape.length, (vals idx).getD a 0 = 0)
+    (hlen : remaining.val = ∏ a : Fin shape.length, (vals shape).getD a 0) :
+    remaining.val ≠ 0 →
+      (∀ a < shape.length, (vals idx).getD a 0 < (vals shape).getD a 0) ∧
+      finColOff shape.length (fun a => (vals shape).getD a 0) (fun a => (vals idx).getD a 0) +
+        remaining.val = ∏ a : Fin shape.length, (vals shape).getD a 0 := by
+  intro h0
+  refine ⟨fun a ha => ?_, ?_⟩
+  · rw [hzero a ha]
+    exact Nat.pos_of_ne_zero fun hz =>
+      h0 (by rw [hlen]; exact Finset.prod_eq_zero (Finset.mem_univ ⟨a, ha⟩) hz)
+  · have : (fun a : Fin shape.length => (vals idx).getD a 0) = fun _ => 0 :=
+      funext fun a => hzero a a.isLt
+    rw [this, PencilSpec.Algorithm.Array.RegionWalk.Core.finColOff_zero, hlen, Nat.zero_add]
+
+open PencilSpec.Algorithm.Array.ArrayOps.GridAndGuards in
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal (finColOff) in
+open PencilSpec.Algorithm.Array.RegionWalk.Core (advanceOuter_spec) in
+/-- The state step of `LocalGridIter::next` (`memory_indices`, `remaining`): `grid_step`, then
+`advance_memory_indices` only when it says so. While items remain, the invariant holds: every
+index is below its extent and the offset of the indices plus `remaining` is the product of the
+extents (`iterStep_init`: `LocalGrid::iter` starts there). Then the result is the state of
+`iterStep`: `None` when it stops, else the count left and the indices, unchanged after the last
+item and advanced otherwise. An advance returns `Ok false` (so neither the `unreachable!` nor the
+`debug_assert` on `wrapped` fires) and the next state satisfies the invariant again. -/
+theorem iterStep_final {α : Type} (shape idx : Slice Std.Usize) (remaining : Std.Usize)
+    (L : PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal.Layout shape.length)
+    (axisCoord : Fin shape.length → ℕ → α) (s : LocalGridIterState shape.length)
+    (hr : remaining.val = s.remaining)
+    (hext : L.memExt = fun a : Fin shape.length => (vals shape).getD a 0)
+    (hidx : s.memIdx = fun a : Fin shape.length => (vals idx).getD a 0)
+    (hlen : shape.length = idx.length)
+    (hinv : remaining.val ≠ 0 →
+      (∀ a < shape.length, (vals idx).getD a 0 < (vals shape).getD a 0) ∧
+      finColOff shape.length (fun a => (vals shape).getD a 0) (fun a => (vals idx).getD a 0) +
+        remaining.val = ∏ a : Fin shape.length, (vals shape).getD a 0) :
+    ∃ o, grid_step remaining = ok o ∧
+      match o with
+      | none => iterStep L axisCoord s = none
+      | some (left, false) => left.val = 0 ∧
+          (iterStep L axisCoord s).map Prod.snd = some ⟨s.memIdx, left.val⟩
+      | some (left, true) => ∃ idx',
+          advance_memory_indices shape idx = ok (.Ok false, idx') ∧ idx'.length = idx.length ∧
+          (iterStep L axisCoord s).map Prod.snd =
+            some ⟨fun a : Fin shape.length => (vals idx').getD a 0, left.val⟩ ∧
+          (left.val ≠ 0 →
+            (∀ a < shape.length, (vals idx').getD a 0 < (vals shape).getD a 0) ∧
+            finColOff shape.length (fun a => (vals shape).getD a 0)
+              (fun a => (vals idx').getD a 0) + left.val =
+              ∏ a : Fin shape.length, (vals shape).getD a 0) := by
+  obtain ⟨o, ho, hspec⟩ := grid_step_spec remaining
+  refine ⟨o, ho, ?_⟩
+  match o, hspec with
+  | none, h0 => simp [iterStep, ← hr, h0]
+  | some (left, false), ⟨h0, hl, hadv⟩ =>
+    have hl0 : left.val = 0 := by simpa using hadv
+    refine ⟨hl0, ?_⟩
+    simp [iterStep, ← hr, h0, show remaining.val - 1 = 0 by omega, hl0]
+  | some (left, true), ⟨h0, hl, hadv⟩ =>
+    have hl0 : left.val ≠ 0 := by simpa using hadv
+    obtain ⟨hvalid, hoff⟩ := hinv h0
+    obtain ⟨w, idx', hami, hl', hmodel, hout, hwrap⟩ :=
+      advance_memory_indices_refines_spec shape idx hlen
+        (fun a ha => ⟨Nat.zero_lt_of_lt (hvalid a ha), hvalid a ha⟩)
+    have hc : ∀ j : Fin shape.length, (vals idx).getD j 0 < (vals shape).getD j 0 :=
+      fun j => hvalid j j.isLt
+    have hnext : finColOff shape.length (fun a => (vals shape).getD a 0)
+        (fun a => (vals idx).getD a 0) + 1 < ∏ a : Fin shape.length, (vals shape).getD a 0 := by
+      omega
+    have hw : w = false := by
+      cases w
+      · rfl
+      · have hlast := hwrap.mp rfl
+        have := finColOff_all_last shape.length (fun a => (vals shape).getD a 0)
+          (fun a => (vals idx).getD a 0) (fun a => by have := hlast a a.isLt; have := hc a; omega)
+        omega
+    subst hw
+    obtain ⟨hb', hoff', -⟩ := advanceOuter_spec shape.length (fun a => (vals shape).getD a 0)
+      (fun _ => 0) ⟨fun a => (vals idx).getD a 0, 0⟩ 0 hc hnext (by simp)
+    rw [hout] at hb' hoff'
+    refine ⟨idx', hami, by omega, ?_, fun _ => ⟨fun a ha => hb' ⟨a, ha⟩, ?_⟩⟩
+    · simp only [iterStep, ← hr, h0, show remaining.val - 1 ≠ 0 by omega, ↓reduceIte,
+        Option.map_some, hl, hext, hidx]
+      rw [← hmodel]
+    · simp only at hoff'
+      omega
 
 end PencilSpec.Impl.Array.Layout.IndexWalk
