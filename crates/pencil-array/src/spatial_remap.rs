@@ -24,8 +24,8 @@ use crate::{
     },
     geometry::column_major_offset,
     preflight::{WORD_CHUNK, agree_header, agree_preflight, agree_words},
-    scalar_kernel::{affine_coordinate_axis, partition_owner as kernel_partition_owner},
-    spatial_remap_kernel::{self, SpatialRemapKernelError, sign_word},
+    scalar_kernel::{self, partition_owner as kernel_partition_owner},
+    spatial_remap_kernel::{self, RequestRoute, SpatialRemapKernelError, sign_word},
 };
 
 const DESCRIPTOR_SCHEMA: u64 = 2;
@@ -113,13 +113,6 @@ pub enum SpatialRemapError {
     /// A topology operation failed while preparing the remap.
     #[error(transparent)]
     Topology(#[from] TopologyError),
-}
-
-#[derive(Clone, Copy)]
-struct RequestRoute {
-    owner: usize,
-    global_index: u64,
-    destination_offset: usize,
 }
 
 struct OwnerRoutes {
@@ -723,11 +716,8 @@ fn affine_coordinate<const N: usize>(
     offsets: &[i128; N],
 ) -> Result<[usize; N], SpatialRemapError> {
     let mut source = [0usize; N];
-    for axis in 0..N {
-        source[axis] =
-            affine_coordinate_axis(destination[axis], shape[axis], signs[axis], offsets[axis])
-                .map_err(|_| SpatialRemapError::StructuralInconsistency)?;
-    }
+    scalar_kernel::affine_coordinate(&destination, &shape, signs, offsets, &mut source)
+        .map_err(|_| SpatialRemapError::StructuralInconsistency)?;
     Ok(source)
 }
 
@@ -785,15 +775,15 @@ fn allocate_request_buffers(
     routes: &OwnerRoutes,
     receive_len: usize,
 ) -> Result<RequestBuffers, SpatialRemapError> {
-    let mut send_indices = reserve_vec(routes.entries.len().max(1), "request send buffer")?;
-    let mut destination_offsets = reserve_vec(routes.entries.len(), "destination request indices")?;
-    for entry in &routes.entries {
-        send_indices.push(entry.global_index);
-        destination_offsets.push(entry.destination_offset);
-    }
-    if send_indices.is_empty() {
-        send_indices.push(0);
-    }
+    let len = routes.entries.len();
+    let mut send_indices = filled_vec(len.max(1), 0u64, "request send buffer")?;
+    let mut destination_offsets = filled_vec(len, 0usize, "destination request indices")?;
+    spatial_remap_kernel::fill_request_buffers(
+        &routes.entries,
+        &mut send_indices,
+        &mut destination_offsets,
+    )
+    .map_err(kernel_error)?;
     let receive_indices = filled_vec(receive_len.max(1), 0u64, "request receive buffer")?;
     Ok(RequestBuffers {
         send_indices,

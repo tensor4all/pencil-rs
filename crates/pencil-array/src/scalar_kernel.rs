@@ -1,4 +1,5 @@
-//! Standalone partition and periodic affine coordinate kernels (`PencilSpec.Impl.ScalarKernel`).
+//! Standalone partition, periodic affine coordinate and checked integer sum kernels
+//! (`PencilSpec.Impl.ScalarKernel`).
 
 pub enum PartitionKernelError {
     ZeroPartitions,
@@ -8,6 +9,7 @@ pub enum PartitionKernelError {
 pub enum AffineKernelError {
     InvalidExtent,
     InvalidSign,
+    LengthMismatch,
 }
 
 /// Computes the half-open floor-rule range `(start, end)` owned by `coordinate` when
@@ -66,6 +68,29 @@ pub fn affine_coordinate_axis(
     Ok(rem_euclid_pos(signed + rem_euclid_pos(offset, e)?, e)? as usize)
 }
 
+/// Maps every axis of `destination` with [`affine_coordinate_axis`] into `source`, stopping at
+/// the first failing axis. All five slices must have the same length.
+pub fn affine_coordinate(
+    destination: &[usize],
+    shape: &[usize],
+    signs: &[i8],
+    offsets: &[i128],
+    source: &mut [usize],
+) -> Result<(), AffineKernelError> {
+    let len = source.len();
+    if destination.len() != len || shape.len() != len || signs.len() != len || offsets.len() != len
+    {
+        return Err(AffineKernelError::LengthMismatch);
+    }
+    let mut axis = 0;
+    while axis < len {
+        source[axis] =
+            affine_coordinate_axis(destination[axis], shape[axis], signs[axis], offsets[axis])?;
+        axis += 1;
+    }
+    Ok(())
+}
+
 /// Finds the unique partition coordinate in `0..parts` whose floor-rule range contains `index`,
 /// using binary search over [`partition_range_bounds`].
 pub fn partition_owner(
@@ -93,4 +118,52 @@ pub fn partition_owner(
         }
     }
     Err(PartitionKernelError::CoordinateOutOfBounds)
+}
+
+/// `acc + value`, or `None` when the `i32` sum overflows.
+#[inline]
+pub fn checked_add_i32(acc: i32, value: i32) -> Option<i32> {
+    acc.checked_add(value)
+}
+
+/// `acc + value`, or `None` when the `i64` sum overflows.
+#[inline]
+pub fn checked_add_i64(acc: i64, value: i64) -> Option<i64> {
+    acc.checked_add(value)
+}
+
+/// Sums `values` from zero in order with [`checked_add_i32`]; `None` at the first overflowing
+/// step, even when the full sum would fit.
+// Pinned Aeneas does not model `?` on `Option`.
+#[allow(clippy::question_mark)]
+#[inline]
+pub fn checked_sum_i32(values: &[i32]) -> Option<i32> {
+    let mut sum = 0i32;
+    let mut i = 0;
+    while i < values.len() {
+        sum = match checked_add_i32(sum, values[i]) {
+            Some(next) => next,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(sum)
+}
+
+/// Sums `values` from zero in order with [`checked_add_i64`]; `None` at the first overflowing
+/// step, even when the full sum would fit.
+// Pinned Aeneas does not model `?` on `Option`.
+#[allow(clippy::question_mark)]
+#[inline]
+pub fn checked_sum_i64(values: &[i64]) -> Option<i64> {
+    let mut sum = 0i64;
+    let mut i = 0;
+    while i < values.len() {
+        sum = match checked_add_i64(sum, values[i]) {
+            Some(next) => next,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(sum)
 }

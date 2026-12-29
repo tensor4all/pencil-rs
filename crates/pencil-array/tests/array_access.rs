@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use mpi::traits::*;
 use pencil_array::{
-    AxisPermutation, ExtraShape, LocalGrid, MpiTopology, Pencil, PencilArray, PencilArrayView,
+    AxisPermutation, ExtraShape, LocalGrid, LocalGridError, MpiTopology, Pencil, PencilArray,
+    PencilArrayView,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -321,9 +322,18 @@ fn global_access_and_local_grid_are_local_and_follow_memory_order() {
     let axes3_refs = std::array::from_fn(|axis| axes3[axis].as_slice());
     let grid3 = pencil3.local_grid(axes3_refs).unwrap();
     assert_grid(pencil3.as_ref(), &grid3);
+    // Axes 1 and 2 are both short; the first one is reported.
     let mut bad_axes3 = axes3_refs;
     bad_axes3[1] = &axes3[1][..axes3[1].len() - 1];
-    assert!(pencil3.local_grid(bad_axes3).is_err());
+    bad_axes3[2] = &axes3[2][..0];
+    assert_eq!(
+        pencil3.local_grid(bad_axes3).unwrap_err(),
+        LocalGridError::AxisLengthMismatch {
+            axis: 1,
+            expected: global3[1],
+            actual: global3[1] - 1,
+        }
+    );
 
     let pencil4 = Pencil::<4, 2>::new_permuted(
         Arc::clone(&MpiTopology::<2>::new(&world, grid2).unwrap()),

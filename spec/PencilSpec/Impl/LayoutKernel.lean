@@ -35,7 +35,7 @@ inductive LayoutKernelError where
 | LengthMismatch : LayoutKernelError
 
 /-- [layout_kernel::contains_zero]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 43:4-50:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 56:4-63:1 -/
 @[rust_loop_body]
 def contains_zero_loop.body
   (values : Slice Std.Usize) (i : Std.Usize) :
@@ -52,7 +52,7 @@ def contains_zero_loop.body
   else ok (done false)
 
 /-- [layout_kernel::contains_zero]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 43:4-50:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 56:4-63:1 -/
 @[rust_loop]
 def contains_zero_loop
   (values : Slice Std.Usize) (i : Std.Usize) : Result Bool := do
@@ -61,7 +61,7 @@ def contains_zero_loop
     i
 
 /-- [layout_kernel::contains_zero]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 41:0-50:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 54:0-63:1 -/
 @[reducible]
 def contains_zero (values : Slice Std.Usize) : Result Bool := do
   contains_zero_loop values 0#usize
@@ -110,8 +110,28 @@ def checked_product
   then ok (core.result.Result.Ok 0#usize)
   else checked_product_loop values 1#usize 0#usize
 
+/-- [layout_kernel::block_count]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 42:0-51:1
+    Visibility: public -/
+def block_count
+  (local_shape : Slice Std.Usize) (extra_count : Std.Usize) :
+  Result (core.result.Result (Std.Usize × Std.Usize) LayoutKernelError)
+  := do
+  let r ← checked_product local_shape
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let o ← lift (Usize.checked_mul val extra_count)
+    match o with
+    | none => ok (core.result.Result.Err LayoutKernelError.SizeOverflow)
+    | some count => ok (core.result.Result.Ok (val, count))
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (Std.Usize × Std.Usize) (core.convert.FromSame LayoutKernelError)
+      residual
+
 /-- [layout_kernel::column_major_offset]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-90:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-103:1
     Visibility: public -/
 @[rust_loop_body]
 def column_major_offset_loop.body
@@ -153,7 +173,7 @@ def column_major_offset_loop.body
   else ok (done (core.result.Result.Ok offset))
 
 /-- [layout_kernel::column_major_offset]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-90:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-103:1
     Visibility: public -/
 @[rust_loop]
 def column_major_offset_loop
@@ -167,7 +187,7 @@ def column_major_offset_loop
     (offset, stride, axis)
 
 /-- [layout_kernel::column_major_offset]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 53:0-90:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 66:0-103:1
     Visibility: public -/
 def column_major_offset
   (shape : Slice Std.Usize) (indices : Slice Std.Usize) :
@@ -183,7 +203,7 @@ def column_major_offset
   else column_major_offset_loop shape indices 0#usize 1#usize 0#usize
 
 /-- [layout_kernel::write_strides]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 100:4-109:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 113:4-122:1
     Visibility: public -/
 @[rust_loop_body]
 def write_strides_loop.body
@@ -209,7 +229,7 @@ def write_strides_loop.body
   else ok (done (core.result.Result.Ok (), out))
 
 /-- [layout_kernel::write_strides]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 100:4-109:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 113:4-122:1
     Visibility: public -/
 @[rust_loop]
 def write_strides_loop
@@ -222,7 +242,7 @@ def write_strides_loop
     (out, stride, i)
 
 /-- [layout_kernel::write_strides]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 94:0-109:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 107:0-122:1
     Visibility: public -/
 def write_strides
   (dims : Slice Std.Usize) (out : Slice Std.Usize) :
@@ -235,7 +255,7 @@ def write_strides
   else write_strides_loop dims out 1#usize 0#usize
 
 /-- [layout_kernel::validate_extents]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-133:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-146:1
     Visibility: public -/
 @[rust_loop_body]
 def validate_extents_loop.body
@@ -260,7 +280,7 @@ def validate_extents_loop.body
   else ok (done (core.result.Result.Ok ()))
 
 /-- [layout_kernel::validate_extents]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-133:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-146:1
     Visibility: public -/
 @[rust_loop]
 def validate_extents_loop
@@ -272,7 +292,7 @@ def validate_extents_loop
     axis
 
 /-- [layout_kernel::validate_extents]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 112:0-133:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 125:0-146:1
     Visibility: public -/
 def validate_extents
   (input : Slice Std.Usize) (output : Slice Std.Usize) :
@@ -288,7 +308,7 @@ def validate_extents
   else validate_extents_loop input output 0#usize
 
 /-- [layout_kernel::broadcast_linear_sum]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-180:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-193:1 -/
 @[rust_loop_body]
 def broadcast_linear_sum_loop.body
   (out : Std.Usize) (output_dims : Slice Std.Usize) (dims : Slice Std.Usize)
@@ -330,7 +350,7 @@ def broadcast_linear_sum_loop.body
   else ok (done (core.result.Result.Ok linear))
 
 /-- [layout_kernel::broadcast_linear_sum]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-180:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-193:1 -/
 @[rust_loop]
 def broadcast_linear_sum_loop
   (out : Std.Usize) (output_dims : Slice Std.Usize) (dims : Slice Std.Usize)
@@ -344,7 +364,7 @@ def broadcast_linear_sum_loop
     (linear, axis)
 
 /-- [layout_kernel::broadcast_linear_sum]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 152:0-180:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 165:0-193:1 -/
 @[reducible]
 def broadcast_linear_sum
   (out : Std.Usize) (output_dims : Slice Std.Usize) (dims : Slice Std.Usize)
@@ -355,7 +375,7 @@ def broadcast_linear_sum
     0#usize
 
 /-- [layout_kernel::broadcast_linear_index]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 136:0-148:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 149:0-161:1
     Visibility: public -/
 def broadcast_linear_index
   (out : Std.Usize) (output_dims : Slice Std.Usize) (dims : Slice Std.Usize)
@@ -377,7 +397,7 @@ def broadcast_linear_index
       else broadcast_linear_sum out output_dims dims strides output_strides
 
 /-- [layout_kernel::zero_prefix]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 250:4-253:5 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 263:4-266:5 -/
 @[rust_loop_body]
 def zero_prefix_loop.body
   («end» : Std.Usize) (memory_indices : Slice Std.Usize) (axis : Std.Usize) :
@@ -391,7 +411,7 @@ def zero_prefix_loop.body
   else ok (done memory_indices)
 
 /-- [layout_kernel::zero_prefix]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 250:4-253:5 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 263:4-266:5 -/
 @[rust_loop]
 def zero_prefix_loop
   (memory_indices : Slice Std.Usize) («end» : Std.Usize) (axis : Std.Usize) :
@@ -403,7 +423,7 @@ def zero_prefix_loop
     (memory_indices, axis)
 
 /-- [layout_kernel::zero_prefix]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 248:0-254:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 261:0-267:1 -/
 @[reducible]
 def zero_prefix
   (memory_indices : Slice Std.Usize) («end» : Std.Usize) :
@@ -412,7 +432,7 @@ def zero_prefix
   zero_prefix_loop memory_indices «end» 0#usize
 
 /-- [layout_kernel::carry_position]: loop body 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-245:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-258:1 -/
 @[rust_loop_body]
 def carry_position_loop.body
   (memory_shape : Slice Std.Usize) (memory_indices : Slice Std.Usize)
@@ -441,7 +461,7 @@ def carry_position_loop.body
   else ok (done (core.result.Result.Ok axis))
 
 /-- [layout_kernel::carry_position]: loop 0:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-245:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-258:1 -/
 @[rust_loop]
 def carry_position_loop
   (memory_shape : Slice Std.Usize) (memory_indices : Slice Std.Usize)
@@ -453,7 +473,7 @@ def carry_position_loop
     axis
 
 /-- [layout_kernel::carry_position]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 221:0-245:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 234:0-258:1 -/
 @[reducible]
 def carry_position
   (memory_shape : Slice Std.Usize) (memory_indices : Slice Std.Usize) :
@@ -462,7 +482,7 @@ def carry_position
   carry_position_loop memory_shape memory_indices 0#usize
 
 /-- [layout_kernel::step_first_axis]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 206:0-216:1 -/
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 219:0-229:1 -/
 def step_first_axis
   (memory_shape : Slice Std.Usize) (memory_indices : Slice Std.Usize) :
   Result (Bool × (Slice Std.Usize))
@@ -485,7 +505,7 @@ def step_first_axis
     else ok (false, memory_indices)
 
 /-- [layout_kernel::advance_memory_indices]:
-    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 185:0-201:1
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 198:0-214:1
     Visibility: public -/
 def advance_memory_indices
   (memory_shape : Slice Std.Usize) (memory_indices : Slice Std.Usize) :
@@ -523,5 +543,111 @@ def advance_memory_indices
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             Bool (core.convert.FromSame LayoutKernelError) residual
         ok (r1, memory_indices1)
+
+/-- [layout_kernel::first_length_mismatch]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 278:4-285:1
+    Visibility: public -/
+@[rust_loop_body]
+def first_length_mismatch_loop.body
+  (expected : Slice Std.Usize) (actual : Slice Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow Std.Usize (Option Std.Usize))
+  := do
+  let i := Slice.len expected
+  if axis < i
+  then
+    let i1 ← Slice.index_usize expected axis
+    let i2 ← Slice.index_usize actual axis
+    if i1 != i2
+    then ok (done (some axis))
+    else let axis1 ← axis + 1#usize
+         ok (cont axis1)
+  else ok (done none)
+
+/-- [layout_kernel::first_length_mismatch]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 278:4-285:1
+    Visibility: public -/
+@[rust_loop]
+def first_length_mismatch_loop
+  (expected : Slice Std.Usize) (actual : Slice Std.Usize) (axis : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun axis1 => first_length_mismatch_loop.body expected actual axis1)
+    axis
+
+/-- [layout_kernel::first_length_mismatch]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 270:0-285:1
+    Visibility: public -/
+def first_length_mismatch
+  (expected : Slice Std.Usize) (actual : Slice Std.Usize) :
+  Result (core.result.Result (Option Std.Usize) LayoutKernelError)
+  := do
+  let i := Slice.len expected
+  let i1 := Slice.len actual
+  if i != i1
+  then ok (core.result.Result.Err LayoutKernelError.LengthMismatch)
+  else
+    let o ← first_length_mismatch_loop expected actual 0#usize
+    ok (core.result.Result.Ok o)
+
+/-- [layout_kernel::advance_last_axis_first]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-307:1
+    Visibility: public -/
+@[rust_loop_body]
+def advance_last_axis_first_loop.body
+  (grid : Slice Std.Usize) (coordinates : Slice Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Bool × (Slice
+    Std.Usize)))
+  := do
+  if axis > 0#usize
+  then
+    let axis1 ← axis - 1#usize
+    let i ← Slice.index_usize grid axis1
+    if i > 1#usize
+    then
+      let i1 ← Slice.index_usize coordinates axis1
+      let i2 ← i - 1#usize
+      if i1 < i2
+      then
+        let i3 ← i1 + 1#usize
+        let coordinates1 ← Slice.update coordinates axis1 i3
+        ok (done (true, coordinates1))
+      else
+        let s ← Slice.update coordinates axis1 0#usize
+        ok (cont (s, axis1))
+    else let s ← Slice.update coordinates axis1 0#usize
+         ok (cont (s, axis1))
+  else ok (done (false, coordinates))
+
+/-- [layout_kernel::advance_last_axis_first]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 1:0-307:1
+    Visibility: public -/
+@[rust_loop]
+def advance_last_axis_first_loop
+  (coordinates : Slice Std.Usize) (grid : Slice Std.Usize) (axis : Std.Usize) :
+  Result (Bool × (Slice Std.Usize))
+  := do
+  loop
+    (fun (coordinates1, axis1) => advance_last_axis_first_loop.body grid
+      coordinates1 axis1)
+    (coordinates, axis)
+
+/-- [layout_kernel::advance_last_axis_first]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 289:0-307:1
+    Visibility: public -/
+def advance_last_axis_first
+  (coordinates : Slice Std.Usize) (grid : Slice Std.Usize) :
+  Result ((core.result.Result Bool LayoutKernelError) × (Slice Std.Usize))
+  := do
+  let i := Slice.len coordinates
+  let i1 := Slice.len grid
+  if i != i1
+  then
+    ok (core.result.Result.Err LayoutKernelError.LengthMismatch, coordinates)
+  else
+    let axis := Slice.len coordinates
+    let (b, coordinates1) ←
+      advance_last_axis_first_loop coordinates grid axis
+    ok (core.result.Result.Ok b, coordinates1)
 
 end PencilSpec.Impl.LayoutKernel

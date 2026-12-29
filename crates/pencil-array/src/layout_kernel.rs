@@ -37,6 +37,19 @@ pub fn checked_product(values: &[usize]) -> Result<usize, LayoutKernelError> {
     Ok(product)
 }
 
+/// One rank's gather block: the product of its local spatial extents and that product times
+/// `extra_count`.
+pub fn block_count(
+    local_shape: &[usize],
+    extra_count: usize,
+) -> Result<(usize, usize), LayoutKernelError> {
+    let spatial = checked_product(local_shape)?;
+    match spatial.checked_mul(extra_count) {
+        Some(count) => Ok((spatial, count)),
+        None => Err(LayoutKernelError::SizeOverflow),
+    }
+}
+
 // Early-returning loop kept separate for Aeneas extraction.
 fn contains_zero(values: &[usize]) -> bool {
     let mut i = 0usize;
@@ -251,4 +264,44 @@ fn zero_prefix(memory_indices: &mut [usize], end: usize) {
         memory_indices[axis] = 0;
         axis += 1;
     }
+}
+
+/// The first axis whose `actual` length differs from its `expected` length, or `None`.
+pub fn first_length_mismatch(
+    expected: &[usize],
+    actual: &[usize],
+) -> Result<Option<usize>, LayoutKernelError> {
+    if expected.len() != actual.len() {
+        return Err(LayoutKernelError::LengthMismatch);
+    }
+    let mut axis = 0usize;
+    while axis < expected.len() {
+        if expected[axis] != actual[axis] {
+            return Ok(Some(axis));
+        }
+        axis += 1;
+    }
+    Ok(None)
+}
+
+/// Steps `coordinates` to the next process coordinate with the last axis fastest, wrapping each
+/// full axis to zero. `false` when every axis wrapped.
+pub fn advance_last_axis_first(
+    coordinates: &mut [usize],
+    grid: &[usize],
+) -> Result<bool, LayoutKernelError> {
+    if coordinates.len() != grid.len() {
+        return Err(LayoutKernelError::LengthMismatch);
+    }
+    let mut axis = coordinates.len();
+    while axis > 0 {
+        axis -= 1;
+        // `grid[axis] > 1` keeps the test free of overflow: `coordinates[axis] + 1 < grid[axis]`.
+        if grid[axis] > 1 && coordinates[axis] < grid[axis] - 1 {
+            coordinates[axis] += 1;
+            return Ok(true);
+        }
+        coordinates[axis] = 0;
+    }
+    Ok(false)
 }

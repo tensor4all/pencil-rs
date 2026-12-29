@@ -5,7 +5,8 @@ use mpi::traits::*;
 use super::{PencilArrayView, PencilArrayViewMut};
 use crate::{
     ArrayError, AxisPermutation, ExtraShape, LocalTransposeError, LocalTransposePlan,
-    ManyPencilArray, MpiTopology, Pencil, PointToPointTransposePlan, TransposeWorkspace,
+    ManyPencilArray, MpiTopology, Pencil, PointToPointTransposePlan, TransposeError,
+    TransposeWorkspace,
     point_to_point_transpose::{test_trace_event, test_trace_finish, test_trace_start},
 };
 
@@ -225,7 +226,8 @@ fn check_packed_self(topology: &Arc<MpiTopology<1>>) {
         let mut ws =
             TransposeWorkspace::from_vecs(vec![-1; req.send_len], vec![-2; req.receive_len]);
         let mut array =
-            ManyPencilArray::from_elem(vec![src.clone(), dst.clone()], 0, extra, 0_i32).unwrap();
+            ManyPencilArray::from_elem(vec![src.clone(), dst.clone()], 0, extra.clone(), 0_i32)
+                .unwrap();
         let values = |x: usize, y: usize, b: usize| (1 + x + 3 * y + 15 * b) as i32;
         let source: Vec<_> = (0..batch)
             .flat_map(|b| (0..5).flat_map(move |y| xs.clone().map(move |x| values(x, y, b))))
@@ -241,9 +243,29 @@ fn check_packed_self(topology: &Arc<MpiTopology<1>>) {
             .unwrap()
             .as_mut_slice()
             .copy_from_slice(&source);
+        // Rank 0 fails its own reservation; the others see the agreed peer failure.
+        let reservation_error = if rank == 0 {
+            TransposeError::PreparationFailed
+        } else {
+            TransposeError::CollectivePreconditionFailed
+        };
         POST_TRACE.with_borrow_mut(Vec::clear);
+        let mut out = vec![-3; expected.len()];
         FAIL_RESERVATION.set(rank == 0);
-        assert!(plan.execute_in_place(&mut array, &mut ws).is_err());
+        assert_eq!(
+            plan.execute_views(
+                array.active_view().unwrap(),
+                PencilArrayViewMut::new(&dst, &extra, &mut out).unwrap(),
+                &mut ws,
+            ),
+            Err(reservation_error.clone())
+        );
+        assert!(out.iter().all(|&x| x == -3));
+        FAIL_RESERVATION.set(rank == 0);
+        assert_eq!(
+            plan.execute_in_place(&mut array, &mut ws),
+            Err(reservation_error)
+        );
         assert!(POST_TRACE.take().is_empty());
         assert_eq!(array.active_view().unwrap().as_slice(), source);
         assert!(ws.send_buffer.iter().all(|&x| x == -1));

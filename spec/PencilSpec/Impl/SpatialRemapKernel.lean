@@ -28,15 +28,110 @@ inductive SpatialRemapKernelError where
 | MpiCountOverflow : SpatialRemapKernelError
 | UnsupportedDatatype : SpatialRemapKernelError
 
+/-- [spatial_remap_kernel::RequestRoute]
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 13:0-17:1
+    Visibility: public -/
+structure RequestRoute where
+  owner : Std.Usize
+  global_index : Std.U64
+  destination_offset : Std.Usize
+
+/-- [spatial_remap_kernel::{impl core::clone::Clone for spatial_remap_kernel::RequestRoute}::clone]:
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 12:9-12:14
+    Visibility: public -/
+def RequestRoute.Insts.CoreCloneClone.clone
+  (self : RequestRoute) : Result RequestRoute := do
+  ok self
+
+/-- Trait implementation: [spatial_remap_kernel::{impl core::clone::Clone for spatial_remap_kernel::RequestRoute}]
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 12:9-12:14 -/
+@[reducible]
+def RequestRoute.Insts.CoreCloneClone : core.clone.Clone RequestRoute := {
+  clone := RequestRoute.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [spatial_remap_kernel::{impl core::marker::Copy for spatial_remap_kernel::RequestRoute}]
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 12:16-12:20 -/
+@[reducible]
+def RequestRoute.Insts.CoreMarkerCopy : core.marker.Copy RequestRoute := {
+  cloneInst := RequestRoute.Insts.CoreCloneClone
+}
+
+/-- [spatial_remap_kernel::fill_request_buffers]: loop body 0:
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 34:4-38:5
+    Visibility: public -/
+@[rust_loop_body]
+def fill_request_buffers_loop.body
+  (routes : Slice RequestRoute) (len : Std.Usize)
+  (send_indices : Slice Std.U64) (destination_offsets : Slice Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U64) × (Slice Std.Usize) × Std.Usize)
+    ((Slice Std.U64) × (Slice Std.Usize)))
+  := do
+  if i < len
+  then
+    let rr ← Slice.index_usize routes i
+    let s ← Slice.update send_indices i rr.global_index
+    let s1 ← Slice.update destination_offsets i rr.destination_offset
+    let i1 ← i + 1#usize
+    ok (cont (s, s1, i1))
+  else ok (done (send_indices, destination_offsets))
+
+/-- [spatial_remap_kernel::fill_request_buffers]: loop 0:
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 34:4-38:5
+    Visibility: public -/
+@[rust_loop]
+def fill_request_buffers_loop
+  (routes : Slice RequestRoute) (send_indices : Slice Std.U64)
+  (destination_offsets : Slice Std.Usize) (len : Std.Usize) (i : Std.Usize) :
+  Result ((Slice Std.U64) × (Slice Std.Usize))
+  := do
+  loop
+    (fun (send_indices1, destination_offsets1, i1) =>
+      fill_request_buffers_loop.body routes len send_indices1
+      destination_offsets1 i1)
+    (send_indices, destination_offsets, i)
+
+/-- [spatial_remap_kernel::fill_request_buffers]:
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 23:0-40:1
+    Visibility: public -/
+def fill_request_buffers
+  (routes : Slice RequestRoute) (send_indices : Slice Std.U64)
+  (destination_offsets : Slice Std.Usize) :
+  Result ((core.result.Result Unit SpatialRemapKernelError) × (Slice Std.U64)
+    × (Slice Std.Usize))
+  := do
+  let len := Slice.len routes
+  let padded ← if len = 0#usize
+                 then ok 1#usize
+                 else ok len
+  let i := Slice.len send_indices
+  if i != padded
+  then
+    ok (core.result.Result.Err SpatialRemapKernelError.StructuralInconsistency,
+      send_indices, destination_offsets)
+  else
+    let i1 := Slice.len destination_offsets
+    if i1 != len
+    then
+      ok (core.result.Result.Err
+        SpatialRemapKernelError.StructuralInconsistency, send_indices,
+        destination_offsets)
+    else
+      let (send_indices1, destination_offsets1) ←
+        fill_request_buffers_loop routes send_indices destination_offsets len
+          0#usize
+      ok (core.result.Result.Ok (), send_indices1, destination_offsets1)
+
 /-- [spatial_remap_kernel::sign_word]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 11:0-13:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 43:0-45:1
     Visibility: public -/
 def sign_word (sign : Std.I8) : Result Std.U64 := do
   let i ← lift (IScalar.hcast .U8 sign)
   ok (UScalar.cast .U64 i)
 
 /-- [spatial_remap_kernel::write_digits]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 55:4-60:5 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 87:4-92:5 -/
 @[rust_loop_body]
 def write_digits_loop.body
   (shape : Slice Std.Usize) (out : Slice Std.Usize) (remainder : Std.Usize)
@@ -56,7 +151,7 @@ def write_digits_loop.body
   else ok (done out)
 
 /-- [spatial_remap_kernel::write_digits]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 55:4-60:5 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 87:4-92:5 -/
 @[rust_loop]
 def write_digits_loop
   (shape : Slice Std.Usize) (out : Slice Std.Usize) (remainder : Std.Usize)
@@ -69,7 +164,7 @@ def write_digits_loop
     (out, remainder, axis)
 
 /-- [spatial_remap_kernel::write_digits]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 52:0-61:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 84:0-93:1 -/
 @[reducible]
 def write_digits
   (value : Std.Usize) (shape : Slice Std.Usize) (out : Slice Std.Usize) :
@@ -78,7 +173,7 @@ def write_digits
   write_digits_loop shape out value 0#usize
 
 /-- [spatial_remap_kernel::radix_fits]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 40:4-49:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 72:4-81:1 -/
 @[rust_loop_body]
 def radix_fits_loop.body
   (shape : Slice Std.Usize) (remainder : Std.Usize) (axis : Std.Usize) :
@@ -97,7 +192,7 @@ def radix_fits_loop.body
   else ok (done (remainder = 0#usize))
 
 /-- [spatial_remap_kernel::radix_fits]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 40:4-49:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 72:4-81:1 -/
 @[rust_loop]
 def radix_fits_loop
   (shape : Slice Std.Usize) (remainder : Std.Usize) (axis : Std.Usize) :
@@ -108,14 +203,14 @@ def radix_fits_loop
     (remainder, axis)
 
 /-- [spatial_remap_kernel::radix_fits]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 37:0-49:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 69:0-81:1 -/
 @[reducible]
 def radix_fits
   (value : Std.Usize) (shape : Slice Std.Usize) : Result Bool := do
   radix_fits_loop shape value 0#usize
 
 /-- [spatial_remap_kernel::decode_local_logical]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 18:0-32:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 50:0-64:1
     Visibility: public -/
 def decode_local_logical
   (logical_linear : Std.Usize) (local_len : Std.Usize)
@@ -145,7 +240,7 @@ def decode_local_logical
           SpatialRemapKernelError.StructuralInconsistency, out)
 
 /-- [spatial_remap_kernel::decode_global_coordinate]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 66:0-76:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 98:0-108:1
     Visibility: public -/
 def decode_global_coordinate
   (global_index : Std.U64) (global_len : Std.Usize)
@@ -163,7 +258,7 @@ def decode_global_coordinate
     decode_local_logical i1 global_len global_shape out
 
 /-- [spatial_remap_kernel::memory_offset]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-157:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-189:1 -/
 @[rust_loop_body]
 def memory_offset_loop.body
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
@@ -210,7 +305,7 @@ def memory_offset_loop.body
   else ok (done (core.result.Result.Ok offset))
 
 /-- [spatial_remap_kernel::memory_offset]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-157:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-189:1 -/
 @[rust_loop]
 def memory_offset_loop
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
@@ -224,7 +319,7 @@ def memory_offset_loop
     (offset, stride, pos)
 
 /-- [spatial_remap_kernel::memory_offset]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 124:0-157:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 156:0-189:1 -/
 @[reducible]
 def memory_offset
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
@@ -235,7 +330,7 @@ def memory_offset
     1#usize 0#usize
 
 /-- [spatial_remap_kernel::inside_box_with_axes]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 111:4-119:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 143:4-151:1 -/
 @[rust_loop_body]
 def inside_box_with_axes_loop.body
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
@@ -262,7 +357,7 @@ def inside_box_with_axes_loop.body
   else ok (done true)
 
 /-- [spatial_remap_kernel::inside_box_with_axes]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 111:4-119:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 143:4-151:1 -/
 @[rust_loop]
 def inside_box_with_axes_loop
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
@@ -276,7 +371,7 @@ def inside_box_with_axes_loop
     i
 
 /-- [spatial_remap_kernel::inside_box_with_axes]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 103:0-119:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 135:0-151:1 -/
 def inside_box_with_axes
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
   (local_ends : Slice Std.Usize) (perm_axes : Slice Std.Usize) :
@@ -286,7 +381,7 @@ def inside_box_with_axes
   inside_box_with_axes_loop global local_starts local_ends perm_axes n 0#usize
 
 /-- [spatial_remap_kernel::local_source_offset]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 81:0-100:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 113:0-132:1
     Visibility: public -/
 def local_source_offset
   (global : Slice Std.Usize) (local_starts : Slice Std.Usize)
@@ -327,7 +422,7 @@ def local_source_offset
               SpatialRemapKernelError.StructuralInconsistency)
 
 /-- [spatial_remap_kernel::write_prefix]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-190:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-222:1 -/
 @[rust_loop_body]
 def write_prefix_loop.body
   (counts : Slice Std.I32) (displacements : Slice Std.I32) (total : Std.Usize)
@@ -367,7 +462,7 @@ def write_prefix_loop.body
   else ok (done (core.result.Result.Ok total, displacements))
 
 /-- [spatial_remap_kernel::write_prefix]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-190:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-222:1 -/
 @[rust_loop]
 def write_prefix_loop
   (counts : Slice Std.I32) (displacements : Slice Std.I32) (total : Std.Usize)
@@ -381,7 +476,7 @@ def write_prefix_loop
     (displacements, total, peer)
 
 /-- [spatial_remap_kernel::write_prefix]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 171:0-190:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 203:0-222:1 -/
 @[reducible]
 def write_prefix
   (counts : Slice Std.I32) (displacements : Slice Std.I32) :
@@ -391,7 +486,7 @@ def write_prefix
   write_prefix_loop counts displacements 0#usize 0#usize
 
 /-- [spatial_remap_kernel::prefix_displacements]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 161:0-169:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 193:0-201:1
     Visibility: public -/
 def prefix_displacements
   (counts : Slice Std.I32) (displacements : Slice Std.I32) :
@@ -407,7 +502,7 @@ def prefix_displacements
   else write_prefix counts displacements
 
 /-- [spatial_remap_kernel::partition_end]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-237:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-269:1 -/
 @[rust_loop_body]
 def partition_end_loop.body
   (counts : Slice Std.I32) (displacements : Slice Std.I32)
@@ -452,7 +547,7 @@ def partition_end_loop.body
   else ok (done (core.result.Result.Ok next))
 
 /-- [spatial_remap_kernel::partition_end]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-237:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-269:1 -/
 @[rust_loop]
 def partition_end_loop
   (counts : Slice Std.I32) (displacements : Slice Std.I32)
@@ -465,7 +560,7 @@ def partition_end_loop
     (next, peer)
 
 /-- [spatial_remap_kernel::partition_end]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 209:0-237:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 241:0-269:1 -/
 @[reducible]
 def partition_end
   (counts : Slice Std.I32) (displacements : Slice Std.I32)
@@ -475,7 +570,7 @@ def partition_end
   partition_end_loop counts displacements logical_len 0#usize 0#usize
 
 /-- [spatial_remap_kernel::validate_partition_layout]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 194:0-207:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 226:0-239:1
     Visibility: public -/
 def validate_partition_layout
   (counts : Slice Std.I32) (displacements : Slice Std.I32)
@@ -502,7 +597,7 @@ def validate_partition_layout
         Std.Usize (core.convert.FromSame SpatialRemapKernelError) residual
 
 /-- [spatial_remap_kernel::validate_payload_layout]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 242:0-284:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 274:0-316:1
     Visibility: public -/
 def validate_payload_layout
   (request_receive_counts : Slice Std.I32)
@@ -596,7 +691,7 @@ def validate_payload_layout
                   SpatialRemapKernelError) residual
 
 /-- [spatial_remap_kernel::scale_segment]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 370:0-387:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 402:0-419:1 -/
 def scale_segment
   (count : Std.Usize) (displacement : Std.Usize) (extra_count : Std.Usize) :
   Result (core.result.Result (Std.I32 × Std.I32) SpatialRemapKernelError)
@@ -623,7 +718,7 @@ def scale_segment
           ok (core.result.Result.Ok (i2, i3))
 
 /-- [spatial_remap_kernel::scale_peers]: loop body 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-368:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-400:1 -/
 @[rust_loop_body]
 def scale_peers_loop.body
   (request_receive_counts : Slice Std.I32)
@@ -714,7 +809,7 @@ def scale_peers_loop.body
       receive_counts, receive_displacements))
 
 /-- [spatial_remap_kernel::scale_peers]: loop 0:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-368:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 1:0-400:1 -/
 @[rust_loop]
 def scale_peers_loop
   (request_receive_counts : Slice Std.I32)
@@ -736,7 +831,7 @@ def scale_peers_loop
       peer)
 
 /-- [spatial_remap_kernel::scale_peers]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 331:0-368:1 -/
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 363:0-400:1 -/
 @[reducible]
 def scale_peers
   (request_receive_counts : Slice Std.I32)
@@ -753,7 +848,7 @@ def scale_peers
     receive_counts receive_displacements 0#usize
 
 /-- [spatial_remap_kernel::fill_scaled_payload_layout]:
-    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 290:0-328:1
+    Source: 'crates/pencil-array/src/spatial_remap_kernel.rs', lines 322:0-360:1
     Visibility: public -/
 def fill_scaled_payload_layout
   (request_receive_counts : Slice Std.I32)
