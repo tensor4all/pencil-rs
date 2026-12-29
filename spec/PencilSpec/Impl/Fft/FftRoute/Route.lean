@@ -263,7 +263,7 @@ private lemma route_axes_spec (resolved : List (Fin N)) (hne : resolved ≠ [])
     (hmask : mask.val = List.ofFn fun a : Fin N => decide (a ∈ resolved))
     (hreal : o ≠ none → realAxis.val = (resolved.getLast hne).val) (hout : out.length = N) :
     ∃ r, route_axes mask (kernelOrientation o) realAxis out = ok r ∧
-      ∃ count : Std.Usize, r.1 = .Ok count ∧
+      ∃ count : Std.Usize, r.1 = .Ok count ∧ r.2.length = N ∧ count.val ≤ N ∧
         (vals r.2).take count.val = match o with
           | none => (transverse resolved none).map (·.val)
           | some .r2c =>
@@ -290,8 +290,8 @@ private lemma route_axes_spec (resolved : List (Fin N)) (hne : resolved ≠ [])
       (by rw [show (0#usize : Std.Usize).val = 0 from rfl]; omega))
       as ⟨cnt, o1⟩ ⟨hc, hl1, htk⟩
     wp_ok
-    refine ⟨cnt, rfl, ?_⟩
-    simp only at htk
+    simp only at hc hl1 htk
+    refine ⟨cnt, rfl, by omega, by rw [show (0#usize : Std.Usize).val = 0 from rfl] at hc; omega, ?_⟩
     rw [htk, hp]
     simp
   all_goals
@@ -310,8 +310,8 @@ private lemma route_axes_spec (resolved : List (Fin N)) (hne : resolved ≠ [])
       (by rw [show (1#usize : Std.Usize).val = 1 from rfl, ho1l]; omega))
       as ⟨cnt, o2⟩ ⟨hc, hl2, htk⟩
     wp_ok
-    refine ⟨cnt, rfl, ?_⟩
-    simp only at htk
+    simp only at hc hl2 htk
+    refine ⟨cnt, rfl, by omega, by rw [show (1#usize : Std.Usize).val = 1 from rfl] at hc; omega, ?_⟩
     rw [htk, hp, ho1, vals_set]
     obtain ⟨y, ys, hys⟩ :=
       List.exists_cons_of_length_pos (show 0 < (vals out).length by simp; omega)
@@ -325,43 +325,62 @@ private lemma route_axes_spec (resolved : List (Fin N)) (hne : resolved ≠ [])
     have : o1.val.length ≤ Usize.max := Slice.length_ineq o1
     wp_bind (add_one_val_spec cnt (by omega)) => c1 hc1
     wp_ok
-    refine ⟨c1, rfl, ?_⟩
+    refine ⟨c1, rfl, by simp [ho2, Slice.length]; omega, by omega, ?_⟩
     rw [hc1, ho2, vals_set, list_take_set _ _ _ (by simp; omega), htk, hp]
     simp [List.map_reverse]
 
+/-- The count a `route_axes` call returns is the length of the axes it wrote, so it is at most the
+buffer's length. -/
+private lemma count_eq_length {out : Slice Std.Usize} {count : Std.Usize} {l : List ℕ}
+    (hle : count.val ≤ out.length) (htk : (vals out).take count.val = l) : count.val = l.length := by
+  rw [← htk, List.length_take, vals, List.length_map]
+  exact (Nat.min_eq_left hle).symm
+
 /-- `build_route` passes the request's axis mask (set exactly on the resolved axes), the real
 plan's orientation, its real axis (the last resolved axis) and `[0; N]`, and keeps the first
-`count` axes. -/
+`count` axes: `count` is the number of route axes, at most `N`, so `&axes[..count]` is in
+bounds. -/
 theorem route_axes_routeAxes_final (resolved : List (Fin N)) (hne : resolved ≠ [])
     (o : Option UnifiedBuildRoute.Orientation) (mask : Slice Bool) (realAxis : Std.Usize)
     (out : Slice Std.Usize)
     (hmask : mask.val = List.ofFn fun a : Fin N => decide (a ∈ resolved))
     (hreal : o ≠ none → realAxis.val = (resolved.getLast hne).val) (hout : out.length = N) :
     ∃ r, route_axes mask (kernelOrientation o) realAxis out = ok r ∧
-      ∃ count : Std.Usize, r.1 = .Ok count ∧
+      ∃ count : Std.Usize, r.1 = .Ok count ∧ r.2.length = N ∧ count.val ≤ N ∧
+        count.val = (routeAxes resolved hne o).length ∧
         (vals r.2).take count.val = (routeAxes resolved hne o).map (·.val) := by
-  obtain ⟨r, hr, count, hc, htk⟩ :=
+  obtain ⟨r, hr, count, hc, hlen, hle, htk⟩ :=
     route_axes_spec resolved hne o mask realAxis out hmask hreal hout
-  refine ⟨r, hr, count, hc, ?_⟩
-  rw [htk]
-  rcases o with _ | _ | _ <;> simp [routeAxes, hreal]
+  have htk' : (vals r.2).take count.val = (routeAxes resolved hne o).map (·.val) := by
+    rw [htk]
+    rcases o with _ | _ | _ <;> simp [routeAxes, hreal]
+  refine ⟨r, hr, count, hc, hlen, hle, ?_, htk'⟩
+  rw [count_eq_length (by omega) htk', List.length_map]
 
 /-- The same call through `transverse`: the ascending selected axes, after the real axis for R2C
-and reversed before it for C2R. -/
+and reversed before it for C2R; `count` is the length of that list, at most `N`. -/
 theorem route_axes_transverse_final (resolved : List (Fin N)) (hne : resolved ≠ [])
     (o : Option UnifiedBuildRoute.Orientation) (mask : Slice Bool) (realAxis : Std.Usize)
     (out : Slice Std.Usize)
     (hmask : mask.val = List.ofFn fun a : Fin N => decide (a ∈ resolved))
     (hreal : o ≠ none → realAxis.val = (resolved.getLast hne).val) (hout : out.length = N) :
     ∃ r, route_axes mask (kernelOrientation o) realAxis out = ok r ∧
-      ∃ count : Std.Usize, r.1 = .Ok count ∧
+      ∃ count : Std.Usize, r.1 = .Ok count ∧ r.2.length = N ∧ count.val ≤ N ∧
+        count.val = (match o with
+          | none => transverse resolved none
+          | some _ => transverse resolved (some (resolved.getLast hne))).length +
+            (if o = none then 0 else 1) ∧
         (vals r.2).take count.val = match o with
           | none => (transverse resolved none).map (·.val)
           | some .r2c =>
             realAxis.val :: (transverse resolved (some (resolved.getLast hne))).map (·.val)
           | some .c2r =>
             (transverse resolved (some (resolved.getLast hne))).reverse.map (·.val) ++
-              [realAxis.val] :=
-  route_axes_spec resolved hne o mask realAxis out hmask hreal hout
+              [realAxis.val] := by
+  obtain ⟨r, hr, count, hc, hlen, hle, htk⟩ :=
+    route_axes_spec resolved hne o mask realAxis out hmask hreal hout
+  refine ⟨r, hr, count, hc, hlen, hle, ?_, htk⟩
+  rw [count_eq_length (by omega) htk]
+  rcases o with _ | _ | _ <;> simp
 
 end PencilSpec.Impl.Fft.FftRoute.Route

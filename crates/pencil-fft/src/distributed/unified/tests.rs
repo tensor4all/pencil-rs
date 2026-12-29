@@ -4,11 +4,34 @@ use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 
 use super::*;
-use crate::distributed::{
-    CollectionError, FftError, MPI_TEST_LOCK, TransposeMethod, take_agreed_words,
-};
+use crate::distributed::{CollectionError, FftError, MPI_TEST_LOCK, TransposeMethod};
 use crate::{Complex, DistributedLayout, FftNorm, FftnOptions};
 use tenferro_fft::R2rKind;
+
+thread_local! {
+    /// The word lists this thread passed to `agree_words` since recording began.
+    static AGREED_WORDS: std::cell::RefCell<Option<Vec<Vec<u64>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The test hook of `agree_words`: copies `words` only while this thread records.
+pub(crate) fn record_agreed_words(words: &[u64]) {
+    AGREED_WORDS.with(|agreed| {
+        if let Some(agreed) = agreed.borrow_mut().as_mut() {
+            agreed.push(words.to_vec());
+        }
+    });
+}
+
+/// Returns the word lists recorded on this thread since the last call and
+/// records from now on, until `stop_recording_words`.
+fn take_agreed_words() -> Vec<Vec<u64>> {
+    AGREED_WORDS.with(|agreed| agreed.replace(Some(Vec::new())).unwrap_or_default())
+}
+
+fn stop_recording_words() {
+    AGREED_WORDS.with(|agreed| agreed.replace(None));
+}
 
 #[test]
 fn pinned_backend_revision_matches_the_manifest() {
@@ -116,6 +139,22 @@ fn engine_classification_orders_its_rejections() {
         classify_engine(&broken_engine(unknown)),
         Err(MpiFftError::BrokenEngine)
     ));
+
+    #[cfg(feature = "fftw")]
+    {
+        let one_worker = fftw_engine(FftwPlanning::Measure, 3, 1);
+        assert_eq!(classify_engine(&one_worker).expect("FFTW"), fftw(true, 3));
+        let one_thread = fftw_engine(FftwPlanning::Estimate, 1, 2);
+        assert_eq!(classify_engine(&one_thread).expect("FFTW"), fftw(false, 1));
+        assert!(matches!(
+            classify_engine(&fftw_engine(FftwPlanning::Estimate, 2, 2)),
+            Err(MpiFftError::Unsupported(TWO_THREAD_POOLS))
+        ));
+        assert!(matches!(
+            classify_engine(&broken_engine(fftw_engine(FftwPlanning::Estimate, 2, 2))),
+            Err(MpiFftError::BrokenEngine)
+        ));
+    }
 }
 
 /// `check_execution_engine` alone, so its classification is the first one a
@@ -151,6 +190,69 @@ fn execution_engine_must_match_the_plan_backend() {
         check_execution_engine(&broken_engine(unknown), cpu),
         Err(MpiFftError::BrokenEngine)
     ));
+
+    #[cfg(feature = "fftw")]
+    {
+        let fftw = BackendSpec {
+            fftw: true,
+            measure: false,
+            threads: 2,
+        };
+        let one_worker = fftw_engine(FftwPlanning::Estimate, 2, 1);
+        assert!(check_execution_engine(&one_worker, fftw).is_ok());
+        for other in [
+            cpu,
+            BackendSpec {
+                measure: true,
+                ..fftw
+            },
+            BackendSpec { threads: 1, ..fftw },
+        ] {
+            assert!(matches!(
+                check_execution_engine(&one_worker, other),
+                Err(MpiFftError::Unsupported(
+                    "a CpuEngine whose FFT provider does not match the plan"
+                ))
+            ));
+        }
+        // Two thread pools are rejected before the plan's spec is compared.
+        assert!(matches!(
+            check_execution_engine(&fftw_engine(FftwPlanning::Estimate, 2, 2), fftw),
+            Err(MpiFftError::Unsupported(TWO_THREAD_POOLS))
+        ));
+        assert!(matches!(
+            check_execution_engine(
+                &broken_engine(fftw_engine(FftwPlanning::Estimate, 2, 2)),
+                cpu
+            ),
+            Err(MpiFftError::BrokenEngine)
+        ));
+    }
+}
+
+#[cfg(feature = "fftw")]
+const TWO_THREAD_POOLS: &str =
+    "a CpuEngine combining multi-threaded workers and multi-threaded FFTW";
+
+/// An engine with `workers` threads and an installed FFTW with `threads`
+/// threads.
+#[cfg(feature = "fftw")]
+fn fftw_engine(planning: FftwPlanning, threads: usize, workers: usize) -> CpuEngine {
+    let threads = std::num::NonZeroUsize::new(threads).expect("a positive FFTW thread count");
+    let fftw = Fftw::load(planning, threads)
+        .expect("the fftw feature needs both FFTW precisions and their thread runtime");
+    let mut engine = if workers == 1 {
+        CpuEngine::serial()
+    } else {
+        let pool = tenferro_cpu::Pool::builder()
+            .threads(workers)
+            .build()
+            .expect("worker pool");
+        CpuEngine::try_new(pool).expect("reserve the worker threads")
+    };
+    assert_eq!(engine.num_threads(), workers);
+    fftw.install(&mut engine);
+    engine
 }
 
 fn engine_with_unknown_provider() -> CpuEngine {
@@ -619,11 +721,17 @@ fn single_call_words_follow_the_wire_format(topology: &Arc<MpiTopology<1>>, rank
     let extra = ExtraShape::scalar();
     take_agreed_words();
     let (plan, descriptor) = wire_plan(topology, ranks, &mut engine);
-    assert_eq!(
-        take_agreed_words(),
-        [wire_header(138), descriptor.clone(), wire_header(139)]
-    );
+    let built = take_agreed_words();
     assert_eq!(plan.core.descriptor[..], descriptor[..]);
+    // The input already has stage 0's layout, so the initial transition is
+    // the identity and needs no local transpose plans or workspace.
+    assert!(matches!(
+        plan.core.initial_transition,
+        StageTransition {
+            forward: Transition::Identity,
+            backward: Transition::Identity,
+        }
+    ));
 
     let zero = Complex::new(0.0, 0.0);
     let source = elem_array(
@@ -665,6 +773,13 @@ fn single_call_words_follow_the_wire_format(topology: &Arc<MpiTopology<1>>, rank
     plan.inverse_in_place(&mut carrier, &mut workspace, &timed, &mut engine)
         .expect("inverse in place");
     assert_eq!(take_agreed_words(), [wire_header(145 | TIMING_BIT), vec![]]);
+    stop_recording_words();
+    // After the run headers, so that a header mutant fails on a run first:
+    // `build_core`'s headers carry no run operation.
+    assert_eq!(
+        built,
+        [wire_header(138), descriptor.clone(), wire_header(139)]
+    );
 }
 
 /// Collection headers and run options, in a process of its own so that a
@@ -722,14 +837,20 @@ fn collection_words_and_options_follow_the_wire_format() {
                 descriptor.clone()
             ]
         );
-        plan.inverse_many_into(
+        let mismatch = plan.inverse_many_into(
             &destinations,
             &mut [restored],
             &mut workspace,
             &run,
             &mut engine,
-        )
-        .expect_err("one source, two destinations");
+        );
+        assert!(matches!(
+            mismatch,
+            Err(CollectionError::CountMismatch {
+                sources: 2,
+                destinations: 1
+            })
+        ));
         assert_eq!(take_agreed_words(), [vec![6, 147, 2, 1, 1]]);
         plan.forward_many_in_place(&mut carriers, &mut workspace, &run, &mut engine)
             .expect("collection in place");
@@ -767,6 +888,7 @@ fn collection_words_and_options_follow_the_wire_format() {
                 other => panic!("collection overlap was not rejected as member 0: {other:?}"),
             }
         }
+        stop_recording_words();
     }
 }
 

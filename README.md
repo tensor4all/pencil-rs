@@ -569,6 +569,12 @@ done
 # and the thread runtime must be installed.
 cargo test -p pencil-fft --features system,fftw --test fftw_local --locked \
   -- --ignored --test-threads=1
+# Engine classification and the run's engine check on installed FFTW engines,
+# including the rejection of two thread pools.
+for test in engine_classification_orders_its_rejections execution_engine_must_match_the_plan_backend; do
+  cargo test -p pencil-fft --features system,fftw --lib --locked \
+    "distributed::unified::tests::$test" -- --exact --test-threads=1
+done
 ```
 
 `main` is protected by a GitHub ruleset. The ruleset enforces pull requests,

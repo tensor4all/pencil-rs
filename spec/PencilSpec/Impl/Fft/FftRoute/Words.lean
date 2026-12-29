@@ -11,7 +11,8 @@ namespace PencilSpec.Impl.Fft.FftRoute.Words
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Impl.FftRouteKernel
 open PencilSpec.Impl.RefinementCommon
-open PencilSpec.Spec.Fft.DistributedFft (ApiDir Method Provider Engine Error EngineAdmissible)
+open PencilSpec.Spec.Fft.DistributedFft (ApiDir Method Provider Engine Error EngineAdmissible
+  executionEngineError)
 open PencilSpec.Algorithm.Fft.FftCollectionProtocol.WireEntry
 
 /-! ## Counts and headers -/
@@ -38,8 +39,10 @@ theorem count_word_countWord_final (c : Std.Usize) :
 lemma schema_val : DESCRIPTOR_SCHEMA.val = 6 := by simp [DESCRIPTOR_SCHEMA]
 
 /-- The header of a single call (`agree_plan_header`): `[6, operation, N, M, length]` with every
-count saturated, and `u64::MAX` for an unknown length. With the call's operation word, its const
-generics and its descriptor length these are `RankCall.planWords`. -/
+count saturated, and `u64::MAX` for an unknown length. The execution callers
+(`agree_execution_descriptor_ref`, `agree_execution_descriptor_and_preflight`) pass the call's
+operation word, and `Some` of its descriptor length, so their header is `RankCall.planWords`;
+`build_core`'s plan and preparation headers (`138`, `139`) are not calls of a run. -/
 theorem plan_header_words_planWords_final (op : Std.U64) (n m : Std.Usize) (len : Option Std.Usize) :
     ∃ h, plan_header_words op n m len = ok h ∧
       h.val.map (·.val) = [6, op.val, countWord n.val, countWord m.val,
@@ -126,9 +129,10 @@ theorem method_word_methodWord_final (m : Method) :
     ∃ w, method_word (decide (m = .pointToPoint)) = ok w ∧ w.val = methodWord m := by
   cases m <;> simp [method_word, methodWord]
 
-/-- `s` records provider `p`: the CPU, or FFTW with its planning and thread count. -/
+/-- `s` records provider `p`: the CPU spec `classify_backend` returns, or FFTW with its planning
+and thread count. -/
 def SpecOf (s : BackendSpec) : Provider → Prop
-  | .cpu => s.fftw = false
+  | .cpu => s = ⟨false, false, 0#usize⟩
   | .fftw rigor threads _ => s.fftw = true ∧ s.measure = rigor ∧ s.threads.val = threads
 
 /-- `BackendSpec::words`: zeros for the CPU, `[1, measure, threads]` for FFTW, which are the
@@ -202,5 +206,97 @@ theorem classify_backend_classifyEngine_final (e : Engine) (installed : Option B
         rw [hres]
         simp [hadm, SpecOf, hf, hm, ht]
   · cases provider <;> simp
+
+/-- `check_execution_engine` after `classify_engine(engine)?`: a kernel error returns first
+(`Broken` as `BrokenEngine`, the others as `Unsupported`); otherwise the derived `PartialEq`
+compares the returned spec with the plan's, and a difference is `Unsupported`. -/
+def checkEngine (r : core.result.Result BackendSpec EngineKernelError) (expected : BackendSpec) :
+    Result (Option PencilSpec.Spec.Fft.DistributedFft.Error) :=
+  match r with
+  | .Ok s => do
+    let same ← BackendSpec.Insts.CoreCmpPartialEqBackendSpec.eq s expected
+    ok (if same then none else some .unsupported)
+  | .Err .Broken => ok (some .otherPreflight)
+  | .Err _ => ok (some .unsupported)
+
+open Classical in
+lemma backendSpec_eq_ok (s t : BackendSpec) :
+    BackendSpec.Insts.CoreCmpPartialEqBackendSpec.eq s t = ok (decide (s = t)) := by
+  obtain ⟨f, m, n⟩ := s
+  obtain ⟨f', m', n'⟩ := t
+  unfold BackendSpec.Insts.CoreCmpPartialEqBackendSpec.eq
+  by_cases hf : f = f' <;> by_cases hm : m = m' <;> simp [hf, hm]
+
+lemma specOf_eq_iff {s t : BackendSpec} {p q : Provider} (hs : SpecOf s p) (ht : SpecOf t q) :
+    s = t ↔ p = q := by
+  cases p with
+  | cpu =>
+    cases q with
+    | cpu => simp only [SpecOf] at hs ht; simp [hs, ht]
+    | fftw =>
+      simp only [SpecOf] at hs ht
+      subst hs
+      simp only [reduceCtorEq, iff_false]
+      intro h; rw [← h] at ht; simp at ht
+  | fftw r k hk =>
+    cases q with
+    | cpu =>
+      simp only [SpecOf] at hs ht
+      subst ht
+      simp only [reduceCtorEq, iff_false]
+      intro h; rw [h] at hs; simp at hs
+    | fftw r' k' hk' =>
+      obtain ⟨f, m, n⟩ := s
+      obtain ⟨f', m', n'⟩ := t
+      obtain ⟨hf, hm, hn⟩ := hs
+      obtain ⟨hf', hm', hn'⟩ := ht
+      simp only at hf hm hn hf' hm' hn'
+      subst hf hm hf' hm' hn hn'
+      simp [UScalar.eq_equiv]
+
+/-- `check_execution_engine engine expected` for a plan whose recorded provider is `backend`:
+`classify_backend` decides first (a broken engine, then two thread pools, then an unknown
+provider), as `classifyEngine`; only an accepted engine is compared with the plan's spec. The
+result is `executionEngineError`, except that an unknown provider is `Unsupported` even for a CPU
+plan. -/
+theorem check_execution_engine_executionEngineError_final (e : Engine)
+    (installed : Option BackendSpec) (engineThreads : Std.Usize) (hasProvider : Bool)
+    (expected : BackendSpec) (backend : Provider)
+    (hinst : match e.provider with
+      | .cpu => installed = none
+      | .fftw .. => ∃ s, installed = some s ∧ SpecOf s e.provider)
+    (hthreads : engineThreads.val = e.cpuThreads) (hpos : 0 < e.cpuThreads)
+    (hexp : SpecOf expected backend) :
+    ∃ r out, classify_backend e.broken installed engineThreads hasProvider = ok r ∧
+      checkEngine r expected = ok out ∧
+      out = (if e.broken = false ∧ installed = none ∧ hasProvider = true then some .unsupported
+        else match PencilSpec.Algorithm.Fft.PlanBuild.classifyEngine e with
+          | .ok p => if p = backend then none else some .unsupported
+          | .error err => some err) ∧
+      out = (if e.broken = false ∧ installed = none ∧ hasProvider = true then some .unsupported
+        else executionEngineError backend e) := by
+  obtain ⟨r, hr, hspec⟩ :=
+    classify_backend_classifyEngine_final e installed engineThreads hasProvider hinst hthreads hpos
+  have hmodel : (match PencilSpec.Algorithm.Fft.PlanBuild.classifyEngine e with
+      | .ok p => if p = backend then none else some .unsupported
+      | .error err => some err) = executionEngineError backend e := by
+    unfold PencilSpec.Algorithm.Fft.PlanBuild.classifyEngine executionEngineError
+    by_cases hb : e.broken <;> by_cases ha : EngineAdmissible e <;> simp [hb, ha, eq_comm]
+  suffices h : checkEngine r expected =
+      ok (if e.broken = false ∧ installed = none ∧ hasProvider = true then some .unsupported
+        else match PencilSpec.Algorithm.Fft.PlanBuild.classifyEngine e with
+          | .ok p => if p = backend then none else some .unsupported
+          | .error err => some err) by
+    exact ⟨r, _, hr, h, rfl, by rw [hmodel]⟩
+  split_ifs at hspec ⊢ with hu
+  · simp [hspec, checkEngine]
+  · cases hc : PencilSpec.Algorithm.Fft.PlanBuild.classifyEngine e with
+    | ok p =>
+      rw [hc] at hspec
+      obtain ⟨rfl, hs⟩ := hspec
+      simp [checkEngine, backendSpec_eq_ok, specOf_eq_iff hs hexp]
+    | error err =>
+      rw [hc] at hspec
+      rcases hspec with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ <;> simp [checkEngine]
 
 end PencilSpec.Impl.Fft.FftRoute.Words

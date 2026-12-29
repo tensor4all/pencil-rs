@@ -1903,4 +1903,4 @@ mod same_type;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]
-mod tests;
+pub(super) mod tests;

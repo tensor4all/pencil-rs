@@ -25,6 +25,7 @@ rust-contracts	one	ka:240s	1	pencil-io	no-default+system	staging_memory	staging_
 rust-contracts	one	ka:240s	1	pencil-io	system,hdf5,parallel-hdf5	staging_memory	staging_peak_is_one_payload	exact
 rust-contracts	one	ka:240s	-	pencil-io	system,parallel-hdf5	lib	named_mpi::session::tests::native_cleanup_failstop_children	exact,ignored
 rust-contracts	one	ka:120s	-	pencil-io	system,parallel-hdf5	mpi_session	mpi_file_session_active_drop_is_failstop	exact,ignored
+rust-contracts	one	ka:120s	-	pencil-fft	system,fftw	lib	distributed::unified::tests::engine_classification_orders_its_rejections,distributed::unified::tests::execution_engine_must_match_the_plan_backend	exact
 rust-contracts	one	ka:120s	-	pencil-fft	system,fftw	fftw_local	fftw_provider_load_is_typed_and_reports_planning_and_threads,fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f32,fftw_dct_ii_iii_pair_and_dht_column_major_slabs_f64	exact,ignored
 rust-mpi-io	plain	fg:120s	1,2,4,6	pencil-io	no-default+system	mpi_io	-	-
 rust-hdf5-io	plain	fg:180s	1,2,4,6	pencil-io	system,parallel-hdf5	hdf5_io	-	-

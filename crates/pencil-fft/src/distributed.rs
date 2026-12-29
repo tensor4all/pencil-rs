@@ -613,21 +613,9 @@ fn paired_equal(maxima: &[u64], complemented_minima: &[u64]) -> bool {
         .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum)
 }
 
-#[cfg(test)]
-thread_local! {
-    static AGREED_WORDS: std::cell::RefCell<Vec<Vec<u64>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Returns and clears the word lists this thread passed to `agree_words`.
-#[cfg(test)]
-fn take_agreed_words() -> Vec<Vec<u64>> {
-    AGREED_WORDS.with(|words| words.take())
-}
-
 fn agree_words<C: CommunicatorCollectives>(comm: &C, words: &[u64]) -> bool {
     #[cfg(test)]
-    AGREED_WORDS.with(|agreed| agreed.borrow_mut().push(words.to_vec()));
+    unified::tests::record_agreed_words(words);
     let mut equal = true;
     for chunk in words.chunks(WORD_CHUNK) {
         let count = 2 * chunk.len();
