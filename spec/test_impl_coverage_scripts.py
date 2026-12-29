@@ -647,8 +647,12 @@ class RustAuditTest(Fixture):
                         + "macro_rules! gen { ($name:ident => $call:expr) => { pub fn $name(x: u32) -> u32 { $call } }; }\n"
                           "gen! { gen_facade => middle(x) }\n"
                           "macro_rules! pass { ($name:ident => $f:ident) => { pub fn $name(x: u32) -> u32 { $f(x) } }; }\n"
-                          "pass! { pass_facade => middle }\n")
+                          "pass! { pass_facade => middle }\n"
+                          "macro_rules! wrap { ($name:ident) => { pub fn $name(x: u32) -> u32 { middle(x) } }; }\n"
+                          "wrap! { wrap_facade }\n")
         self.assert_passes(self.audit(test=f"{TEST}::generated"))
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::wrap_facade(1); }\n")
+        self.assert_passes(self.audit())
         self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::pass_facade(1); }\n#[test]\nfn unrelated() { demo::sibling(1); }\n")
         self.assert_passes(self.audit())
         self.assert_fails(self.audit(test=f"{TEST}::unrelated"), "does not call the entry")

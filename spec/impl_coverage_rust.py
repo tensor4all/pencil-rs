@@ -965,8 +965,9 @@ def reverse_calls(crate: str, kernels: dict[str, str]) -> dict[str, set[str]]:
                 if k:
                     for callee in called(text[start:item_end(text, start)]):
                         rev.setdefault(callee, set()).add(k)
-            # A local macro invocation may generate fns named by its arguments, which call what the
-            # arguments call or name as a crate fn (`=> reader`; not fns it declares itself).
+            # A local macro invocation may generate fns named by its arguments, which call the macro
+            # body's callees and what the arguments call or name as a crate fn (`=> reader`; not fns
+            # it declares itself).
             # shortcut: every identifier of the invocation counts as a caller; parse the macro's
             # matchers if this over-includes.
             local = {m.group(1) for m in re.finditer(r"\bmacro_rules!\s*(\w+)", text)}
@@ -981,7 +982,7 @@ def reverse_calls(crate: str, kernels: dict[str, str]) -> dict[str, set[str]]:
                 span = text[m.end() - 1:j + 1]
                 idents = set(re.findall(r"(?<![\w$])[A-Za-z_]\w*", span))
                 named = (idents & fn_names) - set(re.findall(r"\bfn\s+(\w+)", span))
-                for callee in called(span) | named:
+                for callee in called(span) | named | {f"{m.group(1)}!"}:
                     rev.setdefault(callee, set()).update(idents)
         _reverse[crate] = rev
     return _reverse[crate]
