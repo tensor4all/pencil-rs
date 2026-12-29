@@ -135,6 +135,10 @@ import PencilSpec.Impl.Array.SpatialRemap.Partition
 import PencilSpec.Impl.Array.SpatialRemap.PayloadLayout
 import PencilSpec.Impl.Array.SpatialRemap.AffineCoordinate
 import PencilSpec.Impl.Array.SpatialRemap.RequestBuffer
+import PencilSpec.Impl.Array.SpatialRemap.Descriptor
+import PencilSpec.Impl.Array.SpatialRemap.OwnerRoutes
+import PencilSpec.Impl.Array.SpatialRemap.RouteWords
+import PencilSpec.Impl.Array.SpatialRemap.Transfer
 import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.Io.ScalarStatusRefinement

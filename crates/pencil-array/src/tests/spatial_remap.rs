@@ -1,7 +1,8 @@
 use super::{
     OwnerRoutes, RequestRoute, SpatialRemapError, SpatialRemapPlan, affine_coordinate,
-    kernel_error, partition_owner, payload_layout, receive_layout,
+    kernel_error, payload_layout, receive_layout,
 };
+use crate::scalar_kernel::{PartitionKernelError, owner_coordinates, partition_owner};
 use mpi::Count;
 
 fn validate_partition_layout(
@@ -73,21 +74,33 @@ fn affine_mapping_handles_full_width_offsets_and_signs() {
 }
 
 #[test]
-fn partition_owner_wrapper_values_and_errors() {
-    assert_eq!(partition_owner(0, 2, 4).unwrap(), 1);
-    assert_eq!(partition_owner(1, 2, 4).unwrap(), 3);
-    assert_eq!(partition_owner(5, 10, 3).unwrap(), 1);
+fn partition_owner_values_and_errors() {
+    assert!(matches!(partition_owner(0, 2, 4), Ok(1)));
+    assert!(matches!(partition_owner(1, 2, 4), Ok(3)));
+    assert!(matches!(partition_owner(5, 10, 3), Ok(1)));
     assert!(matches!(
         partition_owner(0, 4, 0),
-        Err(SpatialRemapError::StructuralInconsistency)
+        Err(PartitionKernelError::ZeroPartitions)
     ));
     assert!(matches!(
         partition_owner(0, 0, 2),
-        Err(SpatialRemapError::StructuralInconsistency)
+        Err(PartitionKernelError::CoordinateOutOfBounds)
     ));
     assert!(matches!(
         partition_owner(4, 4, 2),
-        Err(SpatialRemapError::StructuralInconsistency)
+        Err(PartitionKernelError::CoordinateOutOfBounds)
+    ));
+
+    let mut out = [9usize; 2];
+    assert!(owner_coordinates(&[4, 1, 6], &[5, 7, 9], &[2, 0], &[3, 2], &mut out).is_ok());
+    assert_eq!(out, [2, 1]);
+    assert!(matches!(
+        owner_coordinates(&[4, 1, 6], &[5, 7, 9], &[3, 0], &[3, 2], &mut out),
+        Err(PartitionKernelError::CoordinateOutOfBounds)
+    ));
+    assert!(matches!(
+        owner_coordinates(&[4, 1, 9], &[5, 7, 9], &[2, 0], &[3, 2], &mut out),
+        Err(PartitionKernelError::CoordinateOutOfBounds)
     ));
 }
 
@@ -362,4 +375,221 @@ fn mpi_preflight_failure_preserves_all_plan_state() {
         PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut destination_data).unwrap();
     plan.apply_views(source_view, destination_view).unwrap();
     verify_oracle(&destination_data);
+}
+
+fn remapped(
+    global: [usize; 3],
+    shape: [usize; 3],
+    signs: [i8; 3],
+    offsets: [i128; 3],
+) -> [usize; 3] {
+    std::array::from_fn(|axis| {
+        let extent = i128::try_from(shape[axis]).unwrap();
+        let signed = i128::from(signs[axis]) * i128::try_from(global[axis]).unwrap();
+        usize::try_from((signed + offsets[axis].rem_euclid(extent)).rem_euclid(extent)).unwrap()
+    })
+}
+
+fn box_offset(
+    ranges: &[std::ops::Range<usize>; 3],
+    permutation: [usize; 3],
+    global: [usize; 3],
+) -> usize {
+    let (mut offset, mut stride) = (0, 1);
+    for axis in permutation {
+        offset += (global[axis] - ranges[axis].start) * stride;
+        stride *= ranges[axis].len();
+    }
+    offset
+}
+
+#[test]
+#[ignore = "MPI contract test; run under mpiexec with --ignored"]
+fn mpi_prepare_records_descriptor_routes_and_payload() {
+    use std::{
+        any::type_name,
+        mem::{align_of, size_of},
+        sync::Arc,
+    };
+
+    use mpi::{datatype::Equivalence, traits::*};
+
+    use crate::{
+        AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArrayView, PencilArrayViewMut,
+    };
+
+    let universe = mpi::initialize().expect("MPI must not already be initialized");
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    let grid = match size {
+        4 => [2, 2],
+        6 => [2, 3],
+        n => [1, n],
+    };
+    let topology = MpiTopology::<2>::new(&world, grid).unwrap();
+    let shape = [5, 7, 4];
+    let source = Pencil::<3, 2>::new_permuted(
+        Arc::clone(&topology),
+        shape,
+        [0, 1],
+        AxisPermutation::new([2, 0, 1]).unwrap(),
+    )
+    .unwrap();
+    let destination = Pencil::<3, 2>::new_permuted(
+        Arc::clone(&topology),
+        shape,
+        [1, 2],
+        AxisPermutation::new([1, 2, 0]).unwrap(),
+    )
+    .unwrap();
+    let extra = ExtraShape::new([2, 3]).unwrap();
+    let extra_count = extra.element_count();
+    let signs = [1, -1, 1];
+    let offsets = [-3, i128::MAX, -(1 << 70)];
+    let mut plan = SpatialRemapPlan::<i64, 3, 2>::prepare(
+        Arc::clone(&source),
+        Arc::clone(&destination),
+        extra.clone(),
+        signs,
+        offsets,
+        0,
+    )
+    .unwrap();
+
+    let mut descriptor = vec![2, 0x434d_0001, 0x3601, 3, 2, size as u64];
+    descriptor.extend(grid.map(|v| v as u64));
+    for p in [&source, &destination] {
+        descriptor.extend(p.global_shape().map(|v| v as u64));
+        descriptor.extend(p.decomposition().map(|a| a.index() as u64));
+        descriptor.extend(p.permutation().axes().map(|a| a.index() as u64));
+    }
+    descriptor.extend([2, 2, 3]);
+    descriptor.extend(signs.map(|s| u64::from(s as u8)));
+    for offset in offsets {
+        let bits = offset as u128;
+        descriptor.extend([bits as u64, (bits >> 64) as u64]);
+    }
+    descriptor.extend([size_of::<i64>() as u64, align_of::<i64>() as u64]);
+    for name in [type_name::<i64>(), type_name::<<i64 as Equivalence>::Out>()] {
+        descriptor.push(name.len() as u64);
+        descriptor.extend(name.bytes().map(u64::from));
+    }
+    assert_eq!(plan.descriptor, descriptor);
+
+    let coords: Vec<[usize; 2]> = (0..grid[0])
+        .flat_map(|a| (0..grid[1]).map(move |b| [a, b]))
+        .collect();
+    let rank_coords = |rank: usize| {
+        *coords
+            .iter()
+            .find(|&&c| topology.rank_at(c).unwrap() == rank as i32)
+            .unwrap()
+    };
+    let owner = |global: [usize; 3]| {
+        let c = *coords
+            .iter()
+            .find(|&&c| {
+                let ranges = source.ranges_at(c).unwrap();
+                (0..3).all(|a| ranges[a].contains(&global[a]))
+            })
+            .unwrap();
+        usize::try_from(topology.rank_at(c).unwrap()).unwrap()
+    };
+    // Owner-sorted (owner, destination slot, source coordinate) routes of one destination rank.
+    let routes_of = |rank: usize| {
+        let ranges = destination.ranges_at(rank_coords(rank)).unwrap();
+        let memory_shape = destination
+            .permutation()
+            .permute(std::array::from_fn(|a| ranges[a].len()));
+        let len = memory_shape.iter().product::<usize>();
+        let mut routes: Vec<(usize, usize, [usize; 3])> = (0..len)
+            .map(|slot| {
+                let mut rest = slot;
+                let mut global = [0; 3];
+                for (position, axis) in destination.permutation().axes().iter().enumerate() {
+                    global[axis.index()] =
+                        ranges[axis.index()].start + rest % memory_shape[position];
+                    rest /= memory_shape[position];
+                }
+                let source_global = remapped(global, shape, signs, offsets);
+                (owner(source_global), slot, source_global)
+            })
+            .collect();
+        routes.sort();
+        routes
+    };
+
+    let me = usize::try_from(world.rank()).unwrap();
+    let mine = routes_of(me);
+    let mut counts = vec![0; size];
+    for &(o, _, _) in &mine {
+        counts[o] += 1;
+    }
+    let displacements: Vec<Count> = counts
+        .iter()
+        .scan(0, |next, &c| {
+            let d = *next;
+            *next += c;
+            Some(d)
+        })
+        .collect();
+    assert_eq!(plan.request_send_counts, counts);
+    assert_eq!(plan.request_send_displacements, displacements);
+    assert_eq!(
+        plan.destination_offsets,
+        mine.iter().map(|r| r.1).collect::<Vec<_>>()
+    );
+
+    let source_permutation = source.permutation().axes().map(|a| a.index());
+    let incoming: Vec<[usize; 3]> = (0..size)
+        .flat_map(|rank| {
+            routes_of(rank)
+                .into_iter()
+                .filter(|r| r.0 == me)
+                .map(|r| r.2)
+        })
+        .collect();
+    assert_eq!(
+        plan.source_offsets,
+        incoming
+            .iter()
+            .map(|&g| box_offset(source.local_ranges(), source_permutation, g))
+            .collect::<Vec<_>>()
+    );
+
+    let global_index = |g: [usize; 3]| g[0] + shape[0] * (g[1] + shape[1] * g[2]);
+    let value = |e: usize, g: [usize; 3]| i64::try_from(e * 1000 + global_index(g)).unwrap() + 1;
+    let mut source_data = vec![0i64; source.local_len() * extra_count];
+    for g in &incoming {
+        for e in 0..extra_count {
+            source_data[e * source.local_len()
+                + box_offset(source.local_ranges(), source_permutation, *g)] = value(e, *g);
+        }
+    }
+    let mut destination_data = vec![0i64; destination.local_len() * extra_count];
+    let source_view = PencilArrayView::from_slice(&source, &extra, &source_data).unwrap();
+    let destination_view =
+        PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut destination_data).unwrap();
+    plan.apply_views(source_view, destination_view).unwrap();
+
+    let mut packed = Vec::new();
+    for rank in 0..size {
+        let requests: Vec<[usize; 3]> = routes_of(rank)
+            .into_iter()
+            .filter(|r| r.0 == me)
+            .map(|r| r.2)
+            .collect();
+        for e in 0..extra_count {
+            packed.extend(requests.iter().map(|&g| value(e, g)));
+        }
+    }
+    assert_eq!(&plan.send_buffer[..packed.len()], &packed[..]);
+    for &(_, slot, g) in &mine {
+        for e in 0..extra_count {
+            assert_eq!(
+                destination_data[e * destination.local_len() + slot],
+                value(e, g)
+            );
+        }
+    }
 }

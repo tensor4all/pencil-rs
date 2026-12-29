@@ -24,13 +24,13 @@ use crate::{
     },
     geometry::column_major_offset,
     preflight::{WORD_CHUNK, agree_header, agree_preflight, agree_words},
-    scalar_kernel::{self, partition_owner as kernel_partition_owner},
-    spatial_remap_kernel::{self, RequestRoute, SpatialRemapKernelError, sign_word},
+    scalar_kernel,
+    spatial_remap_kernel::{
+        self, DESCRIPTOR_SCHEMA, RequestRoute, SpatialRemapKernelError, sign_word,
+    },
 };
 
-const DESCRIPTOR_SCHEMA: u64 = 2;
-const LAYOUT_COLUMN_MAJOR: u64 = 0x434d_0001;
-const OP_PREPARE: u64 = 0x3601;
+const OP_PREPARE: u64 = spatial_remap_kernel::OP_PREPARE;
 const OP_APPLY: u64 = 0x3602;
 
 #[cfg(test)]
@@ -282,7 +282,15 @@ where
                 destination.local_len(),
                 extra_shape.element_count(),
                 communicator_size,
-            ),
+            )
+            .and_then(|payload| {
+                check_offsets_below(&source_offsets, source.local_len())?;
+                check_offsets_below(
+                    &request_buffers.destination_offsets,
+                    destination.local_len(),
+                )?;
+                Ok(payload)
+            }),
         )?;
         let (send_buffer, receive_buffer) = agree_stage(
             communicator,
@@ -354,7 +362,7 @@ where
         agree_stage(communicator, validate_views(self, &source, &destination))?;
 
         let extra_count = self.extra_shape.element_count();
-        transfer_payload::<T, true>(
+        spatial_remap_kernel::pack_payload(
             extra_count,
             self.source.local_len(),
             &self.request_receive_counts,
@@ -395,7 +403,7 @@ where
                 .communicator()
                 .all_to_all_varcount_into(&send_partition, &mut receive_partition);
         }
-        transfer_payload::<T, false>(
+        spatial_remap_kernel::unpack_payload(
             extra_count,
             self.destination.local_len(),
             &self.request_send_counts,
@@ -576,16 +584,6 @@ where
     Ok(descriptor)
 }
 
-fn push_usizes(
-    out: &mut Vec<u64>,
-    values: impl IntoIterator<Item = usize>,
-) -> Result<(), SpatialRemapError> {
-    for value in values {
-        out.push(u64::try_from(value).map_err(|_| SpatialRemapError::SizeOverflow)?);
-    }
-    Ok(())
-}
-
 fn build_descriptor<T: Equivalence, const N: usize, const M: usize>(
     length: usize,
     source: &Pencil<N, M>,
@@ -594,39 +592,29 @@ fn build_descriptor<T: Equivalence, const N: usize, const M: usize>(
     signs: &[i8; N],
     offsets: &[i128; N],
 ) -> Result<Vec<u64>, SpatialRemapError> {
-    let mut out = reserve_vec(length, "collective descriptor")?;
-    out.extend([
-        DESCRIPTOR_SCHEMA,
-        LAYOUT_COLUMN_MAJOR,
-        OP_PREPARE,
-        dimension_word(N),
-        dimension_word(M),
-        dimension_word(source.topology().size()),
-    ]);
-    push_usizes(&mut out, source.topology().process_grid().iter().copied())?;
-    for p in [source, destination] {
-        push_usizes(&mut out, p.global_shape().iter().copied())?;
-        push_usizes(&mut out, p.decomposition().iter().map(|a| a.index()))?;
-        push_usizes(&mut out, p.permutation().axes().iter().map(|a| a.index()))?;
-    }
-    let extra = extra_shape.dimensions();
-    push_usizes(
+    let mut out = filled_vec(length, 0u64, "collective descriptor")?;
+    let decomposition = |p: &Pencil<N, M>| p.decomposition().map(|a| a.index());
+    let permutation = |p: &Pencil<N, M>| p.permutation().axes().map(|a| a.index());
+    spatial_remap_kernel::fill_plan_descriptor(
+        source.topology().size(),
+        source.topology().process_grid(),
+        source.global_shape(),
+        &decomposition(source),
+        &permutation(source),
+        destination.global_shape(),
+        &decomposition(destination),
+        &permutation(destination),
+        extra_shape.dimensions(),
+        signs,
+        offsets,
+        size_of::<T>(),
+        align_of::<T>(),
+        type_name::<T>().as_bytes(),
+        type_name::<<T as Equivalence>::Out>().as_bytes(),
         &mut out,
-        std::iter::once(extra.len()).chain(extra.iter().copied()),
-    )?;
-    out.extend(signs.iter().map(|&s| sign_word(s)));
-    for &offset in offsets {
-        let bits = offset as u128;
-        out.extend([bits as u64, (bits >> 64) as u64]);
-    }
-    push_usizes(&mut out, [size_of::<T>(), align_of::<T>()])?;
-    for name in [type_name::<T>(), type_name::<<T as Equivalence>::Out>()] {
-        push_usizes(&mut out, [name.len()])?;
-        out.extend(name.bytes().map(u64::from));
-    }
-    (out.len() == length)
-        .then_some(out)
-        .ok_or(SpatialRemapError::StructuralInconsistency)
+    )
+    .map_err(kernel_error)?;
+    Ok(out)
 }
 
 fn reserve_vec<T>(elements: usize, stage: &'static str) -> Result<Vec<T>, SpatialRemapError> {
@@ -654,29 +642,25 @@ fn build_owner_routes<const N: usize, const M: usize>(
 ) -> Result<OwnerRoutes, SpatialRemapError> {
     let rank_count = source.topology().size();
     let mut entries = reserve_vec(destination.local_len(), "owner request routes")?;
+    let destination_box = local_box(destination);
+    let decomposition = source.decomposition().map(|axis| axis.index());
 
     for logical_linear in 0..destination.local_len() {
-        let mut local = [0usize; N];
-        spatial_remap_kernel::decode_local_logical(
+        let mut destination_global = [0usize; N];
+        spatial_remap_kernel::destination_coordinate(
             logical_linear,
             destination.local_len(),
             &destination.local_shape_logical(),
-            &mut local,
+            &destination_box[0],
+            &mut destination_global,
         )
         .map_err(kernel_error)?;
-        let mut destination_global = [0usize; N];
-        for axis in 0..N {
-            destination_global[axis] = destination.local_ranges()[axis]
-                .start
-                .checked_add(local[axis])
-                .ok_or(SpatialRemapError::SizeOverflow)?;
-        }
         let source_global =
             affine_coordinate(destination_global, *source.global_shape(), signs, offsets)?;
-        let owner = owner_rank(source, source_global)?;
+        let owner = owner_rank(source, &decomposition, source_global)?;
         let global_linear = column_major_offset(&source.global_shape()[..], &source_global[..])
             .map_err(|_| SpatialRemapError::StructuralInconsistency)?;
-        let destination_offset = local_source_offset(destination, destination_global)
+        let destination_offset = local_source_offset(&destination_box, destination_global)
             .ok_or(SpatialRemapError::StructuralInconsistency)?;
         entries.push(RequestRoute {
             owner,
@@ -690,14 +674,7 @@ fn build_owner_routes<const N: usize, const M: usize>(
     entries.sort_unstable_by_key(|entry| (entry.owner, entry.destination_offset));
 
     let mut counts = filled_vec(rank_count, 0 as Count, "owner MPI counts")?;
-    for entry in &entries {
-        let count = counts
-            .get_mut(entry.owner)
-            .ok_or(SpatialRemapError::StructuralInconsistency)?;
-        *count = count
-            .checked_add(1)
-            .ok_or(SpatialRemapError::MpiCountOverflow)?;
-    }
+    spatial_remap_kernel::count_owners(&entries, &mut counts).map_err(kernel_error)?;
     let (displacements, total) = prefix_displacements(&counts, "owner MPI displacements")?;
     if total != entries.len() {
         return Err(SpatialRemapError::StructuralInconsistency);
@@ -723,28 +700,24 @@ fn affine_coordinate<const N: usize>(
 
 fn owner_rank<const N: usize, const M: usize>(
     source: &Pencil<N, M>,
+    decomposition: &[usize; M],
     global: [usize; N],
 ) -> Result<usize, SpatialRemapError> {
     let mut owner_coords = [0usize; M];
-    for (topology_axis, owner_coordinate) in owner_coords.iter_mut().enumerate() {
-        let spatial_axis = source.decomposition()[topology_axis].index();
-        *owner_coordinate = partition_owner(
-            global[spatial_axis],
-            source.global_shape()[spatial_axis],
-            source.topology().process_grid()[topology_axis],
-        )?;
-    }
+    scalar_kernel::owner_coordinates(
+        &global,
+        source.global_shape(),
+        decomposition,
+        source.topology().process_grid(),
+        &mut owner_coords,
+    )
+    .map_err(|_| SpatialRemapError::StructuralInconsistency)?;
     let rank = source.topology().rank_at(owner_coords)?;
     let rank = usize::try_from(rank).map_err(|_| SpatialRemapError::StructuralInconsistency)?;
     if rank >= source.topology().size() {
         return Err(SpatialRemapError::StructuralInconsistency);
     }
     Ok(rank)
-}
-
-fn partition_owner(index: usize, extent: usize, parts: usize) -> Result<usize, SpatialRemapError> {
-    kernel_partition_owner(index, extent, parts)
-        .map_err(|_| SpatialRemapError::StructuralInconsistency)
 }
 
 fn prefix_displacements(
@@ -798,8 +771,7 @@ fn incoming_source_offsets<const N: usize, const M: usize>(
 ) -> Result<Vec<usize>, SpatialRemapError> {
     let mut offsets = filled_vec(requests.len(), 0usize, "incoming source indices")?;
     let rank = source.topology().rank();
-    let local_rank =
-        usize::try_from(rank).map_err(|_| SpatialRemapError::StructuralInconsistency)?;
+    let source_box = local_box(source);
     for (slot, global_index) in requests.iter().copied().enumerate() {
         let mut global = [0usize; N];
         spatial_remap_kernel::decode_global_coordinate(
@@ -809,10 +781,8 @@ fn incoming_source_offsets<const N: usize, const M: usize>(
             &mut global,
         )
         .map_err(|_| SpatialRemapError::WrongOwner { rank, global_index })?;
-        if owner_rank(source, global)? != local_rank {
-            return Err(SpatialRemapError::WrongOwner { rank, global_index });
-        }
-        offsets[slot] = local_source_offset(source, global)
+        // The local box check is the ownership check: the boxes partition the global shape.
+        offsets[slot] = local_source_offset(&source_box, global)
             .ok_or(SpatialRemapError::WrongOwner { rank, global_index })?;
     }
     if offsets.len() != source.local_len() {
@@ -821,19 +791,27 @@ fn incoming_source_offsets<const N: usize, const M: usize>(
     Ok(offsets)
 }
 
-fn local_source_offset<const N: usize, const M: usize>(
-    pencil: &Pencil<N, M>,
+fn check_offsets_below(offsets: &[usize], local_len: usize) -> Result<(), SpatialRemapError> {
+    spatial_remap_kernel::check_offsets_below(offsets, local_len).map_err(kernel_error)
+}
+
+/// The local range starts and ends, permutation axes and local memory shape of a pencil.
+fn local_box<const N: usize, const M: usize>(pencil: &Pencil<N, M>) -> [[usize; N]; 4] {
+    let ranges = pencil.local_ranges();
+    [
+        ranges.each_ref().map(|range| range.start),
+        ranges.each_ref().map(|range| range.end),
+        pencil.permutation().axes().map(|axis| axis.index()),
+        pencil.local_shape_memory(),
+    ]
+}
+
+fn local_source_offset<const N: usize>(
+    local_box: &[[usize; N]; 4],
     global: [usize; N],
 ) -> Option<usize> {
-    let ranges = pencil.local_ranges();
-    spatial_remap_kernel::local_source_offset(
-        &global,
-        &ranges.each_ref().map(|range| range.start),
-        &ranges.each_ref().map(|range| range.end),
-        &pencil.permutation().axes().map(|axis| axis.index()),
-        &pencil.local_shape_memory(),
-    )
-    .ok()
+    let [starts, ends, permutation, memory_shape] = local_box;
+    spatial_remap_kernel::local_source_offset(&global, starts, ends, permutation, memory_shape).ok()
 }
 
 fn payload_layout<T>(
@@ -990,46 +968,6 @@ where
         return Err(SpatialRemapError::LayoutMismatch);
     }
     Ok(())
-}
-
-fn prepared_count(value: Count) -> usize {
-    usize::try_from(value).expect("prepared MPI count is nonnegative")
-}
-
-#[allow(clippy::too_many_arguments)]
-fn transfer_payload<T: Copy, const PACK: bool>(
-    extra_count: usize,
-    local_len: usize,
-    req_counts: &[Count],
-    req_displs: &[Count],
-    pay_displs: &[Count],
-    offsets: &[usize],
-    src: &[T],
-    dst: &mut [T],
-) {
-    for peer in 0..req_counts.len() {
-        let req_start = prepared_count(req_displs[peer]);
-        let req_count = prepared_count(req_counts[peer]);
-        if req_count == 0 {
-            continue;
-        }
-        let pay_start = prepared_count(pay_displs[peer]);
-        let offs = &offsets[req_start..req_start + req_count];
-        for extra in 0..extra_count {
-            let (local_off, pay_off) = (extra * local_len, pay_start + extra * req_count);
-            if PACK {
-                let s = &src[local_off..local_off + local_len];
-                for (d, &o) in dst[pay_off..pay_off + req_count].iter_mut().zip(offs) {
-                    *d = s[o];
-                }
-            } else {
-                let d = &mut dst[local_off..local_off + local_len];
-                for (&s, &o) in src[pay_off..pay_off + req_count].iter().zip(offs) {
-                    d[o] = s;
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
