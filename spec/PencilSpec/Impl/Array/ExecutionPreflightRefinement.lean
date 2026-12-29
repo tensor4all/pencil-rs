@@ -14,11 +14,13 @@ result (`finishOneBit`, `finishOutcome`). Before that, `begin_execute_agreement`
 `CollectiveDescriptorMismatch` when `paired_max_agrees` rejects the header.
 
 - `preflight_outcome_spec`: the kernel's precedence.
-- `allToAllPreflight_final`, `pointToPointPreflight_final`: from given reduced header, descriptor
-  chunk, tail and bit buffers, the extracted kernels and the two wrapper steps compute exactly
-  `TransposePreflight.allToAllPreflight` and `pointToPointPreflight` (observation `local`).
-- `p2pReservationResult_final`: once the reduced preflight bit is clear, the reservation branch
-  is `Preflight.p2pReservationResult` (its own error on this rank, the peer error otherwise).
+- `allToAllPreflight_final`, `pointToPointPreflight_final` (observation `local`): the header
+  result from the reduced header buffer alone, the early mismatch, and, once the headers agree,
+  from the reduced descriptor chunk, tail and bit buffers, the extracted kernels and the two
+  wrapper steps compute exactly `TransposePreflight.allToAllPreflight` and
+  `pointToPointPreflight`.
+- `agreePreflightAndReservation_spec`: `preflight_outcome` and its match on every call of
+  `agree_preflight_and_reservation`, the flag-pass tail of `Preflight.p2pFlagPassOutcome` (10c).
 -/
 
 namespace PencilSpec.Impl.Array.ExecutionPreflightRefinement
@@ -84,176 +86,196 @@ private lemma bit_zero_iff {k : ℕ} [NeZero k] (bad : Fin k → Bool) (w : Std.
     w.val = 0 ↔ ∀ s, bad s = false := by
   rw [hw]; exact indicator_sup_zero bad
 
-/-- **Alltoallv (`agree_execute_preflight`).** For given reduced buffers (`headersEqual_final`'s
-header buffer; `fusedBits_final`'s chunk, tail and bit buffers with the one failure bit
-`!(localRes s).isOk`), `begin_execute_agreement`'s header check, the descriptor kernels,
-`preflight_outcome` (with the reduced bit, `0` when the descriptors differ, no reservation bit)
-and `finishOneBit` compute `allToAllPreflight`. -/
+/-- **Alltoallv (`agree_execute_preflight`).** From the reduced header buffer alone,
+`paired_max_agrees` computes `headersEqual`, and on a mismatch `begin_execute_agreement` returns
+`allToAllPreflight`'s error before any descriptor or preflight work. In the agreed-header
+continuation, for the reduced chunk, tail and bit buffers (`fusedBits_final`'s premises with the
+one failure bit `!(localRes s).isOk`), the descriptor kernels, `preflight_outcome` (with the
+reduced bit, `0` when the descriptors differ, no reservation bit) and `finishOneBit` compute
+`allToAllPreflight`. -/
 theorem allToAllPreflight_final {k : ℕ} [NeZero k] {γ : Type}
-    (calls : Fin k → ExecCall) (localRes : Fin k → Except TransposePreflightError γ) (r : Fin k)
-    (headerReduced : Slice Std.U64)
+    (calls : Fin k → ExecCall) (r : Fin k) (headerReduced : Slice Std.U64)
     (hhred : headerReduced.length = 10)
     (hhmax : ∀ i : Fin 5, (headerReduced.val[i.val]!).val =
       univ.sup' univ_nonempty fun s => (calls s).header i)
     (hhmin : ∀ i : Fin 5, (headerReduced.val[5 + i.val]!).val =
-      univ.sup' univ_nonempty fun s => complement 64 ((calls s).header i))
-    (chunkReduced : ℕ → Slice Std.U64) (tailReduced : Slice Std.U64)
-    (tailPairs : Std.Usize) (bitsReduced : Fin 1 → Std.U64)
-    (htailPairs : tailPairs.val = descriptorTailLen (calls r).words.length)
-    (hchunkLen : ∀ c < descriptorChunks (calls r).words.length,
-      (chunkReduced c).length = 128)
-    (hchunkVal : ∀ c < descriptorChunks (calls r).words.length, ∀ i < 64,
-      ((chunkReduced c).val[i]!).val =
-          univ.sup' univ_nonempty (fun s => (calls s).words.getD (c * 64 + i) 0) ∧
-      ((chunkReduced c).val[64 + i]!).val =
-          univ.sup' univ_nonempty (fun s =>
-            complement 64 ((calls s).words.getD (c * 64 + i) 0)))
-    (htailLen : tailReduced.length = 2 * tailPairs.val)
-    (htailVal : ∀ i < tailPairs.val,
-      (tailReduced.val[i]!).val =
-          univ.sup' univ_nonempty (fun s =>
-            (calls s).words.getD (descriptorFront (calls r).words.length + i) 0) ∧
-      (tailReduced.val[tailPairs.val + i]!).val =
-          univ.sup' univ_nonempty (fun s =>
-            complement 64 ((calls s).words.getD (descriptorFront (calls r).words.length + i) 0)))
-    (hbits : ∀ j, (bitsReduced j).val =
-      univ.sup' univ_nonempty fun s => indicator (!(localRes s).isOk)) :
-    ∃ (chunkOk : ℕ → Bool) (tailOk : Bool) (o : PreflightOutcome),
-      paired_max_agrees headerReduced 5#usize =
+      univ.sup' univ_nonempty fun s => complement 64 ((calls s).header i)) :
+    paired_max_agrees headerReduced 5#usize =
         ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
-      (∀ c < descriptorChunks (calls r).words.length,
-        paired_max_agrees (chunkReduced c) 64#usize = ok (.Ok (chunkOk c))) ∧
-      paired_max_agrees tailReduced tailPairs = ok (.Ok tailOk) ∧
-      preflight_outcome
-          (decide ((∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
-            tailOk = true))
-          (if (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true
-            then bitsReduced 0 else 0#u64)
-          0#u64 true = ok o ∧
-      (if decide (headersEqual fun s => (calls s).header) then
-          finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o (localRes r)
-        else .error .collectiveDescriptorMismatch) =
-        allToAllPreflight calls localRes r := by
-  have hheader := headersEqual_final (fun s => (calls s).header) headerReduced hhred hhmax hhmin
+    (¬ headersEqual (fun s => (calls s).header) →
+      ∀ localRes : Fin k → Except TransposePreflightError γ,
+        allToAllPreflight calls localRes r = .error .collectiveDescriptorMismatch) ∧
+    (headersEqual (fun s => (calls s).header) →
+      ∀ (localRes : Fin k → Except TransposePreflightError γ)
+        (chunkReduced : ℕ → Slice Std.U64) (tailReduced : Slice Std.U64)
+        (tailPairs : Std.Usize) (bitsReduced : Fin 1 → Std.U64),
+      tailPairs.val = descriptorTailLen (calls r).words.length →
+      (∀ c < descriptorChunks (calls r).words.length, (chunkReduced c).length = 128) →
+      (∀ c < descriptorChunks (calls r).words.length, ∀ i < 64,
+        ((chunkReduced c).val[i]!).val =
+            univ.sup' univ_nonempty (fun s => (calls s).words.getD (c * 64 + i) 0) ∧
+        ((chunkReduced c).val[64 + i]!).val =
+            univ.sup' univ_nonempty (fun s =>
+              complement 64 ((calls s).words.getD (c * 64 + i) 0))) →
+      tailReduced.length = 2 * tailPairs.val →
+      (∀ i < tailPairs.val,
+        (tailReduced.val[i]!).val =
+            univ.sup' univ_nonempty (fun s =>
+              (calls s).words.getD (descriptorFront (calls r).words.length + i) 0) ∧
+        (tailReduced.val[tailPairs.val + i]!).val =
+            univ.sup' univ_nonempty (fun s =>
+              complement 64
+                ((calls s).words.getD (descriptorFront (calls r).words.length + i) 0))) →
+      (∀ j, (bitsReduced j).val =
+        univ.sup' univ_nonempty fun s => indicator (!(localRes s).isOk)) →
+      ∃ (chunkOk : ℕ → Bool) (tailOk : Bool) (o : PreflightOutcome),
+        (∀ c < descriptorChunks (calls r).words.length,
+          paired_max_agrees (chunkReduced c) 64#usize = ok (.Ok (chunkOk c))) ∧
+        paired_max_agrees tailReduced tailPairs = ok (.Ok tailOk) ∧
+        preflight_outcome
+            (decide ((∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
+              tailOk = true))
+            (if (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true
+              then bitsReduced 0 else 0#u64)
+            0#u64 true = ok o ∧
+        finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o (localRes r) =
+          allToAllPreflight calls localRes r) := by
+  refine ⟨headersEqual_final (fun s => (calls s).header) headerReduced hhred hhmax hhmin,
+    fun hh localRes => ?_, fun hh localRes chunkReduced tailReduced tailPairs bitsReduced
+      htailPairs hchunkLen hchunkVal htailLen htailVal hbits => ?_⟩
+  · simp [allToAllPreflight, hh]
   obtain ⟨chunkOk, tailOk, hchunk, htail, hfused⟩ := fusedBits_final (fun s => (calls s).words)
     (fun s (_ : Fin 1) => !(localRes s).isOk) r chunkReduced tailReduced tailPairs bitsReduced
     htailPairs hchunkLen hchunkVal htailLen htailVal hbits
-  refine ⟨chunkOk, tailOk, _, hheader, hchunk, htail, preflight_outcome_spec _ _ _ _, ?_⟩
+  refine ⟨chunkOk, tailOk, _, hchunk, htail, preflight_outcome_spec _ _ _ _, ?_⟩
   unfold allToAllPreflight
   rw [hfused]
-  by_cases hh : headersEqual fun s => (calls s).header
-  · by_cases heq : (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
-        tailOk = true
-    · have hc := eq_true heq.1
-      by_cases hb : (bitsReduced 0).val = 0
-      · obtain ⟨v, hv⟩ := ok_of_isOk ((bit_zero_iff _ (bitsReduced 0) (hbits 0)).mp hb r)
-        simp [hh, heq, hc, hb, hv, finishOneBit]
-      · cases localRes r <;> simp [hh, heq, hc, hb, finishOneBit]
-    · simp [hh, heq, finishOneBit]
-  · simp [hh]
+  by_cases heq : (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
+      tailOk = true
+  · have hc := eq_true heq.1
+    by_cases hb : (bitsReduced 0).val = 0
+    · obtain ⟨v, hv⟩ := ok_of_isOk ((bit_zero_iff _ (bitsReduced 0) (hbits 0)).mp hb r)
+      simp [hh, heq, hc, hb, hv, finishOneBit]
+    · cases localRes r <;> simp [hh, heq, hc, hb, finishOneBit]
+  · simp [hh, heq, finishOneBit]
 
 /-- **Point-to-point (`agree_preflight_and_reservation`), entries `execute_views` and
-`execute_in_place`.** The same composition with the two bits `!(localRes s).isOk` and
+`execute_in_place`.** The header step as for Alltoallv; in the agreed-header continuation, the
+same composition with the two bits `!(localRes s).isOk` and
 `!((localRes s).isOk && reserved s)`, this rank's reservation result
 `(localRes r).isOk && reserved r` and `finishOutcome` with `peer_error =
 CollectivePreconditionFailed` and `local_reservation_error = PreparationFailed` computes
 `pointToPointPreflight`. -/
 theorem pointToPointPreflight_final {k : ℕ} [NeZero k] {γ : Type}
-    (calls : Fin k → ExecCall) (localRes : Fin k → Except TransposePreflightError γ)
-    (reserved : Fin k → Bool) (r : Fin k)
-    (headerReduced : Slice Std.U64)
+    (calls : Fin k → ExecCall) (r : Fin k) (headerReduced : Slice Std.U64)
     (hhred : headerReduced.length = 10)
     (hhmax : ∀ i : Fin 5, (headerReduced.val[i.val]!).val =
       univ.sup' univ_nonempty fun s => (calls s).header i)
     (hhmin : ∀ i : Fin 5, (headerReduced.val[5 + i.val]!).val =
-      univ.sup' univ_nonempty fun s => complement 64 ((calls s).header i))
-    (chunkReduced : ℕ → Slice Std.U64) (tailReduced : Slice Std.U64)
-    (tailPairs : Std.Usize) (bitsReduced : Fin 2 → Std.U64)
-    (htailPairs : tailPairs.val = descriptorTailLen (calls r).words.length)
-    (hchunkLen : ∀ c < descriptorChunks (calls r).words.length,
-      (chunkReduced c).length = 128)
-    (hchunkVal : ∀ c < descriptorChunks (calls r).words.length, ∀ i < 64,
-      ((chunkReduced c).val[i]!).val =
-          univ.sup' univ_nonempty (fun s => (calls s).words.getD (c * 64 + i) 0) ∧
-      ((chunkReduced c).val[64 + i]!).val =
-          univ.sup' univ_nonempty (fun s =>
-            complement 64 ((calls s).words.getD (c * 64 + i) 0)))
-    (htailLen : tailReduced.length = 2 * tailPairs.val)
-    (htailVal : ∀ i < tailPairs.val,
-      (tailReduced.val[i]!).val =
-          univ.sup' univ_nonempty (fun s =>
-            (calls s).words.getD (descriptorFront (calls r).words.length + i) 0) ∧
-      (tailReduced.val[tailPairs.val + i]!).val =
-          univ.sup' univ_nonempty (fun s =>
-            complement 64 ((calls s).words.getD (descriptorFront (calls r).words.length + i) 0)))
-    (hbits : ∀ j, (bitsReduced j).val = univ.sup' univ_nonempty fun s =>
-      indicator (![!(localRes s).isOk, !((localRes s).isOk && reserved s)] j)) :
-    ∃ (chunkOk : ℕ → Bool) (tailOk : Bool) (o : PreflightOutcome),
-      paired_max_agrees headerReduced 5#usize =
+      univ.sup' univ_nonempty fun s => complement 64 ((calls s).header i)) :
+    paired_max_agrees headerReduced 5#usize =
         ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
-      (∀ c < descriptorChunks (calls r).words.length,
-        paired_max_agrees (chunkReduced c) 64#usize = ok (.Ok (chunkOk c))) ∧
-      paired_max_agrees tailReduced tailPairs = ok (.Ok tailOk) ∧
-      preflight_outcome
-          (decide ((∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
-            tailOk = true))
-          (if (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true
-            then bitsReduced 0 else 0#u64)
-          (if (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true
-            then bitsReduced 1 else 0#u64)
-          ((localRes r).isOk && reserved r) = ok o ∧
-      (if decide (headersEqual fun s => (calls s).header) then
-          finishOutcome .collectiveDescriptorMismatch .collectivePreconditionFailed
-            .preparationFailed o (localRes r)
-        else .error .collectiveDescriptorMismatch) =
-        pointToPointPreflight calls localRes reserved r := by
-  have hheader := headersEqual_final (fun s => (calls s).header) headerReduced hhred hhmax hhmin
+    (¬ headersEqual (fun s => (calls s).header) →
+      ∀ (localRes : Fin k → Except TransposePreflightError γ) (reserved : Fin k → Bool),
+        pointToPointPreflight calls localRes reserved r = .error .collectiveDescriptorMismatch) ∧
+    (headersEqual (fun s => (calls s).header) →
+      ∀ (localRes : Fin k → Except TransposePreflightError γ) (reserved : Fin k → Bool)
+        (chunkReduced : ℕ → Slice Std.U64) (tailReduced : Slice Std.U64)
+        (tailPairs : Std.Usize) (bitsReduced : Fin 2 → Std.U64),
+      tailPairs.val = descriptorTailLen (calls r).words.length →
+      (∀ c < descriptorChunks (calls r).words.length, (chunkReduced c).length = 128) →
+      (∀ c < descriptorChunks (calls r).words.length, ∀ i < 64,
+        ((chunkReduced c).val[i]!).val =
+            univ.sup' univ_nonempty (fun s => (calls s).words.getD (c * 64 + i) 0) ∧
+        ((chunkReduced c).val[64 + i]!).val =
+            univ.sup' univ_nonempty (fun s =>
+              complement 64 ((calls s).words.getD (c * 64 + i) 0))) →
+      tailReduced.length = 2 * tailPairs.val →
+      (∀ i < tailPairs.val,
+        (tailReduced.val[i]!).val =
+            univ.sup' univ_nonempty (fun s =>
+              (calls s).words.getD (descriptorFront (calls r).words.length + i) 0) ∧
+        (tailReduced.val[tailPairs.val + i]!).val =
+            univ.sup' univ_nonempty (fun s =>
+              complement 64
+                ((calls s).words.getD (descriptorFront (calls r).words.length + i) 0))) →
+      (∀ j, (bitsReduced j).val = univ.sup' univ_nonempty fun s =>
+        indicator (![!(localRes s).isOk, !((localRes s).isOk && reserved s)] j)) →
+      ∃ (chunkOk : ℕ → Bool) (tailOk : Bool) (o : PreflightOutcome),
+        (∀ c < descriptorChunks (calls r).words.length,
+          paired_max_agrees (chunkReduced c) 64#usize = ok (.Ok (chunkOk c))) ∧
+        paired_max_agrees tailReduced tailPairs = ok (.Ok tailOk) ∧
+        preflight_outcome
+            (decide ((∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
+              tailOk = true))
+            (if (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true
+              then bitsReduced 0 else 0#u64)
+            (if (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true
+              then bitsReduced 1 else 0#u64)
+            ((localRes r).isOk && reserved r) = ok o ∧
+        finishOutcome .collectiveDescriptorMismatch .collectivePreconditionFailed
+            .preparationFailed o (localRes r) =
+          pointToPointPreflight calls localRes reserved r) := by
+  refine ⟨headersEqual_final (fun s => (calls s).header) headerReduced hhred hhmax hhmin,
+    fun hh localRes reserved => ?_, fun hh localRes reserved chunkReduced tailReduced tailPairs
+      bitsReduced htailPairs hchunkLen hchunkVal htailLen htailVal hbits => ?_⟩
+  · simp [pointToPointPreflight, hh]
   obtain ⟨chunkOk, tailOk, hchunk, htail, hfused⟩ := fusedBits_final (fun s => (calls s).words)
     (fun s => ![!(localRes s).isOk, !((localRes s).isOk && reserved s)]) r chunkReduced
     tailReduced tailPairs bitsReduced htailPairs hchunkLen hchunkVal htailLen htailVal hbits
-  refine ⟨chunkOk, tailOk, _, hheader, hchunk, htail, preflight_outcome_spec _ _ _ _, ?_⟩
+  refine ⟨chunkOk, tailOk, _, hchunk, htail, preflight_outcome_spec _ _ _ _, ?_⟩
   unfold pointToPointPreflight
   rw [hfused]
-  by_cases hh : headersEqual fun s => (calls s).header
-  · by_cases heq : (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
-        tailOk = true
-    · have hc := eq_true heq.1
-      by_cases hb0 : (bitsReduced 0).val = 0
-      · obtain ⟨v, hv⟩ := ok_of_isOk
-          ((bit_zero_iff _ (bitsReduced 0) (by simpa using hbits 0)).mp hb0 r)
-        by_cases hb1 : (bitsReduced 1).val = 0
-        · simp [hh, heq, hc, hb0, hb1, hv, finishOutcome]
-        · cases hres : reserved r <;> simp [hh, heq, hc, hb0, hb1, hv, finishOutcome, Except.isOk, Except.toBool]
-      · cases localRes r <;> simp [hh, heq, hc, hb0, finishOutcome]
-    · simp [hh, heq, finishOutcome]
-  · simp [hh]
+  by_cases heq : (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
+      tailOk = true
+  · have hc := eq_true heq.1
+    by_cases hb0 : (bitsReduced 0).val = 0
+    · obtain ⟨v, hv⟩ := ok_of_isOk
+        ((bit_zero_iff _ (bitsReduced 0) (by simpa using hbits 0)).mp hb0 r)
+      by_cases hb1 : (bitsReduced 1).val = 0
+      · simp [hh, heq, hc, hb0, hb1, hv, finishOutcome]
+      · cases hres : reserved r <;>
+          simp [hh, heq, hc, hb0, hb1, hv, finishOutcome, Except.isOk, Except.toBool]
+    · cases localRes r <;> simp [hh, heq, hc, hb0, finishOutcome]
+  · simp [hh, heq, finishOutcome]
 
-/-- **The reservation branch.** Once the reduced preflight bit is clear (every rank's preflight
-succeeded) and the descriptors agree, `preflight_outcome` with this rank's reservation result and
-`finishOutcome` give `p2pReservationResult` when no rank failed its reservation, and otherwise
-its error on this rank or `peer` (as `p2pFlagPassOutcome` composes it). -/
-theorem p2pReservationResult_final {k : ℕ} [NeZero k] {Err α : Type}
+/-- **`agree_preflight_and_reservation` on every call** (support for `p2pFlagPassOutcome`, PR
+10c; not a refinement of `p2pReservationResult`, which Rust never returns on its own). For any
+descriptor comparison `equal` and the MAX-reduced bits, `preflight_outcome` (fed
+`reduced.unwrap_or_default()`) and `finishOutcome` give the flag-pass tail of
+`p2pFlagPassOutcome`: the mismatch, then this rank's preflight error or `peer`, then
+`p2pReservationResult` when no rank failed its reservation and otherwise its error or `peer`. -/
+theorem agreePreflightAndReservation_spec {k : ℕ} [NeZero k] {Err α : Type}
     (mismatch peer localReserve : Err) (localRes : Fin k → Except Err α)
-    (reserved : Fin k → Bool) (r : Fin k) (bitsReduced : Fin 2 → Std.U64)
+    (reserved : Fin k → Bool) (r : Fin k) (equal : Bool) (bitsReduced : Fin 2 → Std.U64)
     (hbits : ∀ j, (bitsReduced j).val = univ.sup' univ_nonempty fun s =>
-      indicator (![!(localRes s).isOk, !((localRes s).isOk && reserved s)] j))
-    (hpreflight : (bitsReduced 0).val = 0) :
-    ∃ o, preflight_outcome true (bitsReduced 0) (bitsReduced 1)
-        ((localRes r).isOk && reserved r) = ok o ∧
+      indicator (![!(localRes s).isOk, !((localRes s).isOk && reserved s)] j)) :
+    ∃ o, preflight_outcome equal (if equal then bitsReduced 0 else 0#u64)
+        (if equal then bitsReduced 1 else 0#u64) ((localRes r).isOk && reserved r) = ok o ∧
       finishOutcome mismatch peer localReserve o (localRes r) =
-        if (bitsReduced 1).val = 0 then p2pReservationResult localReserve localRes reserved r
+        if !equal then .error mismatch
+        else if (bitsReduced 0).val ≠ 0 then
+          (match localRes r with
+            | .error e => .error e
+            | .ok _ => .error peer)
+        else if (bitsReduced 1).val = 0 then
+          p2pReservationResult localReserve localRes reserved r
         else match p2pReservationResult localReserve localRes reserved r with
           | .error e => .error e
           | .ok _ => .error peer := by
   refine ⟨_, preflight_outcome_spec _ _ _ _, ?_⟩
-  have hall := (bit_zero_iff _ (bitsReduced 0) (by simpa using hbits 0)).mp hpreflight
-  obtain ⟨v, hv⟩ : ∃ v, localRes r = .ok v := ok_of_isOk (hall r)
-  simp only [hpreflight, Bool.not_true, Bool.false_eq_true, ite_false, ne_eq,
-    not_true_eq_false, hv, Except.isOk, Except.toBool, Bool.true_and]
-  by_cases hb1 : (bitsReduced 1).val = 0
-  · have hall1 := (bit_zero_iff _ (bitsReduced 1) (by simpa using hbits 1)).mp hb1
-    have hres : reserved r = true := by simpa [hv, Except.isOk, Except.toBool] using hall1 r
-    simp [hb1, hres, finishOutcome, p2pReservationResult, hv]
-  · cases hres : reserved r <;> simp [hb1, hres, finishOutcome, p2pReservationResult, hv]
+  cases equal
+  · simp [finishOutcome]
+  by_cases hb0 : (bitsReduced 0).val = 0
+  · have hall := (bit_zero_iff _ (bitsReduced 0) (by simpa using hbits 0)).mp hb0
+    obtain ⟨v, hv⟩ : ∃ v, localRes r = .ok v := ok_of_isOk (hall r)
+    by_cases hb1 : (bitsReduced 1).val = 0
+    · have hall1 := (bit_zero_iff _ (bitsReduced 1) (by simpa using hbits 1)).mp hb1
+      have hres : reserved r = true := by simpa [hv, Except.isOk, Except.toBool] using hall1 r
+      simp [hb0, hb1, hres, hv, finishOutcome, p2pReservationResult]
+    · cases hres : reserved r <;>
+        simp [hb0, hb1, hres, hv, finishOutcome, p2pReservationResult, Except.isOk,
+          Except.toBool]
+  · cases localRes r <;> simp [hb0, finishOutcome]
 
 end PencilSpec.Impl.Array.ExecutionPreflightRefinement
