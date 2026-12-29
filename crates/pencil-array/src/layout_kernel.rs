@@ -452,3 +452,82 @@ pub fn advance_last_axis_first(
     }
     Ok(false)
 }
+
+/// Copies one gather block into the root buffer. Entry `k` of `physical` goes to the column-major
+/// offset in `global_shape` of its global coordinates, plus its extra block times the global
+/// spatial length. Memory axis `m` (the first fastest) holds logical axis `axes[m]`, whose
+/// `extents[axes[m]]` entries start at `starts[axes[m]]`. A run along the first memory axis is
+/// contiguous in `physical` and one global stride of that axis apart in `destination`; `coords`
+/// holds the global coordinates of the current run's first entry.
+pub fn unpack_block<T: Copy>(
+    destination: &mut [T],
+    physical: &[T],
+    starts: &[usize],
+    extents: &[usize],
+    axes: &[usize],
+    global_shape: &[usize],
+    coords: &mut [usize],
+) -> Result<(), LayoutKernelError> {
+    if physical.is_empty() {
+        return Ok(());
+    }
+    let run = extents[axes[0]];
+    let step = stride_before(global_shape, axes[0]);
+    let global_spatial = stride_before(global_shape, global_shape.len());
+    copy_coords(starts, coords);
+    let mut extra_base = 0usize;
+    let mut first = 0usize;
+    while first < physical.len() {
+        let base = column_major_offset(global_shape, coords)? + extra_base;
+        copy_run(destination, &physical[first..first + run], base, step);
+        if next_run(coords, starts, extents, axes) {
+            extra_base += global_spatial;
+        }
+        first += run;
+    }
+    Ok(())
+}
+
+/// Steps `coords` to the first entry of the next run of a gather block: the memory axes after
+/// the first, the second fastest, each wrapping to its start. `true` when every one wrapped, so
+/// the next run starts the next extra block.
+pub fn next_run(coords: &mut [usize], starts: &[usize], extents: &[usize], axes: &[usize]) -> bool {
+    let mut memory_axis = 1usize;
+    while memory_axis < axes.len() {
+        let axis = axes[memory_axis];
+        if coords[axis] + 1 < starts[axis] + extents[axis] {
+            coords[axis] += 1;
+            return false;
+        }
+        coords[axis] = starts[axis];
+        memory_axis += 1;
+    }
+    true
+}
+
+fn copy_coords(starts: &[usize], coords: &mut [usize]) {
+    let mut axis = 0usize;
+    while axis < starts.len() {
+        coords[axis] = starts[axis];
+        axis += 1;
+    }
+}
+
+/// The product of the first `axis` entries of `shape`.
+fn stride_before(shape: &[usize], axis: usize) -> usize {
+    let mut stride = 1usize;
+    let mut before = 0usize;
+    while before < axis {
+        stride *= shape[before];
+        before += 1;
+    }
+    stride
+}
+
+fn copy_run<T: Copy>(destination: &mut [T], run: &[T], base: usize, step: usize) {
+    let mut j = 0usize;
+    while j < run.len() {
+        destination[base + j * step] = run[j];
+        j += 1;
+    }
+}

@@ -13,7 +13,6 @@
 use std::{
     any::{type_name, type_name_of_val},
     mem::{align_of, size_of},
-    ops::Range,
 };
 
 use mpi::{
@@ -28,7 +27,8 @@ use num_complex::{Complex32, Complex64};
 use crate::{
     CollectiveError, Pencil, PencilArray, PencilArrayView,
     array_control_kernel::{
-        self, ExtremeOutcome, SumNonFiniteOutcome, merge_nonfinite_flags, resolve_sum_nonfinite,
+        self, ExtremeOutcome, NormEdgeOutcome, SumNonFiniteOutcome, merge_nonfinite_flags,
+        resolve_sum_nonfinite,
     },
     checked::{checked_product, try_reserve_vec},
     error::ArrayError,
@@ -2015,13 +2015,16 @@ struct NormState {
 
 impl NormState {
     fn push<T: SupportedScalar>(&mut self, value: T) {
-        self.flags = merge_nonfinite_flags(self.flags, value.nonfinite_flags());
         let a = value.norm_abs();
-        if a.is_infinite() {
-            self.scale = f64::INFINITY;
+        if !a.is_finite() {
+            // A NaN or infinite component makes `a` non-finite, so a finite `a` adds no flag.
+            self.flags = merge_nonfinite_flags(self.flags, value.nonfinite_flags());
+            if a.is_infinite() {
+                self.scale = f64::INFINITY;
+            }
             return;
         }
-        if a == 0.0 || a.is_nan() || self.scale.is_infinite() {
+        if a == 0.0 || self.scale.is_infinite() {
             return;
         }
         if a > self.scale {
@@ -2061,16 +2064,15 @@ fn finish_scaled_norm<R: NormOutput, C: CommunicatorCollectives>(
     }
     let mut global_scale = 0.0_f64;
     communicator.all_reduce_into(&local_scale, &mut global_scale, SystemOperation::max());
-    if flags[1] != 0
-        || flags[2] != 0
-        || flags[4] != 0
-        || flags[5] != 0
-        || global_scale.is_infinite()
-    {
-        return R::from_f64(f64::INFINITY);
-    }
-    if global_scale == 0.0 || global_count == 0 {
-        return R::from_f64(0.0);
+    match array_control_kernel::norm_edge(
+        flags,
+        global_scale.is_infinite(),
+        global_scale == 0.0,
+        global_count,
+    ) {
+        NormEdgeOutcome::PosInf => return R::from_f64(f64::INFINITY),
+        NormEdgeOutcome::Zero => return R::from_f64(0.0),
+        NormEdgeOutcome::Scaled => {}
     }
     let mut global_ssq = 0.0_f64;
     communicator.all_reduce_into(
@@ -2404,28 +2406,30 @@ where
             scratch.resize_with(metadata.maximum_count, || seed);
         }
 
-        let mut global_strides = [0usize; N];
-        let mut stride = 1usize;
-        for (slot, &extent) in global_strides.iter_mut().zip(view.pencil().global_shape()) {
-            *slot = stride;
-            stride *= extent;
-        }
+        let pencil = view.pencil();
+        let axes: [usize; N] = std::array::from_fn(|m| pencil.permutation().axes()[m].index());
+        let mut coords = [0usize; N];
         for (source_rank, block) in metadata.blocks.iter().enumerate().take(size) {
-            if source_rank == root {
-                unpack_block(
-                    global,
-                    view.as_slice(),
-                    view.pencil(),
-                    block,
-                    &global_strides,
-                );
+            let physical = if source_rank == root {
+                view.as_slice()
             } else {
                 let scratch_block = &mut scratch[..block.count];
                 gather_communicator
                     .process_at_rank(i32::try_from(source_rank).expect("rank fits MPI"))
                     .receive_into_with_tag(scratch_block, GATHER_PAYLOAD_TAG);
-                unpack_block(global, scratch_block, view.pencil(), block, &global_strides);
-            }
+                &*scratch_block
+            };
+            let Ok(()) = layout_kernel::unpack_block(
+                global,
+                physical,
+                &block.starts,
+                &block.extents,
+                &axes,
+                pencil.global_shape(),
+                &mut coords,
+            ) else {
+                unreachable!("every gather block lies inside the global shape")
+            };
         }
         Ok(Some(std::mem::take(global)))
     } else {
@@ -2440,9 +2444,8 @@ where
 
 #[derive(Debug)]
 struct GatherBlock<const N: usize> {
-    ranges: [Range<usize>; N],
-    local_shape_memory: [usize; N],
-    spatial_count: usize,
+    starts: [usize; N],
+    extents: [usize; N],
     count: usize,
 }
 
@@ -2476,15 +2479,13 @@ fn build_gather_metadata<T, const N: usize, const M: usize>(
             .pencil()
             .ranges_at(coordinates)
             .map_err(|_| CollectiveError::PreparationFailed)?;
-        let local_shape = std::array::from_fn(|axis| ranges[axis].len());
-        let (spatial_count, count) =
-            layout_kernel::block_count(&local_shape, view.extra_shape().element_count())
-                .map_err(|_| CollectiveError::CountOverflow)?;
+        let extents = std::array::from_fn(|axis| ranges[axis].len());
+        let (_, count) = layout_kernel::block_count(&extents, view.extra_shape().element_count())
+            .map_err(|_| CollectiveError::CountOverflow)?;
         Count::try_from(count).map_err(|_| CollectiveError::CountOverflow)?;
         slots[rank] = Some(GatherBlock {
-            ranges,
-            local_shape_memory: view.pencil().permutation().permute(local_shape),
-            spatial_count,
+            starts: std::array::from_fn(|axis| ranges[axis].start),
+            extents,
             count,
         });
         if !advance_coordinates(&mut coordinates, grid) {
@@ -2533,34 +2534,13 @@ fn advance_coordinates<const M: usize>(coordinates: &mut [usize; M], grid: [usiz
     advanced
 }
 
-fn unpack_block<T: Copy, const N: usize, const M: usize>(
-    destination: &mut [T],
-    physical: &[T],
-    pencil: &Pencil<N, M>,
-    block: &GatherBlock<N>,
-    global_strides: &[usize; N],
-) {
-    if block.count == 0 {
-        return;
-    }
-    let global_spatial_count = pencil.global_len();
-    for (physical_offset, &physical_value) in physical.iter().enumerate() {
-        let mut global_offset = (physical_offset / block.spatial_count) * global_spatial_count;
-        let mut remainder = physical_offset % block.spatial_count;
-        for (memory_axis, &extent) in block.local_shape_memory.iter().enumerate() {
-            let local_coord = remainder % extent;
-            remainder /= extent;
-            let logical_axis = pencil.permutation().axes()[memory_axis].index();
-            let global_coord = block.ranges[logical_axis].start + local_coord;
-            global_offset += global_coord * global_strides[logical_axis];
-        }
-        destination[global_offset] = physical_value;
-    }
-}
-
 #[cfg(test)]
 #[path = "tests/map_reduce.rs"]
 mod map_reduce_tests;
+
+#[cfg(test)]
+#[path = "tests/gather_norm.rs"]
+mod gather_norm_tests;
 
 #[cfg(test)]
 mod tests {

@@ -108,6 +108,7 @@ import PencilSpec.Impl.LayoutKernel
 import PencilSpec.Impl.Array.Layout.Arithmetic
 import PencilSpec.Impl.Array.Layout.IndexWalk
 import PencilSpec.Impl.Array.Layout.GatherAndGrid
+import PencilSpec.Impl.Array.Layout.GatherUnpack
 import PencilSpec.Impl.Array.Layout.Pointwise
 import PencilSpec.Impl.Array.Layout.MapReduce
 import PencilSpec.Impl.Array.Layout.LocalGrid
