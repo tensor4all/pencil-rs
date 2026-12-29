@@ -767,7 +767,10 @@ const OBLIVIOUS_STACK_WORDS: usize = 240;
 
 /// Copies the `required / local_len` blocks of `src` into `dst` in the order of the fused plan
 /// `extents`, `src_strides`, `dst_strides` (`[..rank]`): one run for `rank <= 1`, otherwise
-/// `fused_copy_block` per block. `counter` (`rank` words) is scratch.
+/// `fused_copy_block` per block, without a division. `counter` (`rank` words) must be zero; each
+/// block leaves it zero for the next. With `fused_copy_block` and `copy_tiles` it inlines into the
+/// caller, so a small plan makes no call before its first leaf.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn fused_copy<T: Clone>(
     local_len: usize,
@@ -788,9 +791,8 @@ pub fn fused_copy<T: Clone>(
         copy_run(src, dst, 0, 0, required);
         return;
     }
-    let blocks = required / local_len;
-    let mut block = 0usize;
-    while block < blocks {
+    let mut base = 0usize;
+    while required - base >= local_len {
         fused_copy_block(
             rank,
             extents,
@@ -800,15 +802,17 @@ pub fn fused_copy<T: Clone>(
             counter,
             src,
             dst,
-            block * local_len,
+            base,
         );
-        block += 1;
+        base += local_len;
     }
 }
 
 /// Copies the block at offset `base` of a fused plan with `rank >= 2`: runs of the leading axis
 /// when it is contiguous in the source, otherwise 2D tiles of the leading axis and the
-/// source's unit-stride axis `src_unit_axis`.
+/// source's unit-stride axis `src_unit_axis`. `counter` must be zero; the odometer's last carry
+/// resets it.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn fused_copy_block<T: Clone>(
     rank: usize,
@@ -821,7 +825,6 @@ pub fn fused_copy_block<T: Clone>(
     dst: &mut [T],
     base: usize,
 ) {
-    fill(counter, 0);
     if src_strides[0] == 1 {
         copy_runs(
             rank,
@@ -867,7 +870,8 @@ pub fn fused_copy_block<T: Clone>(
 }
 
 /// Copies the leading-axis runs at every position of axis 1 (inner loop) and of the odometer
-/// over the remaining axes.
+/// over the remaining axes. Out of line: inlined, its run loop measured slower in the benchmark.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn copy_runs<T: Clone>(
     rank: usize,
@@ -922,6 +926,7 @@ fn copy_runs<T: Clone>(
 /// Copies the 2D tiles of the leading axis (`cols`, contiguous in `dst`) and axis `unit`
 /// (`rows`, contiguous in `src`) at every odometer position of the other axes. `stack` holds
 /// `OBLIVIOUS_STACK_WORDS` words unless `cols` is at most `OBLIVIOUS_LEAF`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn copy_tiles<T: Clone>(
     rank: usize,

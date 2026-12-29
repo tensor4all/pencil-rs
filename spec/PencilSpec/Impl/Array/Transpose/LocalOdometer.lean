@@ -363,26 +363,54 @@ lemma advance_fused_spec (rank skip : Std.Usize) (ext ss ds C : Slice Std.Usize)
       bd + (offs (odoAxes (vals ext) (vals ss) (vals ds) skip.val 1 (rank.val - 1)) cs).2 ≤
         Usize.max) :
     advance_fused rank ext ss ds skip C s d ⦃ res =>
-      res.2.length = rank.val ∧
+      res.2.length = rank.val ∧ (vals res.2)[0]! = (vals C)[0]! ∧
       match succ (odoAxes (vals ext) (vals ss) (vals ds) skip.val 1 (rank.val - 1))
           (cnt (vals C) 1 (rank.val - 1)) with
       | some cs' => res.1.1 = true ∧
           res.1.2.1.val = bs + (offs (odoAxes (vals ext) (vals ss) (vals ds) skip.val 1 (rank.val - 1)) cs').1 ∧
           res.1.2.2.val = bd + (offs (odoAxes (vals ext) (vals ss) (vals ds) skip.val 1 (rank.val - 1)) cs').2 ∧
           cnt (vals res.2) 1 (rank.val - 1) = cs'
-      | none => res.1.1 = false ⦄ := by
+      | none => res.1.1 = false ∧ cnt (vals res.2) 1 (rank.val - 1) = List.replicate (rank.val - 1) 0 ⦄ := by
   unfold advance_fused
   apply WP.spec_bind (advance_loop_spec rank skip ext ss ds hE hS hD bs bd (rank.val - 1) 1#usize s d C
     hC (by simp; omega) (by simp) (by simpa using hv) (by simpa using hs) (by simpa using hd)
     (by simpa using hmax))
-  rintro ⟨b, rs, rd, rC⟩ ⟨hrl, -, hr⟩
-  simp only [show (1#usize : Std.Usize).val = 1 by simp] at hr
+  rintro ⟨b, rs, rd, rC⟩ ⟨hrl, hbelow, hr⟩
+  simp only [show (1#usize : Std.Usize).val = 1 by simp] at hr hbelow
   wp_ok
-  refine ⟨hrl, ?_⟩
+  refine ⟨hrl, hbelow 0 Nat.one_pos, ?_⟩
   cases hsc : succ (odoAxes (vals ext) (vals ss) (vals ds) skip.val 1 (rank.val - 1))
       (cnt (vals C) 1 (rank.val - 1)) with
-  | none => rw [hsc] at hr; exact hr.1
+  | none => rw [hsc] at hr; exact ⟨hr.1, hr.2.2.2⟩
   | some cs' => rw [hsc] at hr; exact hr
+
+/-- Counters that are back at their start: zero at position `0` and at positions
+`1 ..< 1 + n`. -/
+lemma cnt_zero_get (C : List ℕ) (n : ℕ) (h0 : C[0]! = 0) (h : cnt C 1 n = List.replicate n 0) :
+    ∀ p < 1 + n, C[p]! = 0 := by
+  intro p hp
+  rcases Nat.eq_zero_or_pos p with rfl | hp1
+  · exact h0
+  · have hpn : p - 1 < n := by omega
+    have h1 := congrArg (fun l : List ℕ => l[p - 1]?) h
+    simp only [cnt, List.getElem?_map, List.getElem?_range' hpn, List.getElem?_replicate, hpn,
+      ite_true, Option.map_some, Option.some.injEq] at h1
+    rwa [show 1 + 1 * (p - 1) = p by omega] at h1
+
+/-- Writing zero counters back over zero counters leaves zero counters. -/
+lemma vals_setSlice_zero (C C2 : Slice Std.Usize) (hC : ∀ p < C.length, (vals C)[p]! = 0)
+    (hC2 : ∀ p < C2.length, (vals C2)[p]! = 0) :
+    ∀ p < (C.val.setSlice! 0 C2.val).length,
+      ((C.val.setSlice! 0 C2.val).map (·.val))[p]! = 0 := by
+  intro p hp
+  rw [List.length_setSlice!] at hp
+  rw [List.map_setSlice!]
+  by_cases hp2 : p < C2.val.length
+  · rw [List.getElem!_setSlice!_middle _ _ _ _ ⟨Nat.zero_le _, by simpa using hp2,
+      by simpa using hp⟩, Nat.sub_zero]
+    exact hC2 p hp2
+  · rw [List.getElem!_setSlice!_suffix _ _ _ _ (by simp; omega)]
+    exact hC p hp
 
 /-- The positions from counter index `p` on. -/
 lemma fop_drop_step (A : List FusedAxis) (cs : List ℕ) (hv : Valid A cs) :
@@ -474,7 +502,8 @@ lemma runs_outer_spec (hclone : CloneFromValid inst) (rank : Std.Usize) (src dst
         (((fusedOffsetPairs (odoAxes (vals E) (vals S) (vals D) 1 1 (rank.val - 1))).drop
           (idx (odoAxes (vals E) (vals S) (vals D) 1 1 (rank.val - 1)) (cnt (vals C) 1 (rank.val - 1)))).flatMap
           fun p => runsAt run.val inner.val iss.val ids.val (base + p.1) (base + p.2)) ∧
-      res.1.length = dst.length ∧ res.2.length = rank.val ⦄ := by
+      res.1.length = dst.length ∧ res.2.length = rank.val ∧ (vals res.2)[0]! = (vals C)[0]! ∧
+      cnt (vals res.2) 1 (rank.val - 1) = List.replicate (rank.val - 1) 0 ⦄ := by
   set A := odoAxes (vals E) (vals S) (vals D) 1 1 (rank.val - 1) with hA
   set g : ℕ × ℕ → List (ℕ × ℕ) :=
     fun p => runsAt run.val inner.val iss.val ids.val (base + p.1) (base + p.2) with hg
@@ -495,8 +524,9 @@ lemma runs_outer_spec (hclone : CloneFromValid inst) (rank : Std.Usize) (src dst
       st.2.2.1.val = base + (offs A (cnt (vals st.2.1) 1 (rank.val - 1))).1 ∧
       st.2.2.2.val = base + (offs A (cnt (vals st.2.1) 1 (rank.val - 1))).2 ∧
       writeAll src.val st.1.val
-        (((fusedOffsetPairs A).drop (idx A (cnt (vals st.2.1) 1 (rank.val - 1)))).flatMap g) = target)
-  · rintro ⟨dc, Cc, sc, dcc⟩ ⟨hCl, hdl, hvc, hsc, hdc, hw⟩
+        (((fusedOffsetPairs A).drop (idx A (cnt (vals st.2.1) 1 (rank.val - 1)))).flatMap g) = target ∧
+      (vals st.2.1)[0]! = (vals C)[0]!)
+  · rintro ⟨dc, Cc, sc, dcc⟩ ⟨hCl, hdl, hvc, hsc, hdc, hw, hc0⟩
     dsimp only at hCl hdl hvc hsc hdc hw ⊢
     unfold copy_runs_loop0.body
     have hmem := offs_mem A _ hvc
@@ -504,16 +534,17 @@ lemma runs_outer_spec (hclone : CloneFromValid inst) (rank : Std.Usize) (src dst
       have := hb _ hmem c hc k hk
       rw [hsc, hdc, hdl]; exact this)) as d1 ⟨hd1, hd1l⟩
     wp_bind (advance_fused_spec rank 1#usize E S D Cc hE hS hD hCl h1 base base sc dcc hvc hsc hdc hmax)
-      as ⟨⟨more, ns, nd⟩, C1⟩ ⟨hC1l, hadv⟩
+      as ⟨⟨more, ns, nd⟩, C1⟩ ⟨hC1l, hC10, hadv⟩
     rw [show (1#usize : Std.Usize).val = 1 by simp, ← hA] at hadv
     have hstep := fop_drop_step A _ hvc
     cases hsucc : succ A (cnt (vals Cc) 1 (rank.val - 1)) with
     | none =>
       rw [hsucc] at hadv
-      dsimp only at hadv
-      simp only [hadv, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hmore, hzero⟩ := hadv
+      dsimp only at hmore hzero
+      simp only [hmore, Bool.false_eq_true, ↓reduceIte]
       wp_ok
-      refine ⟨?_, by rw [hd1l, hdl], hC1l⟩
+      refine ⟨?_, by rw [hd1l, hdl], hC1l, by rw [hC10, hc0], hzero⟩
       rw [← hw, hstep, fop_drop_last A _ hvc (succ_none A _ hvc hsucc), List.flatMap_cons,
         List.flatMap_nil, List.append_nil, hd1, hg]
       simp only [hsc, hdc]
@@ -525,13 +556,13 @@ lemma runs_outer_spec (hclone : CloneFromValid inst) (rank : Std.Usize) (src dst
       wp_ok
       obtain ⟨hv', hi'⟩ := succ_some A _ cs' hvc hsucc
       refine ⟨⟨hC1l, by rw [hd1l, hdl], by rw [hcnt]; exact hv', by rw [hcnt]; exact hns,
-        by rw [hcnt]; exact hnd, ?_⟩, ?_⟩
+        by rw [hcnt]; exact hnd, ?_, by rw [hC10, hc0]⟩, ?_⟩
       · rw [hcnt, hi', ← hw, hstep, List.flatMap_cons, writeAll_append, hd1, hg]
         simp only [hsc, hdc]
       · rw [hcnt, hi']
         have := idx_lt A cs' hv'
         omega
-  · exact ⟨hC, rfl, hv, hs, hd, rfl⟩
+  · exact ⟨hC, rfl, hv, hs, hd, rfl, rfl⟩
 
 /-- The tile of `copy_tiles` at one odometer position. -/
 def tilesAt (scs drs rows cols so do_ : ℕ) : List (ℕ × ℕ) :=
@@ -559,7 +590,8 @@ lemma tiles_loop_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize) (sr
           (idx (odoAxes (vals E) (vals S) (vals D) unit.val 1 (rank.val - 1))
             (cnt (vals C) 1 (rank.val - 1)))).flatMap
           fun p => tilesAt scs.val drs.val rows.val cols.val (base + p.1) (base + p.2)) ∧
-      res.2.1.length = dst.length ∧ res.2.2.length = rank.val ⦄ := by
+      res.2.1.length = dst.length ∧ res.2.2.length = rank.val ∧ (vals res.2.2)[0]! = (vals C)[0]! ∧
+      cnt (vals res.2.2) 1 (rank.val - 1) = List.replicate (rank.val - 1) 0 ⦄ := by
   set A := odoAxes (vals E) (vals S) (vals D) unit.val 1 (rank.val - 1) with hA
   set g : ℕ × ℕ → List (ℕ × ℕ) :=
     fun p => tilesAt scs.val drs.val rows.val cols.val (base + p.1) (base + p.2) with hg
@@ -581,8 +613,9 @@ lemma tiles_loop_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize) (sr
       st.2.2.2.1.val = base + (offs A (cnt (vals st.2.2.1) 1 (rank.val - 1))).1 ∧
       st.2.2.2.2.val = base + (offs A (cnt (vals st.2.2.1) 1 (rank.val - 1))).2 ∧
       writeAll src.val st.2.1.val
-        (((fusedOffsetPairs A).drop (idx A (cnt (vals st.2.2.1) 1 (rank.val - 1)))).flatMap g) = target)
-  · rintro ⟨stc, dc, Cc, sc, dcc⟩ ⟨hstl, hCl, hdl, hvc, hsc, hdc, hw⟩
+        (((fusedOffsetPairs A).drop (idx A (cnt (vals st.2.2.1) 1 (rank.val - 1)))).flatMap g) = target ∧
+      (vals st.2.2.1)[0]! = (vals C)[0]!)
+  · rintro ⟨stc, dc, Cc, sc, dcc⟩ ⟨hstl, hCl, hdl, hvc, hsc, hdc, hw, hc0⟩
     dsimp only at hstl hCl hdl hvc hsc hdc hw ⊢
     unfold copy_tiles_loop.body
     have hmem := offs_mem A _ hvc
@@ -591,7 +624,7 @@ lemma tiles_loop_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize) (sr
         have := hb _ hmem r hr c hc
         rw [hsc, hdc, hdl]; exact this)) as ⟨d1, st1⟩ ⟨hd1, hst1⟩
     wp_bind (advance_fused_spec rank unit E S D Cc hE hS hD hCl h1 base base sc dcc hvc hsc hdc hmax)
-      as ⟨⟨more, ns, nd⟩, C1⟩ ⟨hC1l, hadv⟩
+      as ⟨⟨more, ns, nd⟩, C1⟩ ⟨hC1l, hC10, hadv⟩
     rw [← hA] at hadv
     have hstep := fop_drop_step A _ hvc
     have hd1l : d1.length = dst.length := by
@@ -600,10 +633,11 @@ lemma tiles_loop_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize) (sr
     cases hsucc : succ A (cnt (vals Cc) 1 (rank.val - 1)) with
     | none =>
       rw [hsucc] at hadv
-      dsimp only at hadv
-      simp only [hadv, Bool.false_eq_true, ↓reduceIte]
+      obtain ⟨hmore, hzero⟩ := hadv
+      dsimp only at hmore hzero
+      simp only [hmore, Bool.false_eq_true, ↓reduceIte]
       wp_ok
-      refine ⟨?_, hd1l, hC1l⟩
+      refine ⟨?_, hd1l, hC1l, by rw [hC10, hc0], hzero⟩
       rw [← hw, hstep, fop_drop_last A _ hvc (succ_none A _ hvc hsucc), List.flatMap_cons,
         List.flatMap_nil, List.append_nil, hd1, hg]
       simp only [hsc, hdc, tilesAt]
@@ -615,13 +649,13 @@ lemma tiles_loop_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize) (sr
       wp_ok
       obtain ⟨hv', hi'⟩ := succ_some A _ cs' hvc hsucc
       refine ⟨⟨by rw [hst1, hstl], hC1l, hd1l, by rw [hcnt]; exact hv', by rw [hcnt]; exact hns,
-        by rw [hcnt]; exact hnd, ?_⟩, ?_⟩
+        by rw [hcnt]; exact hnd, ?_, by rw [hC10, hc0]⟩, ?_⟩
       · rw [hcnt, hi', ← hw, hstep, List.flatMap_cons, writeAll_append, hd1, hg]
         simp only [hsc, hdc, tilesAt]
       · rw [hcnt, hi']
         have := idx_lt A cs' hv'
         omega
-  · exact ⟨rfl, hC, rfl, hv, hs, hd, rfl⟩
+  · exact ⟨rfl, hC, rfl, hv, hs, hd, rfl, rfl⟩
 
 end Loops
 
@@ -686,7 +720,7 @@ lemma copy_runs_spec (hclone : CloneFromValid inst) (rank : Std.Usize) (E S D C 
         ((fusedOffsetPairs (odoAxes (vals E) (vals S) (vals D) 1 1 (rank.val - 1))).flatMap
           fun p => runsAt (vals E)[0]! (vals E)[1]! (vals S)[1]! (vals D)[1]! (base.val + p.1)
             (base.val + p.2)) ∧
-      res.2.length = dst.length ∧ res.1.length = C.length ⦄ := by
+      res.2.length = dst.length ∧ res.1.length = C.length ∧ ∀ p < res.1.length, (vals res.1)[p]! = 0 ⦄ := by
   unfold copy_runs
   have hr := usize_val_le_max rank
   wp_bind (core.slice.index.SliceIndexRangeToUsizeSlice.index.step_spec ⟨rank⟩ E (by simpa using hE))
@@ -734,10 +768,16 @@ lemma copy_runs_spec (hclone : CloneFromValid inst) (rank : Std.Usize) (E S D C 
     (by omega) base.val (by rw [hrunv]; exact hext 0 (by omega))
     (by rw [hinnerv]; exact hext 1 (by omega))
     (by rw [hA, hrunv, hinnerv, hissv, hidsv]; exact hb) base base hv0
-    (by rw [ho0]; simp) (by rw [ho0]; simp)) as ⟨d1, C2⟩ ⟨hd1, hd1l, hC2l⟩
+    (by rw [ho0]; simp) (by rw [ho0]; simp)) as ⟨d1, C2⟩ ⟨hd1, hd1l, hC2l, hC20, hC2z⟩
   wp_ok
-  refine ⟨?_, hd1l, by simp [Slice.length, hback]⟩
-  rw [hd1, hi0, List.drop_zero, hA, hrunv, hinnerv, hissv, hidsv]
+  refine ⟨?_, hd1l, by simp [Slice.length, hback], fun p hp => ?_⟩
+  · rw [hd1, hi0, List.drop_zero, hA, hrunv, hinnerv, hissv, hidsv]
+  · have hz2 : ∀ q < C2.length, (vals C2)[q]! = 0 := fun q hq =>
+      cnt_zero_get (vals C2) (rank.val - 1)
+        (by rw [hC20, vC, getElem!_take' _ _ _ (by omega)]; exact hz 0 (by omega)) hC2z q
+        (by rw [hC2l] at hq; omega)
+    have := vals_setSlice_zero C C2 hz hz2 p (by simpa [Slice.length, hback] using hp)
+    simpa [vals, hback] using this
 
 /-- `copy_tiles` writes the 2D tile of axes `0` and `unit` at every odometer position of the
 other axes. -/
@@ -757,7 +797,7 @@ lemma copy_tiles_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize)
         ((fusedOffsetPairs (odoAxes (vals E) (vals S) (vals D) unit.val 1 (rank.val - 1))).flatMap
           fun p => tilesAt (vals S)[0]! (vals D)[unit.val]! (vals E)[unit.val]! (vals E)[0]!
             (base.val + p.1) (base.val + p.2)) ∧
-      res.2.2.length = dst.length ∧ res.1.length = C.length ⦄ := by
+      res.2.2.length = dst.length ∧ res.1.length = C.length ∧ ∀ p < res.1.length, (vals res.1)[p]! = 0 ⦄ := by
   unfold copy_tiles
   have hr := usize_val_le_max rank
   wp_bind (core.slice.index.SliceIndexRangeToUsizeSlice.index.step_spec ⟨rank⟩ E (by simpa using hE))
@@ -804,10 +844,16 @@ lemma copy_tiles_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize)
     hC1l (by omega) base.val (by rw [hrowsv]; exact hext _ hu) (by rw [hcolsv]; exact hext 0 (by omega))
     (by rw [hrowsv, hcolsv]; exact hprod) (by rw [hcolsv]; exact hstack)
     (by rw [hA, hrowsv, hcolsv, hscsv, hdrsv]; exact hb) base base hv0
-    (by rw [ho0]; simp) (by rw [ho0]; simp)) as ⟨st1, d1, C2⟩ ⟨hd1, hd1l, hC2l⟩
+    (by rw [ho0]; simp) (by rw [ho0]; simp)) as ⟨st1, d1, C2⟩ ⟨hd1, hd1l, hC2l, hC20, hC2z⟩
   wp_ok
-  refine ⟨?_, hd1l, by simp [Slice.length, hback]⟩
-  rw [hd1, hi0, List.drop_zero, hA, hrowsv, hcolsv, hscsv, hdrsv]
+  refine ⟨?_, hd1l, by simp [Slice.length, hback], fun p hp => ?_⟩
+  · rw [hd1, hi0, List.drop_zero, hA, hrowsv, hcolsv, hscsv, hdrsv]
+  · have hz2 : ∀ q < C2.length, (vals C2)[q]! = 0 := fun q hq =>
+      cnt_zero_get (vals C2) (rank.val - 1)
+        (by rw [hC20, vC, getElem!_take' _ _ _ (by omega)]; exact hz 0 (by omega)) hC2z q
+        (by rw [hC2l] at hq; omega)
+    have := vals_setSlice_zero C C2 hz hz2 p (by simpa [Slice.length, hback] using hp)
+    simpa [vals, hback] using this
 
 /-- The writes of `fused_copy_block` for the plan lists `E S D` at block offset `base`: runs
 when the leading axis is contiguous in the source, otherwise the tiles of axes `0` and `unit`. -/
@@ -822,7 +868,8 @@ def blockWrites (E S D : List ℕ) (rank unit base : ℕ) : List (ℕ × ℕ) :=
 lemma fused_copy_block_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize)
     (E S D C : Slice Std.Usize) (src dst : Slice T) (base : Std.Usize) (h2 : 2 ≤ rank.val)
     (hE : rank.val ≤ E.length) (hS : rank.val ≤ S.length) (hD : rank.val ≤ D.length)
-    (hC : rank.val ≤ C.length) (hext : ∀ p < rank.val, 1 ≤ (vals E)[p]!)
+    (hC : rank.val ≤ C.length) (hz : ∀ p < C.length, (vals C)[p]! = 0)
+    (hext : ∀ p < rank.val, 1 ≤ (vals E)[p]!)
     (hunit : (vals S)[0]! ≠ 1 → 1 ≤ unit.val ∧ unit.val < rank.val ∧
       (vals E)[unit.val]! * (vals E)[0]! ≤ Usize.max)
     (hbR : (vals S)[0]! = 1 →
@@ -838,23 +885,20 @@ lemma fused_copy_block_spec (hclone : CloneFromValid inst) (rank unit : Std.Usiz
     fused_copy_block inst rank E S D (some unit) C src dst base ⦃ res =>
       res.2.val = writeAll src.val dst.val
         (blockWrites (vals E) (vals S) (vals D) rank.val unit.val base.val) ∧
-      res.2.length = dst.length ∧ res.1.length = C.length ⦄ := by
+      res.2.length = dst.length ∧ res.1.length = C.length ∧ ∀ p < res.1.length, (vals res.1)[p]! = 0 ⦄ := by
   unfold fused_copy_block
   have hleafv := oblivious_leaf_val
   have hE' : rank.val ≤ E.val.length := hE
   have hS' : rank.val ≤ S.val.length := hS
-  wp_bind (Transpose.Shared.pa_fill_spec C 0#usize) as C1 ⟨hC1l, hC1v⟩
-  have hz : ∀ p < C1.length, (vals C1)[p]! = 0 := fun p hp => by
-    rw [hC1v]; simp [hC1l ▸ hp]
   wp_bind (Slice.index_usize_spec S 0#usize (by simp only [Slice.length]; first | omega | (simp; omega))) as i hi
   have hiv : i.val = (vals S)[0]! := by
     rw [hi, vals_get S _ (by simp only [Slice.length]; first | omega | (simp; omega))]; try simp
   by_cases hs1 : (vals S)[0]! = 1
   · rw [if_pos (by rw [usize_eq_iff, hiv, hs1]; simp)]
-    apply WP.spec_mono (copy_runs_spec hclone rank E S D C1 src dst base h2 hE hS hD (by omega) hz hext
+    apply WP.spec_mono (copy_runs_spec hclone rank E S D C src dst base h2 hE hS hD hC hz hext
       (hbR hs1))
-    rintro ⟨C2, d1⟩ ⟨hd1, hd1l, hC2l⟩
-    exact ⟨by rw [hd1, blockWrites, if_pos hs1], hd1l, by rw [hC2l, hC1l]⟩
+    rintro ⟨C2, d1⟩ ⟨hd1, hd1l, hC2l, hC2z⟩
+    exact ⟨by rw [hd1, blockWrites, if_pos hs1], hd1l, hC2l, hC2z⟩
   · rw [if_neg (by rw [usize_eq_iff, hiv]; intro h; apply hs1; simpa using h)]
     obtain ⟨hu1, hu, hprod⟩ := hunit hs1
     dsimp only
@@ -863,15 +907,16 @@ lemma fused_copy_block_spec (hclone : CloneFromValid inst) (rank unit : Std.Usiz
       rw [hi1, vals_get E _ (by simp only [Slice.length]; first | omega | (simp; omega))]; try simp
     have hpost : ∀ (st : Slice Std.Usize), (vals E)[0]! ≤ 16 ∨ 240 ≤ st.length →
         (do
-          let (counter2, _, dst1) ← copy_tiles inst rank E S D unit C1 st src dst base
-          ok (counter2, dst1)) ⦃ res =>
+          let (counter1, _, dst1) ← copy_tiles inst rank E S D unit C st src dst base
+          ok (counter1, dst1)) ⦃ res =>
           res.2.val = writeAll src.val dst.val
             (blockWrites (vals E) (vals S) (vals D) rank.val unit.val base.val) ∧
-          res.2.length = dst.length ∧ res.1.length = C.length ⦄ := fun st hst => by
-      wp_bind (copy_tiles_spec hclone rank unit E S D C1 st src dst base h2 hu1 hu hE hS hD (by omega)
-        hz hext hprod hst (hbT hs1)) as ⟨C2, st2, d1⟩ ⟨hd1, hd1l, hC2l⟩
+          res.2.length = dst.length ∧ res.1.length = C.length ∧
+          ∀ p < res.1.length, (vals res.1)[p]! = 0 ⦄ := fun st hst => by
+      wp_bind (copy_tiles_spec hclone rank unit E S D C st src dst base h2 hu1 hu hE hS hD hC
+        hz hext hprod hst (hbT hs1)) as ⟨C2, st2, d1⟩ ⟨hd1, hd1l, hC2l, hC2z⟩
       wp_ok
-      exact ⟨by rw [hd1, blockWrites, if_neg hs1], hd1l, by rw [hC2l, hC1l]⟩
+      exact ⟨by rw [hd1, blockWrites, if_neg hs1], hd1l, hC2l, hC2z⟩
     have hcond : i1 > OBLIVIOUS_LEAF ↔ 16 < (vals E)[0]! := by
       simp only [gt_iff_lt, UScalar.lt_equiv, hleafv, hi1v]
     by_cases hbig : 16 < (vals E)[0]!
@@ -902,7 +947,8 @@ lemma fused_copy_spec (hclone : CloneFromValid inst) (localLen rank unit : Std.U
     (unitOpt : Option Std.Usize) (hsome : 2 ≤ rank.val → unitOpt = some unit)
     (E S D C : Slice Std.Usize) (src dst : Slice T) (required : Std.Usize)
     (hE : rank.val ≤ E.length) (hS : rank.val ≤ S.length) (hD : rank.val ≤ D.length)
-    (hC : rank.val ≤ C.length) (hext : ∀ p < rank.val, 1 ≤ (vals E)[p]!)
+    (hC : rank.val ≤ C.length) (hz : ∀ p < C.length, (vals C)[p]! = 0)
+    (hext : ∀ p < rank.val, 1 ≤ (vals E)[p]!)
     (hunit : 2 ≤ rank.val → (vals S)[0]! ≠ 1 → 1 ≤ unit.val ∧ unit.val < rank.val ∧
       (vals E)[unit.val]! * (vals E)[0]! ≤ Usize.max)
     (hrun : rank.val ≤ 1 → required.val ≤ src.length ∧ required.val ≤ dst.length)
@@ -913,10 +959,10 @@ lemma fused_copy_spec (hclone : CloneFromValid inst) (localLen rank unit : Std.U
         (copyWrites (vals E) (vals S) (vals D) localLen.val rank.val unit.val required.val) ∧
       res.2.length = dst.length ⦄ := by
   unfold fused_copy
-  by_cases hz : required.val = 0 ∨ localLen.val = 0
-  · rw [if_pos (by rcases hz with h | h <;> simp [usize_eq_iff, h])]
+  by_cases hz0 : required.val = 0 ∨ localLen.val = 0
+  · rw [if_pos (by rcases hz0 with h | h <;> simp [usize_eq_iff, h])]
     wp_ok
-    exact ⟨by simp [copyWrites, hz], rfl⟩
+    exact ⟨by simp [copyWrites, hz0], rfl⟩
   rw [if_neg (by simp only [Bool.or_eq_true, decide_eq_true_eq, usize_eq_iff]; simp; omega)]
   by_cases hr1 : rank.val ≤ 1
   · rw [if_pos (show rank ≤ 1#usize by simp only [UScalar.le_equiv]; simp; omega)]
@@ -924,48 +970,57 @@ lemma fused_copy_spec (hclone : CloneFromValid inst) (localLen rank unit : Std.U
     wp_bind (copy_run_spec hclone src dst 0#usize 0#usize required (by simpa using hs)
       (by simpa using hd)) as d1 hd1
     wp_ok
-    refine ⟨by rw [hd1, copyWrites, if_neg hz, if_pos hr1]; simp, ?_⟩
+    refine ⟨by rw [hd1, copyWrites, if_neg hz0, if_pos hr1]; simp, ?_⟩
     have := congrArg List.length hd1; simp only [length_writeAll] at this
     simp only [Slice.length]; omega
   rw [if_neg (show ¬ (rank ≤ 1#usize) by simp only [UScalar.le_equiv]; simp; omega)]
   have h2 : 2 ≤ rank.val := by omega
   obtain rfl := hsome h2
-  wp_bind (Usize.div_spec required (y := localLen) (by omega)) as blocks hblocksv
+  have hL : 0 < localLen.val := by omega
+  set q := required.val / localLen.val with hq
+  have hqL : q * localLen.val ≤ required.val := Nat.div_mul_le_self _ _
+  have hrq : required.val < q * localLen.val + localLen.val := by
+    have := Nat.div_add_mod required.val localLen.val
+    have := Nat.mod_lt required.val hL
+    rw [hq, Nat.mul_comm]; omega
   have hrm := usize_val_le_max required
   wp_loop fused_copy_loop
-    measure (fun st : Slice Std.Usize × Slice T × Std.Usize => blocks.val - st.2.2.val)
+    measure (fun st : Slice Std.Usize × Slice T × Std.Usize => required.val - st.2.2.val)
     inv (fun st : Slice Std.Usize × Slice T × Std.Usize =>
-      st.1.length = C.length ∧ st.2.1.length = dst.length ∧ st.2.2.val ≤ blocks.val ∧
-      st.2.1.val = writeAll src.val dst.val ((List.range st.2.2.val).flatMap
+      st.1.length = C.length ∧ (∀ p < st.1.length, (vals st.1)[p]! = 0) ∧
+      st.2.1.length = dst.length ∧ ∃ b, st.2.2.val = b * localLen.val ∧ b ≤ q ∧
+      st.2.1.val = writeAll src.val dst.val ((List.range b).flatMap
         fun b => blockWrites (vals E) (vals S) (vals D) rank.val unit.val (b * localLen.val)))
-  · rintro ⟨Cc, dc, bk⟩ ⟨hCl, hdl, hbk, hv⟩
-    dsimp only at hCl hdl hbk hv ⊢
+  · rintro ⟨Cc, dc, bs⟩ ⟨hCl, hCz, hdl, b, hbs, hb, hv⟩
+    dsimp only at hCl hCz hdl hbs hb hv ⊢
     unfold fused_copy_loop.body
-    by_cases hlt : bk.val < blocks.val
-    · rw [if_pos (show bk < blocks by simp only [UScalar.lt_equiv]; omega)]
-      have hmul : bk.val * localLen.val < required.val := by
-        rw [hblocksv] at hlt
-        have := Nat.mul_lt_mul_of_pos_right hlt (show 0 < localLen.val by omega)
-        have := Nat.div_mul_le_self required.val localLen.val
-        omega
-      wp_bind (Usize.mul_spec (x := bk) (y := localLen) (by omega)) as base hbase
-      obtain ⟨hbR, hbT⟩ := hblocks h2 bk.val (by rw [← hblocksv]; exact hlt)
-      wp_bind (fused_copy_block_spec hclone rank unit E S D Cc src dc base h2 hE hS hD
-        (by rw [hCl]; exact hC) hext (hunit h2)
-        (fun h p hp c hc k hk => by rw [hbase, hdl]; exact hbR h p hp c hc k hk)
-        (fun h p hp r hr c hc => by rw [hbase, hdl]; exact hbT h p hp r hr c hc))
-        as ⟨C1, d1⟩ ⟨hd1, hd1l, hC1l⟩
-      have := usize_val_le_max blocks
-      wp_add_one bk as bk1 hbk1
+    have hbq : b * localLen.val ≤ q * localLen.val := Nat.mul_le_mul_right _ hb
+    wp_bind (Usize.sub_spec (x := required) (y := bs) (by omega)) as i ⟨hi, -⟩
+    by_cases hlt : b < q
+    · have hnext : (b + 1) * localLen.val ≤ q * localLen.val := Nat.mul_le_mul_right _ hlt
+      rw [Nat.add_mul, Nat.one_mul] at hnext
+      rw [if_pos (show i ≥ localLen by simp only [ge_iff_le, UScalar.le_equiv]; omega)]
+      obtain ⟨hbR, hbT⟩ := hblocks h2 b hlt
+      wp_bind (fused_copy_block_spec hclone rank unit E S D Cc src dc bs h2 hE hS hD
+        (by rw [hCl]; exact hC) hCz hext (hunit h2)
+        (fun h p hp c hc k hk => by rw [hbs, hdl]; exact hbR h p hp c hc k hk)
+        (fun h p hp r hr c hc => by rw [hbs, hdl]; exact hbT h p hp r hr c hc))
+        as ⟨C1, d1⟩ ⟨hd1, hd1l, hC1l, hC1z⟩
+      wp_bind (Usize.add_spec (x := bs) (y := localLen) (by omega)) as bs1 hbs1
       wp_ok
-      refine ⟨⟨by rw [hC1l, hCl], by rw [hd1l, hdl], by omega, ?_⟩, by omega⟩
-      rw [hd1, hv, hbk1, ← writeAll_append, List.range_succ, List.flatMap_append, hbase]
+      refine ⟨⟨by rw [hC1l, hCl], hC1z, by rw [hd1l, hdl], b + 1, by rw [hbs1, hbs, Nat.add_mul,
+        Nat.one_mul], hlt, ?_⟩, by omega⟩
+      rw [hd1, hv, ← writeAll_append, List.range_succ, List.flatMap_append, hbs]
       simp
-    · rw [if_neg (show ¬ (bk < blocks) by simp only [UScalar.lt_equiv]; omega)]
+    · rw [if_neg (show ¬ (i ≥ localLen) by
+        simp only [ge_iff_le, UScalar.le_equiv]
+        have : q ≤ b := by omega
+        have : q * localLen.val ≤ b * localLen.val := Nat.mul_le_mul_right _ this
+        omega)]
       wp_ok
       refine ⟨?_, hdl⟩
-      rw [hv, show bk.val = blocks.val by omega, hblocksv, copyWrites, if_neg hz, if_neg hr1]
-  · exact ⟨rfl, rfl, Nat.zero_le _, by simp⟩
+      rw [hv, show b = q by omega, copyWrites, if_neg hz0, if_neg hr1]
+  · exact ⟨rfl, hz, rfl, 0, by simp, Nat.zero_le _, by simp⟩
 
 end Block
 

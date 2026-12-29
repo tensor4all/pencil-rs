@@ -473,7 +473,8 @@ theorem fused_copy_refines (hclone : CloneFromValid inst) (Ls Ld : Layout N) (hb
     (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize) (hlen : local_len.val = Ls.localLen)
     (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
     (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
-    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (counter : Slice Std.Usize) (hcounter : counter.length = N)
+    (hcz : ∀ p < counter.length, (vals counter)[p]! = 0) (src dst : Slice T) (extra : ℕ)
     (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
     (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
     ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
@@ -590,7 +591,7 @@ theorem fused_copy_refines (hclone : CloneFromValid inst) (Ls Ld : Layout N) (hb
   obtain ⟨⟨counter', dst'⟩, hcall, hdst', hdlen⟩ := wp_spec_to_exists
     (fused_copy_spec hclone local_len summary.rank unit summary.src_unit_axis hsome ext' ss' ds'
       counter src dst required (by rw [hl3]; omega) (by rw [hl4]; omega)
-      (by rw [hl5]; omega) (by rw [hcounter]; omega) hextp (fun h2 hs0 => hunitF h2 hs0)
+      (by rw [hl5]; omega) (by rw [hcounter]; omega) hcz hextp (fun h2 hs0 => hunitF h2 hs0)
       (fun _ => ⟨hsrc, hdst⟩) hblocks)
   have hunitGet : copyWrites E S D local_len.val r unit.val required.val =
       copyWrites E S D Ls.localLen r (summary.src_unit_axis.getD 0#usize).val required.val := by
@@ -627,7 +628,8 @@ theorem fused_copy_localTransposeAt_final (hclone : CloneFromValid inst) (Ls Ld 
     (hlen : local_len.val = Ls.localLen)
     (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
     (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
-    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (counter : Slice Std.Usize) (hcounter : counter.length = N)
+    (hcz : ∀ p < counter.length, (vals counter)[p]! = 0) (src dst : Slice T) (extra : ℕ)
     (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
     (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length)
     (f : ℕ → T) (hf : ∀ i < required.val, src.val[i]? = some (f i)) :
@@ -638,7 +640,7 @@ theorem fused_copy_localTransposeAt_final (hclone : CloneFromValid inst) (Ls Ld 
         dst'.val[k]? = some (localTransposeAt Ls Ld hbox extra f ⟨k, hk⟩)) ∧
       ∀ x, Ld.localLen * extra ≤ x → dst'.val[x]? = dst.val[x]? := by
   obtain ⟨counter', dst', hcall, hdlen, -, hpt⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
-    hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
+    hlen summary ext' ss' ds' hplan counter hcounter hcz src dst extra required hreq hsrc hdst
   have hLL := hbox.localLen_eq
   refine ⟨counter', dst', hcall, hdlen, fun k hk => ?_, fun x hx => ?_⟩
   · have hpos : 0 < Ls.localLen := by
@@ -666,31 +668,37 @@ theorem fused_copy_localTransposeAt_final (hclone : CloneFromValid inst) (Ls Ld 
 
 /-- **`LocalTransposePlan::execute_views` places logical element `k` at `localIndex`.**
 `fused_copy` copies the source slot `localIndex Ls Ls extra k` to the destination slot
-`localIndex Ls Ld extra k` for every `k` of the written range. -/
+`localIndex Ls Ld extra k` for every `k` of the written range, keeps the destination length and
+leaves every slot past the written range untouched. -/
 theorem fused_copy_localIndex_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
     (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
     (hlen : local_len.val = Ls.localLen)
     (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
     (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
-    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (counter : Slice Std.Usize) (hcounter : counter.length = N)
+    (hcz : ∀ p < counter.length, (vals counter)[p]! = 0) (src dst : Slice T) (extra : ℕ)
     (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
     (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
     ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
         counter src dst required = ok (counter', dst') ∧
-      ∀ k < Ld.localLen * extra,
-        dst'.val[localIndex Ls Ld extra k]? = src.val[localIndex Ls Ls extra k]? := by
+      dst'.length = dst.length ∧
+      (∀ k < Ld.localLen * extra,
+        dst'.val[localIndex Ls Ld extra k]? = src.val[localIndex Ls Ls extra k]?) ∧
+      ∀ x, Ld.localLen * extra ≤ x → dst'.val[x]? = dst.val[x]? := by
   rcases Nat.eq_zero_or_pos required.val with h0 | hpos
-  · obtain ⟨counter', dst', hcall, -, -, -⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
-      hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
-    refine ⟨counter', dst', hcall, fun k hk => ?_⟩
-    rw [← hbox.localLen_eq] at hk; omega
+  · obtain ⟨counter', dst', hcall, hdlen, -, hpt⟩ := fused_copy_refines hclone Ls Ld hbox hmax
+      local_len hlen summary ext' ss' ds' hplan counter hcounter hcz src dst extra required hreq
+      hsrc hdst
+    refine ⟨counter', dst', hcall, hdlen, fun k hk => ?_, fun x hx => ?_⟩
+    · rw [← hbox.localLen_eq] at hk; omega
+    · rw [hpt, if_neg (by omega)]
   have hs0 : 0 < src.val.length := by have : required.val ≤ src.val.length := hsrc; omega
   let d0 : T := src.val[0]'hs0
-  obtain ⟨counter', dst', hcall, -, hval, -⟩ := fused_copy_localTransposeAt_final hclone Ls Ld hbox
-    hmax local_len hlen summary ext' ss' ds' hplan counter hcounter src dst extra
+  obtain ⟨counter', dst', hcall, hdlen, hval, htail⟩ := fused_copy_localTransposeAt_final hclone Ls
+    Ld hbox hmax local_len hlen summary ext' ss' ds' hplan counter hcounter hcz src dst extra
     required hreq hsrc hdst (fun i => src.val[i]?.getD d0) (fun i hi => by
       rw [List.getElem?_eq_getElem (by have : required.val ≤ src.val.length := hsrc; omega)]; rfl)
-  refine ⟨counter', dst', hcall, fun k hk => ?_⟩
+  refine ⟨counter', dst', hcall, hdlen, fun k hk => ?_, htail⟩
   have hlt := localIndex_lt Ls Ld hbox extra k hk
   rw [hval _ hlt]
   have hsymm : (localDstEquiv Ls Ld hbox extra).symm ⟨localIndex Ls Ld extra k, hlt⟩ = ⟨k, hk⟩ := by
@@ -711,7 +719,8 @@ theorem fused_copy_fusedOffsetPairs_final (hclone : CloneFromValid inst) (Ls Ld 
     (hlen : local_len.val = Ls.localLen)
     (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
     (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
-    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (counter : Slice Std.Usize) (hcounter : counter.length = N)
+    (hcz : ∀ p < counter.length, (vals counter)[p]! = 0) (src dst : Slice T) (extra : ℕ)
     (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
     (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
     ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
@@ -722,7 +731,7 @@ theorem fused_copy_fusedOffsetPairs_final (hclone : CloneFromValid inst) (Ls Ld 
       (Ls.localLen = 0 → dst' = dst) ∧
       ∀ x, Ls.localLen * extra ≤ x → dst'.val[x]? = dst.val[x]? := by
   obtain ⟨counter', dst', hcall, hdlen, hw, hpt⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
-      hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
+      hlen summary ext' ss' ds' hplan counter hcounter hcz src dst extra required hreq hsrc hdst
   refine ⟨counter', dst', hcall, hdlen, fun hpos e he w hwm => ?_, fun h0 => ?_, fun x hx => ?_⟩
   · obtain ⟨hw2, hw1, hsrc'⟩ := fop_fuse_mem Ls Ld hbox hpos w hwm
     have hlt : e * Ls.localLen + w.2 < Ls.localLen * extra := by
@@ -736,21 +745,27 @@ theorem fused_copy_fusedOffsetPairs_final (hclone : CloneFromValid inst) (Ls Ld 
     simp [copyWrites, hreq, h0]
   · rw [hpt, if_neg (by rw [hreq]; omega)]
 
-/-- **The write trace of `LocalTransposePlan::execute_views`.** `fused_copy` returns the
-destination after these writes `dst[d] = src[s]`, in order: for `rank <= 1` one run over the
-written range; otherwise, block by block and position by position of the odometer, runs of the
-leading axis when it is contiguous in the source, and otherwise the cells of the `rows x cols`
-tile of the leading axis and the source's unit-stride axis in `obliviousVisit` order, each at
-its `strided2dOffsets` offsets. -/
-theorem fused_copy_trace_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
+/-- **The cell order of the tiles of `LocalTransposePlan::execute_views` (`obliviousVisit`).**
+`fused_copy` returns the destination after these writes `dst[d] = src[s]`, in order: for
+`rank <= 1` one run over the written range; otherwise, block by block and position by position of
+the odometer, runs of the leading axis when it is contiguous in the source, and otherwise the cells
+of the `rows x cols` tile of the leading axis and the source's unit-stride axis in
+`obliviousVisit` order, each at its `strided2dOffsets` offsets. The tile order is the order of the
+extracted copy's own steps: `copy_oblivious` copies a tile of at most 16 columns as one row-major
+leaf, which is `obliviousVisit` order there; a wider tile starts its loop with the one rectangle
+`(0, rows, 0, cols)`, whose cells are `obliviousVisit 0 rows 0 cols`; `next_oblivious_tile` pops the
+leaf that comes next in that order; and after every step of the loop the destination holds the
+writes of a prefix of `obliviousVisit 0 rows 0 cols`. -/
+theorem fused_copy_obliviousVisit_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
     (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
     (hlen : local_len.val = Ls.localLen)
     (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
     (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
-    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (counter : Slice Std.Usize) (hcounter : counter.length = N)
+    (hcz : ∀ p < counter.length, (vals counter)[p]! = 0) (src dst : Slice T) (extra : ℕ)
     (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
     (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
-    ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+    (∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
         counter src dst required = ok (counter', dst') ∧
       dst'.val = writeAll src.val dst.val
         (if required.val = 0 ∨ Ls.localLen = 0 then []
@@ -767,10 +782,140 @@ theorem fused_copy_trace_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
               (obliviousVisit 0 (vals ext')[(summary.src_unit_axis.getD 0#usize).val]! 0
                 (vals ext')[0]!).map fun rc =>
                   strided2dOffsets (b * Ls.localLen + p.1) (b * Ls.localLen + p.2) (vals ss')[0]!
-                    (vals ds')[(summary.src_unit_axis.getD 0#usize).val]! rc.1 rc.2) := by
+                    (vals ds')[(summary.src_unit_axis.getD 0#usize).val]! rc.1 rc.2)) ∧
+    (∀ (src dst : Slice T) (sb db scs drs rows cols : Std.Usize) (stack : Slice Std.Usize),
+      cols.val ≤ 16 →
+      copy_oblivious inst src dst sb db scs drs rows cols stack = (do
+        let d ← copy_leaf inst src dst sb db scs drs 0#usize rows 0#usize cols
+        ok (d, stack)) ∧
+      obliviousVisit 0 rows.val 0 cols.val = rectCoords 0 rows.val 0 cols.val) ∧
+    (∀ (src dst : Slice T) (sb db scs drs rows cols : Std.Usize) (stack : Slice Std.Usize),
+      16 < cols.val →
+      copy_oblivious inst src dst sb db scs drs rows cols stack = (do
+        let stack1 ← Slice.update stack 0#usize 0#usize
+        let stack2 ← Slice.update stack1 1#usize rows
+        let stack3 ← Slice.update stack2 2#usize 0#usize
+        let s ← Slice.update stack3 3#usize cols
+        copy_oblivious_loop inst src dst sb db scs drs s 1#usize) ∧
+      (1 ≤ rows.val → rows.val * cols.val ≤ Usize.max → 4 ≤ stack.length →
+        pendingCells (pending (push4 (vals stack) 0 0 rows.val 0 cols.val) 1) =
+          obliviousVisit 0 rows.val 0 cols.val)) ∧
+    (∀ (rows cols : ℕ) (stack : Slice Std.Usize) (top : Std.Usize), rows ≤ Usize.max →
+      cols ≤ Usize.max → 240 ≤ stack.length → 1 ≤ top.val →
+      StackOk rows cols (pending (vals stack) top.val) →
+      next_oblivious_tile stack top ⦃ res =>
+        res.2.length = stack.length ∧ res.1.2.2.1.val ≤ 16 ∧ res.1.2.2.2.2.val ≤ 16 ∧
+        StackOk rows cols (pending (vals res.2) res.1.1.val) ∧
+        pendingCells (pending (vals stack) top.val) =
+          rectCoords res.1.2.1.val res.1.2.2.1.val res.1.2.2.2.1.val res.1.2.2.2.2.val ++
+            pendingCells (pending (vals res.2) res.1.1.val) ⦄) ∧
+    (∀ (src dst d : Slice T) (sb db scs drs rows cols : Std.Usize) (st : Slice Std.Usize)
+      (t : Std.Usize) (done : List (ℕ × ℕ)), 240 ≤ st.length →
+      (∀ r < rows.val, ∀ c < cols.val,
+        sb.val + r + c * scs.val < src.length ∧ db.val + r * drs.val + c < dst.length) →
+      d.length = dst.length → StackOk rows.val cols.val (pending (vals st) t.val) →
+      obliviousVisit 0 rows.val 0 cols.val = done ++ pendingCells (pending (vals st) t.val) →
+      d.val = writeAll src.val dst.val (tileWrites sb.val db.val scs.val drs.val done) →
+      copy_oblivious_loop.body inst src sb db scs drs d st t ⦃ cf => match cf with
+        | .cont (d', st', t') => ∃ done', obliviousVisit 0 rows.val 0 cols.val =
+              done' ++ pendingCells (pending (vals st') t'.val) ∧ done.length < done'.length ∧
+            st'.length = st.length ∧ d'.length = dst.length ∧
+            StackOk rows.val cols.val (pending (vals st') t'.val) ∧
+            d'.val = writeAll src.val dst.val (tileWrites sb.val db.val scs.val drs.val done')
+        | .done (d', st') => t.val = 0 ∧ d' = d ∧ st' = st ⦄) := by
+  have hleafv := oblivious_leaf_val
   obtain ⟨counter', dst', hcall, -, hw, -⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
-      hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
-  exact ⟨counter', dst', hcall, hw⟩
+      hlen summary ext' ss' ds' hplan counter hcounter hcz src dst extra required hreq hsrc hdst
+  refine ⟨⟨counter', dst', hcall, hw⟩, fun src dst sb db scs drs rows cols stack hleaf => ?_,
+    fun src dst sb db scs drs rows cols stack hwide => ?_,
+    fun rows cols stack top hr hc hlen' ht hok => ?_,
+    fun src dst d sb db scs drs rows cols st t done hlen' hin hl hok hV hv =>
+      copy_oblivious_leaf_step hclone src dst d sb db scs drs rows cols st t done hlen' hin hl hok hV hv⟩
+  · refine ⟨?_, obliviousVisit_narrow 0 rows.val 0 cols.val hleaf⟩
+    unfold copy_oblivious
+    rw [if_pos (by simp [hleafv]; omega)]
+  · refine ⟨?_, fun hrows hprod hst => (oblivious_root rows.val cols.val (vals stack) hrows
+      (by omega) hprod (by rw [vals_length]; exact hst)).2⟩
+    unfold copy_oblivious
+    rw [if_neg (by simp [hleafv]; omega)]
+  · apply WP.spec_mono (next_oblivious_tile_spec rows cols hr hc stack top hlen' ht hok)
+    rintro ⟨⟨nt, r0, dr, c0, dc⟩, st1⟩ ⟨hl1, hdr, hdc, hok1, -, hcells⟩
+    exact ⟨hl1, hdr, hdc, hok1, hcells⟩
+
+/-- **The per-cell offsets of the tiles of `LocalTransposePlan::execute_views`
+(`strided2dOffsets`).** `fused_copy` returns the destination after the writes of the trace (as in
+`fused_copy_obliviousVisit_final`), each cell of a tile at its `strided2dOffsets` offsets. The
+extracted leaf copy writes them in this order: `copy_leaf` runs its row loop from `r0`; each step of
+the row loop copies the next row `r` of the leaf (its cells at their `strided2dOffsets`); each step
+`k` of the cell loop copies cell `k` of the row from source offset `ss + k * scs`; and with the row's
+offsets `ss = sb + r + c0 * scs`, `db + r * drs + c0` that cell is `strided2dOffsets sb db scs drs r
+(c0 + k)`. -/
+theorem fused_copy_strided2dOffsets_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
+    (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
+    (hlen : local_len.val = Ls.localLen)
+    (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
+    (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
+    (counter : Slice Std.Usize) (hcounter : counter.length = N)
+    (hcz : ∀ p < counter.length, (vals counter)[p]! = 0) (src dst : Slice T) (extra : ℕ)
+    (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
+    (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
+    (∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+        counter src dst required = ok (counter', dst') ∧
+      dst'.val = writeAll src.val dst.val
+        (if required.val = 0 ∨ Ls.localLen = 0 then []
+        else if summary.rank.val ≤ 1 then runWrites 0 0 required.val
+        else (List.range (required.val / Ls.localLen)).flatMap fun b =>
+          if (vals ss')[0]! = 1 then
+            (fusedOffsetPairs (odoAxes (vals ext') (vals ss') (vals ds') 1 1
+              (summary.rank.val - 1))).flatMap fun p =>
+              runsAt (vals ext')[0]! (vals ext')[1]! (vals ss')[1]! (vals ds')[1]!
+                (b * Ls.localLen + p.1) (b * Ls.localLen + p.2)
+          else
+            (fusedOffsetPairs (odoAxes (vals ext') (vals ss') (vals ds')
+              (summary.src_unit_axis.getD 0#usize).val 1 (summary.rank.val - 1))).flatMap fun p =>
+              (obliviousVisit 0 (vals ext')[(summary.src_unit_axis.getD 0#usize).val]! 0
+                (vals ext')[0]!).map fun rc =>
+                  strided2dOffsets (b * Ls.localLen + p.1) (b * Ls.localLen + p.2) (vals ss')[0]!
+                    (vals ds')[(summary.src_unit_axis.getD 0#usize).val]! rc.1 rc.2)) ∧
+    (∀ (src dst : Slice T) (sb db scs drs r0 dr c0 dc : Std.Usize),
+      copy_leaf inst src dst sb db scs drs r0 dr c0 dc =
+        copy_leaf_loop0 inst src dst sb db scs drs r0 dr c0 dc r0) ∧
+    (∀ (src dst d : Slice T) (sb db scs drs r0 dr c0 dc r : Std.Usize), 0 < dc.val →
+      (∀ i < dr.val, ∀ j < dc.val,
+        sb.val + (r0.val + i) + (c0.val + j) * scs.val < src.length ∧
+          db.val + (r0.val + i) * drs.val + (c0.val + j) < dst.length) →
+      d.length = dst.length → r0.val ≤ r.val → r.val ≤ r0.val + dr.val →
+      d.val = writeAll src.val dst.val
+        (tileWrites sb.val db.val scs.val drs.val (rectCoords r0.val (r.val - r0.val) c0.val dc.val)) →
+      copy_leaf_loop0.body inst src sb db scs drs r0 dr c0 dc d r ⦃ cf => match cf with
+        | .cont (d', r') => r.val < r0.val + dr.val ∧ r'.val = r.val + 1 ∧ d'.length = dst.length ∧
+            d'.val = writeAll src.val dst.val
+              (tileWrites sb.val db.val scs.val drs.val
+                (rectCoords r0.val (r'.val - r0.val) c0.val dc.val))
+        | .done d' => r.val = r0.val + dr.val ∧ d' = d ⦄) ∧
+    (∀ (src row0 row : Slice T) (scs dc ss k : Std.Usize), dc.val ≤ row0.length →
+      (∀ j < dc.val, ss.val + j * scs.val < src.length) → row.length = row0.length →
+      k.val ≤ dc.val →
+      row.val = writeAll src.val row0.val
+        ((List.range k.val).map fun j => (ss.val + j * scs.val, j)) →
+      copy_leaf_loop0_loop0.body inst src scs dc ss row k ⦃ cf => match cf with
+        | .cont (row', k') => k.val < dc.val ∧ k'.val = k.val + 1 ∧ row'.length = row0.length ∧
+            row'.val = writeAll src.val row0.val
+              ((List.range k'.val).map fun j => (ss.val + j * scs.val, j))
+        | .done row' => k.val = dc.val ∧ row' = row ⦄) ∧
+    (∀ sb db scs drs r c0 k : ℕ,
+      (sb + r + c0 * scs + k * scs, db + r * drs + c0 + k) =
+        strided2dOffsets sb db scs drs r (c0 + k)) := by
+  obtain ⟨counter', dst', hcall, -, hw, -⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
+      hlen summary ext' ss' ds' hplan counter hcounter hcz src dst extra required hreq hsrc hdst
+  refine ⟨⟨counter', dst', hcall, hw⟩, fun _ _ _ _ _ _ _ _ _ _ => rfl,
+    fun src dst d sb db scs drs r0 dr c0 dc r hdc hin hl hr0 hr1 hv =>
+      copy_leaf_row_step hclone src dst d sb db scs drs r0 dr c0 dc r hdc hin hl hr0 hr1 hv,
+    fun src row0 row scs dc ss k hdc hsrc hl hk hv =>
+      copy_leaf_cell_step hclone src scs dc ss row0 row k hdc hsrc hl hk hv,
+    fun sb db scs drs r c0 k => ?_⟩
+  simp only [strided2dOffsets, Nat.add_mul, Prod.mk.injEq]
+  omega
 
 end Copy
 

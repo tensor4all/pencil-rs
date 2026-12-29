@@ -1659,7 +1659,7 @@ def build_fused_transpose_plan
 @[global_simps, irreducible] def OBLIVIOUS_STACK_WORDS : Std.Usize := 240#usize
 
 /-- [transpose_kernel::copy_run]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1137:4-1140:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1142:4-1145:5 -/
 @[rust_loop_body]
 def copy_run_loop.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (len : Std.Usize)
@@ -1677,7 +1677,7 @@ def copy_run_loop.body
   else ok (done dst)
 
 /-- [transpose_kernel::copy_run]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1137:4-1140:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1142:4-1145:5 -/
 @[rust_loop]
 def copy_run_loop
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (len : Std.Usize)
@@ -1689,7 +1689,7 @@ def copy_run_loop
     (dst, i)
 
 /-- [transpose_kernel::copy_run]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1133:0-1141:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1138:0-1146:1 -/
 def copy_run
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
   (dst : Slice T) (src_off : Std.Usize) (dst_off : Std.Usize) (len : Std.Usize)
@@ -1709,7 +1709,7 @@ def copy_run
   ok (index_mut_back dst2)
 
 /-- [transpose_kernel::copy_leaf]: loop body 1:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1124:8-1127:9 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1129:8-1132:9 -/
 @[rust_loop_body]
 def copy_leaf_loop0_loop0.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1730,7 +1730,7 @@ def copy_leaf_loop0_loop0.body
   else ok (done dst_row)
 
 /-- [transpose_kernel::copy_leaf]: loop 1:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1124:8-1127:9 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1129:8-1132:9 -/
 @[rust_loop]
 def copy_leaf_loop0_loop0
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1744,7 +1744,7 @@ def copy_leaf_loop0_loop0
     (dst_row, k)
 
 /-- [transpose_kernel::copy_leaf]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1119:4-1129:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1124:4-1134:5 -/
 @[rust_loop_body]
 def copy_leaf_loop0.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1776,7 +1776,7 @@ def copy_leaf_loop0.body
   else ok (done dst)
 
 /-- [transpose_kernel::copy_leaf]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1119:4-1129:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1124:4-1134:5 -/
 @[rust_loop]
 def copy_leaf_loop0
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1791,7 +1791,7 @@ def copy_leaf_loop0
     (dst, r)
 
 /-- [transpose_kernel::copy_leaf]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1106:0-1130:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1111:0-1135:1 -/
 @[reducible]
 def copy_leaf
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1804,7 +1804,7 @@ def copy_leaf
     dst_row_stride r0 dr c0 dc r0
 
 /-- [transpose_kernel::next_oblivious_tile]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1081:4-1098:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1086:4-1103:5 -/
 @[rust_loop_body]
 def next_oblivious_tile_loop.body
   (r0 : Std.Usize) (c0 : Std.Usize) (stack : Slice Std.Usize) (top : Std.Usize)
@@ -1849,7 +1849,7 @@ def next_oblivious_tile_loop.body
   else ok (done (stack, top, dr, dc))
 
 /-- [transpose_kernel::next_oblivious_tile]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1081:4-1098:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1086:4-1103:5 -/
 @[rust_loop]
 def next_oblivious_tile_loop
   (stack : Slice Std.Usize) (top : Std.Usize) (r0 : Std.Usize) (dr : Std.Usize)
@@ -1862,7 +1862,7 @@ def next_oblivious_tile_loop
     (stack, top, dr, dc)
 
 /-- [transpose_kernel::next_oblivious_tile]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1075:0-1100:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1080:0-1105:1 -/
 def next_oblivious_tile
   (stack : Slice Std.Usize) (top : Std.Usize) :
   Result ((Std.Usize × Std.Usize × Std.Usize × Std.Usize × Std.Usize) ×
@@ -1882,7 +1882,7 @@ def next_oblivious_tile
   ok ((top2, r0, dr1, c0, dc1), stack1)
 
 /-- [transpose_kernel::copy_oblivious]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1053:4-1068:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1058:4-1073:5 -/
 @[rust_loop_body]
 def copy_oblivious_loop.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1902,7 +1902,7 @@ def copy_oblivious_loop.body
   else ok (done (dst, stack))
 
 /-- [transpose_kernel::copy_oblivious]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1053:4-1068:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1058:4-1073:5 -/
 @[rust_loop]
 def copy_oblivious_loop
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -1917,7 +1917,7 @@ def copy_oblivious_loop
     (dst, stack, top)
 
 /-- [transpose_kernel::copy_oblivious]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1022:0-1069:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1027:0-1074:1 -/
 def copy_oblivious
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
   (dst : Slice T) (src_base : Std.Usize) (dst_base : Std.Usize)
@@ -1940,7 +1940,7 @@ def copy_oblivious
       src_col_stride dst_row_stride s 1#usize
 
 /-- [transpose_kernel::advance_fused]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 996:4-1014:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1001:4-1019:1 -/
 @[rust_loop_body]
 def advance_fused_loop.body
   (rank : Std.Usize) (extents : Slice Std.Usize)
@@ -1981,7 +1981,7 @@ def advance_fused_loop.body
   else ok (done (false, src_off, dst_off, counter))
 
 /-- [transpose_kernel::advance_fused]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 996:4-1014:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 1001:4-1019:1 -/
 @[rust_loop]
 def advance_fused_loop
   (rank : Std.Usize) (extents : Slice Std.Usize)
@@ -1996,7 +1996,7 @@ def advance_fused_loop
     (counter, src_off, dst_off, axis)
 
 /-- [transpose_kernel::advance_fused]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 983:0-1014:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 988:0-1019:1 -/
 def advance_fused
   (rank : Std.Usize) (extents : Slice Std.Usize)
   (src_strides : Slice Std.Usize) (dst_strides : Slice Std.Usize)
@@ -2010,7 +2010,7 @@ def advance_fused
   ok ((b, i, i1), counter1)
 
 /-- [transpose_kernel::copy_tiles]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 948:4-975:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 953:4-980:5 -/
 @[rust_loop_body]
 def copy_tiles_loop.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
@@ -2034,7 +2034,7 @@ def copy_tiles_loop.body
   else ok (done (stack1, dst1, counter1))
 
 /-- [transpose_kernel::copy_tiles]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 948:4-975:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 953:4-980:5 -/
 @[rust_loop]
 def copy_tiles_loop
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
@@ -2053,7 +2053,7 @@ def copy_tiles_loop
     (stack, dst, counter, src_off, dst_off)
 
 /-- [transpose_kernel::copy_tiles]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 926:0-976:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 931:0-981:1 -/
 def copy_tiles
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
   (extents : Slice Std.Usize) (src_strides : Slice Std.Usize)
@@ -2087,7 +2087,7 @@ def copy_tiles
   ok (counter3, stack1, dst1)
 
 /-- [transpose_kernel::copy_runs]: loop body 1:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 894:8-903:9 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 898:8-907:9 -/
 @[rust_loop_body]
 def copy_runs_loop0_loop0.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -2108,7 +2108,7 @@ def copy_runs_loop0_loop0.body
   else ok (done dst)
 
 /-- [transpose_kernel::copy_runs]: loop 1:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 894:8-903:9 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 898:8-907:9 -/
 @[rust_loop]
 def copy_runs_loop0_loop0
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (src : Slice T)
@@ -2123,7 +2123,7 @@ def copy_runs_loop0_loop0
     (dst, c)
 
 /-- [transpose_kernel::copy_runs]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 892:4-919:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 896:4-923:5 -/
 @[rust_loop_body]
 def copy_runs_loop0.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
@@ -2145,7 +2145,7 @@ def copy_runs_loop0.body
   else ok (done (dst1, counter1))
 
 /-- [transpose_kernel::copy_runs]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 892:4-919:5 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 896:4-923:5 -/
 @[rust_loop]
 def copy_runs_loop0
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
@@ -2163,7 +2163,7 @@ def copy_runs_loop0
     (dst, counter, src_off, dst_off)
 
 /-- [transpose_kernel::copy_runs]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 872:0-920:1 -/
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 876:0-924:1 -/
 def copy_runs
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
   (extents : Slice Std.Usize) (src_strides : Slice Std.Usize)
@@ -2196,7 +2196,7 @@ def copy_runs
   ok (counter3, dst1)
 
 /-- [transpose_kernel::fused_copy_block]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 813:0-867:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 817:0-870:1
     Visibility: public -/
 def fused_copy_block
   {T : Type _} (corecloneCloneInst : core.clone.Clone T) (rank : Std.Usize)
@@ -2206,57 +2206,56 @@ def fused_copy_block
   (base : Std.Usize) :
   Result ((Slice Std.Usize) × (Slice T))
   := do
-  let counter1 ← fill counter 0#usize
   let i ← Slice.index_usize src_strides 0#usize
   if i = 1#usize
   then
-    copy_runs corecloneCloneInst rank extents src_strides dst_strides counter1
+    copy_runs corecloneCloneInst rank extents src_strides dst_strides counter
       src dst base
   else
     match src_unit_axis with
-    | none => ok (counter1, dst)
+    | none => ok (counter, dst)
     | some unit =>
       let i1 ← Slice.index_usize extents 0#usize
       if i1 > OBLIVIOUS_LEAF
       then
         let stack := Array.repeat 240#usize 0#usize
         let (s, _) ← lift (Array.to_slice_mut stack)
-        let (counter2, _, dst1) ←
+        let (counter1, _, dst1) ←
           copy_tiles corecloneCloneInst rank extents src_strides dst_strides
-            unit counter1 s src dst base
-        ok (counter2, dst1)
+            unit counter s src dst base
+        ok (counter1, dst1)
       else
         let (s, _) ← lift (Array.to_slice_mut (Std.Array.empty Std.Usize))
-        let (counter2, _, dst1) ←
+        let (counter1, _, dst1) ←
           copy_tiles corecloneCloneInst rank extents src_strides dst_strides
-            unit counter1 s src dst base
-        ok (counter2, dst1)
+            unit counter s src dst base
+        ok (counter1, dst1)
 
 /-- [transpose_kernel::fused_copy]: loop body 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 793:4-806:5
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 795:4-808:5
     Visibility: public -/
 @[rust_loop_body]
 def fused_copy_loop.body
   {T : Type _} (corecloneCloneInst : core.clone.Clone T)
   (local_len : Std.Usize) (rank : Std.Usize) (extents : Slice Std.Usize)
   (src_strides : Slice Std.Usize) (dst_strides : Slice Std.Usize)
-  (src_unit_axis : Option Std.Usize) (src : Slice T) (blocks : Std.Usize)
-  (counter : Slice Std.Usize) (dst : Slice T) (block : Std.Usize) :
+  (src_unit_axis : Option Std.Usize) (src : Slice T) (required : Std.Usize)
+  (counter : Slice Std.Usize) (dst : Slice T) (base : Std.Usize) :
   Result (ControlFlow ((Slice Std.Usize) × (Slice T) × Std.Usize) ((Slice
     Std.Usize) × (Slice T)))
   := do
-  if block < blocks
+  let i ← required - base
+  if i >= local_len
   then
-    let i ← block * local_len
     let (counter1, dst1) ←
       fused_copy_block corecloneCloneInst rank extents src_strides dst_strides
-        src_unit_axis counter src dst i
-    let block1 ← block + 1#usize
-    ok (cont (counter1, dst1, block1))
+        src_unit_axis counter src dst base
+    let base1 ← base + local_len
+    ok (cont (counter1, dst1, base1))
   else ok (done (counter, dst))
 
 /-- [transpose_kernel::fused_copy]: loop 0:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 793:4-806:5
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 795:4-808:5
     Visibility: public -/
 @[rust_loop]
 def fused_copy_loop
@@ -2264,17 +2263,17 @@ def fused_copy_loop
   (local_len : Std.Usize) (rank : Std.Usize) (extents : Slice Std.Usize)
   (src_strides : Slice Std.Usize) (dst_strides : Slice Std.Usize)
   (src_unit_axis : Option Std.Usize) (counter : Slice Std.Usize)
-  (src : Slice T) (dst : Slice T) (blocks : Std.Usize) (block : Std.Usize) :
+  (src : Slice T) (dst : Slice T) (required : Std.Usize) (base : Std.Usize) :
   Result ((Slice Std.Usize) × (Slice T))
   := do
   loop
-    (fun (counter1, dst1, block1) => fused_copy_loop.body corecloneCloneInst
-      local_len rank extents src_strides dst_strides src_unit_axis src blocks
-      counter1 dst1 block1)
-    (counter, dst, block)
+    (fun (counter1, dst1, base1) => fused_copy_loop.body corecloneCloneInst
+      local_len rank extents src_strides dst_strides src_unit_axis src required
+      counter1 dst1 base1)
+    (counter, dst, base)
 
 /-- [transpose_kernel::fused_copy]:
-    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 772:0-807:1
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 775:0-809:1
     Visibility: public -/
 def fused_copy
   {T : Type _} (corecloneCloneInst : core.clone.Clone T)
@@ -2292,8 +2291,7 @@ def fused_copy
       let dst1 ← copy_run corecloneCloneInst src dst 0#usize 0#usize required
       ok (counter, dst1)
     else
-      let blocks ← required / local_len
       fused_copy_loop corecloneCloneInst local_len rank extents src_strides
-        dst_strides src_unit_axis counter src dst blocks 0#usize
+        dst_strides src_unit_axis counter src dst required 0#usize
 
 end PencilSpec.Impl.TransposeKernel

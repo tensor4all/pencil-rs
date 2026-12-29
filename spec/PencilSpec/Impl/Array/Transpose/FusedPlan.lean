@@ -1139,21 +1139,16 @@ theorem build_fused_transpose_plan_new_final {N : ℕ} (local_len : Std.Usize)
       fun _ => ⟨rfl, h1, h2, h3, h4, h5⟩⟩
 
 open PencilSpec.Algorithm.Array.Transpose in
-/-- **Each iteration of `fuse_transpose_axes` is one `fuseStep` on the raw triple it loads.**
-At every position `pos < N`, the loop body of `fuse_transpose_axes` (`build_fused_transpose_plan`,
-`FusedPlan::from_parts` of `LocalTransposePlan::new`) takes a state that holds the fold of
-`fuseStep` over the first `pos` triples of `rawAxisTriples` to the state that holds
-`fuseStep` of that fold and `(rawAxisTriples Ls Ld)[pos]`; the whole loop computes `fuseAxes`. -/
-theorem fuse_transpose_axes_step_final {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
+/-- One iteration of `fuse_transpose_axes` on logical stride tables of `Ls` and `Ld` is one
+`fuseStep` on the raw triple it loads. -/
+private lemma fuse_step_spec {N : ℕ} (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
     (hpos : 0 < Ls.localLen) (hmax : Ls.localLen ≤ Usize.max)
-    (logical_shape dst_perm src_ls dst_ls extents src_strides dst_strides : Slice Std.Usize)
+    (logical_shape dst_perm src_ls dst_ls : Slice Std.Usize)
     (hshape : vals logical_shape = List.ofFn Ls.ext)
     (hdp : vals dst_perm = permVals Ld.perm)
     (hsls_len : src_ls.length = N) (hdls_len : dst_ls.length = N)
     (hsls : ∀ a : Fin N, (vals src_ls)[a.val]! = Ls.stride a)
-    (hdls : ∀ a : Fin N, (vals dst_ls)[a.val]! = Ld.stride a)
-    (hext_len : extents.length = N) (hss_len : src_strides.length = N)
-    (hds_len : dst_strides.length = N) :
+    (hdls : ∀ a : Fin N, (vals dst_ls)[a.val]! = Ld.stride a) :
     (∀ (ext ss ds : Slice Std.Usize) (rank pos : Std.Usize), pos.val < N →
       ext.length = N → ss.length = N → ds.length = N →
       rank.val = (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []).length →
@@ -1174,32 +1169,124 @@ theorem fuse_transpose_axes_step_final {N : ℕ} (Ls Ld : Layout N) (hbox : Same
             (vals ss')[k]! = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
           (rawAxisTriples Ls Ld)[pos.val]!.2.2)[k]!.srcStride ∧
             (vals ds')[k]! = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
-          (rawAxisTriples Ls Ld)[pos.val]!.2.2)[k]!.dstStride ⦄) ∧
-    fuse_transpose_axes logical_shape dst_perm src_ls dst_ls extents src_strides dst_strides ⦃
-      res ext' src' dst' =>
-        ∃ rank, res = .Ok rank ∧ rank.val = (fuseAxes Ls Ld).length ∧
-          ∀ k < (fuseAxes Ls Ld).length,
-            (vals ext')[k]! = (fuseAxes Ls Ld)[k]!.ext ∧
-            (vals src')[k]! = (fuseAxes Ls Ld)[k]!.srcStride ∧
-            (vals dst')[k]! = (fuseAxes Ls Ld)[k]!.dstStride ⦄ := by
-  refine ⟨fun ext ss ds rank pos hlt he hs hd hrank hent => ?_, ?_⟩
-  · have hstep : ((rawAxisTriples Ls Ld).take (pos.val + 1)).foldl
-        (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
+          (rawAxisTriples Ls Ld)[pos.val]!.2.2)[k]!.dstStride ⦄) := by
+  intro ext ss ds rank pos hlt he hs hd hrank hent
+  have hstep : ((rawAxisTriples Ls Ld).take (pos.val + 1)).foldl
+      (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
           (rawAxisTriples Ls Ld)[pos.val]!.2.2) := by
-      rw [List.take_succ_eq_append_getElem (by simp [rawAxisTriples]; omega), List.foldl_append,
-        getElem!_pos (rawAxisTriples Ls Ld) pos.val (by simp [rawAxisTriples]; omega)]
-      rfl
-    apply WP.spec_mono (pf_fuse_body Ls Ld hbox hpos hmax logical_shape dst_perm src_ls dst_ls hshape
-      hdp hsls_len hdls_len hsls hdls ext ss ds rank pos hlt he hs hd hrank hent)
-    rintro (⟨ext', ss', ds', rank', pos'⟩ | _) h
-    · obtain ⟨⟨he', hs', hd', -, hrank', hent'⟩, hp'⟩ := h
-      dsimp only at he' hs' hd' hrank' hent' hp'
-      rw [hp', hstep] at hrank' hent'
-      exact ⟨ext', ss', ds', rank', pos', rfl, hp', he', hs', hd', hrank', hent'⟩
-    · exact h.elim
-  · apply WP.spec_mono (pf_fuse_exact Ls Ld hbox hpos hmax logical_shape dst_perm src_ls dst_ls
-      extents src_strides dst_strides hshape hdp hsls_len hdls_len hsls hdls hext_len hss_len hds_len)
-    rintro ⟨res, ext', src', dst'⟩ ⟨rank, hres, hr, -, -, -, hent⟩
-    exact ⟨rank, hres, hr, hent⟩
+    rw [List.take_succ_eq_append_getElem (by simp [rawAxisTriples]; omega), List.foldl_append,
+      getElem!_pos (rawAxisTriples Ls Ld) pos.val (by simp [rawAxisTriples]; omega)]
+    rfl
+  apply WP.spec_mono (pf_fuse_body Ls Ld hbox hpos hmax logical_shape dst_perm src_ls dst_ls hshape
+    hdp hsls_len hdls_len hsls hdls ext ss ds rank pos hlt he hs hd hrank hent)
+  rintro (⟨ext', ss', ds', rank', pos'⟩ | _) h
+  · obtain ⟨⟨he', hs', hd', -, hrank', hent'⟩, hp'⟩ := h
+    dsimp only at he' hs' hd' hrank' hent' hp'
+    rw [hp', hstep] at hrank' hent'
+    exact ⟨ext', ss', ds', rank', pos', rfl, hp', he', hs', hd', hrank', hent'⟩
+  · exact h.elim
+
+open PencilSpec.Algorithm.Array.Transpose in
+/-- **`LocalTransposePlan::new` builds `fuseAxes` one `fuseStep` per raw triple.**
+`build_fused_transpose_plan` (`FusedPlan::from_parts` of `LocalTransposePlan::new`) returns the
+empty plan on an empty local box, before it writes a logical stride or runs
+`fuse_transpose_axes`. On a nonempty box it writes the layouts' logical stride tables `sls` and
+`dls` with `write_logical_strides` and returns what `fuse_transpose_axes` computes on them: each
+loop iteration takes the fold of `fuseStep` over the first `pos` triples of `rawAxisTriples` to
+the fold over the first `pos + 1`, and the loop ends at `fuseAxes`. -/
+theorem fuse_transpose_axes_step_final {N : ℕ} (local_len : Std.Usize)
+    (logical_shape src_mem_shape src_perm dst_mem_shape dst_perm
+      src_logical_strides dst_logical_strides extents src_strides dst_strides : Slice Std.Usize)
+    (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max)
+    (hlen : local_len.val = Ls.localLen)
+    (hshape : vals logical_shape = List.ofFn Ls.ext)
+    (hsm : vals src_mem_shape = List.ofFn Ls.memExt)
+    (hsp : vals src_perm = permVals Ls.perm)
+    (hdm : vals dst_mem_shape = List.ofFn Ld.memExt)
+    (hdp : vals dst_perm = permVals Ld.perm)
+    (hsls : src_logical_strides.length = N) (hdls : dst_logical_strides.length = N)
+    (hext : extents.length = N) (hss : src_strides.length = N) (hds : dst_strides.length = N) :
+    (Ls.localLen = 0 →
+      build_fused_transpose_plan local_len logical_shape src_mem_shape src_perm dst_mem_shape
+        dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides =
+        ok (.Ok { rank := 0#usize, src_unit_axis := none }, src_logical_strides,
+          dst_logical_strides, extents, src_strides, dst_strides)) ∧
+    (0 < Ls.localLen → ∃ (sls dls ext' ss' ds' : Slice Std.Usize) (summary : FusedPlanSummary),
+      write_logical_strides src_mem_shape src_perm src_logical_strides = ok (.Ok (), sls) ∧
+      write_logical_strides dst_mem_shape dst_perm dst_logical_strides = ok (.Ok (), dls) ∧
+      fuse_transpose_axes logical_shape dst_perm sls dls extents src_strides dst_strides =
+        ok (.Ok summary.rank, ext', ss', ds') ∧
+      build_fused_transpose_plan local_len logical_shape src_mem_shape src_perm dst_mem_shape
+        dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides =
+        ok (.Ok summary, sls, dls, ext', ss', ds') ∧
+      fuseAxes Ls Ld = (rawAxisTriples Ls Ld).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [] ∧
+      summary.rank.val = (fuseAxes Ls Ld).length ∧
+      (∀ k < (fuseAxes Ls Ld).length,
+        (vals ext')[k]! = (fuseAxes Ls Ld)[k]!.ext ∧
+        (vals ss')[k]! = (fuseAxes Ls Ld)[k]!.srcStride ∧
+        (vals ds')[k]! = (fuseAxes Ls Ld)[k]!.dstStride) ∧
+      (∀ (ext ss ds : Slice Std.Usize) (rank pos : Std.Usize), pos.val < N →
+      ext.length = N → ss.length = N → ds.length = N →
+      rank.val = (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []).length →
+      (∀ k < (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []).length,
+        (vals ext)[k]! = (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [])[k]!.ext ∧
+        (vals ss)[k]! = (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [])[k]!.srcStride ∧
+        (vals ds)[k]! = (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) [])[k]!.dstStride) →
+      fuse_transpose_axes_loop.body logical_shape dst_perm sls dls (Slice.len dst_perm) ext ss
+        ds rank pos ⦃ cf =>
+        ∃ ext' ss' ds' rank' pos', cf = .cont (ext', ss', ds', rank', pos') ∧
+          pos'.val = pos.val + 1 ∧ ext'.length = N ∧ ss'.length = N ∧ ds'.length = N ∧
+          rank'.val = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
+          (rawAxisTriples Ls Ld)[pos.val]!.2.2).length ∧
+          ∀ k < (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
+          (rawAxisTriples Ls Ld)[pos.val]!.2.2).length,
+            (vals ext')[k]! = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
+          (rawAxisTriples Ls Ld)[pos.val]!.2.2)[k]!.ext ∧
+            (vals ss')[k]! = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
+          (rawAxisTriples Ls Ld)[pos.val]!.2.2)[k]!.srcStride ∧
+            (vals ds')[k]! = (fuseStep (((rawAxisTriples Ls Ld).take pos.val).foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) []) (rawAxisTriples Ls Ld)[pos.val]!.1 (rawAxisTriples Ls Ld)[pos.val]!.2.1
+          (rawAxisTriples Ls Ld)[pos.val]!.2.2)[k]!.dstStride ⦄)) := by
+  have hN : logical_shape.length = N := by rw [← vals_length, hshape]; simp
+  have h1 : src_mem_shape.length = logical_shape.length := by rw [← vals_length, hsm, hN]; simp
+  have h2 : src_perm.length = logical_shape.length := by
+    rw [← vals_length, hsp, hN]; simp [permVals]
+  have h3 : dst_mem_shape.length = logical_shape.length := by rw [← vals_length, hdm, hN]; simp
+  have h4 : dst_perm.length = logical_shape.length := by
+    rw [← vals_length, hdp, hN]; simp [permVals]
+  refine ⟨fun h0 => ?_, fun hpos => ?_⟩
+  · have h0' : local_len = 0#usize := by rw [usize_eq_iff]; simp [hlen, h0]
+    subst h0'
+    exact build_fused_transpose_plan_empty _ _ _ _ _ _ _ _ _ _ h1 h2 h3 h4 (by omega) (by omega)
+      (by omega) (by omega) (by omega)
+  have hnot0 : local_len ≠ 0#usize := by
+    intro h0; have := congrArg UScalar.val h0; simp [hlen] at this; omega
+  have hposD : 0 < Ld.localLen := by rwa [← hbox.localLen_eq]
+  have hmaxD : Ld.localLen ≤ Usize.max := by rwa [← hbox.localLen_eq]
+  obtain ⟨⟨r1, sls⟩, hw1, hp1⟩ :=
+    wp_spec_to_exists (pf_wls_exact Ls src_mem_shape src_perm src_logical_strides hpos hmax hsm hsp hsls)
+  obtain ⟨rfl, hsl, hsv⟩ := hp1
+  obtain ⟨⟨r2, dls⟩, hw2, hp2⟩ :=
+    wp_spec_to_exists (pf_wls_exact Ld dst_mem_shape dst_perm dst_logical_strides hposD hmaxD hdm hdp hdls)
+  obtain ⟨rfl, hdl, hdv⟩ := hp2
+  obtain ⟨⟨r3, e1, s1, d1⟩, hf, hp3⟩ :=
+    wp_spec_to_exists (pf_fuse_exact Ls Ld hbox hpos hmax logical_shape dst_perm sls dls extents
+      src_strides dst_strides hshape hdp hsl hdl hsv hdv hext hss hds)
+  obtain ⟨rank, rfl, hrank, -, -, -, hent⟩ := hp3
+  obtain ⟨unit, hu, -⟩ := wp_spec_to_exists (pf_find_unit_spec s1 rank)
+  have hb : build_fused_transpose_plan local_len logical_shape src_mem_shape src_perm dst_mem_shape
+      dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides =
+      ok (.Ok { rank := rank, src_unit_axis := unit }, sls, dls, e1, s1, d1) := by
+    unfold build_fused_transpose_plan
+    simp only [bne_iff_ne, ne_eq, slice_len_eq_iff, h1, h2, h3, h4,
+      show src_logical_strides.length = logical_shape.length by omega,
+      show dst_logical_strides.length = logical_shape.length by omega,
+      show extents.length = logical_shape.length by omega,
+      show src_strides.length = logical_shape.length by omega,
+      show dst_strides.length = logical_shape.length by omega, hnot0,
+      not_true_eq_false, not_false_eq_true, ↓reduceIte]
+    simp [hw1, hw2, hf, hu, core.result.Result.Insts.CoreOpsTry.branch]
+  exact ⟨sls, dls, e1, s1, d1, { rank := rank, src_unit_axis := unit }, hw1, hw2, hf, hb, rfl,
+    hrank, hent, fuse_step_spec Ls Ld hbox hpos hmax logical_shape dst_perm sls dls hshape hdp hsl
+      hdl hsv hdv⟩
 
 end PencilSpec.Impl.Array.Transpose.FusedPlan
