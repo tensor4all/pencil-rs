@@ -108,6 +108,8 @@ import PencilSpec.Impl.LayoutKernel
 import PencilSpec.Impl.Array.Layout.Arithmetic
 import PencilSpec.Impl.Array.Layout.IndexWalk
 import PencilSpec.Impl.Array.Layout.GatherAndGrid
+import PencilSpec.Impl.Array.Layout.Pointwise
+import PencilSpec.Impl.Array.Layout.MapReduce
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.Fft.FftRoute.Axis
 import PencilSpec.Impl.Fft.FftRoute.Step

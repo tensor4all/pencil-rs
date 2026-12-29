@@ -18,6 +18,7 @@ pub enum LayoutKernelError {
     ZeroExtent,
     SizeOverflow,
     LengthMismatch,
+    LayoutMismatch,
 }
 
 /// Product of `values`; any zero makes it zero even if a prefix would overflow.
@@ -145,7 +146,141 @@ pub fn validate_extents(input: &[usize], output: &[usize]) -> Result<(), LayoutK
     Ok(())
 }
 
+/// One input of a pointwise plan: its layout, then its extents against the output's.
+pub fn input_error(
+    layout_matches: bool,
+    input: &[usize],
+    output: &[usize],
+) -> Result<(), LayoutKernelError> {
+    if !layout_matches {
+        return Err(LayoutKernelError::LayoutMismatch);
+    }
+    validate_extents(input, output)
+}
+
+/// Two pointwise inputs: the left layout against the right and the output, then the left and the
+/// right extents.
+pub fn two_input_error(
+    left_right: bool,
+    left_output: bool,
+    left: &[usize],
+    right: &[usize],
+    output: &[usize],
+) -> Result<(), LayoutKernelError> {
+    if !left_right || !left_output {
+        return Err(LayoutKernelError::LayoutMismatch);
+    }
+    validate_extents(left, output)?;
+    validate_extents(right, output)
+}
+
+/// Broadcasts `shape` with `dims` in place: an axis keeps its extent when the two agree or `dims`
+/// has `1`, and takes the `dims` extent when `shape` has `1`. `false` on unequal lengths or on
+/// conflicting extents, after which `shape` is unspecified.
+pub fn broadcast_shape_into(shape: &mut [usize], dims: &[usize]) -> bool {
+    if shape.len() != dims.len() {
+        return false;
+    }
+    let mut axis = 0usize;
+    while axis < dims.len() {
+        let extent = shape[axis];
+        let other = dims[axis];
+        if extent == 1 {
+            shape[axis] = other;
+        } else if extent != other && other != 1 {
+            return false;
+        }
+        axis += 1;
+    }
+    true
+}
+
+/// The global element count of a broadcast plan with `extra` extra elements: the local count
+/// `spatial * extra` must fit too.
+pub fn plan_counts(
+    extra: usize,
+    spatial: usize,
+    global_len: usize,
+) -> Result<usize, LayoutKernelError> {
+    match spatial.checked_mul(extra) {
+        Some(_) => match global_len.checked_mul(extra) {
+            Some(count) => Ok(count),
+            None => Err(LayoutKernelError::SizeOverflow),
+        },
+        None => Err(LayoutKernelError::SizeOverflow),
+    }
+}
+
+/// Whether input `index` of a mapped reduction has the first input's layout and a communicator
+/// that the reduction's communicator accepts.
+pub trait InputAlignment {
+    fn aligned(&self, index: usize) -> bool;
+}
+
+/// Whether every one of `count` inputs is aligned.
+pub fn all_aligned<A: InputAlignment>(inputs: &A, count: usize) -> bool {
+    let mut index = 0usize;
+    while index < count {
+        if !inputs.aligned(index) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The extra dimensions and stride table of each input of a broadcast loop.
+pub trait BroadcastInputs {
+    fn dims(&self, input: usize) -> &[usize];
+    fn strides(&self, input: usize) -> &[usize];
+}
+
+/// Writes the first storage slot that output block `out` reads from each input into `bases`: the
+/// input's broadcast linear index (as `broadcast_linear_index`) times `spatial`. The output axes are
+/// visited from the last, whose stride is the largest: one division by the axis's output stride
+/// gives its coordinate and leaves the remainder for the earlier axes, and each coordinate is
+/// computed once for all inputs. A validated plan is required: `output_strides` are the column-major
+/// strides of `output_dims`, every input's dimensions and strides have the output's rank, the output
+/// extents are positive, `out` is in range, and every base fits.
+#[inline]
+pub fn block_bases<I: BroadcastInputs>(
+    out: usize,
+    spatial: usize,
+    output_dims: &[usize],
+    output_strides: &[usize],
+    inputs: &I,
+    bases: &mut [usize],
+) {
+    zero_prefix(bases, bases.len());
+    let mut rest = out;
+    let mut axis = output_dims.len();
+    while axis > 0 {
+        axis -= 1;
+        let stride = output_strides[axis];
+        add_axis_terms(rest / stride, axis, spatial, inputs, bases);
+        rest %= stride;
+    }
+}
+
+#[inline]
+fn add_axis_terms<I: BroadcastInputs>(
+    index: usize,
+    axis: usize,
+    spatial: usize,
+    inputs: &I,
+    bases: &mut [usize],
+) {
+    let mut input = 0usize;
+    while input < bases.len() {
+        if inputs.dims(input)[axis] != 1 {
+            bases[input] += index * inputs.strides(input)[axis] * spatial;
+        }
+        input += 1;
+    }
+}
+
 /// Maps the output extra index `out` to the broadcast input's linear index.
+#[inline]
 pub fn broadcast_linear_index(
     out: usize,
     output_dims: &[usize],
@@ -162,6 +297,7 @@ pub fn broadcast_linear_index(
 
 // Pinned Aeneas rejects this loop's early returns when the length check above
 // shares its function, so the loop is separate.
+#[inline]
 fn broadcast_linear_sum(
     out: usize,
     output_dims: &[usize],

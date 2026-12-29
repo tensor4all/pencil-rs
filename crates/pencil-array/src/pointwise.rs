@@ -34,37 +34,6 @@ pub enum PointwiseError {
     Array(#[from] ArrayError),
 }
 
-macro_rules! run_pointwise_fixed {
-    ($plan:expr, $out:expr, [$($stride:expr),+], [$($view:expr),+], |$slot:ident, ($($elem:ident),+)| $body:expr) => {{
-        if $plan.spatial == 0 {
-            return Ok(());
-        }
-        let spatial = $plan.spatial;
-        let strides = [$($stride),+];
-        let mut bases = strides.each_ref().map(|_| 0usize);
-        let ($($elem,)+) = ($($view.as_slice(),)+);
-        for_each_output_point(
-            &$plan,
-            &strides,
-            &mut bases,
-            $out,
-            &mut (),
-            |(), b| {
-                let mut b = b.iter();
-                ($({
-                    let &bi = b.next().unwrap();
-                    &$elem[bi..bi + spatial]
-                },)+)
-            },
-            |(), $slot, &($($elem,)+), k| {
-                $(let $elem = &$elem[k];)+
-                $body
-            },
-        );
-        Ok(())
-    }};
-}
-
 /// Applies `f` to two views with identical spatial layouts and equal extra rank
 /// (singleton extra dims broadcast, including `1 -> 0`). Visits extra indices
 /// then spatial memory order using O(extra rank) metadata; validation errors
@@ -82,13 +51,15 @@ where
     validate_two_inputs(&left, &right, out_pencil, out_dims)?;
     let (plan, ls) = OutputPlan::new(&left, out_pencil, out_dims)?;
     let rs = plan.input(out_pencil, &right)?;
-    run_pointwise_fixed!(
-        plan,
-        output.as_mut_slice(),
+    let (l, r, spatial) = (left.as_slice(), right.as_slice(), plan.spatial);
+    run_fixed(
+        &plan,
         [ls, rs],
-        [left, right],
-        |out, (l, r)| *out = f(l, r)
-    )
+        output.as_mut_slice(),
+        |b| (&l[b[0]..b[0] + spatial], &r[b[1]..b[1] + spatial]),
+        |out, &(l, r), k| *out = f(&l[k], &r[k]),
+    );
+    Ok(())
 }
 
 /// Applies `f` to two arrays, writing the output array.
@@ -131,8 +102,15 @@ where
     validate_two_inputs(&left_view, &right, out_pencil, out_dims)?;
     let (plan, _) = OutputPlan::new(&left_view, out_pencil, out_dims)?;
     let rs = plan.input(out_pencil, &right)?;
-    run_pointwise_fixed!(plan, left.as_mut_slice(), [rs], [right], |out, (r)| *out =
-        f(out, r))
+    let (r, spatial) = (right.as_slice(), plan.spatial);
+    run_fixed(
+        &plan,
+        [rs],
+        left.as_mut_slice(),
+        |b| &r[b[0]..b[0] + spatial],
+        |out, r, k| *out = f(out, &r[k]),
+    );
+    Ok(())
 }
 
 const INLINE_DIMS: usize = 8;
@@ -223,38 +201,50 @@ fn validate_two_inputs<A, B, const N: usize, const M: usize>(
     output_pencil: &crate::Pencil<N, M>,
     output_dimensions: &[usize],
 ) -> Result<(), PointwiseError> {
-    if !left.pencil().same_layout(right.pencil()) || !left.pencil().same_layout(output_pencil) {
-        return Err(PointwiseError::IncompatiblePencils);
-    }
-    for dimensions in [
+    layout_kernel::two_input_error(
+        left.pencil().same_layout(right.pencil()),
+        left.pencil().same_layout(output_pencil),
         left.extra_shape().dimensions(),
         right.extra_shape().dimensions(),
-    ] {
-        validate_extents(dimensions, output_dimensions)?;
-    }
-    Ok(())
+        output_dimensions,
+    )
+    .map_err(pointwise_error)
 }
 
-/// Validates one input's extra dimensions against the output dimensions.
-fn validate_extents(input: &[usize], output: &[usize]) -> Result<(), PointwiseError> {
-    match layout_kernel::validate_extents(input, output) {
-        Ok(()) => Ok(()),
-        Err(LayoutKernelError::RankMismatch { expected, actual }) => {
-            Err(PointwiseError::ExtraRankMismatch { expected, actual })
+/// Validates one input's layout and extra dimensions against the output's.
+fn validate_input<A, const N: usize, const M: usize>(
+    input: &PencilArrayView<'_, A, N, M>,
+    output_pencil: &crate::Pencil<N, M>,
+    output_dimensions: &[usize],
+) -> Result<(), PointwiseError> {
+    layout_kernel::input_error(
+        input.pencil().same_layout(output_pencil),
+        input.extra_shape().dimensions(),
+        output_dimensions,
+    )
+    .map_err(pointwise_error)
+}
+
+fn pointwise_error(error: LayoutKernelError) -> PointwiseError {
+    match error {
+        LayoutKernelError::LayoutMismatch => PointwiseError::IncompatiblePencils,
+        LayoutKernelError::RankMismatch { expected, actual } => {
+            PointwiseError::ExtraRankMismatch { expected, actual }
         }
-        Err(LayoutKernelError::ExtentMismatch {
+        LayoutKernelError::ExtentMismatch {
             axis,
             output,
             input,
-        }) => Err(PointwiseError::ExtraExtentMismatch {
+        } => PointwiseError::ExtraExtentMismatch {
             axis,
             output,
             input,
-        }),
-        Err(_) => unreachable!("validate_extents reports only rank and extent errors"),
+        },
+        _ => unreachable!("pointwise validation reports only layout, rank and extent errors"),
     }
 }
 
+#[inline]
 fn broadcast_linear(
     out: usize,
     output_dims: &[usize],
@@ -297,6 +287,30 @@ fn for_each_output_point<U, S, B>(
             visit(state, slot, &block, k);
         }
     }
+}
+
+/// Runs a validated fixed-arity plan: nothing on an empty spatial rank, otherwise every output
+/// slot in storage order with the block `block` slices from the inputs at the block bases.
+fn run_fixed<const K: usize, U, B>(
+    plan: &OutputPlan,
+    strides: [InputStrides; K],
+    output: &mut [U],
+    mut block: impl FnMut(&[usize]) -> B,
+    mut visit: impl FnMut(&mut U, &B, usize),
+) {
+    if plan.spatial == 0 {
+        return;
+    }
+    let mut bases = [0usize; K];
+    for_each_output_point(
+        plan,
+        &strides,
+        &mut bases,
+        output,
+        &mut (),
+        |(), b| block(b),
+        |(), out, b, k| visit(out, b, k),
+    );
 }
 
 /// Validation errors for three-input and runtime-sized pointwise operations.
@@ -344,10 +358,7 @@ impl OutputPlan {
         output_pencil: &crate::Pencil<N, M>,
         output_dimensions: &[usize],
     ) -> Result<(Self, InputStrides), PointwiseError> {
-        if !first.pencil().same_layout(output_pencil) {
-            return Err(PointwiseError::IncompatiblePencils);
-        }
-        validate_extents(first.extra_shape().dimensions(), output_dimensions)?;
+        validate_input(first, output_pencil, output_dimensions)?;
         let dims = copy_dims(output_dimensions)?;
         let first_dims = copy_dims(first.extra_shape().dimensions())?;
         let spatial = output_pencil.local_len();
@@ -381,12 +392,8 @@ impl OutputPlan {
         output_pencil: &crate::Pencil<N, M>,
         input: &PencilArrayView<'_, A, N, M>,
     ) -> Result<InputStrides, PointwiseError> {
-        if !input.pencil().same_layout(output_pencil) {
-            return Err(PointwiseError::IncompatiblePencils);
-        }
-        let dimensions = input.extra_shape().dimensions();
-        validate_extents(dimensions, self.dims.as_slice())?;
-        let dims = copy_dims(dimensions)?;
+        validate_input(input, output_pencil, self.dims.as_slice())?;
+        let dims = copy_dims(input.extra_shape().dimensions())?;
         let strides = if self.extra_count == 0 {
             SmallDims::default()
         } else {
@@ -571,13 +578,21 @@ where
     let (plan, sa) = tag_input(0, OutputPlan::new(&a, out_pencil, out_dims))?;
     let sb = tag_input(1, plan.input(out_pencil, &b))?;
     let sc = tag_input(2, plan.input(out_pencil, &c))?;
-    run_pointwise_fixed!(
-        plan,
-        output.as_mut_slice(),
+    let (x, y, z, spatial) = (a.as_slice(), b.as_slice(), c.as_slice(), plan.spatial);
+    run_fixed(
+        &plan,
         [sa, sb, sc],
-        [a, b, c],
-        |out, (a, b, c)| *out = f(a, b, c)
-    )
+        output.as_mut_slice(),
+        |o| {
+            (
+                &x[o[0]..o[0] + spatial],
+                &y[o[1]..o[1] + spatial],
+                &z[o[2]..o[2] + spatial],
+            )
+        },
+        |out, &(x, y, z), k| *out = f(&x[k], &y[k], &z[k]),
+    );
+    Ok(())
 }
 
 /// Owned-array convenience wrapper for [`pointwise3_views`].
@@ -609,13 +624,15 @@ where
         OutputPlan::new(&b, left.pencil(), left.extra_shape().dimensions()),
     )?;
     let sc = tag_input(2, plan.input(left.pencil(), &c))?;
-    run_pointwise_fixed!(
-        plan,
-        left.as_mut_slice(),
+    let (y, z, spatial) = (b.as_slice(), c.as_slice(), plan.spatial);
+    run_fixed(
+        &plan,
         [sb, sc],
-        [b, c],
-        |out, (b, c)| *out = f(out, b, c)
-    )
+        left.as_mut_slice(),
+        |o| (&y[o[0]..o[0] + spatial], &z[o[1]..o[1] + spatial]),
+        |out, &(y, z), k| *out = f(out, &y[k], &z[k]),
+    );
+    Ok(())
 }
 
 /// Owned-array convenience wrapper for [`pointwise3_in_place_views`].
@@ -630,3 +647,7 @@ where
 {
     pointwise3_in_place_views(a.view_mut(), b.view(), c.view(), f)
 }
+
+#[cfg(test)]
+#[path = "tests/pointwise.rs"]
+mod tests;
