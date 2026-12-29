@@ -893,6 +893,24 @@ pub fn swap_component_endianness(
     Ok(())
 }
 
+/// Stages raw payload bytes in place: little-endian bytes stay as read; big-endian bytes have
+/// each `raw_component_width` component reversed, with that kernel's and
+/// `swap_component_endianness`'s errors (bytes unchanged on error).
+pub fn stage_raw_payload(
+    bytes: &mut [u8],
+    big_endian: bool,
+    type_code: u64,
+    width: usize,
+) -> Result<(), MpiProtocolKernelError> {
+    if !big_endian {
+        return Ok(());
+    }
+    match raw_component_width(type_code, width) {
+        Ok(component_width) => swap_component_endianness(bytes, component_width),
+        Err(error) => Err(error),
+    }
+}
+
 // MPI-IO options descriptors and the named MPI key, catalog and status rules.
 
 pub const MAX_OPTIONS_DESCRIPTOR_BYTES: usize = 64 * 1024;
@@ -1087,4 +1105,166 @@ pub fn decode_named_failure_status(status: u64) -> Option<NamedFailureKind> {
         STATUS_CATALOG_ENCODING => Some(NamedFailureKind::CatalogEncoding),
         _ => None,
     }
+}
+
+/// The number of catalog broadcasts of a named scan: one for an empty catalog, otherwise one per
+/// started `chunk` (positive) of `len` bytes.
+pub fn catalog_chunk_count(len: usize, chunk: usize) -> usize {
+    if len == 0 { 1 } else { (len - 1) / chunk + 1 }
+}
+
+/// The payload element count of a named record: the checked product of the zero-first counts of
+/// its `global` and `extra` dims.
+pub fn checked_element_product(global_elements: usize, extra_elements: usize) -> Option<usize> {
+    global_elements.checked_mul(extra_elements)
+}
+
+/// Whether a named record of `elements` payload elements has a checked wire-order prefix product
+/// of `global` then `extra`, as the scanner reads it; only a zero count can hide an overflow.
+pub fn zero_record_prefix_ok(elements: usize, global: &[usize], extra: &[usize]) -> bool {
+    if elements != 0 {
+        return true;
+    }
+    match checked_product(1, global) {
+        Some(prefix) => checked_product(prefix, extra).is_some(),
+        None => false,
+    }
+}
+
+/// The next value of the process-wide session counter, or `None` when it is exhausted.
+pub fn next_session_counter(counter: u64) -> Option<u64> {
+    counter.checked_add(1)
+}
+
+/// The session id that root broadcast: `0` is the agreed exhaustion signal.
+pub fn agreed_session_id(id: u64) -> Option<u64> {
+    if id == 0 { None } else { Some(id) }
+}
+
+/// Whether a session operation may start after its entry agreement.
+pub enum SessionEntry {
+    Proceed,
+    Closed,
+    Poisoned,
+}
+
+/// `close` always proceeds; any other operation rejects a closed session, then a poisoned one.
+pub fn session_entry(close: bool, closed: bool, poisoned: bool) -> SessionEntry {
+    if close {
+        SessionEntry::Proceed
+    } else if closed {
+        SessionEntry::Closed
+    } else if poisoned {
+        SessionEntry::Poisoned
+    } else {
+        SessionEntry::Proceed
+    }
+}
+
+/// Whether a finished session operation poisons the session: a failed view reset always does,
+/// and after a mutation a primary failure does too.
+pub fn session_finish_poison(primary_failed: bool, reset_failed: bool, mutated: bool) -> bool {
+    reset_failed || (mutated && (primary_failed || reset_failed))
+}
+
+/// The result of a named record write after its cleanup.
+pub enum RecordCommitOutcome {
+    Committed,
+    Primary,
+    Cleanup,
+    CommitUncertain,
+}
+
+/// The primary error wins; a cleanup failure after an attempted commit marker leaves the commit
+/// uncertain, before it the cleanup error is returned.
+pub fn record_commit_outcome(
+    primary_failed: bool,
+    cleanup_failed: bool,
+    marker_attempted: bool,
+) -> RecordCommitOutcome {
+    if primary_failed {
+        RecordCommitOutcome::Primary
+    } else if cleanup_failed {
+        if marker_attempted {
+            RecordCommitOutcome::CommitUncertain
+        } else {
+            RecordCommitOutcome::Cleanup
+        }
+    } else {
+        RecordCommitOutcome::Committed
+    }
+}
+
+/// Why a named container cannot take another record.
+pub enum AppendTargetError {
+    InvalidTail,
+    DuplicateName,
+    RecordLimit,
+}
+
+/// A named container is complete when its committed records end at its size.
+pub fn complete_tail(tail: usize, size: usize) -> bool {
+    tail == size
+}
+
+/// The names of a container's committed records, each compared by the caller with the name to
+/// append.
+pub trait RecordNames {
+    fn matches(&self, index: usize) -> bool;
+}
+
+fn any_name_matches<N: RecordNames>(names: &N, records: usize) -> bool {
+    let mut index = 0;
+    while index < records {
+        if names.matches(index) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
+/// The check before an append: a complete tail, then a name none of the `records` committed
+/// records has, then room under the optional record limit.
+pub fn check_append_target<N: RecordNames>(
+    tail: usize,
+    size: usize,
+    names: &N,
+    records: usize,
+    max_records: Option<usize>,
+) -> Result<(), AppendTargetError> {
+    if !complete_tail(tail, size) {
+        return Err(AppendTargetError::InvalidTail);
+    }
+    if any_name_matches(names, records) {
+        return Err(AppendTargetError::DuplicateName);
+    }
+    match max_records {
+        Some(max) => {
+            if records == max {
+                Err(AppendTargetError::RecordLimit)
+            } else {
+                Ok(())
+            }
+        }
+        None => Ok(()),
+    }
+}
+
+/// A collection's members, compared by `prepare_metadata` with member zero on this rank.
+pub trait MemberCompatibility {
+    fn compatible(&self, index: usize) -> bool;
+}
+
+/// The first of `count` members that is not compatible with member zero, or `u64::MAX` when
+/// every member is.
+pub fn first_incompatible<C: MemberCompatibility>(members: &C, count: usize) -> u64 {
+    let mut index = 0;
+    while index < count {
+        if !members.compatible(index) {
+            return index as u64;
+        }
+        index += 1;
+    }
+    u64::MAX
 }

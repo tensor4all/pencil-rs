@@ -322,6 +322,10 @@ pub(crate) use format_kernel::MAX_PROTOCOL_RANK;
 // Each standalone kernel keeps its own copy of the limit; they must agree.
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 const _: () = assert!(MAX_PROTOCOL_RANK == schema_kernel::MAX_PROTOCOL_RANK);
+#[cfg(feature = "mpi")]
+const _: () = assert!(MAX_PROTOCOL_RANK == index_decode_kernel::MAX_LOGICAL_RANK);
+#[cfg(feature = "hdf5")]
+const _: () = assert!(FORMAT_VERSION == serial_layout_kernel::FORMAT_VERSION);
 
 #[cfg(feature = "mpi")]
 pub(crate) const MAX_NAME: usize = 1024;

@@ -221,7 +221,13 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
             "session byte view reset",
         )
     });
+    // A failed write after the payload mutation poisons the session. Check after close: an
+    // open session aborts on drop.
+    let poisoned = writer.catalog();
     writer.close().unwrap();
+    every_rank(&world, || {
+        matches!(poisoned, Err(super::MpiSessionError::Poisoned))
+    });
 
     let mut writer = create_session("session-header-flush.pio");
     crate::ffi::FAIL_FILE_SYNC.with(|fault| fault.set(is_root));
@@ -279,6 +285,7 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
             .unwrap();
     set_byte_reset(2);
     let cleanup_error = writer.write_named("data", source.view());
+    writer.close().unwrap();
     every_rank(&world, || {
         matches!(
             session_io(&cleanup_error),
@@ -287,7 +294,6 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
             })
         )
     });
-    writer.close().unwrap();
     let mut reader =
         super::MpiFileSession::open_read(comm, &post_commit_path, &super::MpiIoOptions::default())
             .unwrap();
@@ -324,7 +330,12 @@ fn session_and_named_write_errors_keep_pre_marker_primary_and_reads_are_atomic()
         1,
         "the injected reset failure must happen after the native payload read"
     );
+    // A failed view reset poisons the session even without a mutation.
+    let poisoned = reader.catalog();
     reader.close().unwrap();
+    every_rank(&world, || {
+        matches!(poisoned, Err(super::MpiSessionError::Poisoned))
+    });
 
     // #164: the raw payload view sits at the option byte offset, so the
     // zero-displacement reset fault reaches MPI_File_set_view itself.
@@ -471,6 +482,13 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     if std::env::var_os("PENCIL_MPI_SESSION_CLEANUP_CHILD").is_some() {
         crate::named_mpi::session::test_native_cleanup_child(&directory, &source);
     }
+
+    // The named record header of the 4x5 `i32` view at offset 32: its payload word is 20 * 4
+    // bytes and its end is the header, the payload and the 8-byte commit marker.
+    let (head, end) = crate::named_mpi::record(&world, "field", &source.view(), 32, "record")
+        .expect("named record header");
+    let payload = u64::from_le_bytes(head[32..40].try_into().unwrap());
+    assert_eq!((payload, end), (80, 32 + head.len() + 80 + 8));
 
     // #193: a zero extent anywhere makes the element count zero first, so
     // both an overflowing prefix before the zero and a leading zero decode as
@@ -1410,6 +1428,16 @@ fn assert_i32_values(array: &PencilArray<i32, 2, 2>) {
             );
         }
     }
+}
+
+#[test]
+fn ensure_complete_tail_accepts_only_a_tail_at_the_file_size() {
+    use crate::named_mpi::ensure_complete_tail;
+    assert!(matches!(ensure_complete_tail(40, 40), Ok(40)));
+    assert!(matches!(
+        ensure_complete_tail(32, 40),
+        Err(NamedIoError::InvalidTail)
+    ));
 }
 
 #[test]

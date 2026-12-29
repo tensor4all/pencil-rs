@@ -52,6 +52,21 @@ fn float_codec_preserves_ieee_bits() {
 
 #[cfg(feature = "mpi")]
 #[test]
+fn canonical_dims_put_extra_before_spatial_up_to_the_rank_limit() {
+    assert_eq!(
+        canonical_dims_with(&[5, 6], &[2, 3, 4]).unwrap(),
+        [5, 6, 2, 3, 4]
+    );
+    assert!(matches!(
+        canonical_dims_with(&[1; 1024], &[1]),
+        Err(IoError::SizeLimit {
+            what: "logical rank"
+        })
+    ));
+}
+
+#[cfg(feature = "mpi")]
+#[test]
 fn column_major_decode_uses_spatial_then_extra_prefix_strides() {
     // v4 canonical dims are [spatial..., extra...] column-major, so axis 0 is
     // fastest and the logical flat index is x + 2*y + 6*z + 24*e0 + 48*e1.

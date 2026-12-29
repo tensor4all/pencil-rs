@@ -3,6 +3,7 @@ use crate::mpi_io::{
     MPI_LOCAL_BYTE_LIMIT_WHAT, agree_local, agree_prepared, build_layout, checked_local_byte_count,
     descriptor_agreement,
 };
+use crate::mpi_protocol_kernel::{MemberCompatibility, first_incompatible};
 use crate::named_mpi::agree_name;
 use crate::options::MpiIoOptions;
 use crate::{FORMAT_VERSION, IO_NAMESPACE, IoElement, IoError, NamedIoError};
@@ -100,26 +101,34 @@ fn check_mpi_global_payload(
     .map_err(crate::mpi_io::protocol_size_limit)
 }
 
+/// Member `index`'s local comparison with member zero.
+struct MemberFlags<F>(F);
+
+impl<F: Fn(usize) -> bool> MemberCompatibility for MemberFlags<F> {
+    fn compatible(&self, index: usize) -> bool {
+        (self.0)(index)
+    }
+}
+
 fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
     path: &Path,
     operation: u64,
     preflight: Option<PayloadKind>,
     count: usize,
-    mut members: impl Iterator<Item = (&'a Pencil<N, M>, &'a ExtraShape, &'a [T])> + Clone,
+    member: impl Fn(usize) -> (&'a Pencil<N, M>, &'a ExtraShape, &'a [T]),
 ) -> Result<Vec<usize>, CollectionIoError> {
-    let all = members.clone();
-    let (first, extra, data) = members.next().expect("nonempty collection");
-    let bad = all
-        .clone()
-        .enumerate()
-        .find(|(_, (p, e, d))| {
-            comm.as_raw() != p.topology().communicator().as_raw()
-                || !first.same_layout(p)
-                || extra != *e
-                || data.len() != d.len()
-        })
-        .map_or(u64::MAX, |(i, _)| i as u64);
+    let (first, extra, data) = member(0);
+    let bad = first_incompatible(
+        &MemberFlags(|index| {
+            let (p, e, d) = member(index);
+            comm.as_raw() == p.topology().communicator().as_raw()
+                && first.same_layout(p)
+                && extra == e
+                && data.len() == d.len()
+        }),
+        count,
+    );
     let mut first_bad = u64::MAX;
     comm.all_reduce_into(&bad, &mut first_bad, SystemOperation::min());
     if first_bad != u64::MAX {
@@ -215,16 +224,13 @@ fn prepare<T: IoElement, const N: usize, const M: usize>(
     views: &[PencilArrayView<'_, T, N, M>],
 ) -> Result<PencilArray<T, N, M>, CollectionIoError> {
     let first = views.first().expect("nonempty collection");
-    let dims = prepare_metadata(
-        comm,
-        path,
-        operation,
-        preflight,
-        views.len(),
-        views
-            .iter()
-            .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
-    )?;
+    let dims = prepare_metadata(comm, path, operation, preflight, views.len(), |i| {
+        (
+            views[i].pencil(),
+            views[i].extra_shape(),
+            views[i].as_slice(),
+        )
+    })?;
     stage_collection(comm, first.len(), views.len(), T::WIDTH, |len, bytes| {
         let mut storage = Vec::new();
         storage
@@ -261,16 +267,13 @@ fn prepare_read<'a, 'b, T: IoElement, const N: usize, const M: usize>(
     preflight: Option<PayloadKind>,
     views: &'b mut [PencilArrayViewMut<'a, T, N, M>],
 ) -> Result<ReadTarget<'a, 'b, T, N, M>, CollectionIoError> {
-    let dims = prepare_metadata(
-        comm,
-        path,
-        operation,
-        preflight,
-        views.len(),
-        views
-            .iter()
-            .map(|v| (v.pencil(), v.extra_shape(), v.as_slice())),
-    )?;
+    let dims = prepare_metadata(comm, path, operation, preflight, views.len(), |i| {
+        (
+            views[i].pencil(),
+            views[i].extra_shape(),
+            views[i].as_slice(),
+        )
+    })?;
     let first_len = views.first().expect("nonempty collection").len();
     let (len, staging) = stage_collection(comm, first_len, views.len(), T::WIDTH, |len, bytes| {
         #[cfg(test)]

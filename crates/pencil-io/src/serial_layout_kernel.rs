@@ -1,12 +1,28 @@
-//! Standalone serial HDF5 rank, element-count, and payload-byte kernels (`PencilSpec.Impl.SerialLayoutKernel`).
+//! Standalone HDF5 rank, element-count, payload-byte and retired-scalar kernels
+//! (`PencilSpec.Impl.SerialLayoutKernel`).
 
 pub const SERIAL_MAX_RANK: usize = 32;
+pub const FORMAT_VERSION: u64 = 4;
 
 pub enum SerialLayoutKernelError {
     InvalidRank,
     GlobalElementLimit,
     SliceLengthMismatch,
     SerialPayloadBytes,
+    RetiredScalar,
+}
+
+/// The HDF5 readers' version check of a stored `version` attribute, and their rejection of a
+/// `retired` scalar code: only a current-version dataset reports it.
+pub fn check_retired_scalar(
+    version: &[u64],
+    retired: bool,
+) -> Result<bool, SerialLayoutKernelError> {
+    let version_ok = version.len() == 1 && version[0] == FORMAT_VERSION;
+    if version_ok && retired {
+        return Err(SerialLayoutKernelError::RetiredScalar);
+    }
+    Ok(version_ok)
 }
 
 /// At least one global axis and at most `SERIAL_MAX_RANK` axes in total.

@@ -242,8 +242,14 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
     assert!(second_read.as_slice().iter().all(|&x| x == 22));
     session.close().unwrap();
     assert!(MpiFileSession::create(comm, &path, &options).is_err());
-    assert!(session.write_named("closed", source.view()).is_err());
-    assert!(session.read_named("first", first.view_mut()).is_err());
+    assert!(matches!(
+        session.write_named("closed", source.view()),
+        Err(MpiSessionError::Closed)
+    ));
+    assert!(matches!(
+        session.read_named("first", first.view_mut()),
+        Err(MpiSessionError::Closed)
+    ));
 
     // The old path API can read and inspect a session-created container.
     read_mpi_named(&path, "first", first.view_mut()).unwrap();
@@ -323,7 +329,10 @@ fn mpi_file_session_lifecycle_and_collective_errors() {
     // Invalid names, duplicates, and type mismatches do not mutate the target/file.
     let mut checked = MpiFileSession::open_append(comm, &path, &options).unwrap();
     assert!(checked.write_named("", source.view()).is_err());
-    assert!(checked.write_named("first", source.view()).is_err());
+    assert!(matches!(
+        checked.write_named("first", source.view()),
+        Err(MpiSessionError::Named(NamedIoError::DuplicateName))
+    ));
     let mut wrong = PencilArray::from_elem(
         Pencil::<2, 2>::new(topology.clone(), [4, 5], [0, 1]).unwrap(),
         ExtraShape::new([2]).unwrap(),

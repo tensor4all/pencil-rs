@@ -18,16 +18,127 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.IndexDecodeKernel
 
+/-- [index_decode_kernel::MAX_LOGICAL_RANK]
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 4:0-4:41
+    Visibility: public -/
+@[global_simps, irreducible] def MAX_LOGICAL_RANK : Std.Usize := 1024#usize
+
 /-- [index_decode_kernel::IndexDecodeKernelError]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 3:0-6:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 6:0-10:1
     Visibility: public -/
 @[discriminant isize]
 inductive IndexDecodeKernelError where
 | LengthMismatch : IndexDecodeKernelError
 | ZeroExtent : IndexDecodeKernelError
+| RankLimit : IndexDecodeKernelError
+
+/-- [index_decode_kernel::logical_rank]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 13:0-24:1
+    Visibility: public -/
+def logical_rank
+  (first_len : Std.Usize) (second_len : Std.Usize) :
+  Result (core.result.Result Std.Usize IndexDecodeKernelError)
+  := do
+  let o ← lift (Usize.checked_add first_len second_len)
+  match o with
+  | none => ok (core.result.Result.Err IndexDecodeKernelError.RankLimit)
+  | some rank =>
+    if rank = 0#usize
+    then ok (core.result.Result.Err IndexDecodeKernelError.RankLimit)
+    else
+      if rank > MAX_LOGICAL_RANK
+      then ok (core.result.Result.Err IndexDecodeKernelError.RankLimit)
+      else ok (core.result.Result.Ok rank)
+
+/-- [index_decode_kernel::concat_dims]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 37:4-40:5
+    Visibility: public -/
+@[rust_loop_body]
+def concat_dims_loop0.body
+  (first : Slice Std.Usize) (out : Slice Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Slice Std.Usize))
+  := do
+  let i1 := Slice.len first
+  if i < i1
+  then
+    let i2 ← Slice.index_usize first i
+    let s ← Slice.update out i i2
+    let i3 ← i + 1#usize
+    ok (cont (s, i3))
+  else ok (done out)
+
+/-- [index_decode_kernel::concat_dims]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 37:4-40:5
+    Visibility: public -/
+@[rust_loop]
+def concat_dims_loop0
+  (first : Slice Std.Usize) (out : Slice Std.Usize) (i : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  loop
+    (fun (out1, i1) => concat_dims_loop0.body first out1 i1)
+    (out, i)
+
+/-- [index_decode_kernel::concat_dims]: loop body 1:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 42:4-45:5
+    Visibility: public -/
+@[rust_loop_body]
+def concat_dims_loop1.body
+  (first : Slice Std.Usize) (second : Slice Std.Usize) (out : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Slice Std.Usize))
+  := do
+  let i := Slice.len second
+  if j < i
+  then
+    let i1 ← Slice.index_usize second j
+    let i2 := Slice.len first
+    let i3 ← i2 + j
+    let s ← Slice.update out i3 i1
+    let j1 ← j + 1#usize
+    ok (cont (s, j1))
+  else ok (done out)
+
+/-- [index_decode_kernel::concat_dims]: loop 1:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 42:4-45:5
+    Visibility: public -/
+@[rust_loop]
+def concat_dims_loop1
+  (first : Slice Std.Usize) (second : Slice Std.Usize) (out : Slice Std.Usize)
+  (j : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  loop
+    (fun (out1, j1) => concat_dims_loop1.body first second out1 j1)
+    (out, j)
+
+/-- [index_decode_kernel::concat_dims]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 28:0-47:1
+    Visibility: public -/
+def concat_dims
+  (first : Slice Std.Usize) (second : Slice Std.Usize) (out : Slice Std.Usize)
+  :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice
+    Std.Usize))
+  := do
+  let i := Slice.len first
+  let i1 := Slice.len out
+  if i > i1
+  then ok (core.result.Result.Err IndexDecodeKernelError.LengthMismatch, out)
+  else
+    let i2 := Slice.len out
+    let i3 := Slice.len first
+    let i4 ← i2 - i3
+    let i5 := Slice.len second
+    if i4 != i5
+    then ok (core.result.Result.Err IndexDecodeKernelError.LengthMismatch, out)
+    else
+      let out1 ← concat_dims_loop0 first out 0#usize
+      let out2 ← concat_dims_loop1 first second out1 0#usize
+      ok (core.result.Result.Ok (), out2)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop body 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 27:4-31:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 68:4-72:5
     Visibility: public -/
 @[rust_loop_body]
 def set_indices_column_major_loop0_loop0.body
@@ -48,7 +159,7 @@ def set_indices_column_major_loop0_loop0.body
   else ok (done indices)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 27:4-31:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 68:4-72:5
     Visibility: public -/
 @[rust_loop]
 def set_indices_column_major_loop0_loop0
@@ -62,7 +173,7 @@ def set_indices_column_major_loop0_loop0
     (indices, remaining, axis)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 19:4-33:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 60:4-74:1
     Visibility: public -/
 @[rust_loop_body]
 def set_indices_column_major_loop0.body
@@ -87,7 +198,7 @@ def set_indices_column_major_loop0.body
     ok (done (core.result.Result.Ok (), indices1))
 
 /-- [index_decode_kernel::set_indices_column_major]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 19:4-33:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 60:4-74:1
     Visibility: public -/
 @[rust_loop]
 def set_indices_column_major_loop0
@@ -101,7 +212,7 @@ def set_indices_column_major_loop0
     axis
 
 /-- [index_decode_kernel::set_indices_column_major]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 10:0-33:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 51:0-74:1
     Visibility: public -/
 def set_indices_column_major
   (flat : Std.Usize) (dims : Slice Std.Usize) (indices : Slice Std.Usize) :

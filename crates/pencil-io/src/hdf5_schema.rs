@@ -174,16 +174,13 @@ impl<'a> Metadata<'a> {
         self.matches(attribute, &[value])
     }
 
-    pub(crate) fn check_retired_scalar(
-        &self,
-        version: &[u64],
-        type_code: u64,
-    ) -> Result<bool, IoError> {
-        let version_ok = self.matches(Attribute::Version, version);
-        if version_ok && crate::format::is_retired_scalar_code(type_code) {
-            return Err(IoError::UnsupportedScalar { code: type_code });
-        }
-        Ok(version_ok)
+    /// Every expectation holds the current `FORMAT_VERSION`, so the version check needs no `self`.
+    pub(crate) fn check_retired_scalar(version: &[u64], type_code: u64) -> Result<bool, IoError> {
+        crate::serial_layout_kernel::check_retired_scalar(
+            version,
+            crate::format::is_retired_scalar_code(type_code),
+        )
+        .map_err(|_| IoError::UnsupportedScalar { code: type_code })
     }
 }
 

@@ -144,6 +144,22 @@ fn collections_are_single_payloads_and_atomic_reads() {
         );
     }
 
+    // Every rank reports the first member that differs from member zero.
+    {
+        let other = Pencil::<2, 2>::new(topology.clone(), [4, 5], [0, 1]).unwrap();
+        let first = PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), 1).unwrap();
+        let wrong = PencilArray::from_elem(other, ExtraShape::scalar(), 2).unwrap();
+        let path = dir.join("incompatible-member.pio");
+        let result = write_mpi_collection(&path, comm, &[first.view(), first.view(), wrong.view()]);
+        assert!(
+            support::all_ranks(
+                &world,
+                matches!(result, Err(CollectionIoError::Incompatible { index: 2 }))
+            ),
+            "CM_COLLECTION_INCOMPATIBLE assertion failed: {result:?}"
+        );
+    }
+
     // A zero extent after an overflowing prefix must still be an empty wire,
     // and the checked global count must reject it before a file is mutated.
     {

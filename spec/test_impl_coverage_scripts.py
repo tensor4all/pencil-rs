@@ -647,8 +647,24 @@ class RustAuditTest(Fixture):
                         + "macro_rules! gen { ($name:ident => $call:expr) => { pub fn $name(x: u32) -> u32 { $call } }; }\n"
                           "gen! { gen_facade => middle(x) }\n"
                           "macro_rules! pass { ($name:ident => $f:ident) => { pub fn $name(x: u32) -> u32 { $f(x) } }; }\n"
-                          "pass! { pass_facade => middle }\n")
+                          "pass! { pass_facade => middle }\n"
+                          "macro_rules! wrap { ($name:ident) => { pub fn $name(x: u32) -> u32 { middle(x) } }; }\n"
+                          "wrap! { wrap_facade }\n"
+                          "fn other(x: u32) -> u32 { x }\n"
+                          "macro_rules! rw {\n"
+                          "    ($(#[$m:meta])* write $name:ident => $e:expr) => { pub fn $name(x: u32) -> Option<u32> { middle(x); $e } };\n"
+                          "    ($(#[$m:meta])* read $name:ident => $e:expr) => { pub fn $name(x: u32) -> Option<u32> { other(x); $e } };\n"
+                          "}\n"
+                          "rw! {\n    /// Writes.\n    write rw_facade => Some(1)\n}\n"
+                          "rw! { read read_facade => Some(2) }\n")
         self.assert_passes(self.audit(test=f"{TEST}::generated"))
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::wrap_facade(1); }\n")
+        self.assert_passes(self.audit())
+        self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::rw_facade(1); }\n#[test]\nfn read_only() { demo::read_facade(1); }\n"
+                              "#[test]\nfn expression() { let _ = Some(1); }\n")
+        self.assert_passes(self.audit())
+        self.assert_fails(self.audit(test=f"{TEST}::read_only"), "does not call the entry")
+        self.assert_fails(self.audit(test=f"{TEST}::expression"), "does not call the entry")
         self.repo.write(TEST, "#[test]\nfn calls_entry() { demo::pass_facade(1); }\n#[test]\nfn unrelated() { demo::sibling(1); }\n")
         self.assert_passes(self.audit())
         self.assert_fails(self.audit(test=f"{TEST}::unrelated"), "does not call the entry")

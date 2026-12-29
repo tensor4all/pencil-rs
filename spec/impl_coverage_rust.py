@@ -938,6 +938,12 @@ def called(span: str) -> set[str]:
     return out
 
 
+KEYWORDS = {"as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+            "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+            "ref", "return", "self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+            "where", "while"}
+
+
 def key_of(name: str, owner: str | None) -> str | None:
     # shortcut: a `new` without a known owner type is skipped rather than matched bare.
     return name if name != "new" else f"{owner}::new" if owner else None
@@ -950,11 +956,11 @@ def reverse_calls(crate: str, kernels: dict[str, str]) -> dict[str, set[str]]:
     """callee key -> caller keys over the production fns and `macro_rules!` of a crate outside kernel files."""
     if crate not in _reverse:
         rev: dict[str, set[str]] = {}
-        texts = [text for name in {crate, crate.replace("_", "-")}
+        texts = [(rel, text) for name in {crate, crate.replace("_", "-")}
                  for p in sorted((ROOT / "crates" / name / "src").rglob("*.rs"))
                  if (rel := p.relative_to(ROOT).as_posix()) not in kernels and (text := code(rel))]
-        fn_names = {m.group(1) for text in texts for m in re.finditer(r"\bfn\s+(\w+)", text)}
-        for text in texts:
+        fn_names = {m.group(1) for _, text in texts for m in re.finditer(r"\bfn\s+(\w+)", text)}
+        for rel, text in texts:
             spans = owners(text)
             bodies = []
             for m in re.finditer(r"\bfn\s+(\w+)", text):
@@ -967,22 +973,29 @@ def reverse_calls(crate: str, kernels: dict[str, str]) -> dict[str, set[str]]:
                         rev.setdefault(callee, set()).add(k)
             # A local macro invocation may generate fns named by its arguments, which call what the
             # arguments call or name as a crate fn (`=> reader`; not fns it declares itself).
-            # shortcut: every identifier of the invocation counts as a caller; parse the macro's
-            # matchers if this over-includes.
-            local = {m.group(1) for m in re.finditer(r"\bmacro_rules!\s*(\w+)", text)}
+            # shortcut: every lowercase non-keyword identifier of the invocation that is not a literal
+            # token of the macro's matchers counts as a caller; follow the bindings if this
+            # over-includes.
+            local = {m[0]: m for m in macros(text)}
             for m in re.finditer(r"(?<!\w)(\w+)!\s*[({\[]", text):
                 if m.group(1) not in local:
                     continue
-                depth, j = 0, m.end() - 1
-                for j in range(m.end() - 1, len(text)):
-                    depth += (text[j] in "([{") - (text[j] in ")]}")
-                    if depth == 0:
-                        break
-                span = text[m.end() - 1:j + 1]
-                idents = set(re.findall(r"(?<![\w$])[A-Za-z_]\w*", span))
+                span = text[m.end() - 1:close(text, m.end() - 1) + 1]
+                literals = {t[1] for arm in macro_arms(rel, local[m.group(1)]) or [] for t in arm[0] or []
+                            if t[0] == "t"}
+                idents = set(re.findall(r"(?<![\w$])[a-z_]\w*", span)) - KEYWORDS - literals
                 named = (idents & fn_names) - set(re.findall(r"\bfn\s+(\w+)", span))
                 for callee in called(span) | named:
                     rev.setdefault(callee, set()).update(idents)
+            # The fn `fn $name` of the arm a live invocation selects calls that arm's callees.
+            for macro in local.values():
+                arms = macro_arms(rel, macro) or []
+                for _, _, arm, binds in expansions(rel, macro):
+                    body = text[arms[arm][1]:arms[arm][2]]
+                    for var in re.findall(r"\bfn\s+\$(\w+)", body):
+                        for name in (b[0][1] for b in binds.get(var, []) if len(b) == 1 and b[0][0] == "t"):
+                            for callee in called(body):
+                                rev.setdefault(callee, set()).add(name)
         _reverse[crate] = rev
     return _reverse[crate]
 

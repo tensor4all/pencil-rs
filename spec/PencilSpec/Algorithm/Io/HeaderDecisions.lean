@@ -75,7 +75,10 @@ def acceptCommit (word : ℕ) : Check :=
   | .incomplete => .error (.failed .incompleteFile)
   | .invalid => .error (.failed .invalidFile)
 
-/-- `ScalarType::decode`, then `is_retired_scalar_code`, which ignores the width. -/
+/-- The non-strict `mpi_protocol_kernel::scalar_status` decision of `chunked::parse` and
+`mpi_io::Header::parse_prefix`, on the widths of `format::scalar_table_widths`: the supported
+code at its canonical width is accepted, a retired code is `unsupportedScalar` whatever its width,
+and any other code or width is an invalid file. -/
 def checkType (code width : ℕ) : Check :=
   if supported.lookup code = some width then .ok ()
   else if (retired.lookup code).isSome then .error (.unsupportedScalar code)

@@ -4,6 +4,7 @@
 //! its namespace and opcodes are unchanged.
 use super::*;
 use crate::mpi_io::{CommGuard, FileGuard, FileOpenMode, abort_unrecoverable, close_agreed};
+use crate::mpi_protocol_kernel::SessionEntry;
 use crate::{CatalogError, DatasetInfo};
 use mpi::topology::CartesianCommunicator;
 
@@ -228,15 +229,15 @@ impl<'c> MpiFileSession<'c> {
                 u64::from(self.options == self.fixed_options),
             ],
         )?;
-        if op != CLOSE {
-            if self.resources.is_none() {
-                return Err(MpiSessionError::Closed);
-            }
-            if self.poisoned {
-                return Err(MpiSessionError::Poisoned);
-            }
+        match crate::mpi_protocol_kernel::session_entry(
+            op == CLOSE,
+            self.resources.is_none(),
+            self.poisoned,
+        ) {
+            SessionEntry::Proceed => Ok(()),
+            SessionEntry::Closed => Err(MpiSessionError::Closed),
+            SessionEntry::Poisoned => Err(MpiSessionError::Poisoned),
         }
-        Ok(())
     }
     fn file(&self) -> ffi::MPI_File {
         self.resources.as_ref().expect("session preflight").1.raw
@@ -284,6 +285,8 @@ impl<'c> MpiFileSession<'c> {
     fn finish_operation(
         &mut self,
         mut datatype: Option<DatatypeGuard>,
+        primary_failed: bool,
+        mutated: bool,
     ) -> Result<(), MpiSessionError> {
         let reset = self.reset_view();
         let code = datatype
@@ -294,7 +297,11 @@ impl<'c> MpiFileSession<'c> {
             code == ffi::MPI_SUCCESS as i32,
             "session MPI_Type_free",
         );
-        if reset.is_err() {
+        if crate::mpi_protocol_kernel::session_finish_poison(
+            primary_failed,
+            reset.is_err(),
+            mutated,
+        ) {
             self.poisoned = true;
         }
         reset
@@ -364,10 +371,7 @@ impl<'c> MpiFileSession<'c> {
             &mut marker_attempted,
         )
         .map_err(MpiSessionError::from);
-        let cleanup = self.finish_operation(datatype);
-        if mutated && (result.is_err() || cleanup.is_err()) {
-            self.poisoned = true;
-        }
+        let cleanup = self.finish_operation(datatype, result.is_err(), mutated);
         finish_record_commit(
             result,
             cleanup,
@@ -409,7 +413,7 @@ impl<'c> MpiFileSession<'c> {
             |packed| target.prepare(packed),
         )
         .map_err(MpiSessionError::from);
-        let cleanup = self.finish_operation(datatype);
+        let cleanup = self.finish_operation(datatype, result.is_err(), false);
         let plan = result?;
         cleanup?;
         agree_phase(comm, true, "session read commit")?;

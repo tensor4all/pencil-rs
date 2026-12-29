@@ -200,26 +200,36 @@ pub(crate) fn try_vec_zeroed<T: Clone + Default>(len: usize) -> Result<Vec<T>, I
     Ok(out)
 }
 
+/// The canonical `[extra..., spatial...]` dims.
 #[cfg(feature = "mpi")]
 fn canonical_dims_with<const N: usize>(
     extra: &[usize],
     spatial: &[usize; N],
 ) -> Result<Vec<usize>, IoError> {
-    let rank = extra.len().checked_add(N).ok_or(IoError::SizeLimit {
-        what: "logical rank",
-    })?;
-    if rank == 0 || rank > crate::MAX_PROTOCOL_RANK {
-        return Err(IoError::SizeLimit {
-            what: "logical rank",
-        });
-    }
-    let mut dims = Vec::new();
-    dims.try_reserve_exact(rank)
-        .map_err(|_| IoError::AllocationFailed {
-            requested: rank * 8,
+    dims_with(extra, spatial)
+}
+
+/// The v4 logical `[spatial..., extra...]` column-major payload dims.
+#[cfg(feature = "mpi")]
+fn logical_dims_with<const N: usize>(
+    extra: &[usize],
+    spatial: &[usize; N],
+) -> Result<Vec<usize>, IoError> {
+    dims_with(spatial, extra)
+}
+
+#[cfg(feature = "mpi")]
+fn dims_with(first: &[usize], second: &[usize]) -> Result<Vec<usize>, IoError> {
+    let rank =
+        crate::index_decode_kernel::logical_rank(first.len(), second.len()).map_err(|_| {
+            IoError::SizeLimit {
+                what: "logical rank",
+            }
         })?;
-    dims.extend_from_slice(extra);
-    dims.extend_from_slice(spatial);
+    let mut dims = try_vec_zeroed(rank)?;
+    let Ok(()) = crate::index_decode_kernel::concat_dims(first, second, &mut dims) else {
+        unreachable!("dims has the checked rank")
+    };
     Ok(dims)
 }
 
@@ -315,16 +325,12 @@ pub(crate) fn native_subarray<T>(
 pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
 ) -> Result<Vec<u8>, IoError> {
-    let mut dims = canonical_dims_with(
+    let dims = logical_dims_with(
         view.extra_shape().dimensions(),
         &view.pencil().local_shape_logical(),
     )?;
-    // Count in the canonical [extra..., spatial...] order so a zero extent is
-    // reached before any overflowing partial product, then rotate to the v4
-    // logical [spatial..., extra...] column-major payload order.
+    // The zero-first count does not depend on the axis order.
     let elements = element_count(&dims)?;
-    let extra_rank = view.extra_shape().dimensions().len();
-    dims.rotate_left(extra_rank);
     if elements != view.len() {
         return Err(IoError::InvalidInput(
             "view storage does not match logical shape",
@@ -395,12 +401,9 @@ fn prepare_physical_decode_with<T: IoElement, const N: usize>(
     destination_len: usize,
     packed: &[u8],
 ) -> Result<PhysicalDecodePlan<T, N>, IoError> {
-    let mut logical_dims = canonical_dims_with(extra, logical_spatial)?;
-    // Count in the canonical [extra..., spatial...] order so a zero extent is
-    // reached before any overflowing partial product, then rotate to the v4
-    // logical [spatial..., extra...] column-major payload order.
+    let logical_dims = logical_dims_with(extra, logical_spatial)?;
+    // The zero-first count does not depend on the axis order.
     let elements = element_count(&logical_dims)?;
-    logical_dims.rotate_left(extra.len());
     let bytes = elements.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
         what: "local payload bytes",
     })?;

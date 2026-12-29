@@ -19,12 +19,17 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.SerialLayoutKernel
 
 /-- [serial_layout_kernel::SERIAL_MAX_RANK]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 3:0-3:38
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 4:0-4:38
     Visibility: public -/
 @[global_simps, irreducible] def SERIAL_MAX_RANK : Std.Usize := 32#usize
 
+/-- [serial_layout_kernel::FORMAT_VERSION]
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 5:0-5:34
+    Visibility: public -/
+@[global_simps, irreducible] def FORMAT_VERSION : Std.U64 := 4#u64
+
 /-- [serial_layout_kernel::SerialLayoutKernelError]
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 5:0-10:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 7:0-13:1
     Visibility: public -/
 @[discriminant isize]
 inductive SerialLayoutKernelError where
@@ -32,9 +37,32 @@ inductive SerialLayoutKernelError where
 | GlobalElementLimit : SerialLayoutKernelError
 | SliceLengthMismatch : SerialLayoutKernelError
 | SerialPayloadBytes : SerialLayoutKernelError
+| RetiredScalar : SerialLayoutKernelError
+
+/-- [serial_layout_kernel::check_retired_scalar]:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 17:0-26:1
+    Visibility: public -/
+def check_retired_scalar
+  (version : Slice Std.U64) (retired : Bool) :
+  Result (core.result.Result Bool SerialLayoutKernelError)
+  := do
+  let i := Slice.len version
+  let version_ok ←
+    if i = 1#usize
+    then
+      do
+      let i1 ← Slice.index_usize version 0#usize
+      ok (i1 = FORMAT_VERSION)
+    else ok false
+  if version_ok
+  then
+    if retired
+    then ok (core.result.Result.Err SerialLayoutKernelError.RetiredScalar)
+    else ok (core.result.Result.Ok version_ok)
+  else ok (core.result.Result.Ok version_ok)
 
 /-- [serial_layout_kernel::validate_serial_rank]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 13:0-25:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 29:0-41:1
     Visibility: public -/
 def validate_serial_rank
   (global_rank : Std.Usize) (extra_rank : Std.Usize) :
@@ -52,7 +80,7 @@ def validate_serial_rank
   else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
 
 /-- [serial_layout_kernel::checked_combined_elements]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 27:0-34:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 43:0-50:1
     Visibility: public -/
 def checked_combined_elements
   (global_elements : Std.Usize) (extra_elements : Std.Usize) :
@@ -62,7 +90,7 @@ def checked_combined_elements
   core.option.Option.ok_or o SerialLayoutKernelError.GlobalElementLimit
 
 /-- [serial_layout_kernel::validate_serial_payload_bytes]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 37:0-55:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 53:0-71:1
     Visibility: public -/
 def validate_serial_payload_bytes
   (elements : Std.Usize) (len : Std.Usize) (width : Std.Usize) :

@@ -25,12 +25,12 @@ use crate::mpi_io::{
     write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    self, NAMED_CONTAINER_BYTES, NAMED_RECORD_HEADER_BYTES, NamedFailureKind, NamedRecordCheck,
-    NamedRecordScalar, RECORD_MAGIC, STATUS_ALLOCATION, STATUS_CATALOG_BYTES,
-    STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER, STATUS_CONTAINER_SIZE,
-    STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION, STATUS_METADATA_READ,
-    STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, StoredScalarStatus, decode_named_report,
-    encode_named_report, named_record_layout, read_u64_le,
+    self, AppendTargetError, NAMED_CONTAINER_BYTES, NAMED_RECORD_HEADER_BYTES, NamedFailureKind,
+    NamedRecordCheck, NamedRecordScalar, RECORD_MAGIC, RecordCommitOutcome, RecordNames,
+    STATUS_ALLOCATION, STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER,
+    STATUS_CONTAINER_SIZE, STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION,
+    STATUS_METADATA_READ, STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, StoredScalarStatus,
+    decode_named_report, encode_named_report, named_record_layout, read_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -737,7 +737,7 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
 
     let (count, tail) = (fields[2] as usize, fields[3] as usize);
     let chunk = catalog_chunk_bytes();
-    for index in 1..=catalog_len.saturating_sub(1) / chunk + 1 {
+    for index in 1..=mpi_protocol_kernel::catalog_chunk_count(catalog_len, chunk) {
         let start = (index - 1) * chunk;
         let range = start..start.saturating_add(chunk).min(catalog_len);
         let buf = if comm.rank() == 0 {
@@ -764,7 +764,7 @@ pub(crate) fn scan_file_bounded<C: CommunicatorCollectives>(
     Ok((records, tail, size.unwrap_or(0)))
 }
 
-fn record<T: IoElement, const N: usize, const M: usize>(
+pub(crate) fn record<T: IoElement, const N: usize, const M: usize>(
     comm: &impl CommunicatorCollectives,
     name: &str,
     view: &PencilArrayView<'_, T, N, M>,
@@ -789,9 +789,11 @@ fn record<T: IoElement, const N: usize, const M: usize>(
         {
             return Err(NamedIoError::InvalidName);
         }
-        let elems = element_count(global)?
-            .checked_mul(element_count(extra)?)
-            .ok_or_else(|| lim("global elements"))?;
+        let elems = mpi_protocol_kernel::checked_element_product(
+            element_count(global)?,
+            element_count(extra)?,
+        )
+        .ok_or_else(|| lim("global elements"))?;
         let payload = elems.checked_mul(T::WIDTH).ok_or_else(|| lim("payload"))?;
         let meta_len = rank
             .checked_mul(8)
@@ -813,11 +815,8 @@ fn record<T: IoElement, const N: usize, const M: usize>(
             })
             .ok_or_else(|| lim("record"))?;
         let mut h = try_vec_cap(header_len)?;
-        if elems == 0 {
-            global.iter().chain(extra).try_fold(1usize, |acc, &dim| {
-                acc.checked_mul(dim)
-                    .ok_or_else(|| lim("global element count"))
-            })?;
+        if !mpi_protocol_kernel::zero_record_prefix_ok(elems, global, extra) {
+            return Err(lim("global element count"));
         }
         h.extend_from_slice(&RECORD_MAGIC);
         for w in [
@@ -1012,9 +1011,18 @@ impl From<RecordError> for NamedIoError {
 }
 
 pub(crate) fn ensure_complete_tail(tail: usize, size: usize) -> Result<usize, NamedIoError> {
-    (tail == size)
+    mpi_protocol_kernel::complete_tail(tail, size)
         .then_some(size)
         .ok_or(NamedIoError::InvalidTail)
+}
+
+/// Whether committed record `index` has the name to append.
+struct NameMatches<'r>(&'r [Rec], &'r [u8]);
+
+impl RecordNames for NameMatches<'_> {
+    fn matches(&self, index: usize) -> bool {
+        self.0[index].name == self.1
+    }
 }
 
 pub(crate) fn check_append_target(
@@ -1022,16 +1030,22 @@ pub(crate) fn check_append_target(
     name: &str,
     max_records: Option<usize>,
 ) -> Result<usize, RecordError> {
-    ensure_complete_tail(tail, size).map_err(RecordError::Named)?;
-    if records.iter().any(|r| r.name == name.as_bytes()) {
-        return Err(RecordError::Named(NamedIoError::DuplicateName));
-    }
-    if max_records.is_some_and(|max| records.len() == max) {
-        return Err(RecordError::Io(IoError::SizeLimit {
+    match mpi_protocol_kernel::check_append_target(
+        tail,
+        size,
+        &NameMatches(&records, name.as_bytes()),
+        records.len(),
+        max_records,
+    ) {
+        Ok(()) => Ok(size),
+        Err(AppendTargetError::InvalidTail) => Err(RecordError::Named(NamedIoError::InvalidTail)),
+        Err(AppendTargetError::DuplicateName) => {
+            Err(RecordError::Named(NamedIoError::DuplicateName))
+        }
+        Err(AppendTargetError::RecordLimit) => Err(RecordError::Io(IoError::SizeLimit {
             what: "session records",
-        }));
+        })),
     }
-    Ok(size)
 }
 
 pub(crate) fn find_matching_record<T: IoElement>(
@@ -1301,14 +1315,19 @@ fn finish_record_commit<E: From<IoError>>(
     marker_attempted: bool,
     uncertain_stage: &'static str,
 ) -> Result<(), E> {
-    result?;
-    if marker_attempted && cleanup.is_err() {
-        return Err(IoError::CommitUncertain {
+    match mpi_protocol_kernel::record_commit_outcome(
+        result.is_err(),
+        cleanup.is_err(),
+        marker_attempted,
+    ) {
+        RecordCommitOutcome::Primary => result,
+        RecordCommitOutcome::CommitUncertain => Err(IoError::CommitUncertain {
             stage: uncertain_stage,
         }
-        .into());
+        .into()),
+        RecordCommitOutcome::Cleanup => cleanup,
+        RecordCommitOutcome::Committed => Ok(()),
     }
-    cleanup
 }
 
 #[allow(clippy::too_many_arguments)]

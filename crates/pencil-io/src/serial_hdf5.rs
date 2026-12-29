@@ -476,7 +476,7 @@ fn validate_metadata<T: IoElement>(
     let scalar = |attribute: Attribute| read(attribute).map(|values| values[0]);
     let version = read(Attribute::Version)?;
     let stored_type = scalar(Attribute::TypeCode)?;
-    if !metadata.check_retired_scalar(&version, stored_type)?
+    if !Metadata::check_retired_scalar(&version, stored_type)?
         || !metadata.matches_scalar(Attribute::Rank, scalar(Attribute::Rank)?)
         || !metadata.matches_scalar(Attribute::TypeCode, stored_type)
         || !metadata.matches_scalar(Attribute::Width, scalar(Attribute::Width)?)

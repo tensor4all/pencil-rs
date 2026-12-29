@@ -47,49 +47,61 @@ def acceptRecord (f : Fields) : Option ℕ := do
   guard supported
   return bytes
 
-/-- After the two separate zero-first counts, the writer rechecks the wire prefixes only if the
+/-- The writer's payload element count on a target whose `usize::MAX` is `cap`: the two separate
+zero-first counts and their checked product; the writer rechecks the wire prefixes only if the
 combined count is zero. -/
-def writerCheckedProduct (global extra : List ℕ) : Option ℕ := do
-  let x ← elementCountImpl wordMax global
-  let y ← elementCountImpl wordMax extra
-  guard (x * y ≤ wordMax)
-  if x * y = 0 then checkedPrefixProduct wordMax 1 (global ++ extra) else some (x * y)
+def writerCheckedProduct (cap : ℕ) (global extra : List ℕ) : Option ℕ := do
+  let x ← elementCountImpl cap global
+  let y ← elementCountImpl cap extra
+  guard (x * y ≤ cap)
+  if x * y = 0 then checkedPrefixProduct cap 1 (global ++ extra) else some (x * y)
 
-private theorem count_eq (ds : List ℕ) : elementCountImpl wordMax ds =
-    if ds.prod ≤ wordMax then some ds.prod else none := by
-  rw [show elementCountImpl wordMax ds = _ from elementCountImpl_refines_spec (by decide) ds]
+private theorem count_eq {cap : ℕ} (hc : 0 < cap) (ds : List ℕ) : elementCountImpl cap ds =
+    if ds.prod ≤ cap then some ds.prod else none := by
+  rw [show elementCountImpl cap ds = _ from elementCountImpl_refines_spec hc ds]
   split
   · rename_i hz; rw [List.prod_eq_zero hz]; simp
   · rfl
 
-private theorem prefix_nonzero (ds : List ℕ) (nz : ds.prod ≠ 0) :
-    checkedPrefixProduct wordMax 1 ds = if ds.prod ≤ wordMax then some ds.prod else none := by
-  rw [checkedPrefix_eq (acc := 1) (by decide) (fun h => nz (List.prod_eq_zero h)), one_mul]
+private theorem prefix_nonzero {cap : ℕ} (hc : 0 < cap) (ds : List ℕ) (nz : ds.prod ≠ 0) :
+    checkedPrefixProduct cap 1 ds = if ds.prod ≤ cap then some ds.prod else none := by
+  rw [checkedPrefix_eq (acc := 1) hc (fun h => nz (List.prod_eq_zero h)), one_mul]
 
-theorem writer_product_iff (global extra : List ℕ) (hg : global.prod ≤ wordMax)
-    (he : extra.prod ≤ wordMax) :
-    writerCheckedProduct global extra = checkedPrefixProduct wordMax 1 (global ++ extra) := by
-  rw [writerCheckedProduct, count_eq, count_eq, ite_eq_left hg, ite_eq_left he]
+theorem writer_product_iff {cap : ℕ} (hc : 0 < cap) (global extra : List ℕ)
+    (hg : global.prod ≤ cap) (he : extra.prod ≤ cap) :
+    writerCheckedProduct cap global extra = checkedPrefixProduct cap 1 (global ++ extra) := by
+  rw [writerCheckedProduct, count_eq hc, count_eq hc, ite_eq_left hg, ite_eq_left he]
   by_cases z : global.prod * extra.prod = 0
   · simp only [Option.bind_eq_bind, Option.bind, z]; simp
-  · rw [prefix_nonzero _ (by rwa [List.prod_append]), List.prod_append]
-    by_cases fits : global.prod * extra.prod ≤ wordMax <;> simp [fits]
+  · rw [prefix_nonzero hc _ (by rwa [List.prod_append]), List.prod_append]
+    by_cases fits : global.prod * extra.prod ≤ cap <;> simp [fits]
 
-def writerAccepts (f : Fields) (offset : ℕ) : Prop :=
+private theorem checkedPrefixProduct_mono {cap cap' acc n : ℕ} {ds : List ℕ} (hle : cap ≤ cap')
+    (h : checkedPrefixProduct cap acc ds = some n) : checkedPrefixProduct cap' acc ds = some n := by
+  induction ds generalizing acc with
+  | nil => exact h
+  | cons d ds ih =>
+    simp only [checkedPrefixProduct] at h ⊢
+    split_ifs at h with hd
+    · rw [ite_eq_left (hd.trans hle)]; exact ih h
+
+/-- The writer on a target whose `usize::MAX` is `cap` accepts the record `f` at `offset`. -/
+def writerAccepts (cap : ℕ) (f : Fields) (offset : ℕ) : Prop :=
   validName f.name = true ∧ recordLayout f.global.length f.extra.length f.meta = true ∧
   scalarStatusImpl .namedMpi f.typ f.width = .supported ∧
-  ∃ n, writerCheckedProduct f.global f.extra = some n ∧
+  ∃ n, writerCheckedProduct cap f.global f.extra = some n ∧
     offset + 72 + f.name.length + f.meta + n * f.width + 8 < 2^63
 
-theorem writer_implies_scanner_checkedProduct {f : Fields} {offset : ℕ}
-    (h : writerAccepts f offset) : ∃ n, checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some n := by
+theorem writer_implies_scanner_checkedProduct {cap : ℕ} {f : Fields} {offset : ℕ} (hc : 0 < cap)
+    (hcap : cap ≤ wordMax) (h : writerAccepts cap f offset) :
+    ∃ n, checkedPrefixProduct wordMax 1 (f.global ++ f.extra) = some n := by
   obtain ⟨_, _, _, n, ok, _⟩ := h
-  refine ⟨n, ?_⟩
-  have hg : f.global.prod ≤ wordMax := by
-    by_contra bad; simp [writerCheckedProduct, count_eq, bad] at ok
-  have he : f.extra.prod ≤ wordMax := by
-    by_contra bad; simp [writerCheckedProduct, count_eq, hg, bad] at ok
-  rwa [← writer_product_iff _ _ hg he]
+  have hg : f.global.prod ≤ cap := by
+    by_contra bad; simp [writerCheckedProduct, count_eq hc, bad] at ok
+  have he : f.extra.prod ≤ cap := by
+    by_contra bad; simp [writerCheckedProduct, count_eq hc, hg, bad] at ok
+  rw [writer_product_iff hc _ _ hg he] at ok
+  exact ⟨n, checkedPrefixProduct_mono hcap ok⟩
 
 structure Record where
   fields : Fields
