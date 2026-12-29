@@ -1515,19 +1515,6 @@ fn copy_2d_oblivious_copy<T: Copy>(
     });
 }
 
-/// Cache-oblivious 2D transpose for `Clone` elements (process-local transpose).
-pub(crate) fn copy_2d_oblivious_clone<T: Clone>(
-    src: &[T],
-    dst: &mut [T],
-    desc: Strided2d,
-    rows: Range<usize>,
-    cols: Range<usize>,
-) {
-    copy_2d_oblivious_with(src, dst, desc, rows, cols, &mut |dst_elem, src_elem| {
-        dst_elem.clone_from(src_elem);
-    });
-}
-
 fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
     walk: &RegionWalk<N>,
     source: &[T],

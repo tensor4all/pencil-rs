@@ -69,8 +69,6 @@ from pathlib import Path
 import aeneas_registry
 from ledger_ratchet import LEDGER, ROOT, chain_hops, parse
 
-# #445: `transpose_kernel` keeps its dead-code allow until PR 6a moves its oracle out.
-DEAD_CODE_EXEMPT = {"transpose_kernel"}
 LINT = re.compile(r"\b(?:allow|expect)\s*\([^\]]*?(?<![\w:])(?:dead_code|unused\w*)\b")
 ATTR = r"#!?\[[^\]]*\]"
 RAW_STRING = re.compile(r'(?<!\w)b?r(#*)"')
@@ -1192,7 +1190,7 @@ def check_dead_code(kernels: dict[str, str], errors: list[str]) -> None:
             module = m.group(3)
             if m.group(2):
                 errors.append(f"{rel}: pub mod {module}")
-            if LINT.search(m.group(1)) and module not in DEAD_CODE_EXEMPT:
+            if LINT.search(m.group(1)):
                 errors.append(f"{rel}: dead_code/unused allowed on mod {module}")
     for manifest in [ROOT / "Cargo.toml", *sorted(ROOT.glob("crates/*/Cargo.toml"))]:
         table = ""
@@ -1204,7 +1202,7 @@ def check_dead_code(kernels: dict[str, str], errors: list[str]) -> None:
                     r"(?:[\w\"-]+\.)*\"?(?:dead_code|unused\w*)\"?\s*=.*\b(?:allow|expect)\b", line):
                 errors.append(f"{manifest.relative_to(ROOT).as_posix()}: [{table}] {line}")
     for path, crate_name in kernels.items():
-        if crate_name in DEAD_CODE_EXEMPT or (text := masked(path)) is None:
+        if (text := masked(path)) is None:
             continue
         for m in re.finditer(ATTR, text):
             if LINT.search(m.group(0)):

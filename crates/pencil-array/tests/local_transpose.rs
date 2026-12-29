@@ -119,6 +119,93 @@ fn values<T>(items: &[T], value: impl Fn(&T) -> usize) -> Vec<usize> {
     items.iter().map(value).collect()
 }
 
+/// Storage offset of the local logical index `logical` in `pencil`'s memory order.
+fn memory_offset<const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+    logical: [usize; N],
+) -> usize {
+    let shape = pencil.local_shape_memory();
+    let axes = pencil.permutation().axes();
+    (0..N)
+        .rev()
+        .fold(0, |offset, p| offset * shape[p] + logical[axes[p].index()])
+}
+
+/// Checks `execute_views` and `execute_in_place` against a coordinate reference for every pair
+/// of permutations of `shape`: runs of a contiguous leading axis, tiles with and without the
+/// explicit stack (sides above and below 16), the plain copy of equal layouts, and two extra
+/// blocks. Each entry runs on its own, so a broken kernel is reported once per entry it breaks.
+fn check_fused_copy_reference<const N: usize>(
+    topology: &Arc<MpiTopology<1>>,
+    shape: [usize; N],
+    perms: &[[usize; N]],
+    failures: &mut Vec<String>,
+) {
+    let extra = ExtraShape::new([2]).unwrap();
+    for &src_axes in perms {
+        for &dst_axes in perms {
+            let base = Pencil::<N, 1>::new(Arc::clone(topology), shape, [0]).unwrap();
+            let source = base
+                .with_permutation(AxisPermutation::new(src_axes).unwrap())
+                .unwrap();
+            let destination = base
+                .with_permutation(AxisPermutation::new(dst_axes).unwrap())
+                .unwrap();
+            let local_len = source.local_len();
+            let logical_shape = source.local_shape_logical();
+            let values: Vec<u64> = (0..2 * local_len as u64).map(|v| v * 7 + 3).collect();
+            let mut expected = vec![0_u64; 2 * local_len];
+            for block in 0..2 {
+                for linear in 0..local_len {
+                    let mut rest = linear;
+                    let logical: [usize; N] = std::array::from_fn(|a| {
+                        let index = rest % logical_shape[a];
+                        rest /= logical_shape[a];
+                        index
+                    });
+                    expected[block * local_len + memory_offset(&destination, logical)] =
+                        values[block * local_len + memory_offset(&source, logical)];
+                }
+            }
+            let plan =
+                LocalTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
+            let views = catch_unwind(AssertUnwindSafe(|| {
+                let input =
+                    PencilArray::from_vec(Arc::clone(&source), extra.clone(), values.clone())
+                        .unwrap();
+                let mut output =
+                    PencilArray::from_elem(Arc::clone(&destination), extra.clone(), 0_u64).unwrap();
+                plan.execute_views(input.view(), output.view_mut()).unwrap();
+                output.as_slice().to_vec()
+            }));
+            let in_place = catch_unwind(AssertUnwindSafe(|| {
+                let registry = if src_axes == dst_axes {
+                    vec![Arc::clone(&source)]
+                } else {
+                    vec![Arc::clone(&source), Arc::clone(&destination)]
+                };
+                let mut many =
+                    ManyPencilArray::from_vec(registry, 0, extra.clone(), values.clone()).unwrap();
+                let mut scratch = Vec::with_capacity(2 * local_len);
+                plan.execute_in_place(&mut many, &mut scratch).unwrap();
+                many.active_view().unwrap().as_slice().to_vec()
+            }));
+            for (entry, result) in [("views", views), ("in place", in_place)] {
+                let failure = match result {
+                    Ok(actual) if actual == expected => continue,
+                    Ok(_) => "wrong values".to_string(),
+                    Err(payload) => payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                };
+                failures.push(format!("{entry} {src_axes:?} -> {dst_axes:?}: {failure}"));
+            }
+        }
+    }
+}
+
 #[test]
 fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -134,6 +221,38 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     // Keep every topology constructor in the same order on every rank.
     let topology_1d_other = MpiTopology::<1>::new(&world, [world_size]).unwrap();
     let topology_2d = MpiTopology::<2>::new(&world, grid_2d).unwrap();
+
+    let perms_3d = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    // Kernel panics are collected per entry and reported by the assertion below.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut failures = Vec::new();
+    let f = &mut failures;
+    check_fused_copy_reference(&topology_1d, [33 * world_size, 35, 3], &perms_3d, f);
+    check_fused_copy_reference(&topology_1d, [17 * world_size, 16, 2], &perms_3d, f);
+    check_fused_copy_reference(&topology_1d, [5 * world_size, 7, 3], &perms_3d, f);
+    check_fused_copy_reference(&topology_1d, [1000 * world_size, 3], &[[0, 1], [1, 0]], f);
+    check_fused_copy_reference(
+        &topology_1d,
+        [3 * world_size, 4, 5, 2],
+        &[[0, 1, 2, 3], [2, 0, 3, 1], [1, 3, 0, 2], [3, 2, 1, 0]],
+        f,
+    );
+    std::panic::set_hook(hook);
+    let failed = |entry: &str| failures.iter().filter(|f| f.starts_with(entry)).count();
+    assert!(
+        failures.is_empty(),
+        "fused copy differs from the reference: views {} in place {}: {failures:?}",
+        failed("views "),
+        failed("in place "),
+    );
 
     let source_2d =
         Pencil::<2, 1>::new(Arc::clone(&topology_1d), [8 * world_size, 5], [0]).unwrap();

@@ -610,116 +610,6 @@ fn carry_outer(
     Ok(offset)
 }
 
-/// Source and destination storage offsets of local transpose element `linear`: decode `linear %
-/// local_len` over `logical_shape` (axis 0 fastest) into `scratch_logical`, then take each
-/// layout's permuted column-major offset inside extra block `linear / local_len`.
-#[allow(clippy::too_many_arguments)]
-#[inline]
-pub fn local_transpose_offsets(
-    linear: usize,
-    local_len: usize,
-    logical_shape: &[usize],
-    source_perm: &[usize],
-    dest_perm: &[usize],
-    source_shape_memory: &[usize],
-    dest_shape_memory: &[usize],
-    scratch_logical: &mut [usize],
-) -> Result<(usize, usize), TransposeKernelError> {
-    let n = logical_shape.len();
-    if source_perm.len() != n
-        || dest_perm.len() != n
-        || source_shape_memory.len() != n
-        || dest_shape_memory.len() != n
-        || scratch_logical.len() != n
-    {
-        return Err(TransposeKernelError::LengthMismatch);
-    }
-    if local_len == 0 {
-        return Err(TransposeKernelError::PreparationFailed);
-    }
-    local_shape_valid(logical_shape, source_perm, dest_perm)?;
-    decode_logical(linear % local_len, logical_shape, scratch_logical);
-    let source_offset = permuted_offset(source_shape_memory, source_perm, scratch_logical)?;
-    let dest_offset = permuted_offset(dest_shape_memory, dest_perm, scratch_logical)?;
-    let block = match (linear / local_len).checked_mul(local_len) {
-        Some(value) => value,
-        None => return Err(TransposeKernelError::PreparationFailed),
-    };
-    let source_index = match block.checked_add(source_offset) {
-        Some(value) => value,
-        None => return Err(TransposeKernelError::PreparationFailed),
-    };
-    let dest_index = match block.checked_add(dest_offset) {
-        Some(value) => value,
-        None => return Err(TransposeKernelError::PreparationFailed),
-    };
-    Ok((source_index, dest_index))
-}
-
-#[inline]
-fn local_shape_valid(
-    logical_shape: &[usize],
-    source_perm: &[usize],
-    dest_perm: &[usize],
-) -> Result<(), TransposeKernelError> {
-    let n = logical_shape.len();
-    let mut i = 0usize;
-    while i < n {
-        if logical_shape[i] == 0 || source_perm[i] >= n || dest_perm[i] >= n {
-            return Err(TransposeKernelError::PreparationFailed);
-        }
-        i += 1;
-    }
-    Ok(())
-}
-
-#[inline]
-fn decode_logical(spatial: usize, logical_shape: &[usize], out: &mut [usize]) {
-    let mut remainder = spatial;
-    let mut axis = 0usize;
-    while axis < logical_shape.len() {
-        let extent = logical_shape[axis];
-        out[axis] = remainder % extent;
-        remainder /= extent;
-        axis += 1;
-    }
-}
-
-// Column-major offset of `logical` read through `perm` in memory order.
-#[inline]
-fn permuted_offset(
-    shape_memory: &[usize],
-    perm: &[usize],
-    logical: &[usize],
-) -> Result<usize, TransposeKernelError> {
-    let mut offset = 0usize;
-    let mut stride = 1usize;
-    let mut pos = 0usize;
-    while pos < perm.len() {
-        let index = logical[perm[pos]];
-        let extent = shape_memory[pos];
-        if index >= extent {
-            return Err(TransposeKernelError::PreparationFailed);
-        }
-        let term = match index.checked_mul(stride) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
-        offset = match offset.checked_add(term) {
-            Some(value) => value,
-            None => return Err(TransposeKernelError::PreparationFailed),
-        };
-        if pos + 1 < perm.len() {
-            stride = match stride.checked_mul(extent) {
-                Some(value) => value,
-                None => return Err(TransposeKernelError::PreparationFailed),
-            };
-        }
-        pos += 1;
-    }
-    Ok(offset)
-}
-
 /// Computes the axis-fused local transpose plan from validated layout shapes and permutations.
 /// Writes `rank` fused entries into `extents[..rank]`, `src_strides[..rank]`, and
 /// `dst_strides[..rank]`. Skips extent-1 axes and merges adjacent axes whose source and
@@ -864,4 +754,388 @@ fn find_unit_stride(strides: &[usize], rank: usize) -> Option<usize> {
         k += 1;
     }
     None
+}
+
+/// Longest side of a leaf rectangle of the cache-oblivious 2D copy. A longer side is halved, so
+/// leaves stay small without a hardware cache constant.
+const OBLIVIOUS_LEAF: usize = 16;
+
+/// Words of the pending-rectangle stack of the 2D copy, four per rectangle. Every split halves a
+/// side longer than `OBLIVIOUS_LEAF`; with `rows * cols <= usize::MAX` a rectangle is split at
+/// most 60 times on its way to a leaf, and each split leaves one rectangle pending.
+const OBLIVIOUS_STACK_WORDS: usize = 240;
+
+/// Copies the `required / local_len` blocks of `src` into `dst` in the order of the fused plan
+/// `extents`, `src_strides`, `dst_strides` (`[..rank]`): one run for `rank <= 1`, otherwise
+/// `fused_copy_block` per block. `counter` (`rank` words) is scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_copy<T: Clone>(
+    local_len: usize,
+    rank: usize,
+    extents: &[usize],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+    src_unit_axis: Option<usize>,
+    counter: &mut [usize],
+    src: &[T],
+    dst: &mut [T],
+    required: usize,
+) {
+    if (required == 0) | (local_len == 0) {
+        return;
+    }
+    if rank <= 1 {
+        copy_run(src, dst, 0, 0, required);
+        return;
+    }
+    let blocks = required / local_len;
+    let mut block = 0usize;
+    while block < blocks {
+        fused_copy_block(
+            rank,
+            extents,
+            src_strides,
+            dst_strides,
+            src_unit_axis,
+            counter,
+            src,
+            dst,
+            block * local_len,
+        );
+        block += 1;
+    }
+}
+
+/// Copies the block at offset `base` of a fused plan with `rank >= 2`: runs of the leading axis
+/// when it is contiguous in the source, otherwise 2D tiles of the leading axis and the
+/// source's unit-stride axis `src_unit_axis`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_copy_block<T: Clone>(
+    rank: usize,
+    extents: &[usize],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+    src_unit_axis: Option<usize>,
+    counter: &mut [usize],
+    src: &[T],
+    dst: &mut [T],
+    base: usize,
+) {
+    fill(counter, 0);
+    if src_strides[0] == 1 {
+        copy_runs(
+            rank,
+            extents,
+            src_strides,
+            dst_strides,
+            counter,
+            src,
+            dst,
+            base,
+        );
+    } else if let Some(unit) = src_unit_axis {
+        if extents[0] > OBLIVIOUS_LEAF {
+            let mut stack = [0usize; OBLIVIOUS_STACK_WORDS];
+            copy_tiles(
+                rank,
+                extents,
+                src_strides,
+                dst_strides,
+                unit,
+                counter,
+                &mut stack,
+                src,
+                dst,
+                base,
+            );
+        } else {
+            let mut no_stack = [0usize; 0];
+            copy_tiles(
+                rank,
+                extents,
+                src_strides,
+                dst_strides,
+                unit,
+                counter,
+                &mut no_stack,
+                src,
+                dst,
+                base,
+            );
+        }
+    }
+}
+
+/// Copies the leading-axis runs at every position of axis 1 (inner loop) and of the odometer
+/// over the remaining axes.
+#[allow(clippy::too_many_arguments)]
+fn copy_runs<T: Clone>(
+    rank: usize,
+    extents: &[usize],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+    counter: &mut [usize],
+    src: &[T],
+    dst: &mut [T],
+    base: usize,
+) {
+    let extents = &extents[..rank];
+    let src_strides = &src_strides[..rank];
+    let dst_strides = &dst_strides[..rank];
+    let counter = &mut counter[..rank];
+    let run = extents[0];
+    let inner = extents[1];
+    let inner_src_stride = src_strides[1];
+    let inner_dst_stride = dst_strides[1];
+    let mut src_off = base;
+    let mut dst_off = base;
+    loop {
+        let mut c = 0usize;
+        while c < inner {
+            copy_run(
+                src,
+                dst,
+                src_off + c * inner_src_stride,
+                dst_off + c * inner_dst_stride,
+                run,
+            );
+            c += 1;
+        }
+        let (more, next_src, next_dst) = advance_fused(
+            rank,
+            extents,
+            src_strides,
+            dst_strides,
+            1,
+            counter,
+            src_off,
+            dst_off,
+        );
+        if !more {
+            break;
+        }
+        src_off = next_src;
+        dst_off = next_dst;
+    }
+}
+
+/// Copies the 2D tiles of the leading axis (`cols`, contiguous in `dst`) and axis `unit`
+/// (`rows`, contiguous in `src`) at every odometer position of the other axes. `stack` holds
+/// `OBLIVIOUS_STACK_WORDS` words unless `cols` is at most `OBLIVIOUS_LEAF`.
+#[allow(clippy::too_many_arguments)]
+fn copy_tiles<T: Clone>(
+    rank: usize,
+    extents: &[usize],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+    unit: usize,
+    counter: &mut [usize],
+    stack: &mut [usize],
+    src: &[T],
+    dst: &mut [T],
+    base: usize,
+) {
+    let extents = &extents[..rank];
+    let src_strides = &src_strides[..rank];
+    let dst_strides = &dst_strides[..rank];
+    let counter = &mut counter[..rank];
+    let cols = extents[0];
+    let src_col_stride = src_strides[0];
+    let rows = extents[unit];
+    let dst_row_stride = dst_strides[unit];
+    let mut src_off = base;
+    let mut dst_off = base;
+    loop {
+        copy_oblivious(
+            src,
+            dst,
+            src_off,
+            dst_off,
+            src_col_stride,
+            dst_row_stride,
+            rows,
+            cols,
+            stack,
+        );
+        let (more, next_src, next_dst) = advance_fused(
+            rank,
+            extents,
+            src_strides,
+            dst_strides,
+            unit,
+            counter,
+            src_off,
+            dst_off,
+        );
+        if !more {
+            break;
+        }
+        src_off = next_src;
+        dst_off = next_dst;
+    }
+}
+
+/// Advances the odometer `counter` over the fused axes `1..rank` other than `skip` (axis 1
+/// fastest) and moves both offsets with it. After the last position it returns `false` with
+/// every counter and both offsets back at their start.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_fused(
+    rank: usize,
+    extents: &[usize],
+    src_strides: &[usize],
+    dst_strides: &[usize],
+    skip: usize,
+    counter: &mut [usize],
+    src_off: usize,
+    dst_off: usize,
+) -> (bool, usize, usize) {
+    let mut src_off = src_off;
+    let mut dst_off = dst_off;
+    let mut axis = 1usize;
+    while axis < rank {
+        if axis != skip {
+            let current = counter[axis];
+            if current + 1 < extents[axis] {
+                counter[axis] = current + 1;
+                return (
+                    true,
+                    src_off + src_strides[axis],
+                    dst_off + dst_strides[axis],
+                );
+            }
+            src_off -= current * src_strides[axis];
+            dst_off -= current * dst_strides[axis];
+            counter[axis] = 0;
+        }
+        axis += 1;
+    }
+    (false, src_off, dst_off)
+}
+
+/// Copies the `rows x cols` transpose `dst[dst_base + r * dst_row_stride + c] =
+/// src[src_base + r + c * src_col_stride]` leaf by leaf, in the order of the recursive halving
+/// that `next_oblivious_tile` replays on `stack`. With `cols <= OBLIVIOUS_LEAF` every halving
+/// splits rows, so the leaves are consecutive row ranges: one leaf of all rows, without a stack,
+/// visits the same elements in the same order.
+#[allow(clippy::too_many_arguments)]
+fn copy_oblivious<T: Clone>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    dst_base: usize,
+    src_col_stride: usize,
+    dst_row_stride: usize,
+    rows: usize,
+    cols: usize,
+    stack: &mut [usize],
+) {
+    if cols <= OBLIVIOUS_LEAF {
+        copy_leaf(
+            src,
+            dst,
+            src_base,
+            dst_base,
+            src_col_stride,
+            dst_row_stride,
+            0,
+            rows,
+            0,
+            cols,
+        );
+        return;
+    }
+    stack[0] = 0;
+    stack[1] = rows;
+    stack[2] = 0;
+    stack[3] = cols;
+    let mut top = 1usize;
+    while top > 0 {
+        let (next_top, r0, dr, c0, dc) = next_oblivious_tile(stack, top);
+        top = next_top;
+        copy_leaf(
+            src,
+            dst,
+            src_base,
+            dst_base,
+            src_col_stride,
+            dst_row_stride,
+            r0,
+            dr,
+            c0,
+            dc,
+        );
+    }
+}
+
+/// Pops the last of the `top` pending rectangles `[r0, dr, c0, dc]` of `stack` and halves it
+/// along its longer side (rows on a tie), pushing each second half, until both sides are at
+/// most `OBLIVIOUS_LEAF`. Returns the new `top` and that leaf `(r0, dr, c0, dc)`.
+#[inline(always)]
+fn next_oblivious_tile(stack: &mut [usize], top: usize) -> (usize, usize, usize, usize, usize) {
+    let mut top = top - 1;
+    let r0 = stack[4 * top];
+    let mut dr = stack[4 * top + 1];
+    let c0 = stack[4 * top + 2];
+    let mut dc = stack[4 * top + 3];
+    while (dr > OBLIVIOUS_LEAF) | (dc > OBLIVIOUS_LEAF) {
+        if dr >= dc {
+            let mid = dr / 2;
+            stack[4 * top] = r0 + mid;
+            stack[4 * top + 1] = dr - mid;
+            stack[4 * top + 2] = c0;
+            stack[4 * top + 3] = dc;
+            dr = mid;
+        } else {
+            let mid = dc / 2;
+            stack[4 * top] = r0;
+            stack[4 * top + 1] = dr;
+            stack[4 * top + 2] = c0 + mid;
+            stack[4 * top + 3] = dc - mid;
+            dc = mid;
+        }
+        top += 1;
+    }
+    (top, r0, dr, c0, dc)
+}
+
+/// Copies the leaf `[r0, r0 + dr) x [c0, c0 + dc)` row by row. Out of line: one copy of the
+/// leaf loop per element type keeps its speed independent of where the callers land.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_leaf<T: Clone>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    dst_base: usize,
+    src_col_stride: usize,
+    dst_row_stride: usize,
+    r0: usize,
+    dr: usize,
+    c0: usize,
+    dc: usize,
+) {
+    let mut r = r0;
+    while r < r0 + dr {
+        let dst_start = dst_base + r * dst_row_stride + c0;
+        let dst_row = &mut dst[dst_start..dst_start + dc];
+        let src_start = src_base + r + c0 * src_col_stride;
+        let mut k = 0usize;
+        while k < dc {
+            dst_row[k].clone_from(&src[src_start + k * src_col_stride]);
+            k += 1;
+        }
+        r += 1;
+    }
+}
+
+/// Copies `len` consecutive elements of `src` from `src_off` into `dst` at `dst_off`.
+fn copy_run<T: Clone>(src: &[T], dst: &mut [T], src_off: usize, dst_off: usize, len: usize) {
+    let src = &src[src_off..src_off + len];
+    let dst = &mut dst[dst_off..dst_off + len];
+    let mut i = 0usize;
+    while i < len {
+        dst[i].clone_from(&src[i]);
+        i += 1;
+    }
 }

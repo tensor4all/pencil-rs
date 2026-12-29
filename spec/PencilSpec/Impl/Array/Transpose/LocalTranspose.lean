@@ -1,500 +1,777 @@
 import Aeneas
-import PencilSpec.Algorithm.Array.ArrayLayout
 import PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+import PencilSpec.Algorithm.Array.Transpose.FusedPlan
+import PencilSpec.Algorithm.Array.RegionWalk.Oblivious
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.TransposeKernel
 import PencilSpec.Impl.Array.Transpose.Shared
+import PencilSpec.Impl.Array.Transpose.FusedPlan
+import PencilSpec.Impl.Array.Transpose.LocalCopy
+import PencilSpec.Impl.Array.Transpose.LocalOdometer
 
-/-! Refinement of `local_transpose_offsets` to `Layout.off` of the decoded coordinate and to
-`localIndex`. The `PreparationFailed` paths past its input checks are unreachable under the layout
-hypotheses. -/
+/-! `fused_copy` (`FusedPlan::copy` of `LocalTransposePlan::execute_views` and
+`execute_in_place`) writes every slot of the local transpose exactly as
+`Algorithm.Array.Transpose.LayoutAndLocal.localTransposeAt` prescribes, along the trace of
+`fusedOffsetPairs` and, in the tile branch, `obliviousVisit` with `strided2dOffsets`. -/
 namespace PencilSpec.Impl.Array.Transpose.LocalTranspose
 
 open Aeneas Aeneas.Std Result
-open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
-
 open PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.TransposeKernel
-open Transpose.Shared
+open PencilSpec.Algorithm.Array.Transpose.FusedPlan
+open PencilSpec.Algorithm.Array.RegionWalk.Oblivious
+open PencilSpec.Impl.Array.Transpose.LocalCopy
+open PencilSpec.Impl.Array.Transpose.LocalOdometer
 
-/-! ## The local transpose: `local_transpose_offsets` -/
+/-! ## Positions of `fusedOffsetPairs` and the plan's axes -/
 
-section PartD
+section Axes
 
-open PencilSpec.Algorithm.Array.ArrayLayout
+lemma fop_mem_iff : ∀ (A : List FusedAxis) (w : ℕ × ℕ),
+    w ∈ fusedOffsetPairs A ↔ ∃ cs, Valid A cs ∧ offs A cs = w
+  | [], w => by
+    simp only [fusedOffsetPairs, List.mem_singleton]
+    constructor
+    · rintro rfl; exact ⟨[], trivial, rfl⟩
+    · rintro ⟨cs, hv, rfl⟩
+      cases cs with
+      | nil => rfl
+      | cons _ _ => exact hv.elim
+  | a :: A, w => by
+    simp only [fusedOffsetPairs, List.mem_flatMap, List.mem_map, List.mem_range]
+    constructor
+    · rintro ⟨p, hp, c, hc, rfl⟩
+      obtain ⟨cs, hv, rfl⟩ := (fop_mem_iff A p).1 hp
+      exact ⟨c :: cs, ⟨hc, hv⟩, rfl⟩
+    · rintro ⟨cs, hv, rfl⟩
+      cases cs with
+      | nil => exact hv.elim
+      | cons c cs => exact ⟨offs A cs, (fop_mem_iff A _).2 ⟨cs, hv.2, rfl⟩, c, hv.1, rfl⟩
 
-/-! ### `local_shape_valid` -/
+/-- The plan axes at positions `k ..< k + n`. -/
+def axesOf (E S D : List ℕ) (k n : ℕ) : List FusedAxis :=
+  (List.range' k n).map fun p => ⟨E[p]!, S[p]!, D[p]!⟩
 
-/-- Entry `i` fails one of `local_shape_valid`'s checks. -/
-private def pd_bad (S P Q : List ℕ) (i : ℕ) : Prop :=
-  S[i]! = 0 ∨ S.length ≤ P[i]! ∨ S.length ≤ Q[i]!
+lemma axesOf_succ (E S D : List ℕ) (k n : ℕ) :
+    axesOf E S D k (n + 1) = ⟨E[k]!, S[k]!, D[k]!⟩ :: axesOf E S D (k + 1) n := by
+  simp [axesOf, List.range'_succ]
 
-private lemma pd_lsv_spec (S P Q : Slice Std.Usize) (hP : P.length = S.length)
-    (hQ : Q.length = S.length) :
-    local_shape_valid S P Q ⦃ r => match r with
-      | .Ok _ => ∀ i < S.length, ¬ pd_bad (vals S) (vals P) (vals Q) i
-      | .Err e => e = .PreparationFailed ∧
-          ∃ i < S.length, pd_bad (vals S) (vals P) (vals Q) i ⦄ := by
-  wp_slice_loop local_shape_valid local_shape_valid_loop body local_shape_valid_loop.body
-    measure (fun i : Std.Usize => S.length - i.val)
-    inv (fun i : Std.Usize => i.val ≤ S.length ∧
-      ∀ j < i.val, ¬ pd_bad (vals S) (vals P) (vals Q) j)
-    as i ⟨hle, hprev⟩ if hlt' | hge
-  · have hS := vals_get S i.val hlt'
-    have hPv := vals_get P i.val (hP ▸ hlt')
-    have hQv := vals_get Q i.val (hQ ▸ hlt')
-    have hlP : i.val < P.length := hP ▸ hlt'
-    have hlQ : i.val < Q.length := hQ ▸ hlt'
-    wp_idx S i as x rfl
-    by_cases h0 : S.val[i.val] = 0#usize
-    · simp only [h0, ↓reduceIte, WP.spec_ok]
-      exact ⟨trivial, i.val, hlt', Or.inl (by rw [hS, h0]; rfl)⟩
-    simp only [h0, ↓reduceIte]
-    wp_idx P i as y rfl
-    by_cases hp : P.val[i.val] ≥ Slice.len S
-    · simp only [hp, ↓reduceIte, WP.spec_ok]
-      exact ⟨trivial, i.val, hlt', Or.inr (Or.inl (by rw [hPv, vals_length]; simpa using hp))⟩
-    simp only [hp, ↓reduceIte]
-    wp_idx Q i as z rfl
-    by_cases hq : Q.val[i.val] ≥ Slice.len S
-    · simp only [hq, ↓reduceIte, WP.spec_ok]
-      exact ⟨trivial, i.val, hlt', Or.inr (Or.inr (by rw [hQv, vals_length]; simpa using hq))⟩
-    simp only [hq, ↓reduceIte]
-    have := slice_len_le_max S
-    wp_add_one i as i1 hi1'
-    simp only [WP.spec_ok]
-    refine ⟨⟨by omega, fun j hj => ?_⟩, by omega⟩
-    rcases Nat.lt_or_ge j i.val with h | h
-    · exact hprev j h
-    obtain rfl : j = i.val := by omega
-    have h0' : (S.val[i.val]).val ≠ 0 := fun e => h0 (UScalar.eq_of_val_eq (by simpa using e))
-    have hp' : (P.val[i.val]).val < S.length := by simpa using hp
-    have hq' : (Q.val[i.val]).val < S.length := by simpa using hq
-    unfold pd_bad
-    rw [hS, hPv, hQv, vals_length]
+lemma odoAxes_eq_axesOf (E S D : List ℕ) (skip k n : ℕ) (h : skip < k) :
+    odoAxes E S D skip k n = axesOf E S D k n := by
+  simp only [odoAxes, axesOf]
+  refine List.map_congr_left fun p hp => ?_
+  have := (List.mem_range'_1.mp hp).1
+  rw [if_neg (by omega)]
+
+lemma offs_odo (E S D : List ℕ) (skip : ℕ) : ∀ (k n : ℕ) (cs : List ℕ),
+    offs (odoAxes E S D skip k n) cs = offs (axesOf E S D k n) cs
+  | _, 0, _ => by simp [odoAxes, axesOf, offs]
+  | k, n + 1, [] => by simp [odoAxes_succ, axesOf_succ, offs]
+  | k, n + 1, c :: cs => by
+    rw [odoAxes_succ, axesOf_succ]
+    simp only [offs, offs_odo E S D skip (k + 1) n cs]
+
+lemma valid_odo_skip (E S D : List ℕ) (skip : ℕ) : ∀ (k n : ℕ) (cs : List ℕ),
+    k ≤ skip → skip < k + n → Valid (odoAxes E S D skip k n) cs → cs[skip - k]! = 0
+  | _, 0, _, _, h, _ => by omega
+  | k, n + 1, [], _, _, hv => by rw [odoAxes_succ] at hv; exact hv.elim
+  | k, n + 1, c :: cs, h1, h2, hv => by
+    rw [odoAxes_succ] at hv
+    by_cases hk : k = skip
+    · subst hk
+      have := hv.1
+      simp at this ⊢; omega
+    · rw [show skip - k = (skip - (k + 1)) + 1 by omega]
+      simpa using valid_odo_skip E S D skip (k + 1) n cs (by omega) (by omega) hv.2
+
+lemma valid_axes_set (E S D : List ℕ) (skip x : ℕ) : ∀ (k n : ℕ) (cs : List ℕ),
+    k ≤ skip → skip < k + n → x < E[skip]! → Valid (odoAxes E S D skip k n) cs →
+    Valid (axesOf E S D k n) (cs.set (skip - k) x)
+  | _, 0, _, _, h, _, _ => by omega
+  | k, n + 1, [], _, _, _, hv => by rw [odoAxes_succ] at hv; exact hv.elim
+  | k, n + 1, c :: cs, h1, h2, hx, hv => by
+    rw [odoAxes_succ] at hv
+    rw [axesOf_succ]
+    by_cases hk : k = skip
+    · subst hk
+      simp only [Nat.sub_self, List.set_cons_zero]
+      refine ⟨hx, ?_⟩
+      rw [← odoAxes_eq_axesOf E S D k (k + 1) n (by omega)]
+      exact hv.2
+    · rw [show skip - k = (skip - (k + 1)) + 1 by omega, List.set_cons_succ]
+      simp only [hk, if_false] at hv
+      exact ⟨hv.1, valid_axes_set E S D skip x (k + 1) n cs (by omega) (by omega) hx hv.2⟩
+
+lemma valid_odo_set (E S D : List ℕ) (skip : ℕ) : ∀ (k n : ℕ) (cs : List ℕ),
+    k ≤ skip → skip < k + n → Valid (axesOf E S D k n) cs →
+    Valid (odoAxes E S D skip k n) (cs.set (skip - k) 0)
+  | _, 0, _, _, h, _ => by omega
+  | k, n + 1, [], _, _, hv => by rw [axesOf_succ] at hv; exact hv.elim
+  | k, n + 1, c :: cs, h1, h2, hv => by
+    rw [axesOf_succ] at hv
+    rw [odoAxes_succ]
+    by_cases hk : k = skip
+    · subst hk
+      simp only [Nat.sub_self, List.set_cons_zero, if_true]
+      refine ⟨Nat.one_pos, ?_⟩
+      rw [odoAxes_eq_axesOf E S D k (k + 1) n (by omega)]
+      exact hv.2
+    · rw [show skip - k = (skip - (k + 1)) + 1 by omega, List.set_cons_succ]
+      simp only [hk, if_false]
+      exact ⟨hv.1, valid_odo_set E S D skip (k + 1) n cs (by omega) (by omega) hv.2⟩
+
+lemma offs_axes_set (E S D : List ℕ) (skip x : ℕ) : ∀ (k n : ℕ) (cs : List ℕ),
+    k ≤ skip → skip < k + n → cs.length = n → cs[skip - k]! = 0 →
+    offs (axesOf E S D k n) (cs.set (skip - k) x) =
+      ((offs (axesOf E S D k n) cs).1 + x * S[skip]!, (offs (axesOf E S D k n) cs).2 + x * D[skip]!)
+  | _, 0, _, _, h, _, _ => by omega
+  | k, n + 1, [], _, _, h, _ => by simp at h
+  | k, n + 1, c :: cs, h1, h2, hl, h0 => by
+    rw [axesOf_succ]
+    by_cases hk : k = skip
+    · subst hk
+      simp only [Nat.sub_self, List.set_cons_zero, offs] at h0 ⊢
+      simp at h0; subst h0
+      simp only [Prod.mk.injEq]; constructor <;> ring
+    · rw [show skip - k = (skip - (k + 1)) + 1 by omega, List.set_cons_succ]
+      rw [show skip - k = (skip - (k + 1)) + 1 by omega] at h0
+      simp only [offs]
+      rw [offs_axes_set E S D skip x (k + 1) n cs (by omega) (by omega) (by simpa using hl)
+        (by simpa using h0)]
+      simp only [Prod.mk.injEq]; constructor <;> ring
+
+lemma valid_axes_get (E S D : List ℕ) : ∀ (k n : ℕ) (cs : List ℕ) (j : ℕ),
+    Valid (axesOf E S D k n) cs → j < n → cs[j]! < E[k + j]!
+  | _, 0, _, _, _, h => by omega
+  | k, n + 1, [], _, hv, _ => by rw [axesOf_succ] at hv; exact hv.elim
+  | k, n + 1, c :: cs, j, hv, hj => by
+    rw [axesOf_succ] at hv
+    cases j with
+    | zero => simpa using hv.1
+    | succ j =>
+      have := valid_axes_get E S D (k + 1) n cs j hv.2 (by omega)
+      simpa [show k + (j + 1) = k + 1 + j by omega] using this
+
+/-- Shifting offset pairs by a block offset. -/
+def shiftPairs (base : ℕ) (ws : List (ℕ × ℕ)) : List (ℕ × ℕ) := ws.map fun w => (base + w.1, base + w.2)
+
+lemma fop_ext_one (s d : ℕ) (R : List FusedAxis) :
+    fusedOffsetPairs (⟨1, s, d⟩ :: R) = fusedOffsetPairs R := by
+  simp [fusedOffsetPairs]
+
+/-- With a contiguous leading axis, the runs of `copy_runs` are `fusedOffsetPairs` in order. -/
+lemma runs_trace_eq (E S D : List ℕ) (rank base : ℕ) (h2 : 2 ≤ rank) (hs0 : S[0]! = 1)
+    (hd0 : D[0]! = 1) :
+    (fusedOffsetPairs (odoAxes E S D 1 1 (rank - 1))).flatMap
+        (fun p => runsAt E[0]! E[1]! S[1]! D[1]! (base + p.1) (base + p.2)) =
+      shiftPairs base (fusedOffsetPairs (axesOf E S D 0 rank)) := by
+  obtain ⟨n, rfl⟩ : ∃ n, rank = n + 2 := ⟨rank - 2, by omega⟩
+  rw [show n + 2 - 1 = n + 1 by omega, odoAxes_succ, if_pos rfl, odoAxes_eq_axesOf _ _ _ _ _ _ (by omega),
+    fop_ext_one, axesOf_succ, axesOf_succ]
+  simp only [fusedOffsetPairs, shiftPairs, hs0, hd0, Nat.mul_one, List.flatMap_assoc, List.map_flatMap,
+    List.flatMap_map, List.map_map]
+  congr 1
+  funext p
+  simp only [runsAt, runWrites, Function.comp_def, List.flatMap_map, List.map_map]
+  congr 1; funext c; congr 1; funext k
+  ext <;> simp only <;> ring
+
+/-- Each tile write of `copy_tiles` is a position of `fusedOffsetPairs`, and each position is
+written by some tile. -/
+lemma tiles_trace_mem (E S D : List ℕ) (rank unit base : ℕ) (hu1 : 1 ≤ unit) (hu : unit < rank)
+    (hsu : S[unit]! = 1) (hd0 : D[0]! = 1) (w : ℕ × ℕ) :
+    w ∈ (fusedOffsetPairs (odoAxes E S D unit 1 (rank - 1))).flatMap
+        (fun p => tilesAt S[0]! D[unit]! E[unit]! E[0]! (base + p.1) (base + p.2)) ↔
+      w ∈ shiftPairs base (fusedOffsetPairs (axesOf E S D 0 rank)) := by
+  obtain ⟨n, rfl⟩ : ∃ n, rank = n + 1 := ⟨rank - 1, by omega⟩
+  rw [show n + 1 - 1 = n by omega, axesOf_succ, Nat.zero_add]
+  simp only [List.mem_flatMap, tilesAt, tileWrites, List.mem_map, shiftPairs, Prod.exists]
+  constructor
+  · rintro ⟨ps, pd, hp, r, c, hrc, rfl⟩
+    rw [obliviousVisit_mem_iff] at hrc
+    obtain ⟨-, hr, -, hc⟩ := hrc
+    obtain ⟨cs, hv, hcs⟩ := (fop_mem_iff _ _).1 hp
+    have h0 := valid_odo_skip E S D unit 1 n cs (by omega) (by omega) hv
+    have hset := offs_axes_set E S D unit r 1 n cs (by omega) (by omega)
+      (by rw [valid_length _ _ hv]; simp [odoAxes]) h0
+    rw [← offs_odo E S D unit 1 n cs, hcs] at hset
+    refine ⟨(offs (axesOf E S D 1 n) (cs.set (unit - 1) r)).1 + c * S[0]!,
+      (offs (axesOf E S D 1 n) (cs.set (unit - 1) r)).2 + c * D[0]!,
+      (fop_mem_iff _ _).2 ⟨c :: cs.set (unit - 1) r, ?_, rfl⟩, ?_⟩
+    · exact ⟨by simpa using hc, valid_axes_set E S D unit r 1 n cs (by omega) (by omega)
+        (by simpa using hr) hv⟩
+    · simp only [hset, strided2dOffsets, hsu, hd0, Nat.mul_one, Prod.mk.injEq]
+      constructor <;> ring
+  · rintro ⟨ws, wd, hw, rfl⟩
+    obtain ⟨cs', hv', hcs'⟩ := (fop_mem_iff _ _).1 hw
+    cases cs' with
+    | nil => exact hv'.elim
+    | cons c cs1 =>
+      obtain ⟨hc, hv1⟩ := hv'
+      have hlen1 : cs1.length = n := by rw [valid_length _ _ hv1]; simp [axesOf]
+      have hr_lt : cs1[unit - 1]! < E[unit]! := by
+        have := valid_axes_get E S D 1 n cs1 (unit - 1) hv1 (by omega)
+        rwa [show 1 + (unit - 1) = unit by omega] at this
+      have hvA := valid_odo_set E S D unit 1 n cs1 (by omega) (by omega) hv1
+      have h0 : (cs1.set (unit - 1) 0)[unit - 1]! = 0 := by
+        rw [getElem!_set_eq _ _ _ _ (by omega), if_pos rfl]
+      have hset := offs_axes_set E S D unit (cs1[unit - 1]!) 1 n (cs1.set (unit - 1) 0) (by omega)
+        (by omega) (by simp [hlen1]) h0
+      have hself : cs1.set (unit - 1) cs1[unit - 1]! = cs1 := by
+        rw [getElem!_pos cs1 (unit - 1) (by omega)]; exact List.set_getElem_self _
+      rw [List.set_set, hself] at hset
+      rw [← offs_odo E S D unit 1 n (cs1.set (unit - 1) 0)] at hset
+      refine ⟨(offs (odoAxes E S D unit 1 n) (cs1.set (unit - 1) 0)).1,
+        (offs (odoAxes E S D unit 1 n) (cs1.set (unit - 1) 0)).2,
+        (fop_mem_iff _ _).2 ⟨_, hvA, rfl⟩, cs1[unit - 1]!, c, ?_, ?_⟩
+      · rw [obliviousVisit_mem_iff]; exact ⟨Nat.zero_le _, by simpa using hr_lt, Nat.zero_le _, by simpa using hc⟩
+      · simp only [offs, Prod.mk.injEq] at hcs'
+        obtain ⟨rfl, rfl⟩ := hcs'
+        simp only [hset, strided2dOffsets, hsu, hd0, Nat.mul_one, Prod.mk.injEq]
+        constructor <;> ring
+
+end Axes
+
+/-! ## The fused axes of two layouts of one box -/
+
+section Plan
+
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+
+variable {N : ℕ}
+
+/-- The source offset that `fusedOffsetPairs (fuseAxes Ls Ld)` pairs with destination offset
+`d` of one block. -/
+def srcOf (Ls Ld : Layout N) (d : ℕ) : ℕ := ((fusedOffsetPairs (fuseAxes Ls Ld))[d]!).1
+
+lemma length_fop_fuse (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hpos : 0 < Ls.localLen) :
+    (fusedOffsetPairs (fuseAxes Ls Ld)).length = Ls.localLen := by
+  rw [length_fusedOffsetPairs, total, fuseAxes_prod Ls Ld hbox hpos]
+
+lemma fop_fuse_at (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hpos : 0 < Ls.localLen) (k : ℕ)
+    (hk : k < Ls.localLen) :
+    ∃ g, Ls.inBox g ∧ Ld.off g = k ∧
+      (fusedOffsetPairs (fuseAxes Ls Ld))[k]? = some (Ls.off g, k) := by
+  have hextD : ∀ a, 0 < Ld.ext a := fun a => hbox.ext_eq a ▸ Layout.ext_pos Ls hpos a
+  obtain ⟨g, hgD, hoff⟩ := Layout.off_exists Ld hextD k (by rw [← hbox.localLen_eq]; exact hk)
+  have hg : Ls.inBox g := (hbox.inBox_iff g).mpr hgD
+  obtain ⟨hlt, hget⟩ := fuseAxes_offsetPairs_getElem Ls Ld hbox g hg
+  refine ⟨g, hg, hoff, ?_⟩
+  rw [← hoff, List.getElem?_eq_getElem hlt, hget]
+
+/-- Every pair of the fused enumeration lies inside one block, and its source offset is
+`srcOf` of its destination offset. -/
+lemma fop_fuse_mem (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hpos : 0 < Ls.localLen)
+    (w : ℕ × ℕ) (hw : w ∈ fusedOffsetPairs (fuseAxes Ls Ld)) :
+    w.2 < Ls.localLen ∧ w.1 < Ls.localLen ∧ srcOf Ls Ld w.2 = w.1 := by
+  obtain ⟨k, hk, rfl⟩ := List.mem_iff_getElem.mp hw
+  have hk' : k < Ls.localLen := by rwa [length_fop_fuse Ls Ld hbox hpos] at hk
+  obtain ⟨g, hg, -, hget⟩ := fop_fuse_at Ls Ld hbox hpos k hk'
+  rw [List.getElem?_eq_getElem hk] at hget
+  have hw' := Option.some.inj hget
+  rw [hw']
+  refine ⟨hk', Layout.off_lt_localLen Ls g hg, ?_⟩
+  show ((fusedOffsetPairs (fuseAxes Ls Ld))[k]!).1 = Ls.off g
+  rw [getElem!_pos (fusedOffsetPairs (fuseAxes Ls Ld)) k hk, hw']
+
+lemma fop_fuse_cover (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hpos : 0 < Ls.localLen) (k : ℕ)
+    (hk : k < Ls.localLen) : (srcOf Ls Ld k, k) ∈ fusedOffsetPairs (fuseAxes Ls Ld) := by
+  obtain ⟨g, -, -, hget⟩ := fop_fuse_at Ls Ld hbox hpos k hk
+  have hmem := List.mem_of_getElem? hget
+  have := (fop_fuse_mem Ls Ld hbox hpos _ hmem).2.2
+  simp only at this
+  rwa [this]
+
+lemma srcOf_off (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (g : Fin N → ℕ) (hg : Ls.inBox g) :
+    srcOf Ls Ld (Ld.off g) = Ls.off g := by
+  obtain ⟨hlt, hget⟩ := fuseAxes_offsetPairs_getElem Ls Ld hbox g hg
+  rw [srcOf, getElem!_pos (fusedOffsetPairs (fuseAxes Ls Ld)) _ hlt, hget]
+
+lemma fuseAxes_length_le (Ls Ld : Layout N) : (fuseAxes Ls Ld).length ≤ N := by
+  have go : ∀ (xs : List (ℕ × ℕ × ℕ)) (acc : List FusedAxis),
+      (xs.foldl (fun acc t => fuseStep acc t.1 t.2.1 t.2.2) acc).length ≤ acc.length + xs.length := by
+    intro xs
+    induction xs with
+    | nil => intro acc; simp
+    | cons t xs ih =>
+      intro acc
+      have h1 := ih (fuseStep acc t.1 t.2.1 t.2.2)
+      have h2 := fuseStep_length_le acc t.1 t.2.1 t.2.2
+      simp only [List.foldl_cons, List.length_cons]; omega
+  simpa [fuseAxes, rawAxisTriples] using go (rawAxisTriples Ls Ld) []
+
+/-- The writes of `fused_copy` for the fused plan of `Ls` and `Ld`: each lands in the written
+range and reads the source slot that `srcOf` pairs with it, and every slot of the range is
+written. -/
+lemma copyWrites_spec (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hpos : 0 < Ls.localLen)
+    (E S D : List ℕ) (rank unit extra : ℕ)
+    (hF : axesOf E S D 0 rank = fuseAxes Ls Ld) (hd0 : 0 < rank → D[0]! = 1)
+    (hunit : 2 ≤ rank → S[0]! ≠ 1 → 1 ≤ unit ∧ unit < rank ∧ S[unit]! = 1)
+    (hdiag : rank ≤ 1 → ∀ w ∈ fusedOffsetPairs (fuseAxes Ls Ld), w.1 = w.2) :
+    (∀ w ∈ copyWrites E S D Ls.localLen rank unit (Ls.localLen * extra),
+      w.2 < Ls.localLen * extra ∧
+        w.1 = w.2 / Ls.localLen * Ls.localLen + srcOf Ls Ld (w.2 % Ls.localLen)) ∧
+    ∀ x < Ls.localLen * extra, x ∈ (copyWrites E S D Ls.localLen rank unit
+      (Ls.localLen * extra)).map Prod.snd := by
+  set L := Ls.localLen with hL
+  have hblock : ∀ b < extra, ∀ d < L, (b * L + d) / L = b ∧ (b * L + d) % L = d := fun b _ d hd => by
+    refine ⟨?_, ?_⟩
+    · rw [Nat.mul_comm, Nat.mul_add_div hpos, Nat.div_eq_of_lt hd, Nat.add_zero]
+    · rw [Nat.mul_comm, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hd]
+  have hbl : ∀ b < extra, ∀ d < L, b * L + d < L * extra := fun b hb d hd => by
+    have := Nat.mul_le_mul_right L (Nat.succ_le_of_lt hb)
+    rw [Nat.succ_mul, Nat.mul_comm L extra] at *; omega
+  by_cases hz : L * extra = 0 ∨ L = 0
+  · simp only [copyWrites, if_pos hz, List.not_mem_nil, false_imp_iff, implies_true, true_and,
+      List.map_nil]
+    intro x hx; omega
+  have hext : 0 < extra := by
+    rcases Nat.eq_zero_or_pos extra with h | h
+    · simp [h] at hz
+    · exact h
+  by_cases hr1 : rank ≤ 1
+  · simp only [copyWrites, if_neg hz, if_pos hr1, runWrites, List.mem_map, List.mem_range,
+      List.map_map]
+    refine ⟨?_, fun x hx => ⟨x, hx, by simp⟩⟩
+    rintro w ⟨k, hk, rfl⟩
+    refine ⟨by simpa using hk, ?_⟩
+    simp only [Nat.zero_add]
+    have hd : k % L < L := Nat.mod_lt _ hpos
+    have hmem := fop_fuse_cover Ls Ld hbox hpos (k % L) hd
+    have := hdiag hr1 _ hmem
+    simp only at this
+    rw [this, Nat.div_add_mod']
+  have h2 : 2 ≤ rank := by omega
+  have hblockMem : ∀ b, ∀ w, w ∈ blockWrites E S D rank unit (b * L) ↔
+      w ∈ shiftPairs (b * L) (fusedOffsetPairs (fuseAxes Ls Ld)) := by
+    intro b w
+    simp only [blockWrites]
+    split_ifs with hs0
+    · rw [runs_trace_eq E S D rank (b * L) h2 hs0 (hd0 (by omega)), hF]
+    · obtain ⟨hu1, hu, hsu⟩ := hunit h2 hs0
+      rw [tiles_trace_mem E S D rank unit (b * L) hu1 hu hsu (hd0 (by omega)), hF]
+  simp only [copyWrites, if_neg hz, if_neg hr1, List.mem_flatMap, List.mem_range, List.mem_map]
+  have hdiv : L * extra / L = extra := by rw [Nat.mul_comm, Nat.mul_div_cancel _ hpos]
+  rw [hdiv]
+  refine ⟨?_, fun x hx => ?_⟩
+  · rintro w ⟨b, hb, hw⟩
+    rw [hblockMem] at hw
+    simp only [shiftPairs, List.mem_map] at hw
+    obtain ⟨v, hv, rfl⟩ := hw
+    obtain ⟨hv2, hv1, hsrc⟩ := fop_fuse_mem Ls Ld hbox hpos v hv
+    obtain ⟨hq, hr⟩ := hblock b hb v.2 hv2
+    exact ⟨hbl b hb v.2 hv2, by simp only [hq, hr, hsrc]⟩
+  · have hb : x / L < extra := by
+      rw [Nat.div_lt_iff_lt_mul hpos]; rw [Nat.mul_comm] at hx; exact hx
+    have hd : x % L < L := Nat.mod_lt _ hpos
+    refine ⟨(x / L * L + srcOf Ls Ld (x % L), x), ⟨x / L, hb, ?_⟩, rfl⟩
+    rw [hblockMem]
+    simp only [shiftPairs, List.mem_map]
+    refine ⟨(srcOf Ls Ld (x % L), x % L), fop_fuse_cover Ls Ld hbox hpos _ hd, ?_⟩
+    simp only [Prod.mk.injEq, true_and]
+    exact Nat.div_add_mod' x L
+
+end Plan
+
+/-! ## `fused_copy` on a plan from `build_fused_transpose_plan` -/
+
+section Copy
+
+open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
+
+variable {T : Type} {inst : core.clone.Clone T} {N : ℕ}
+
+/-- The fused plan that `LocalTransposePlan::new` stores for two layouts of one box
+(`FusedPlan` keeps `[usize; N]` arrays and the summary of `build_fused_transpose_plan`): on a
+nonempty box its first `rank` axes are `fuseAxes Ls Ld`, `dst_strides[0] = 1` and the source has
+a unit-stride axis. `FusedPlan.build_fused_transpose_plan_new_final` establishes it. -/
+def FusedPlanOf (Ls Ld : Layout N) (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize) :
+    Prop :=
+  ext'.length = N ∧ ss'.length = N ∧ ds'.length = N ∧
+  (0 < Ls.localLen →
+    summary.rank.val = (fuseAxes Ls Ld).length ∧
+    (∀ k < (fuseAxes Ls Ld).length,
+      (vals ext')[k]! = (fuseAxes Ls Ld)[k]!.ext ∧
+      (vals ss')[k]! = (fuseAxes Ls Ld)[k]!.srcStride ∧
+      (vals ds')[k]! = (fuseAxes Ls Ld)[k]!.dstStride) ∧
+    (0 < summary.rank.val →
+      (vals ds')[0]! = 1 ∧
+      ∃ u : Std.Usize, summary.src_unit_axis = some u ∧ u.val < summary.rank.val ∧
+        (vals ss')[u.val]! = 1))
+
+/-- `LocalTransposePlan::new` stores a `FusedPlanOf` plan. -/
+theorem fusedPlanOf_new (local_len : Std.Usize)
+    (logical_shape src_mem_shape src_perm dst_mem_shape dst_perm
+      src_logical_strides dst_logical_strides extents src_strides dst_strides : Slice Std.Usize)
+    (Ls Ld : Layout N) (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max)
+    (hlen : local_len.val = Ls.localLen)
+    (hshape : vals logical_shape = List.ofFn Ls.ext)
+    (hsm : vals src_mem_shape = List.ofFn Ls.memExt)
+    (hsp : vals src_perm = Transpose.Shared.permVals Ls.perm)
+    (hdm : vals dst_mem_shape = List.ofFn Ld.memExt)
+    (hdp : vals dst_perm = Transpose.Shared.permVals Ld.perm)
+    (hsls : src_logical_strides.length = N) (hdls : dst_logical_strides.length = N)
+    (hext : extents.length = N) (hss : src_strides.length = N) (hds : dst_strides.length = N)
+    (summary : FusedPlanSummary) (sls' dls' ext' ss' ds' : Slice Std.Usize)
+    (hrun : build_fused_transpose_plan local_len logical_shape src_mem_shape src_perm
+      dst_mem_shape dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides =
+        ok (.Ok summary, sls', dls', ext', ss', ds')) :
+    FusedPlanOf Ls Ld summary ext' ss' ds' := by
+  obtain ⟨res, a1, a2, a3, a4, a5, htot, -, -, hl3, hl4, hl5, -⟩ :=
+    FusedPlan.build_fused_transpose_plan_total local_len logical_shape src_mem_shape src_perm
+      dst_mem_shape dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides
+  rw [hrun] at htot
+  simp only [Result.ok.injEq, Prod.mk.injEq] at htot
+  obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := htot
+  refine ⟨by rw [hl3, hext], by rw [hl4, hss], by rw [hl5, hds], fun hpos => ?_⟩
+  obtain ⟨summary', sls'', dls'', ext'', ss'', ds'', hrun', hrank, -, hent, hpos0, -⟩ :=
+    FusedPlan.build_fused_transpose_plan_refines_spec local_len logical_shape src_mem_shape src_perm
+      dst_mem_shape dst_perm src_logical_strides dst_logical_strides extents src_strides dst_strides
+      Ls Ld hbox hpos hmax hlen hshape hsm hsp hdm hdp hsls hdls hext hss hds
+  rw [hrun] at hrun'
+  simp only [Result.ok.injEq, Prod.mk.injEq, core.result.Result.Ok.injEq] at hrun'
+  obtain ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩ := hrun'
+  exact ⟨hrank, hent, hpos0⟩
+
+lemma ext_mul_le_prod (F : List FusedAxis) (hF : ∀ a ∈ F, 1 < a.ext) (u : ℕ) (hu1 : 1 ≤ u)
+    (hu : u < F.length) : F[u]!.ext * F[0]!.ext ≤ (F.map (·.ext)).prod := by
+  cases F with
+  | nil => simp at hu
+  | cons a F =>
+    simp only [List.map_cons, List.prod_cons]
+    rw [getElem!_pos (a :: F) 0 (by simp), getElem!_pos (a :: F) u hu]
+    simp only [List.getElem_cons_zero]
+    obtain ⟨v, rfl⟩ : ∃ v, u = v + 1 := ⟨u - 1, by omega⟩
+    simp only [List.getElem_cons_succ]
+    have hv : v < F.length := by simp at hu; omega
+    have hmem : (F[v]'hv).ext ∈ F.map (·.ext) := List.mem_map.mpr ⟨_, List.getElem_mem hv, rfl⟩
+    have := Nat.le_of_dvd (List.prod_pos fun x hx => by
+      obtain ⟨b, hb, rfl⟩ := List.mem_map.mp hx
+      have := hF b (List.mem_cons_of_mem _ hb); omega) (List.dvd_prod hmem)
+    rw [Nat.mul_comm]; exact Nat.mul_le_mul_left _ this
+
+lemma writeAll_getElem?_opt (f : ℕ → Option T) (src dst : List T) (ws : List (ℕ × ℕ))
+    (h : ∀ w ∈ ws, src[w.1]? = f w.2 ∧ w.1 < src.length) (x : ℕ) :
+    (writeAll src dst ws)[x]? =
+      if x ∈ ws.map Prod.snd ∧ x < dst.length then f x else dst[x]? := by
+  induction ws generalizing dst with
+  | nil => simp
+  | cons w ws ih =>
+    rw [writeAll_cons, ih _ fun v hv => h v (List.mem_cons_of_mem _ hv), length_writeOne]
+    obtain ⟨hw, hwl⟩ := h w List.mem_cons_self
+    rw [writeOne_of_lt _ _ _ _ hwl]
+    rw [List.getElem?_eq_getElem hwl] at hw
+    simp only [List.map_cons, List.mem_cons, List.getElem?_set, List.length_set]
+    by_cases hx : x ∈ ws.map Prod.snd <;> by_cases hd : x = w.2 <;> by_cases hl : x < dst.length <;>
+      simp_all [eq_comm]
+
+/-- **`fused_copy` refines the local transpose.** With the plan that `build_fused_transpose_plan`
+computes for two layouts of one box, `fused_copy` returns, at every slot `x` of the written
+range `localLen * extra`, the source slot `x / localLen * localLen + srcOf (x % localLen)` of
+the same block, and leaves every other slot untouched. -/
+theorem fused_copy_refines (hclone : CloneFromValid inst) (Ls Ld : Layout N) (hbox : SameBox Ls Ld)
+    (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize) (hlen : local_len.val = Ls.localLen)
+    (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
+    (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
+    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
+    (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
+    ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+        counter src dst required = ok (counter', dst') ∧
+      dst'.length = dst.length ∧
+      dst'.val = writeAll src.val dst.val (copyWrites (vals ext') (vals ss') (vals ds') Ls.localLen
+        summary.rank.val (summary.src_unit_axis.getD 0#usize).val required.val) ∧
+      ∀ x, dst'.val[x]? = if x < required.val then
+        src.val[x / Ls.localLen * Ls.localLen + srcOf Ls Ld (x % Ls.localLen)]? else dst.val[x]? := by
+  rcases Nat.eq_zero_or_pos Ls.localLen with h0 | hpos
+  · have hr0 : required = 0#usize := by rw [usize_eq_iff]; simp [hreq, h0]
+    refine ⟨counter, dst, ?_, rfl, by simp [copyWrites, hreq, h0], fun x => by simp [hreq, h0]⟩
+    unfold fused_copy
+    rw [if_pos (by simp [hr0])]
+  have hnot0 : 0 < local_len.val := by omega
+  obtain ⟨hl3, hl4, hl5, hfacts⟩ := hplan
+  obtain ⟨hrank, hent, hpos0⟩ := hfacts hpos
+  set F := fuseAxes Ls Ld with hFdef
+  set r := summary.rank.val with hr
+  set E := vals ext' with hE
+  set S := vals ss' with hS
+  set D := vals ds' with hD
+  have hrN : r ≤ N := by rw [hrank]; exact fuseAxes_length_le Ls Ld
+  have hFext := fuseAxes_ext_gt_one Ls Ld
+  have hF : axesOf E S D 0 r = F := by
+    apply List.ext_getElem (by simp [axesOf, hrank])
+    intro k h1 h2
+    obtain ⟨he, hs, hd⟩ := hent k h2
+    simp only [axesOf, List.getElem_map, List.getElem_range', Nat.zero_add, Nat.one_mul]
+    rw [he, hs, hd, ← getElem!_pos F k h2]
+  have hEk : ∀ p < r, E[p]! = F[p]!.ext := fun p hp => (hent p (by omega)).1
+  obtain ⟨unit, hsomeU⟩ : ∃ unit : Std.Usize, 0 < r →
+      summary.src_unit_axis = some unit ∧ unit.val < r ∧ S[unit.val]! = 1 := by
+    rcases Nat.eq_zero_or_pos r with hr0 | hr0
+    · exact ⟨0#usize, fun h => absurd h (by omega)⟩
+    · obtain ⟨-, u, hu, hul, hus⟩ := hpos0 hr0
+      exact ⟨u, fun _ => ⟨hu, hul, hus⟩⟩
+  have hd0 : 0 < r → D[0]! = 1 := fun h => (hpos0 h).1
+  have hunitC : 2 ≤ r → S[0]! ≠ 1 → 1 ≤ unit.val ∧ unit.val < r ∧ S[unit.val]! = 1 := by
+    intro h2 hs0
+    obtain ⟨-, hul, hus⟩ := hsomeU (by omega)
+    refine ⟨?_, hul, hus⟩
+    by_contra h; rw [show unit.val = 0 by omega] at hus; exact hs0 hus
+  have hdiag : r ≤ 1 → ∀ w ∈ fusedOffsetPairs F, w.1 = w.2 := by
+    intro hr1 w hw
+    rcases Nat.eq_zero_or_pos r with hr0 | hr0
+    · have : F = [] := List.eq_nil_of_length_eq_zero (by omega)
+      rw [this] at hw; simp [fusedOffsetPairs] at hw; rw [hw]
+    · obtain ⟨-, hul, hus⟩ := hsomeU hr0
+      have hu0 : unit.val = 0 := by omega
+      rw [hu0] at hus
+      obtain ⟨a, ha⟩ := List.length_eq_one_iff.mp (show F.length = 1 by omega)
+      obtain ⟨-, hs0', hd0'⟩ := hent 0 (by rw [ha]; simp)
+      rw [ha] at hs0' hd0'
+      simp only [List.getElem!_cons_zero] at hs0' hd0'
+      rw [ha] at hw
+      simp only [fusedOffsetPairs, List.flatMap_cons, List.flatMap_nil, List.append_nil,
+        List.mem_map, List.mem_range] at hw
+      obtain ⟨c, -, rfl⟩ := hw
+      rw [← hs0', ← hd0', hus, hd0 hr0]
+  have hFmem : ∀ p < r, F[p]! ∈ F := fun p hp => by
+    rw [getElem!_pos F p (by omega)]; exact List.getElem_mem _
+  have hextp : ∀ p < r, 1 ≤ E[p]! := fun p hp => by
+    rw [hEk p hp]; have := hFext _ (hFmem p hp); omega
+  have hLmax : Ls.localLen ≤ Usize.max := hmax
+  have hunitF : 2 ≤ r → S[0]! ≠ 1 →
+      1 ≤ unit.val ∧ unit.val < r ∧ E[unit.val]! * E[0]! ≤ Usize.max := by
+    intro h2 hs0
+    obtain ⟨hu1, hul, -⟩ := hunitC h2 hs0
+    refine ⟨hu1, hul, ?_⟩
+    rw [hEk _ hul, hEk 0 (by omega)]
+    have := ext_mul_le_prod F hFext unit.val hu1 (by omega)
+    rw [fuseAxes_prod Ls Ld hbox hpos] at this
     omega
-  · simp only [WP.spec_ok]
-    exact fun j hj => hprev j (by omega)
-
-/-! ### `decode_logical` -/
-
-private lemma pd_decode_spec (S out : Slice Std.Usize) (m : Std.Usize)
-    (hlen : out.length = S.length) (hnz : ∀ i < S.length, (vals S)[i]! ≠ 0) :
-    decode_logical m S out ⦃ o => o.length = out.length ∧
-      vals o = colMajorDecode (vals S) m.val ⦄ := by
-  wp_slice_loop decode_logical decode_logical_loop body decode_logical_loop.body
-    measure (fun st : Slice Std.Usize × Std.Usize × Std.Usize => S.length - st.2.2.val)
-    inv (fun st : Slice Std.Usize × Std.Usize × Std.Usize =>
-      st.1.length = out.length ∧ st.2.2.val ≤ S.length ∧
-      (vals st.1).take st.2.2.val ++ colMajorDecode ((vals S).drop st.2.2.val) st.2.1.val =
-        colMajorDecode (vals S) m.val)
-    as ⟨o, r, k⟩ ⟨hol, hk, hinv⟩ if hlt | hlt
-  · wp_idx S k as e rfl
-    have he : (S.val[k.val]).val ≠ 0 := by rw [← vals_get]; exact hnz _ hlt
-    wp_bind (Usize.rem_spec r he) => i1 hi1
-    wp_bind (Slice.update_spec o k i1 (by omega)) as o1 rfl
-    wp_bind (Usize.div_spec r he) => r1 hr1
-    have := slice_len_le_max S
-    wp_add_one k as k1 hk1'
-    simp only [WP.spec_ok]
-    refine ⟨⟨by simp [hol], by omega, ?_⟩, by omega⟩
-    rw [hk1', vals_set, hi1, list_take_set _ _ _ (by rw [vals_length]; omega), hr1,
-      List.append_assoc, List.singleton_append, ← hinv, vals_drop S k.val hlt]
-    rfl
-  · simp only [WP.spec_ok]
-    rw [List.take_of_length_le (by rw [vals_length]; omega),
-      List.drop_of_length_le (by rw [vals_length]; omega)] at hinv
-    exact ⟨hol, by simpa [colMajorDecode] using hinv⟩
-
-/-! ### `permuted_offset` -/
-
-/-- The memory-order index vector that `permuted_offset` reads: entry `p` is `D[P[p]]`. -/
-private def pd_pv (D P : List ℕ) : List ℕ := P.map (fun p => D[p]!)
-
-private lemma pd_po_spec (E P G : Slice Std.Usize) (hP : P.length = E.length)
-    (hidx : ∀ p < P.length, (vals P)[p]! < G.length) :
-    permuted_offset E P G ⦃ r => List.Forall₂ (· < ·) (pd_pv (vals G) (vals P)) (vals E) →
-      (vals E).prod ≤ Usize.max →
-      ∃ o, r = .Ok o ∧ o.val = colMajorOffset (vals E) (pd_pv (vals G) (vals P)) ⦄ := by
-  wp_loop permuted_offset permuted_offset_loop
-    measure (fun st : Std.Usize × Std.Usize × Std.Usize => P.length - st.2.2.val)
-    inv (fun st : Std.Usize × Std.Usize × Std.Usize => st.2.2.val ≤ P.length ∧
-      (List.Forall₂ (· < ·) (pd_pv (vals G) (vals P)) (vals E) → (vals E).prod ≤ Usize.max →
-        st.1.val = colMajorOffset ((vals E).take st.2.2.val)
-          ((pd_pv (vals G) (vals P)).take st.2.2.val) ∧
-        (st.2.2.val < P.length → st.2.1.val = ((vals E).take st.2.2.val).prod)))
-  · rintro ⟨o, s, j⟩ ⟨hj, hinv⟩
-    dsimp only at hj hinv ⊢
-    unfold permuted_offset_loop.body
-    have hVl : (pd_pv (vals G) (vals P)).length = P.length := by simp [pd_pv]
-    by_cases hlt : j < Slice.len P
-    · have hlt' : j.val < P.length := by simpa using hlt
-      have hltE : j.val < E.length := hP ▸ hlt'
-      have hPj := vals_get P j.val hlt'
-      have hG : (P.val[j.val]).val < G.length := hPj ▸ hidx j.val hlt'
-      have hVj : (pd_pv (vals G) (vals P))[j.val]'(by omega) = (G.val[(P.val[j.val]).val]).val := by
-        have hPj' : (vals P)[j.val]'(by simpa using hlt') = (P.val[j.val]).val := by
-          simp [vals]
-        simp only [pd_pv, List.getElem_map, hPj', vals_get G _ hG]
-      have hEj : (vals E)[j.val]'(by simpa using hltE) = (E.val[j.val]).val := by
-        rw [← getElem!_pos, vals_get E _ hltE]
-      -- Facts that hold under the success hypotheses.
-      have hgood : List.Forall₂ (· < ·) (pd_pv (vals G) (vals P)) (vals E) →
-          (vals E).prod ≤ Usize.max →
-          (G.val[(P.val[j.val]).val]).val < (E.val[j.val]).val ∧
-          colMajorOffset ((vals E).take (j.val + 1)) ((pd_pv (vals G) (vals P)).take (j.val + 1)) =
-            o.val + (G.val[(P.val[j.val]).val]).val * s.val ∧
-          colMajorOffset ((vals E).take (j.val + 1))
-            ((pd_pv (vals G) (vals P)).take (j.val + 1)) ≤ Usize.max ∧
-          ((vals E).take (j.val + 1)).prod = ((vals E).take j.val).prod * (E.val[j.val]).val ∧
-          ((vals E).take (j.val + 1)).prod ≤ Usize.max := by
-        intro hF hpm
-        obtain ⟨ho, hs⟩ := hinv hF hpm
-        have hlt2 := (List.forall₂_iff_get.1 hF).2 j.val (by omega) (by simpa using hltE)
-        simp only [List.get_eq_getElem, hVj, hEj] at hlt2
-        have hcmo := colMajorOffset_lt_prod _ _ hF
-        have hnz : 0 ∉ vals E := fun h0 => by
-          rw [List.prod_eq_zero h0] at hcmo; exact Nat.not_lt_zero _ hcmo
-        have hstep : colMajorOffset ((vals E).take (j.val + 1))
-            ((pd_pv (vals G) (vals P)).take (j.val + 1)) =
-            o.val + (G.val[(P.val[j.val]).val]).val * s.val := by
-          rw [list_take_succ _ _ (by simpa using hltE), list_take_succ _ _ (by omega),
-            colMajorOffset_append _ _ _ _
-              (by rw [List.length_take, List.length_take, vals_length, hVl, hP]),
-            ho, hVj, hs hlt']
-        have hprod : ((vals E).take (j.val + 1)).prod =
-            ((vals E).take j.val).prod * (E.val[j.val]).val := by
-          rw [list_take_succ _ _ (by simpa using hltE), List.prod_append, List.prod_singleton, hEj]
-        have := colMajorOffset_take_le (vals E) (pd_pv (vals G) (vals P)) (j.val + 1)
-        have := prod_take_le_of_no_zero (vals E) hnz (j.val + 1)
-        exact ⟨hlt2, hstep, by omega, hprod, by omega⟩
-      simp only [hlt, ↓reduceIte]
-      wp_idx P j as x rfl
-      wp_idx G (P.val[j.val]) as idx rfl
-      wp_idx E j as ext rfl
-      by_cases hge : G.val[(P.val[j.val]).val] ≥ E.val[j.val]
-      · simp only [hge, ↓reduceIte, WP.spec_ok]
-        intro hF hpm
-        have := (hgood hF hpm).1
-        have : (E.val[j.val]).val ≤ (G.val[(P.val[j.val]).val]).val := by simpa using hge
-        omega
-      simp only [hge, ↓reduceIte]
-      wp_checked_mul hc1 | v hv
-      · simp only [WP.spec_ok]
-        intro hF hpm; obtain ⟨_, h2, h3, _⟩ := hgood hF hpm; omega
-      · wp_checked_add hc2 | w hw
-        · simp only [WP.spec_ok]
-          intro hF hpm; obtain ⟨_, h2, h3, _⟩ := hgood hF hpm; omega
-        · wp_add_one_slice P j hlt' as j1 hj1'
-          wp_if_lt hlt2 _hlt | _hge
-          · wp_checked_mul hc3 | z hz
-            · simp only [WP.spec_ok]
-              intro hF hpm
-              obtain ⟨_, _, _, h4, h5⟩ := hgood hF hpm
-              rw [h4, ← (hinv hF hpm).2 hlt'] at h5; omega
-            · simp only [WP.spec_ok]
-              refine ⟨⟨by omega, fun hF hpm => ?_⟩, by omega⟩
-              obtain ⟨_, h2, _, h4, _⟩ := hgood hF hpm
-              exact ⟨by rw [hj1', h2, hw, hv], fun _ => by rw [hj1', h4, hz, (hinv hF hpm).2 hlt']⟩
-          · simp only [WP.spec_ok]
-            refine ⟨⟨by omega, fun hF hpm => ⟨?_, fun _ => by omega⟩⟩, by omega⟩
-            obtain ⟨_, h2, _⟩ := hgood hF hpm; rw [hj1', h2, hw, hv]
-    · have hge : P.length ≤ j.val := by simpa using hlt
-      simp only [hlt, ↓reduceIte, WP.spec_ok]
-      intro hF hpm
-      refine ⟨o, rfl, ?_⟩
-      rw [(hinv hF hpm).1, List.take_of_length_le (by rw [vals_length]; omega),
-        List.take_of_length_le (by omega)]
-  · exact ⟨by simp, fun _ _ => ⟨by simp [colMajorOffset], fun _ => by simp⟩⟩
-
-/-! ### The whole kernel -/
-
-/-- The success conditions of `local_transpose_offsets` on slice contents: every entry passes
-`local_shape_valid`, both permuted index vectors are in bounds with a representable memory
-extent product, and both block offsets fit in `usize`. -/
-private def pd_good (lin len : ℕ) (S SP DP ES ED : List ℕ) : Prop :=
-  (∀ i < S.length, ¬ pd_bad S SP DP i) ∧
-  List.Forall₂ (· < ·) (pd_pv (colMajorDecode S (lin % len)) SP) ES ∧ ES.prod ≤ Usize.max ∧
-  List.Forall₂ (· < ·) (pd_pv (colMajorDecode S (lin % len)) DP) ED ∧ ED.prod ≤ Usize.max ∧
-  lin / len * len + colMajorOffset ES (pd_pv (colMajorDecode S (lin % len)) SP) ≤ Usize.max ∧
-  lin / len * len + colMajorOffset ED (pd_pv (colMajorDecode S (lin % len)) DP) ≤ Usize.max
-
-private lemma pd_main_spec (linear local_len : Std.Usize)
-    (S SP DP ES ED scratch : Slice Std.Usize)
-    (h1 : SP.length = S.length) (h2 : DP.length = S.length) (h3 : ES.length = S.length)
-    (h4 : ED.length = S.length) (h5 : scratch.length = S.length) (hL : local_len.val ≠ 0) :
-    local_transpose_offsets linear local_len S SP DP ES ED scratch ⦃ r =>
-      r.2.length = scratch.length ∧
-      ((∃ i < S.length, pd_bad (vals S) (vals SP) (vals DP) i) →
-        r = (.Err .PreparationFailed, scratch)) ∧
-      (pd_good linear.val local_len.val (vals S) (vals SP) (vals DP) (vals ES) (vals ED) →
-        ∃ s d, r.1 = .Ok (s, d) ∧
-          vals r.2 = colMajorDecode (vals S) (linear.val % local_len.val) ∧
-          s.val = linear.val / local_len.val * local_len.val + colMajorOffset (vals ES)
-            (pd_pv (colMajorDecode (vals S) (linear.val % local_len.val)) (vals SP)) ∧
-          d.val = linear.val / local_len.val * local_len.val + colMajorOffset (vals ED)
-            (pd_pv (colMajorDecode (vals S) (linear.val % local_len.val)) (vals DP))) ⦄ := by
-  have hL' : local_len ≠ 0#usize := fun h => hL (by simp [h])
-  unfold local_transpose_offsets
-  simp only [slice_len_eq_false h1, slice_len_eq_false h2, slice_len_eq_false h3, slice_len_eq_false h4, slice_len_eq_false h5, hL',
-    Bool.false_eq_true, ↓reduceIte]
-  wp_bind (pd_lsv_spec S SP DP h1 h2) => r0 hr0
-  cases r0 with
-  | Err e =>
-    obtain ⟨rfl, i, hi, hbad⟩ := hr0
-    wp_try_err _ TransposeKernelError _
-    simp only [WP.spec_ok]
-    exact ⟨trivial, fun _ => rfl, fun hG => absurd hbad (hG.1 i (by rw [vals_length]; exact hi))⟩
-  | Ok u =>
-    have hnb : ¬ ∃ i < S.length, pd_bad (vals S) (vals SP) (vals DP) i :=
-      fun ⟨i, hi, hb⟩ => hr0 i hi hb
-    have hnz : ∀ i < S.length, (vals S)[i]! ≠ 0 := fun i hi h => hr0 i hi (Or.inl h)
-    wp_try_ok u
-    wp_bind (Usize.rem_spec linear hL) => i5 hi5
-    wp_bind (pd_decode_spec S scratch i5 h5 hnz) as sc ⟨hlsc, hvsc⟩
-    rw [hi5] at hvsc
-    have hsp : ∀ p < SP.length, (vals SP)[p]! < sc.length := fun p hp => by
-      have := hr0 p (by omega)
-      unfold pd_bad at this
-      rw [vals_length] at this
+  have hreqL : required.val / Ls.localLen = extra := by rw [hreq, Nat.mul_comm, Nat.mul_div_cancel _ hpos]
+  have hblockLt : ∀ b < extra, ∀ v < Ls.localLen, b * Ls.localLen + v < Ls.localLen * extra := fun b hb v hv => by
+    have := Nat.mul_le_mul_right Ls.localLen (Nat.succ_le_of_lt hb)
+    rw [Nat.succ_mul, Nat.mul_comm Ls.localLen extra] at *; omega
+  have hsrcL : Ls.localLen * extra ≤ src.val.length := hreq ▸ hsrc
+  have hdstL : Ls.localLen * extra ≤ dst.val.length := hreq ▸ hdst
+  have hblocks : 2 ≤ r → ∀ b < required.val / local_len.val,
+      BlockBounds E S D r unit.val (b * local_len.val) src.length dst.length := by
+    intro h2 b hb
+    rw [hlen, hreqL] at hb
+    rw [hlen]
+    refine ⟨fun hs0 p hp c hc k hk => ?_, fun hs0 p hp rr hrr c hc => ?_⟩
+    · have hm : (b * Ls.localLen + p.1 + c * S[1]! + k, b * Ls.localLen + p.2 + c * D[1]! + k) ∈
+          (fusedOffsetPairs (odoAxes E S D 1 1 (r - 1))).flatMap
+            (fun p => runsAt E[0]! E[1]! S[1]! D[1]! (b * Ls.localLen + p.1) (b * Ls.localLen + p.2)) := by
+        simp only [List.mem_flatMap, runsAt, runWrites, List.mem_map, List.mem_range]
+        exact ⟨p, hp, c, hc, k, hk, by simp only [Prod.mk.injEq]; try (constructor <;> ring)⟩
+      rw [runs_trace_eq E S D r (b * Ls.localLen) h2 hs0 (hd0 (by omega)), hF] at hm
+      simp only [shiftPairs, List.mem_map, Prod.mk.injEq] at hm
+      obtain ⟨v, hv, h1, h2'⟩ := hm
+      obtain ⟨hv2, hv1, -⟩ := fop_fuse_mem Ls Ld hbox hpos v hv
+      have := hblockLt b hb v.1 hv1
+      have := hblockLt b hb v.2 hv2
       omega
-    have hdp : ∀ p < DP.length, (vals DP)[p]! < sc.length := fun p hp => by
-      have := hr0 p (by omega)
-      unfold pd_bad at this
-      rw [vals_length] at this
+    · obtain ⟨hu1, hul, hsu⟩ := hunitC h2 hs0
+      have hm : strided2dOffsets (b * Ls.localLen + p.1) (b * Ls.localLen + p.2) S[0]! D[unit.val]! rr c ∈
+          (fusedOffsetPairs (odoAxes E S D unit.val 1 (r - 1))).flatMap
+            (fun p => tilesAt S[0]! D[unit.val]! E[unit.val]! E[0]! (b * Ls.localLen + p.1) (b * Ls.localLen + p.2)) := by
+        simp only [List.mem_flatMap, tilesAt, tileWrites, List.mem_map]
+        exact ⟨p, hp, (rr, c), (obliviousVisit_mem_iff _ _ _ _ _ _).2
+          ⟨Nat.zero_le _, by simpa using hrr, Nat.zero_le _, by simpa using hc⟩, rfl⟩
+      rw [tiles_trace_mem E S D r unit.val (b * Ls.localLen) hu1 hul hsu (hd0 (by omega)), hF] at hm
+      simp only [shiftPairs, List.mem_map, strided2dOffsets, Prod.mk.injEq] at hm
+      obtain ⟨v, hv, h1, h2'⟩ := hm
+      obtain ⟨hv2, hv1, -⟩ := fop_fuse_mem Ls Ld hbox hpos v hv
+      have := hblockLt b hb v.1 hv1
+      have := hblockLt b hb v.2 hv2
       omega
-    wp_bind (pd_po_spec ES SP sc (by omega) hsp) => r1 hr1
-    rw [hvsc] at hr1
-    cases r1 with
-    | Err e =>
-      wp_try_err _ TransposeKernelError _
-      simp only [WP.spec_ok]
-      refine ⟨hlsc, fun h => absurd h hnb, fun hG => ?_⟩
-      obtain ⟨o, ho, -⟩ := hr1 hG.2.1 hG.2.2.1
-      cases ho
-    | Ok v =>
-      wp_try_ok v
-      wp_bind (pd_po_spec ED DP sc (by omega) hdp) => r2 hr2
-      rw [hvsc] at hr2
-      cases r2 with
-      | Err e =>
-        wp_try_err _ TransposeKernelError _
-        simp only [WP.spec_ok]
-        refine ⟨hlsc, fun h => absurd h hnb, fun hG => ?_⟩
-        obtain ⟨o, ho, -⟩ := hr2 hG.2.2.2.1 hG.2.2.2.2.1
-        cases ho
-      | Ok w =>
-        wp_try_ok w
-        wp_bind (Usize.div_spec linear hL) => q hq
-        have hqL : q.val * local_len.val ≤ linear.val := hq ▸ Nat.div_mul_le_self _ _
-        wp_checked_mul hc | b hb
-        · have := usize_val_le_max linear; omega
-        · wp_checked_add hc1 | s1 hs1
-          · simp only [WP.spec_ok]
-            refine ⟨hlsc, fun h => absurd h hnb, fun hG => ?_⟩
-            obtain ⟨o, ho, hov⟩ := hr1 hG.2.1 hG.2.2.1
-            cases ho; have := hG.2.2.2.2.2.1; rw [hb, hq, hov] at hc1; omega
-          · wp_checked_add hc2 | d1 hd1
-            · simp only [WP.spec_ok]
-              refine ⟨hlsc, fun h => absurd h hnb, fun hG => ?_⟩
-              obtain ⟨o, ho, hov⟩ := hr2 hG.2.2.2.1 hG.2.2.2.2.1
-              cases ho; have := hG.2.2.2.2.2.2; rw [hb, hq, hov] at hc2; omega
-            · simp only [WP.spec_ok]
-              refine ⟨hlsc, fun h => absurd h hnb, fun hG => ⟨s1, d1, rfl, hvsc, ?_, ?_⟩⟩
-              · obtain ⟨o, ho, hov⟩ := hr1 hG.2.1 hG.2.2.1; cases ho; rw [hs1, hb, hq, hov]
-              · obtain ⟨o, ho, hov⟩ := hr2 hG.2.2.2.1 hG.2.2.2.2.1; cases ho; rw [hd1, hb, hq, hov]
+  have hsome : 2 ≤ r → summary.src_unit_axis = some unit := fun h => (hsomeU (by omega)).1
+  obtain ⟨⟨counter', dst'⟩, hcall, hdst', hdlen⟩ := wp_spec_to_exists
+    (fused_copy_spec hclone local_len summary.rank unit summary.src_unit_axis hsome ext' ss' ds'
+      counter src dst required (by rw [hl3]; omega) (by rw [hl4]; omega)
+      (by rw [hl5]; omega) (by rw [hcounter]; omega) hextp (fun h2 hs0 => hunitF h2 hs0)
+      (fun _ => ⟨hsrc, hdst⟩) hblocks)
+  have hunitGet : copyWrites E S D local_len.val r unit.val required.val =
+      copyWrites E S D Ls.localLen r (summary.src_unit_axis.getD 0#usize).val required.val := by
+    rw [hlen]
+    by_cases h2 : 2 ≤ r
+    · rw [hsome h2]; rfl
+    · simp only [copyWrites]; split_ifs <;> first | rfl | omega
+  refine ⟨counter', dst', hcall, hdlen, by rw [hdst', hunitGet], fun x => ?_⟩
+  obtain ⟨hw, hcov⟩ := copyWrites_spec Ls Ld hbox hpos E S D r unit.val extra hF hd0
+    (fun h2 hs0 => hunitC h2 hs0) hdiag
+  rw [hdst', hlen, hreq]
+  rw [writeAll_getElem?_opt (fun x => src.val[x / Ls.localLen * Ls.localLen + srcOf Ls Ld (x % Ls.localLen)]?) _ _ _ (fun w hwm => by
+    obtain ⟨hw2, hw1⟩ := hw w hwm
+    have hd : w.2 % Ls.localLen < Ls.localLen := Nat.mod_lt _ hpos
+    have hsl := (fop_fuse_mem Ls Ld hbox hpos _ (fop_fuse_cover Ls Ld hbox hpos _ hd)).2.1
+    have hb : w.2 / Ls.localLen < extra := by rw [Nat.div_lt_iff_lt_mul hpos]; rw [Nat.mul_comm] at hw2; exact hw2
+    have := hblockLt _ hb _ hsl
+    refine ⟨by rw [hw1], ?_⟩
+    rw [hw1]; simp only at this ⊢; omega)]
+  by_cases hx : x < Ls.localLen * extra
+  · rw [if_pos ⟨hcov x hx, by omega⟩, if_pos hx]
+  · rw [if_neg (fun h => hx (by
+      obtain ⟨w, hwm, rfl⟩ := List.mem_map.mp h.1
+      exact (hw w hwm).1)), if_neg hx]
 
-/-! ### Bridge to `Algorithm.Array.Transpose` -/
+/-! ## Coverage finals (#445, 6a) -/
 
-private lemma pd_pv_ofFn {N : ℕ} (f : Fin N → ℕ) (σ : Equiv.Perm (Fin N)) :
-    pd_pv (List.ofFn f) (permVals σ) = List.ofFn (fun p => f (σ p)) := by
-  unfold pd_pv permVals
-  rw [List.map_ofFn]
-  congr 1; funext p
-  simp only [Function.comp_apply, List.getElem!_ofFn _ _ (σ p).isLt, Fin.eta]
+/-- **`LocalTransposePlan::execute_views` / `execute_in_place` write `localTransposeAt`.**
+For the plan that `build_fused_transpose_plan` computes in `LocalTransposePlan::new` and source
+values `f` (`src[i] = f i` on the written range), `fused_copy` leaves `localTransposeAt` at every
+slot of the written range `localLen * extra` and every other slot untouched. -/
+theorem fused_copy_localTransposeAt_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
+    (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
+    (hlen : local_len.val = Ls.localLen)
+    (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
+    (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
+    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
+    (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length)
+    (f : ℕ → T) (hf : ∀ i < required.val, src.val[i]? = some (f i)) :
+    ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+        counter src dst required = ok (counter', dst') ∧
+      dst'.length = dst.length ∧
+      (∀ k (hk : k < Ld.localLen * extra),
+        dst'.val[k]? = some (localTransposeAt Ls Ld hbox extra f ⟨k, hk⟩)) ∧
+      ∀ x, Ld.localLen * extra ≤ x → dst'.val[x]? = dst.val[x]? := by
+  obtain ⟨counter', dst', hcall, hdlen, -, hpt⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
+    hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
+  have hLL := hbox.localLen_eq
+  refine ⟨counter', dst', hcall, hdlen, fun k hk => ?_, fun x hx => ?_⟩
+  · have hpos : 0 < Ls.localLen := by
+      rw [hLL]; exact Nat.pos_of_ne_zero fun h => by simp [h] at hk
+    have hd : k % Ls.localLen < Ls.localLen := Nat.mod_lt _ hpos
+    have hextD : ∀ a, 0 < Ld.ext a := fun a => hbox.ext_eq a ▸ Layout.ext_pos Ls hpos a
+    obtain ⟨g, hgD, hoff⟩ := Layout.off_exists Ld hextD (k % Ls.localLen) (by rw [← hLL]; exact hd)
+    have hg : Ls.inBox g := (hbox.inBox_iff g).mpr hgD
+    have he : k / Ls.localLen < extra := by
+      rw [Nat.div_lt_iff_lt_mul hpos, Nat.mul_comm]; rw [← hLL] at hk; exact hk
+    have hk' : k = k / Ls.localLen * Ld.localLen + Ld.off g := by
+      rw [hoff, ← hLL, Nat.div_add_mod']
+    have hval := localTranspose_value Ls Ld hbox extra f g (k / Ls.localLen) hg he (hk' ▸ hk)
+    have hfi := hf (k / Ls.localLen * Ls.localLen + Ls.off g) (by
+      rw [hreq]
+      have := Layout.off_lt_localLen Ls g hg
+      have := Nat.mul_le_mul_right Ls.localLen (Nat.succ_le_of_lt he)
+      rw [Nat.succ_mul, Nat.mul_comm Ls.localLen extra] at *; omega)
+    rw [hpt, if_pos (by rw [hreq, ← hLL] at *; omega), ← hoff, srcOf_off Ls Ld hbox g hg, hfi]
+    congr 1
+    rw [← hval]
+    congr 1
+    exact Fin.ext hk'.symm
+  · rw [hpt, if_neg (by rw [hreq, hLL]; omega)]
 
-private lemma pd_off {N : ℕ} (L : Layout N) (v : Fin N → ℕ) :
-    L.off (fun a => L.lo a + v a) = finColOff N L.memExt (fun p => v (L.perm p)) := by
-  rw [Layout.off_eq_finColMajor_mem, ← finColOff_eq_finColMajor]
-  congr 1; funext p; simp [Layout.memIdx]
+/-- **`LocalTransposePlan::execute_views` places logical element `k` at `localIndex`.**
+`fused_copy` copies the source slot `localIndex Ls Ls extra k` to the destination slot
+`localIndex Ls Ld extra k` for every `k` of the written range. -/
+theorem fused_copy_localIndex_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
+    (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
+    (hlen : local_len.val = Ls.localLen)
+    (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
+    (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
+    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
+    (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
+    ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+        counter src dst required = ok (counter', dst') ∧
+      ∀ k < Ld.localLen * extra,
+        dst'.val[localIndex Ls Ld extra k]? = src.val[localIndex Ls Ls extra k]? := by
+  rcases Nat.eq_zero_or_pos required.val with h0 | hpos
+  · obtain ⟨counter', dst', hcall, -, -, -⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
+      hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
+    refine ⟨counter', dst', hcall, fun k hk => ?_⟩
+    rw [← hbox.localLen_eq] at hk; omega
+  have hs0 : 0 < src.val.length := by have : required.val ≤ src.val.length := hsrc; omega
+  let d0 : T := src.val[0]'hs0
+  obtain ⟨counter', dst', hcall, -, hval, -⟩ := fused_copy_localTransposeAt_final hclone Ls Ld hbox
+    hmax local_len hlen summary ext' ss' ds' hplan counter hcounter src dst extra
+    required hreq hsrc hdst (fun i => src.val[i]?.getD d0) (fun i hi => by
+      rw [List.getElem?_eq_getElem (by have : required.val ≤ src.val.length := hsrc; omega)]; rfl)
+  refine ⟨counter', dst', hcall, fun k hk => ?_⟩
+  have hlt := localIndex_lt Ls Ld hbox extra k hk
+  rw [hval _ hlt]
+  have hsymm : (localDstEquiv Ls Ld hbox extra).symm ⟨localIndex Ls Ld extra k, hlt⟩ = ⟨k, hk⟩ := by
+    rw [Equiv.symm_apply_eq]; rfl
+  simp only [localTransposeAt, hsymm]
+  have hsl := localIndex_lt Ls Ls ⟨fun _ => rfl, fun _ => rfl⟩ extra k (by rw [hbox.localLen_eq]; exact hk)
+  rw [List.getElem?_eq_getElem (by
+    have : required.val ≤ src.val.length := hsrc
+    rw [hreq] at this; omega)]
+  simp
 
-theorem local_transpose_offsets_length_mismatch (linear local_len : Std.Usize)
-    (logical_shape source_perm dest_perm source_shape_memory dest_shape_memory
-      scratch : Slice Std.Usize)
-    (h : ¬(source_perm.length = logical_shape.length ∧ dest_perm.length = logical_shape.length ∧
-      source_shape_memory.length = logical_shape.length ∧
-      dest_shape_memory.length = logical_shape.length ∧ scratch.length = logical_shape.length)) :
-    local_transpose_offsets linear local_len logical_shape source_perm dest_perm
-      source_shape_memory dest_shape_memory scratch = ok (.Err .LengthMismatch, scratch) := by
-  simp only [local_transpose_offsets, slice_len_bne_iff, ne_eq]
-  split_ifs with h1 h2 h3 h4 h5 <;> first | rfl | exact absurd ⟨h1, h2, h3, h4, h5⟩ h
+/-- **`LocalTransposePlan::execute_views` copies along `fusedOffsetPairs`.** On a nonempty box,
+each block `e` of the destination receives `dst[e * localLen + d] = src[e * localLen + s]` for
+every pair `(s, d)` of `fusedOffsetPairs (fuseAxes Ls Ld)`; on an empty box nothing is
+written. Slots past the written range are untouched. -/
+theorem fused_copy_fusedOffsetPairs_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
+    (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
+    (hlen : local_len.val = Ls.localLen)
+    (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
+    (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
+    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
+    (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
+    ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+        counter src dst required = ok (counter', dst') ∧
+      dst'.length = dst.length ∧
+      (0 < Ls.localLen → ∀ e < extra, ∀ w ∈ fusedOffsetPairs (fuseAxes Ls Ld),
+        dst'.val[e * Ls.localLen + w.2]? = src.val[e * Ls.localLen + w.1]?) ∧
+      (Ls.localLen = 0 → dst' = dst) ∧
+      ∀ x, Ls.localLen * extra ≤ x → dst'.val[x]? = dst.val[x]? := by
+  obtain ⟨counter', dst', hcall, hdlen, hw, hpt⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
+      hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
+  refine ⟨counter', dst', hcall, hdlen, fun hpos e he w hwm => ?_, fun h0 => ?_, fun x hx => ?_⟩
+  · obtain ⟨hw2, hw1, hsrc'⟩ := fop_fuse_mem Ls Ld hbox hpos w hwm
+    have hlt : e * Ls.localLen + w.2 < Ls.localLen * extra := by
+      have := Nat.mul_le_mul_right Ls.localLen (Nat.succ_le_of_lt he)
+      rw [Nat.succ_mul, Nat.mul_comm Ls.localLen extra] at *; omega
+    rw [hpt, if_pos (by rw [hreq]; exact hlt), Nat.mul_comm e, Nat.mul_add_div hpos,
+      Nat.div_eq_of_lt hw2, Nat.add_zero, Nat.mul_add_mod_self_left, Nat.mod_eq_of_lt hw2, hsrc',
+      Nat.mul_comm]
+  · apply Slice.ext
+    rw [hw]
+    simp [copyWrites, hreq, h0]
+  · rw [hpt, if_neg (by rw [hreq]; omega)]
 
-/-- A zero local length, a zero logical extent or a permutation entry out of range fails
-before `scratch` is written. -/
-theorem local_transpose_offsets_invalid (linear local_len : Std.Usize)
-    (logical_shape source_perm dest_perm source_shape_memory dest_shape_memory
-      scratch : Slice Std.Usize)
-    (h1 : source_perm.length = logical_shape.length) (h2 : dest_perm.length = logical_shape.length)
-    (h3 : source_shape_memory.length = logical_shape.length)
-    (h4 : dest_shape_memory.length = logical_shape.length)
-    (h5 : scratch.length = logical_shape.length)
-    (h : local_len.val = 0 ∨ ∃ i < logical_shape.length, (vals logical_shape)[i]! = 0 ∨
-      logical_shape.length ≤ (vals source_perm)[i]! ∨ logical_shape.length ≤ (vals dest_perm)[i]!) :
-    local_transpose_offsets linear local_len logical_shape source_perm dest_perm
-      source_shape_memory dest_shape_memory scratch = ok (.Err .PreparationFailed, scratch) := by
-  by_cases hL : local_len.val = 0
-  · have hL' : local_len = 0#usize := UScalar.eq_of_val_eq (by simpa using hL)
-    simp [local_transpose_offsets, slice_len_eq_false h1, slice_len_eq_false h2, slice_len_eq_false h3, slice_len_eq_false h4,
-      slice_len_eq_false h5, hL']
-  have hbad : ∃ i < logical_shape.length,
-      pd_bad (vals logical_shape) (vals source_perm) (vals dest_perm) i := by
-    rcases h with h | ⟨i, hi, hb⟩
-    · exact absurd h hL
-    · exact ⟨i, hi, by unfold pd_bad; rw [vals_length]; exact hb⟩
-  obtain ⟨r, hr, -, hp, -⟩ :=
-    wp_spec_to_exists (pd_main_spec linear local_len _ _ _ _ _ _ h1 h2 h3 h4 h5 hL)
-  rw [hr, hp hbad]
+/-- **The write trace of `LocalTransposePlan::execute_views`.** `fused_copy` returns the
+destination after these writes `dst[d] = src[s]`, in order: for `rank <= 1` one run over the
+written range; otherwise, block by block and position by position of the odometer, runs of the
+leading axis when it is contiguous in the source, and otherwise the cells of the `rows x cols`
+tile of the leading axis and the source's unit-stride axis in `obliviousVisit` order, each at
+its `strided2dOffsets` offsets. -/
+theorem fused_copy_trace_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
+    (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
+    (hlen : local_len.val = Ls.localLen)
+    (summary : FusedPlanSummary) (ext' ss' ds' : Slice Std.Usize)
+    (hplan : FusedPlanOf Ls Ld summary ext' ss' ds')
+    (counter : Slice Std.Usize) (hcounter : counter.length = N) (src dst : Slice T) (extra : ℕ)
+    (required : Std.Usize) (hreq : required.val = Ls.localLen * extra)
+    (hsrc : required.val ≤ src.length) (hdst : required.val ≤ dst.length) :
+    ∃ counter' dst', fused_copy inst local_len summary.rank ext' ss' ds' summary.src_unit_axis
+        counter src dst required = ok (counter', dst') ∧
+      dst'.val = writeAll src.val dst.val
+        (if required.val = 0 ∨ Ls.localLen = 0 then []
+        else if summary.rank.val ≤ 1 then runWrites 0 0 required.val
+        else (List.range (required.val / Ls.localLen)).flatMap fun b =>
+          if (vals ss')[0]! = 1 then
+            (fusedOffsetPairs (odoAxes (vals ext') (vals ss') (vals ds') 1 1
+              (summary.rank.val - 1))).flatMap fun p =>
+              runsAt (vals ext')[0]! (vals ext')[1]! (vals ss')[1]! (vals ds')[1]!
+                (b * Ls.localLen + p.1) (b * Ls.localLen + p.2)
+          else
+            (fusedOffsetPairs (odoAxes (vals ext') (vals ss') (vals ds')
+              (summary.src_unit_axis.getD 0#usize).val 1 (summary.rank.val - 1))).flatMap fun p =>
+              (obliviousVisit 0 (vals ext')[(summary.src_unit_axis.getD 0#usize).val]! 0
+                (vals ext')[0]!).map fun rc =>
+                  strided2dOffsets (b * Ls.localLen + p.1) (b * Ls.localLen + p.2) (vals ss')[0]!
+                    (vals ds')[(summary.src_unit_axis.getD 0#usize).val]! rc.1 rc.2) := by
+  obtain ⟨counter', dst', hcall, -, hw, -⟩ := fused_copy_refines hclone Ls Ld hbox hmax local_len
+      hlen summary ext' ss' ds' hplan counter hcounter src dst extra required hreq hsrc hdst
+  exact ⟨counter', dst', hcall, hw⟩
 
-/-- Panic freedom on every input; `scratch` keeps its length. -/
-theorem local_transpose_offsets_total (linear local_len : Std.Usize)
-    (logical_shape source_perm dest_perm source_shape_memory dest_shape_memory
-      scratch : Slice Std.Usize) :
-    ∃ res scratch', local_transpose_offsets linear local_len logical_shape source_perm dest_perm
-        source_shape_memory dest_shape_memory scratch = ok (res, scratch') ∧
-      scratch'.length = scratch.length := by
-  by_cases hl : source_perm.length = logical_shape.length ∧
-      dest_perm.length = logical_shape.length ∧
-      source_shape_memory.length = logical_shape.length ∧
-      dest_shape_memory.length = logical_shape.length ∧ scratch.length = logical_shape.length
-  · obtain ⟨h1, h2, h3, h4, h5⟩ := hl
-    by_cases hL : local_len.val = 0
-    · exact ⟨_, _, local_transpose_offsets_invalid linear local_len _ _ _ _ _ _ h1 h2 h3 h4 h5
-        (Or.inl hL), rfl⟩
-    obtain ⟨⟨res, sc⟩, hr, hlen, -⟩ :=
-      wp_spec_to_exists (pd_main_spec linear local_len _ _ _ _ _ _ h1 h2 h3 h4 h5 hL)
-    exact ⟨res, sc, hr, hlen⟩
-  · exact ⟨_, _, local_transpose_offsets_length_mismatch linear local_len _ _ _ _ _ _ hl, rfl⟩
-
-/-- **The local transpose offsets.** Under the plan invariants of two layouts over the same box,
-element `linear` decodes to the local coordinate `coord` and maps to that coordinate's storage
-offset in each layout, inside extra block `linear / local_len`. -/
-theorem local_transpose_offsets_refines_spec {N : ℕ} (linear local_len : Std.Usize)
-    (logical_shape source_perm dest_perm source_shape_memory dest_shape_memory
-      scratch : Slice Std.Usize) (Ls Ld : Layout N) (extra : ℕ) (hbox : SameBox Ls Ld)
-    (hshape : vals logical_shape = List.ofFn Ls.ext) (hlen : local_len.val = Ls.localLen)
-    (hpos : 0 < Ls.localLen) (hlin : linear.val < Ls.localLen * extra)
-    (hmax : Ls.localLen * extra ≤ Usize.max)
-    (hsp : vals source_perm = permVals Ls.perm) (hdp : vals dest_perm = permVals Ld.perm)
-    (hsm : vals source_shape_memory = List.ofFn Ls.memExt)
-    (hdm : vals dest_shape_memory = List.ofFn Ld.memExt) (hscratch : scratch.length = N) :
-    ∃ s d scratch', local_transpose_offsets linear local_len logical_shape source_perm dest_perm
-        source_shape_memory dest_shape_memory scratch = ok (.Ok (s, d), scratch') ∧
-      vals scratch' = List.ofFn (decodeCoord Ls (linear.val % Ls.localLen)) ∧
-      s.val = linear.val / Ls.localLen * Ls.localLen +
-        Ls.off (fun a => Ls.lo a + decodeCoord Ls (linear.val % Ls.localLen) a) ∧
-      d.val = linear.val / Ls.localLen * Ls.localLen +
-        Ld.off (fun a => Ld.lo a + decodeCoord Ls (linear.val % Ls.localLen) a) := by
-  have hlenOf (s : Slice Std.Usize) (l : List ℕ) (h : vals s = l) : s.length = l.length := by
-    rw [← vals_length, h]
-  have hN : logical_shape.length = N := by rw [hlenOf _ _ hshape, List.length_ofFn]
-  have h1 : source_perm.length = logical_shape.length := by
-    rw [hlenOf _ _ hsp, hN, permVals, List.length_ofFn]
-  have h2 : dest_perm.length = logical_shape.length := by
-    rw [hlenOf _ _ hdp, hN, permVals, List.length_ofFn]
-  have h3 : source_shape_memory.length = logical_shape.length := by
-    rw [hlenOf _ _ hsm, hN, List.length_ofFn]
-  have h4 : dest_shape_memory.length = logical_shape.length := by
-    rw [hlenOf _ _ hdm, hN, List.length_ofFn]
-  have h5 : scratch.length = logical_shape.length := by rw [hscratch, hN]
-  have hL : local_len.val ≠ 0 := by omega
-  have hext : ∀ a, 0 < Ls.ext a := Layout.ext_pos Ls hpos
-  have hdl : ∀ a, decodeCoord Ls (linear.val % Ls.localLen) a < Ls.ext a :=
-    finColDecode_lt N Ls.ext hext _ (Nat.mod_lt _ hpos)
-  have hdec : colMajorDecode (vals logical_shape) (linear.val % local_len.val) =
-      List.ofFn (decodeCoord Ls (linear.val % Ls.localLen)) := by
-    rw [hshape, hlen, ← ofFn_finColDecode]; rfl
-  have hVS : pd_pv (List.ofFn (decodeCoord Ls (linear.val % Ls.localLen))) (vals source_perm) =
-      List.ofFn (fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p)) := by
-    rw [hsp, pd_pv_ofFn]
-  have hVD : pd_pv (List.ofFn (decodeCoord Ls (linear.val % Ls.localLen))) (vals dest_perm) =
-      List.ofFn (fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ld.perm p)) := by
-    rw [hdp, pd_pv_ofFn]
-  have hbS : ∀ p, decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p) < Ls.memExt p :=
-    fun p => hdl _
-  have hbD : ∀ p, decodeCoord Ls (linear.val % Ls.localLen) (Ld.perm p) < Ld.memExt p :=
-    fun p => by rw [Layout.memExt, ← hbox.ext_eq]; exact hdl _
-  have hcS : colMajorOffset (vals source_shape_memory)
-      (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p)) =
-      Ls.off (fun a => Ls.lo a + decodeCoord Ls (linear.val % Ls.localLen) a) := by
-    rw [hsm, ← finColOff_eq_colMajorOffset, pd_off]
-  have hcD : colMajorOffset (vals dest_shape_memory)
-      (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ld.perm p)) =
-      Ld.off (fun a => Ld.lo a + decodeCoord Ls (linear.val % Ls.localLen) a) := by
-    rw [hdm, ← finColOff_eq_colMajorOffset, pd_off]
-  have hpS : (vals source_shape_memory).prod = Ls.localLen := by
-    rw [hsm, List.prod_ofFn, ← Layout.localLen_eq_memProd]
-  have hpD : (vals dest_shape_memory).prod = Ls.localLen := by
-    rw [hdm, List.prod_ofFn, ← Layout.localLen_eq_memProd, ← hbox.localLen_eq]
-  have hFS : List.Forall₂ (· < ·)
-      (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ls.perm p))
-      (vals source_shape_memory) := by
-    rw [hsm]; exact (forall₂_ofFn _ _).mpr hbS
-  have hFD : List.Forall₂ (· < ·)
-      (List.ofFn fun p => decodeCoord Ls (linear.val % Ls.localLen) (Ld.perm p))
-      (vals dest_shape_memory) := by
-    rw [hdm]; exact (forall₂_ofFn _ _).mpr hbD
-  have hltS := colMajorOffset_lt_prod _ _ hFS
-  have hltD := colMajorOffset_lt_prod _ _ hFD
-  rw [hcS, hpS] at hltS
-  rw [hcD, hpD] at hltD
-  have hextra : linear.val / Ls.localLen + 1 ≤ extra :=
-    (Nat.div_lt_iff_lt_mul hpos).2 (by rwa [Nat.mul_comm])
-  have hblk : linear.val / Ls.localLen * Ls.localLen + Ls.localLen ≤ Usize.max := by
-    have := Nat.mul_le_mul_right Ls.localLen hextra
-    rw [Nat.add_one_mul, Nat.mul_comm extra] at this
-    omega
-  have hgood : pd_good linear.val local_len.val (vals logical_shape) (vals source_perm)
-      (vals dest_perm) (vals source_shape_memory) (vals dest_shape_memory) := by
-    unfold pd_good
-    rw [hdec, hVS, hVD, hcS, hcD, hpS, hpD, hlen]
-    refine ⟨fun i hi => ?_, hFS, by omega, hFD, by omega, by omega, by omega⟩
-    · rw [hshape, List.length_ofFn] at hi
-      unfold pd_bad
-      rw [hshape, hsp, hdp, List.length_ofFn, permVals, permVals, List.getElem!_ofFn _ _ hi,
-        List.getElem!_ofFn _ _ hi, List.getElem!_ofFn _ _ hi]
-      have := hext ⟨i, hi⟩
-      have := (Ls.perm ⟨i, hi⟩).isLt
-      have := (Ld.perm ⟨i, hi⟩).isLt
-      omega
-  obtain ⟨⟨res, sc⟩, hr, -, -, hp⟩ :=
-    wp_spec_to_exists (pd_main_spec linear local_len _ _ _ _ _ _ h1 h2 h3 h4 h5 hL)
-  obtain ⟨s, d, hres, hvsc, hs, hd⟩ := hp hgood
-  dsimp only at hres hvsc
-  subst hres
-  refine ⟨s, d, sc, hr, ?_, ?_, ?_⟩
-  · rw [hvsc, hdec]
-  · rw [hs, hdec, hVS, hcS, hlen]
-  · rw [hd, hdec, hVD, hcD, hlen]
-
-/-- The same result as `Algorithm.Array.Transpose.LayoutAndLocal.localIndex`, the modeled `logical_offsets`. -/
-theorem local_transpose_offsets_localIndex {N : ℕ} (linear local_len : Std.Usize)
-    (logical_shape source_perm dest_perm source_shape_memory dest_shape_memory
-      scratch : Slice Std.Usize) (Ls Ld : Layout N) (extra : ℕ) (hbox : SameBox Ls Ld)
-    (hshape : vals logical_shape = List.ofFn Ls.ext) (hlen : local_len.val = Ls.localLen)
-    (hpos : 0 < Ls.localLen) (hlin : linear.val < Ls.localLen * extra)
-    (hmax : Ls.localLen * extra ≤ Usize.max)
-    (hsp : vals source_perm = permVals Ls.perm) (hdp : vals dest_perm = permVals Ld.perm)
-    (hsm : vals source_shape_memory = List.ofFn Ls.memExt)
-    (hdm : vals dest_shape_memory = List.ofFn Ld.memExt) (hscratch : scratch.length = N) :
-    ∃ s d scratch', local_transpose_offsets linear local_len logical_shape source_perm dest_perm
-        source_shape_memory dest_shape_memory scratch = ok (.Ok (s, d), scratch') ∧
-      s.val = localIndex Ls Ls extra linear.val ∧ d.val = localIndex Ls Ld extra linear.val := by
-  obtain ⟨s, d, sc, hr, -, hs, hd⟩ := local_transpose_offsets_refines_spec linear local_len
-    logical_shape source_perm dest_perm source_shape_memory dest_shape_memory scratch Ls Ld extra
-    hbox hshape hlen hpos hlin hmax hsp hdp hsm hdm hscratch
-  exact ⟨s, d, sc, hr, by rw [hs, pd_off, finColOff_eq_finColMajor]; rfl,
-    by rw [hd, pd_off, finColOff_eq_finColMajor, localIndex, ← hbox.localLen_eq]⟩
-
-end PartD
+end Copy
 
 end PencilSpec.Impl.Array.Transpose.LocalTranspose
