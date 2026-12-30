@@ -39,11 +39,12 @@ def size (r : Region N) : ℕ := ∏ a, r.ext a
 /-- The coordinates of the region. -/
 def toSet (r : Region N) : Set (Fin N → ℕ) := {g | ∀ a, r.lo a ≤ g a ∧ g a < r.hi a}
 
-/-- `intersect_ranges`: the per-axis intersection. Rust normalizes an empty intersection to
-`start..start`; both forms denote the empty set. -/
+/-- `intersect_ranges`: the per-axis intersection, with an empty intersection normalized to
+`start..start` as Rust stores it. -/
 def inter (r₁ r₂ : Region N) : Region N where
   lo a := max (r₁.lo a) (r₂.lo a)
-  hi a := min (r₁.hi a) (r₂.hi a)
+  hi a := if max (r₁.lo a) (r₂.lo a) < min (r₁.hi a) (r₂.hi a) then min (r₁.hi a) (r₂.hi a)
+    else max (r₁.lo a) (r₂.lo a)
 
 /-- The local layout of one region with a given axis permutation. -/
 def layout (r : Region N) (perm : Equiv.Perm (Fin N)) : Layout N where
@@ -61,14 +62,14 @@ def payloadCoord (r : Region N) (s : ℕ) : Fin N → ℕ :=
 
 theorem mem_inter_iff (r₁ r₂ : Region N) (g : Fin N → ℕ) :
     g ∈ (r₁.inter r₂).toSet ↔ g ∈ r₁.toSet ∧ g ∈ r₂.toSet := by
+  simp only [toSet, inter, Set.mem_setOf_eq]
   constructor
-  · rintro h
-    exact ⟨fun a => ⟨le_trans (le_max_left _ _) (h a).1,
-        lt_of_lt_of_le (h a).2 (min_le_left _ _)⟩,
-      fun a => ⟨le_trans (le_max_right _ _) (h a).1,
-        lt_of_lt_of_le (h a).2 (min_le_right _ _)⟩⟩
+  · intro h
+    refine ⟨fun a => ?_, fun a => ?_⟩ <;> have := h a <;> split_ifs at this <;> omega
   · rintro ⟨h₁, h₂⟩ a
-    exact ⟨max_le (h₁ a).1 (h₂ a).1, lt_min (h₁ a).2 (h₂ a).2⟩
+    have := h₁ a
+    have := h₂ a
+    split_ifs <;> omega
 
 /-- The region's block layout with the identity permutation has the region's size. -/
 theorem size_eq_localLen (r : Region N) :

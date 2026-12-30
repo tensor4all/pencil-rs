@@ -421,7 +421,8 @@ theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.
 
 /-- `pack_source`: the send buffer up to its required length. Out of place the self send segment
 is skipped and stays stale (`skip_self = true`); in place it is packed because the self copy reads
-the packed bytes (`alltoallv_transpose.rs:103-110`, `point_to_point_transpose.rs:199-208`). -/
+the packed bytes (`AllToAllvTransposePlan::execute_in_place_impl`,
+`PointToPointTransposePlan::execute_in_place_with_callback`). -/
 noncomputable def pack (before : Fin k → RankState α) (r : Fin k) (d : Buffers α) : Buffers α :=
   { d with send := fun i =>
       if hi : i < sendLen T.source T.destination T.axis (T.coords r) T.extra then
@@ -472,6 +473,21 @@ theorem pack_self_out_of_place (before : Fin k → RankState α) (r : Fin k) (d 
   simp only [pack, h]
   rw [dite_eq_left hi]
   simp [PeerSlot.peerEquiv_symm_index, self]
+
+/-- In both modes, every peer send segment but the self one is packed. -/
+theorem pack_peer (before : Fin k → RankState α) (r : Fin k) (d : Buffers α)
+    (w : PeerSlot (T.source.parts T.axis) T.extra
+      (sendSize T.source T.destination T.axis (T.coords r)))
+    (peer : w.1.val ≠ T.coords r T.axis) :
+    (T.pack before r d).send (PeerSlot.index w) =
+      sendBuffer T.source T.destination T.axis (T.coords r) T.extra (T.sources before)
+        (PeerSlot.peerEquiv _ _ _ w) := by
+  have hi : PeerSlot.index w < sendLen T.source T.destination T.axis (T.coords r) T.extra :=
+    PeerSlot.index_lt_len w
+  simp only [pack]
+  rw [dite_eq_left hi]
+  simp [PeerSlot.peerEquiv_symm_index, peer]
+  rfl
 
 theorem exchange_receive_self (before : Fin k → RankState α) (r : Fin k) (d : Buffers α)
     (i : ℕ) (hi : i < recvLen T.source T.destination T.axis (T.coords r) T.extra)

@@ -52,7 +52,11 @@ fn axis_error<const N: usize>(error: TransposeKernelError) -> AxisError {
         TransposeKernelError::InvalidDecompositionRank
         | TransposeKernelError::CountOverflow
         | TransposeKernelError::PreparationFailed
-        | TransposeKernelError::LengthMismatch => {
+        | TransposeKernelError::LengthMismatch
+        | TransposeKernelError::SourceLayoutMismatch
+        | TransposeKernelError::DestinationLayoutMismatch
+        | TransposeKernelError::ExtraShapeMismatch
+        | TransposeKernelError::WorkspaceTooSmall { .. } => {
             unreachable!("axis validation reports only out-of-bounds and duplicate axes")
         }
     }

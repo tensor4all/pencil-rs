@@ -140,12 +140,18 @@ theorem lo_lt_hi_of_mem {N : ℕ} (r : Region N) {g : Fin N → ℕ} (hg : g ∈
 /-- An intersection region passes the preflight against the left box. -/
 theorem preflight_inter_left {N : ℕ} (R R' : Region N) (perm : Equiv.Perm (Fin N))
     (hne : ∀ a, (R.inter R').lo a < (R.inter R').hi a) : Preflight (R.layout perm) (R.inter R') :=
-  ⟨fun _ => le_max_left _ _, fun _ => min_le_left _ _, hne⟩
+  ⟨fun _ => le_max_left _ _, fun a => by
+    have := hne a
+    simp only [Region.inter, Region.layout] at this ⊢
+    split_ifs at this ⊢ <;> omega, hne⟩
 
 /-- An intersection region passes the preflight against the right box. -/
 theorem preflight_inter_right {N : ℕ} (R R' : Region N) (perm : Equiv.Perm (Fin N))
     (hne : ∀ a, (R.inter R').lo a < (R.inter R').hi a) : Preflight (R'.layout perm) (R.inter R') :=
-  ⟨fun _ => le_max_right _ _, fun _ => min_le_right _ _, hne⟩
+  ⟨fun _ => le_max_right _ _, fun a => by
+    have := hne a
+    simp only [Region.inter, Region.layout] at this ⊢
+    split_ifs at this ⊢ <;> omega, hne⟩
 
 section Pencil
 
