@@ -440,19 +440,25 @@ theorem callback_witness (src : (Fin 1 → ℕ) → ℕ → ℕ) :
 
 /-- Rank 0's self segments are nonempty. With distinct workspace sentinels (send `777`, receive
 `888`), out of place the self send segment keeps its sentinel and in place it holds the packed
-value; the self receive segment keeps its sentinel in both modes. -/
+value; the peer send segment holds the packed value and the self receive segment keeps its sentinel
+in both modes. -/
 theorem workspace_sentinels (mode : TransportMode) (inPlace : Bool) :
     let T := setting mode inPlace fun _ => true
     let d : Buffers ℕ := ⟨fun _ => 0, fun _ => 0, some 7, fun _ => 777, fun _ => 888⟩
     let wS : PeerSlot 2 2 (sendSize (pencil 1) (pencil 0) 0 fun _ => 0) :=
       ⟨⟨0, by decide⟩, ⟨0, by decide⟩, ⟨0, by decide⟩⟩
+    let wP : PeerSlot 2 2 (sendSize (pencil 1) (pencil 0) 0 fun _ => 0) :=
+      ⟨⟨1, by decide⟩, ⟨0, by decide⟩, ⟨0, by decide⟩⟩
     let wR : PeerSlot 2 2 (recvSize (pencil 1) (pencil 0) 0 fun _ => 0) :=
       ⟨⟨0, by decide⟩, ⟨0, by decide⟩, ⟨0, by decide⟩⟩
     (T.pack before 0 d).send wS.index = (if inPlace then sendBuffer (pencil 1) (pencil 0) 0
       (fun _ => 0) 2 (T.sources before) (PeerSlot.peerEquiv _ _ _ wS) else 777) ∧
+    (T.pack before 0 d).send wP.index = sendBuffer (pencil 1) (pencil 0) 0 (fun _ => 0) 2
+      (T.sources before) (PeerSlot.peerEquiv _ _ _ wP) ∧
     (T.exchange before 0 (T.pack before 0 d)).receive wR.index = 888 := by
-  intro T d wS wR
-  refine ⟨?_, T.exchange_receive_self before 0 _ _ (PeerSlot.index_lt_len wR) ?_⟩
+  intro T d wS wP wR
+  refine ⟨?_, T.pack_peer before 0 d wP fun h => Nat.one_ne_zero h,
+    T.exchange_receive_self before 0 _ _ (PeerSlot.index_lt_len wR) ?_⟩
   · cases inPlace
     · exact T.pack_self_out_of_place before 0 d rfl wS rfl
     · exact T.pack_in_place before 0 d rfl wS
