@@ -1465,3 +1465,196 @@ pub fn first_incompatible<C: MemberCompatibility>(members: &C, count: usize) -> 
     }
     u64::MAX
 }
+
+// #445 PR 8e1: the allgather total, the gathered-chunk comparison, the primary descriptor, the
+// descriptor operation of `write_mpi`/`read_mpi` and the collection member comparison.
+
+/// Why `allgather_total` rejects a per-rank length.
+pub enum AllgatherLimitError {
+    /// The total does not fit `u64`.
+    Overflow,
+    /// The total is above `MAX_ALLGATHER_BYTES`.
+    Limit,
+}
+
+pub const MAX_ALLGATHER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The bytes an allgather of `len` bytes from each of `ranks` ranks receives.
+pub fn allgather_total(len: usize, ranks: u64) -> Result<usize, AllgatherLimitError> {
+    match (len as u64).checked_mul(ranks) {
+        Some(total) => {
+            if total <= MAX_ALLGATHER_BYTES {
+                Ok(total as usize)
+            } else {
+                Err(AllgatherLimitError::Limit)
+            }
+        }
+        None => Err(AllgatherLimitError::Overflow),
+    }
+}
+
+// Callers keep `at + bytes.len() <= gathered.len()`; the checked subslice drops
+// the per-byte bounds checks.
+fn chunk_equal(gathered: &[u8], at: usize, bytes: &[u8]) -> bool {
+    let chunk = &gathered[at..at + bytes.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        if chunk[i] != bytes[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `gathered.chunks_exact(bytes.len()).all(|chunk| chunk == bytes)`: every whole chunk equals the
+/// non-empty `bytes`; a partial last chunk is ignored.
+pub fn gathered_chunks_equal(gathered: &[u8], bytes: &[u8]) -> bool {
+    let count = gathered.len() / bytes.len();
+    let mut chunk = 0;
+    while chunk < count {
+        if !chunk_equal(gathered, chunk * bytes.len(), bytes) {
+            return false;
+        }
+        chunk += 1;
+    }
+    true
+}
+
+/// Why `write_primary_descriptor` rejects a call.
+pub enum PrimaryDescriptorError {
+    /// The path contains a NUL byte.
+    InvalidPath,
+    /// The descriptor does not fit the buffer.
+    SizeLimit,
+}
+
+pub const IO_NAMESPACE: u64 = 0x494f_0000;
+
+/// `Descriptor::push_bytes`: appends `src` after the first `len` bytes of `out`, or `SizeLimit`
+/// when it does not fit.
+pub fn primary_descriptor_push(
+    out: &mut [u8],
+    len: usize,
+    src: &[u8],
+) -> Result<usize, PrimaryDescriptorError> {
+    match len.checked_add(src.len()) {
+        Some(end) => {
+            if end <= out.len() {
+                Ok(put_bytes(out, len, src))
+            } else {
+                Err(PrimaryDescriptorError::SizeLimit)
+            }
+        }
+        None => Err(PrimaryDescriptorError::SizeLimit),
+    }
+}
+
+fn primary_push_words(
+    out: &mut [u8],
+    len: usize,
+    values: &[u64],
+) -> Result<usize, PrimaryDescriptorError> {
+    let mut len = len;
+    let mut i = 0;
+    while i < values.len() {
+        len = primary_descriptor_push(out, len, &values[i].to_le_bytes())?;
+        i += 1;
+    }
+    Ok(len)
+}
+
+fn primary_push_usizes(
+    out: &mut [u8],
+    len: usize,
+    values: &[usize],
+) -> Result<usize, PrimaryDescriptorError> {
+    let mut len = len;
+    let mut i = 0;
+    while i < values.len() {
+        len = primary_descriptor_push(out, len, &(values[i] as u64).to_le_bytes())?;
+        i += 1;
+    }
+    Ok(len)
+}
+
+/// `build_descriptor` after `path_bytes`: writes from byte 0 of `out` the namespace, operation,
+/// format version, spatial rank, topology rank, type code, width and extra rank, then the shape,
+/// extra shape, process grid, decomposition and permutation, then the path length (each a
+/// little-endian `u64`), then the path. Returns the length; `InvalidPath` for a path with a NUL
+/// byte, `SizeLimit` at the first field that does not fit `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_primary_descriptor(
+    out: &mut [u8],
+    path: &[u8],
+    operation: u64,
+    shape: &[usize],
+    extra: &[usize],
+    grid: &[usize],
+    decomposition: &[usize],
+    permutation: &[usize],
+    type_code: u64,
+    width: usize,
+) -> Result<usize, PrimaryDescriptorError> {
+    if contains_nul_u8(path) {
+        return Err(PrimaryDescriptorError::InvalidPath);
+    }
+    let header = [
+        IO_NAMESPACE,
+        operation,
+        FORMAT_VERSION,
+        shape.len() as u64,
+        grid.len() as u64,
+        type_code,
+        width as u64,
+        extra.len() as u64,
+    ];
+    let mut len = primary_push_words(out, 0, &header)?;
+    len = primary_push_usizes(out, len, shape)?;
+    len = primary_push_usizes(out, len, extra)?;
+    len = primary_push_usizes(out, len, grid)?;
+    len = primary_push_usizes(out, len, decomposition)?;
+    len = primary_push_usizes(out, len, permutation)?;
+    len = primary_descriptor_push(out, len, &(path.len() as u64).to_le_bytes())?;
+    primary_descriptor_push(out, len, path)
+}
+
+/// The descriptor operation of `write_mpi_inner` (`write`) and `read_mpi_inner`: 1 and 2, or 41
+/// and 42 with options.
+pub fn mpi_call_operation(write: bool, options: bool) -> u64 {
+    if write {
+        if options { 41 } else { 1 }
+    } else if options {
+        42
+    } else {
+        2
+    }
+}
+
+fn usizes_equal(left: &[usize], right: &[usize]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// `prepare_metadata`'s comparison of one collection member with member zero: the caller's
+/// communicator handle (`same_communicator`), `Pencil::same_layout` (`same_layout`), the extra
+/// shape and the local length.
+pub fn member_compatible(
+    same_communicator: bool,
+    same_layout: bool,
+    first_extra: &[usize],
+    extra: &[usize],
+    first_len: usize,
+    len: usize,
+) -> bool {
+    same_communicator && same_layout && usizes_equal(first_extra, extra) && first_len == len
+}
