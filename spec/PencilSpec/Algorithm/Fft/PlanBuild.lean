@@ -1363,4 +1363,28 @@ theorem buildCore_transition_error [NeZero n] [NeZero N] (calls : Fin n → Call
       checkGates_error_of_first calls res r (transitionEvents_pairwise _ _) hmem hbad (good _)]
     rfl
 
+/-! ## The stored descriptor is never empty (F9(b)) -/
+
+/-- `build_descriptor` writes `2N + M + |extra| + 13` words (`descriptor_len`): the shape, the
+grid, the extra rank and extents, the scalar width, one word per axis and eleven trailing
+words. -/
+theorem descriptor_words_length (c : Call N M) (q : Request N) (b : Provider) :
+    (descriptor c q b).words.length = 2 * N + M + c.extra.length + 13 := by
+  have hb : (backendWords b).length = 3 := by cases b <;> rfl
+  simp only [descriptor, DescriptorFields.words, List.length_append, List.length_ofFn,
+    List.length_cons, hb, List.length_nil]
+  omega
+
+/-- **F9(b).** The descriptor every successful `build_core` stores, and `begin_run` later agrees
+on, has `2N + M + |extra| + 13 ≥ 13` words, so `fusedDescriptorAndPreflight`'s `0 < len` holds
+for it without an empty-descriptor branch. -/
+theorem buildCore_descriptor_length [NeZero n] [NeZero N] (calls : Fin n → Call N M)
+    (res : Resources n) (r : Fin n) {q : Request N} {parts : RouteParts N M}
+    {d : DescriptorFields} {b : Provider} (h : buildCore calls res r = .ok (q, parts, d, b)) :
+    d.words.length = 2 * N + M + (calls r).extra.length + 13 ∧ 0 < d.words.length := by
+  obtain ⟨-, -, -, b', -, hd, rfl⟩ := (buildCore_ok_iff calls res r q parts d b).1 h
+  subst hd
+  rw [descriptor_words_length]
+  omega
+
 end PencilSpec.Algorithm.Fft.PlanBuild
