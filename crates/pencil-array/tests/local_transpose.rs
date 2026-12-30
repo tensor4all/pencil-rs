@@ -2,7 +2,7 @@
 mod grid_2d_3d;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind},
     rc::Rc,
     sync::Arc,
@@ -79,6 +79,82 @@ impl Drop for PanicDrop {
     }
 }
 
+thread_local! {
+    static CLONE_FROM_TRACE: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Element whose `clone_from` records `(source value, destination value)` in call order.
+#[derive(Debug)]
+struct Traced(usize);
+
+impl Clone for Traced {
+    fn clone(&self) -> Self {
+        Self(self.0)
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        CLONE_FROM_TRACE.with(|trace| trace.borrow_mut().push((source.0, self.0)));
+        self.0 = source.0;
+    }
+}
+
+/// The cells of `[r0, r0 + dr) x [c0, c0 + dc)` in `Oblivious.obliviousVisit` order: the longer
+/// side (rows on a tie) is halved until both sides are at most 16, then cells go row by row.
+fn oblivious_visit(r0: usize, dr: usize, c0: usize, dc: usize, cells: &mut Vec<(usize, usize)>) {
+    if dr <= 16 && dc <= 16 {
+        cells.extend((r0..r0 + dr).flat_map(|r| (c0..c0 + dc).map(move |c| (r, c))));
+    } else if dr >= dc {
+        oblivious_visit(r0, dr / 2, c0, dc, cells);
+        oblivious_visit(r0 + dr / 2, dr - dr / 2, c0, dc, cells);
+    } else {
+        oblivious_visit(r0, dr, c0, dc / 2, cells);
+        oblivious_visit(r0, dr, c0 + dc / 2, dc - dc / 2, cells);
+    }
+}
+
+/// Checks that `execute_views` of a local `rows x cols` transpose clones its elements in
+/// `obliviousVisit` order, each cell `(r, c)` from source offset `r + c * rows` into destination
+/// offset `r * cols + c` (`strided2dOffsets`).
+fn check_clone_from_order(
+    topology: &Arc<MpiTopology<1>>,
+    world_size: usize,
+    [rows, cols]: [usize; 2],
+    failures: &mut Vec<String>,
+) {
+    let source = Pencil::<2, 1>::new(Arc::clone(topology), [rows * world_size, cols], [0]).unwrap();
+    let destination = source
+        .with_permutation(AxisPermutation::new([1, 0]).unwrap())
+        .unwrap();
+    let plan = LocalTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
+    let len = rows * cols;
+    let input = PencilArray::from_vec(source, ExtraShape::scalar(), (0..len).map(Traced).collect())
+        .unwrap();
+    let mut output = PencilArray::from_vec(
+        destination,
+        ExtraShape::scalar(),
+        (0..len).map(|d| Traced(len + d)).collect(),
+    )
+    .unwrap();
+    CLONE_FROM_TRACE.with(|trace| trace.borrow_mut().clear());
+    let run = catch_unwind(AssertUnwindSafe(|| {
+        plan.execute_views(input.view(), output.view_mut()).unwrap();
+    }));
+    let recorded = CLONE_FROM_TRACE.with(|trace| trace.take());
+    let mut cells = Vec::new();
+    oblivious_visit(0, rows, 0, cols, &mut cells);
+    let expected: Vec<(usize, usize)> = cells
+        .iter()
+        .map(|&(r, c)| (r + c * rows, len + r * cols + c))
+        .collect();
+    if run.is_err() || recorded != expected {
+        let first = recorded.iter().zip(&expected).position(|(a, b)| a != b);
+        failures.push(format!(
+            "views clone_from order {rows}x{cols}: first difference at {first:?} of {}",
+            expected.len()
+        ));
+    }
+}
+
 fn assert_active_layout<T, const N: usize, const M: usize>(
     array: &ManyPencilArray<T, N, M>,
     pencil: &Pencil<N, M>,
@@ -119,6 +195,93 @@ fn values<T>(items: &[T], value: impl Fn(&T) -> usize) -> Vec<usize> {
     items.iter().map(value).collect()
 }
 
+/// Storage offset of the local logical index `logical` in `pencil`'s memory order.
+fn memory_offset<const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+    logical: [usize; N],
+) -> usize {
+    let shape = pencil.local_shape_memory();
+    let axes = pencil.permutation().axes();
+    (0..N)
+        .rev()
+        .fold(0, |offset, p| offset * shape[p] + logical[axes[p].index()])
+}
+
+/// Checks `execute_views` and `execute_in_place` against a coordinate reference for every pair
+/// of permutations of `shape`: runs of a contiguous leading axis, tiles with and without the
+/// explicit stack (sides above and below 16), the plain copy of equal layouts, and two extra
+/// blocks. Each entry runs on its own, so a broken kernel is reported once per entry it breaks.
+fn check_fused_copy_reference<const N: usize>(
+    topology: &Arc<MpiTopology<1>>,
+    shape: [usize; N],
+    perms: &[[usize; N]],
+    failures: &mut Vec<String>,
+) {
+    let extra = ExtraShape::new([2]).unwrap();
+    for &src_axes in perms {
+        for &dst_axes in perms {
+            let base = Pencil::<N, 1>::new(Arc::clone(topology), shape, [0]).unwrap();
+            let source = base
+                .with_permutation(AxisPermutation::new(src_axes).unwrap())
+                .unwrap();
+            let destination = base
+                .with_permutation(AxisPermutation::new(dst_axes).unwrap())
+                .unwrap();
+            let local_len = source.local_len();
+            let logical_shape = source.local_shape_logical();
+            let values: Vec<u64> = (0..2 * local_len as u64).map(|v| v * 7 + 3).collect();
+            let mut expected = vec![0_u64; 2 * local_len];
+            for block in 0..2 {
+                for linear in 0..local_len {
+                    let mut rest = linear;
+                    let logical: [usize; N] = std::array::from_fn(|a| {
+                        let index = rest % logical_shape[a];
+                        rest /= logical_shape[a];
+                        index
+                    });
+                    expected[block * local_len + memory_offset(&destination, logical)] =
+                        values[block * local_len + memory_offset(&source, logical)];
+                }
+            }
+            let plan =
+                LocalTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
+            let views = catch_unwind(AssertUnwindSafe(|| {
+                let input =
+                    PencilArray::from_vec(Arc::clone(&source), extra.clone(), values.clone())
+                        .unwrap();
+                let mut output =
+                    PencilArray::from_elem(Arc::clone(&destination), extra.clone(), 0_u64).unwrap();
+                plan.execute_views(input.view(), output.view_mut()).unwrap();
+                output.as_slice().to_vec()
+            }));
+            let in_place = catch_unwind(AssertUnwindSafe(|| {
+                let registry = if src_axes == dst_axes {
+                    vec![Arc::clone(&source)]
+                } else {
+                    vec![Arc::clone(&source), Arc::clone(&destination)]
+                };
+                let mut many =
+                    ManyPencilArray::from_vec(registry, 0, extra.clone(), values.clone()).unwrap();
+                let mut scratch = Vec::with_capacity(2 * local_len);
+                plan.execute_in_place(&mut many, &mut scratch).unwrap();
+                many.active_view().unwrap().as_slice().to_vec()
+            }));
+            for (entry, result) in [("views", views), ("in place", in_place)] {
+                let failure = match result {
+                    Ok(actual) if actual == expected => continue,
+                    Ok(_) => "wrong values".to_string(),
+                    Err(payload) => payload
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| payload.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default(),
+                };
+                failures.push(format!("{entry} {src_axes:?} -> {dst_axes:?}: {failure}"));
+            }
+        }
+    }
+}
+
 #[test]
 fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     let universe = mpi::initialize().expect("MPI initialization failed");
@@ -134,6 +297,42 @@ fn local_transpose_covers_layouts_shapes_validation_and_panics() {
     // Keep every topology constructor in the same order on every rank.
     let topology_1d_other = MpiTopology::<1>::new(&world, [world_size]).unwrap();
     let topology_2d = MpiTopology::<2>::new(&world, grid_2d).unwrap();
+
+    let perms_3d = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    // Kernel panics are collected per entry and reported by the assertion below.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut failures = Vec::new();
+    let f = &mut failures;
+    check_fused_copy_reference(&topology_1d, [33 * world_size, 35, 3], &perms_3d, f);
+    check_fused_copy_reference(&topology_1d, [17 * world_size, 16, 2], &perms_3d, f);
+    check_fused_copy_reference(&topology_1d, [5 * world_size, 7, 3], &perms_3d, f);
+    check_fused_copy_reference(&topology_1d, [1000 * world_size, 3], &[[0, 1], [1, 0]], f);
+    check_fused_copy_reference(
+        &topology_1d,
+        [3 * world_size, 4, 5, 2],
+        &[[0, 1, 2, 3], [2, 0, 3, 1], [1, 3, 0, 2], [3, 2, 1, 0]],
+        f,
+    );
+    // Split ties, row and column splits, odd halves and the narrow single-leaf tile.
+    for shape in [[32, 32], [24, 40], [35, 33], [40, 16]] {
+        check_clone_from_order(&topology_1d, world_size, shape, f);
+    }
+    std::panic::set_hook(hook);
+    let failed = |entry: &str| failures.iter().filter(|f| f.starts_with(entry)).count();
+    assert!(
+        failures.is_empty(),
+        "fused copy differs from the reference: views {} in place {}: {failures:?}",
+        failed("views "),
+        failed("in place "),
+    );
 
     let source_2d =
         Pencil::<2, 1>::new(Arc::clone(&topology_1d), [8 * world_size, 5], [0]).unwrap();

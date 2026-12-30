@@ -127,9 +127,11 @@ import PencilSpec.Impl.Array.Transpose.Shared
 import PencilSpec.Impl.Array.Transpose.Axes
 import PencilSpec.Impl.Array.Transpose.Regions
 import PencilSpec.Impl.Array.Transpose.RegionWalk
-import PencilSpec.Impl.Array.Transpose.LocalTranspose
 import PencilSpec.Impl.Array.Transpose.RegionBounds
 import PencilSpec.Impl.Array.Transpose.FusedPlan
+import PencilSpec.Impl.Array.Transpose.LocalCopy
+import PencilSpec.Impl.Array.Transpose.LocalOdometer
+import PencilSpec.Impl.Array.Transpose.LocalTranspose
 import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.Array.SpatialRemap.Coords
 import PencilSpec.Impl.Array.SpatialRemap.Partition

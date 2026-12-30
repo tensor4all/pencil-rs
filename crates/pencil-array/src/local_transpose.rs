@@ -5,7 +5,8 @@ use thiserror::Error;
 use crate::{
     ArrayError, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut,
     checked::{check_storage_len, local_storage_len},
-    transpose::{Strided2d, TransposeWorkspace, copy_2d_oblivious_clone},
+    transpose::TransposeWorkspace,
+    transpose_kernel::{fused_copy, fused_copy_block},
 };
 
 #[derive(Debug, Error)]
@@ -109,40 +110,34 @@ impl<const N: usize> FusedPlan<N> {
     }
 
     fn copy<T: Clone>(&self, src: &[T], dst: &mut [T], required: usize) {
-        if required == 0 || self.local_len == 0 {
-            return;
-        }
-        let src = &src[..required];
-        let dst = &mut dst[..required];
-        if self.rank <= 1 {
-            dst.clone_from_slice(src);
-            return;
-        }
-        for (s_blk, d_blk) in src
-            .chunks_exact(self.local_len)
-            .zip(dst.chunks_exact_mut(self.local_len))
-        {
-            self.copy_single(s_blk, d_blk);
-        }
+        let mut counter = [0usize; N];
+        fused_copy(
+            self.local_len,
+            self.rank,
+            &self.extents,
+            &self.src_strides,
+            &self.dst_strides,
+            self.src_unit_axis,
+            &mut counter,
+            src,
+            dst,
+            required,
+        );
     }
 
     fn copy_single<T: Clone>(&self, src: &[T], dst: &mut [T]) {
-        if self.rank == 2 && self.dst_strides[0] == 1 && self.src_strides[1] == 1 {
-            let desc = Strided2d {
-                src_base: 0,
-                dst_base: 0,
-                src_col_stride: self.src_strides[0],
-                dst_row_stride: self.extents[0],
-            };
-            copy_2d_oblivious_clone(src, dst, desc, 0..self.extents[1], 0..self.extents[0]);
-        } else if self.dst_strides[0] == 1 && self.src_strides[0] == 1 {
-            self.copy_leading_contiguous(src, dst, self.extents[0]);
-        } else {
-            let Some(src_unit) = self.src_unit_axis else {
-                unreachable!("every non-empty dense permutation has a unit-stride source axis");
-            };
-            self.copy_tiled_general(src, dst, src_unit);
-        }
+        let mut counter = [0usize; N];
+        fused_copy_block(
+            self.rank,
+            &self.extents,
+            &self.src_strides,
+            &self.dst_strides,
+            self.src_unit_axis,
+            &mut counter,
+            src,
+            dst,
+            0,
+        );
     }
 
     fn copy_with_exec<T: Clone + Send + Sync>(
@@ -177,61 +172,6 @@ impl<const N: usize> FusedPlan<N> {
             slab_plan.extents[outer] = destination.len() / slab_len;
             slab_plan.copy_single(&src[source_start..], destination);
         });
-    }
-
-    #[inline]
-    fn advance_odometer(
-        &self,
-        counter: &mut [usize; N],
-        s_off: &mut usize,
-        d_off: &mut usize,
-        skip: Option<usize>,
-    ) -> bool {
-        for axis in 1..self.rank {
-            if skip == Some(axis) {
-                continue;
-            }
-            if counter[axis] + 1 < self.extents[axis] {
-                counter[axis] += 1;
-                *s_off += self.src_strides[axis];
-                *d_off += self.dst_strides[axis];
-                return true;
-            }
-            *s_off -= counter[axis] * self.src_strides[axis];
-            *d_off -= counter[axis] * self.dst_strides[axis];
-            counter[axis] = 0;
-        }
-        false
-    }
-
-    fn copy_leading_contiguous<T: Clone>(&self, src: &[T], dst: &mut [T], run: usize) {
-        let mut counter = [0usize; N];
-        let mut s_off = 0usize;
-        let mut d_off = 0usize;
-        loop {
-            dst[d_off..d_off + run].clone_from_slice(&src[s_off..s_off + run]);
-            if !self.advance_odometer(&mut counter, &mut s_off, &mut d_off, None) {
-                break;
-            }
-        }
-    }
-
-    fn copy_tiled_general<T: Clone>(&self, src: &[T], dst: &mut [T], src_unit: usize) {
-        let (cols, s_col_stride) = (self.extents[0], self.src_strides[0]);
-        let (rows, d_row_stride) = (self.extents[src_unit], self.dst_strides[src_unit]);
-        let (mut counter, mut s_base, mut d_base) = ([0usize; N], 0usize, 0usize);
-        loop {
-            let desc = Strided2d {
-                src_base: s_base,
-                dst_base: d_base,
-                src_col_stride: s_col_stride,
-                dst_row_stride: d_row_stride,
-            };
-            copy_2d_oblivious_clone(src, dst, desc, 0..rows, 0..cols);
-            if !self.advance_odometer(&mut counter, &mut s_base, &mut d_base, Some(src_unit)) {
-                break;
-            }
-        }
     }
 }
 
@@ -469,7 +409,18 @@ fn require_scratch(required: usize, actual: usize) -> Result<(), LocalTransposeE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transpose_kernel;
+
+    /// Column-major memory offset of the logical coordinate `logical` in a layout whose memory
+    /// position `p` holds logical axis `perm[p]`.
+    fn memory_offset<const N: usize>(
+        logical: [usize; N],
+        perm: [usize; N],
+        mem_shape: [usize; N],
+    ) -> usize {
+        (0..N)
+            .rev()
+            .fold(0, |offset, p| offset * mem_shape[p] + logical[perm[p]])
+    }
 
     fn assert_matches_kernel<const N: usize>(
         logical_shape: [usize; N],
@@ -483,21 +434,16 @@ mod tests {
         let mut expected = vec![usize::MAX; required];
         let src_mem_shape: [usize; N] = std::array::from_fn(|p| logical_shape[src_perm[p]]);
         let dst_mem_shape: [usize; N] = std::array::from_fn(|p| logical_shape[dst_perm[p]]);
-        let mut scratch = [0usize; N];
         for linear in 0..required {
-            let Ok((s_off, d_off)) = transpose_kernel::local_transpose_offsets(
-                linear,
-                local_len,
-                &logical_shape,
-                &src_perm,
-                &dst_perm,
-                &src_mem_shape,
-                &dst_mem_shape,
-                &mut scratch,
-            ) else {
-                panic!("valid kernel offsets");
-            };
-            expected[d_off] = src[s_off];
+            let mut rest = linear % local_len;
+            let logical: [usize; N] = std::array::from_fn(|a| {
+                let index = rest % logical_shape[a];
+                rest /= logical_shape[a];
+                index
+            });
+            let block = linear / local_len * local_len;
+            expected[block + memory_offset(logical, dst_perm, dst_mem_shape)] =
+                src[block + memory_offset(logical, src_perm, src_mem_shape)];
         }
 
         let plan = FusedPlan::from_parts(
