@@ -183,6 +183,22 @@ macro_rules! impl_complex {
 impl_complex!(f32, u32, 4, code::COMPLEX_F32);
 impl_complex!(f64, u64, 8, code::COMPLEX_F64);
 
+#[cfg(feature = "mpi")]
+impl<T: IoElement> crate::index_decode_kernel::LeDecode for T {
+    #[inline]
+    fn decode_le(bytes: &[u8]) -> Self {
+        <T as IoElement>::decode_le(bytes)
+    }
+}
+
+#[cfg(feature = "mpi")]
+impl<T: IoElement> crate::index_decode_kernel::LeEncode for T {
+    #[inline]
+    fn encode_le(self, out: &mut Vec<u8>) {
+        <T as IoElement>::encode_le(self, out)
+    }
+}
+
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn try_vec_cap<T>(len: usize) -> Result<Vec<T>, IoError> {
     let mut out = Vec::new();
@@ -243,13 +259,13 @@ pub(crate) fn element_count(dims: &[usize]) -> Result<usize, IoError> {
 }
 
 /// One logical axis as a native C-order backend sees it.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
+#[cfg(feature = "hdf5")]
 #[derive(Clone, Copy)]
 pub(crate) struct NativeAxis<T> {
     /// Extent of the axis.
     pub(crate) extent: T,
     /// The spatial axis index, or `None` for an extra (non-spatial) axis.
-    #[cfg(feature = "mpi")]
+    #[cfg(feature = "parallel-hdf5")]
     pub(crate) spatial: Option<usize>,
 }
 
@@ -258,24 +274,24 @@ pub(crate) struct NativeAxis<T> {
 /// The in-memory payload is column-major, so logical axis 0 varies fastest,
 /// while MPI subarrays and HDF5 dataspaces list the fastest axis last. Every
 /// backend therefore describes the same payload by walking the reversed
-/// logical axes; `schema_kernel::native_axis_slot` is the one place that rule
+/// logical axes; `serial_layout_kernel::native_axis_slot` is the one place that rule
 /// lives, and each caller only converts `extent` to `c_int`/`hsize_t`.
-#[cfg(any(feature = "mpi", feature = "hdf5"))]
+#[cfg(feature = "hdf5")]
 pub(crate) fn native_axes<'a, T: Copy + 'a>(
     global: &'a [T],
     extra: &'a [T],
 ) -> impl Iterator<Item = NativeAxis<T>> + 'a {
-    use crate::schema_kernel::{NativeAxisSlot, native_axis_slot};
+    use crate::serial_layout_kernel::{NativeAxisSlot, native_axis_slot};
     (0..global.len() + extra.len()).map(move |native_pos| {
         match native_axis_slot(global.len(), extra.len(), native_pos) {
             Some(NativeAxisSlot::Spatial { axis }) => NativeAxis {
                 extent: global[axis],
-                #[cfg(feature = "mpi")]
+                #[cfg(feature = "parallel-hdf5")]
                 spatial: Some(axis),
             },
             Some(NativeAxisSlot::Extra { axis }) => NativeAxis {
                 extent: extra[axis],
-                #[cfg(feature = "mpi")]
+                #[cfg(feature = "parallel-hdf5")]
                 spatial: None,
             },
             None => unreachable!("native position is below the total rank of two slices"),
@@ -283,42 +299,51 @@ pub(crate) fn native_axes<'a, T: Copy + 'a>(
     })
 }
 
+/// The MPI byte-subarray words of one rank in native C order.
 #[cfg(feature = "mpi")]
-pub(crate) struct NativeSubarray<T> {
-    pub(crate) global: Vec<T>,
-    pub(crate) local: Vec<T>,
-    pub(crate) starts: Vec<T>,
+pub(crate) struct NativeSubarray {
+    pub(crate) global: Vec<std::ffi::c_int>,
+    pub(crate) local: Vec<std::ffi::c_int>,
+    pub(crate) starts: Vec<std::ffi::c_int>,
 }
 
+/// The `rank` MPI byte-subarray words: the reversed logical axes, then the element byte axis
+/// of `width` bytes (`mpi_protocol_kernel::mpi_subarray_words`).
 #[cfg(feature = "mpi")]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn native_subarray<T>(
-    cap: usize,
-    global: &[usize],
+pub(crate) fn native_subarray<const N: usize>(
+    rank: usize,
+    global: &[usize; N],
     extra: &[usize],
-    local: &[usize],
-    ranges: &[std::ops::Range<usize>],
-    mut to_global: impl FnMut(usize) -> Result<T, IoError>,
-    mut to_local: impl FnMut(usize) -> Result<T, IoError>,
-    mut to_start: impl FnMut(usize) -> Result<T, IoError>,
-) -> Result<NativeSubarray<T>, IoError> {
-    let mut global_dims = try_vec_cap(cap)?;
-    let mut local_dims = try_vec_cap(cap)?;
-    let mut starts = try_vec_cap(cap)?;
-    for axis in native_axes(global, extra) {
-        global_dims.push(to_global(axis.extent)?);
-        let (local_ext, start) = match axis.spatial {
-            Some(spatial) => (local[spatial], ranges[spatial].start),
-            None => (axis.extent, 0),
-        };
-        local_dims.push(to_local(local_ext)?);
-        starts.push(to_start(start)?);
-    }
-    Ok(NativeSubarray {
-        global: global_dims,
-        local: local_dims,
-        starts,
-    })
+    local: &[usize; N],
+    ranges: &[std::ops::Range<usize>; N],
+    width: usize,
+) -> Result<NativeSubarray, IoError> {
+    use crate::mpi_protocol_kernel::SubarrayWordError;
+    let mut sub = NativeSubarray {
+        global: try_vec_zeroed(rank)?,
+        local: try_vec_zeroed(rank)?,
+        starts: try_vec_zeroed(rank)?,
+    };
+    let starts: [usize; N] = std::array::from_fn(|axis| ranges[axis].start);
+    crate::mpi_protocol_kernel::mpi_subarray_words(
+        global,
+        extra,
+        local,
+        &starts,
+        width,
+        &mut sub.global,
+        &mut sub.local,
+        &mut sub.starts,
+    )
+    .map_err(|err| IoError::SizeLimit {
+        what: match err {
+            SubarrayWordError::GlobalDimension => "MPI global dimension",
+            SubarrayWordError::LocalDimension => "MPI local dimension",
+            SubarrayWordError::Start => "MPI subarray start",
+            SubarrayWordError::ElementWidth => "MPI element width",
+        },
+    })?;
+    Ok(sub)
 }
 
 #[cfg(feature = "mpi")]
@@ -341,17 +366,17 @@ pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
     })?;
     let mut packed = try_vec_cap(bytes)?;
     let mut indices = try_vec_zeroed(dims.len())?;
-
-    for flat in 0..elements {
-        set_indices_column_major(flat, &dims, &mut indices);
-        let spatial = std::array::from_fn(|axis| indices[axis]);
-        let value = *view
-            .get_local(&indices[N..], spatial)
-            .ok_or(IoError::InvalidInput(
-                "view index was outside its validated storage",
-            ))?;
-        value.encode_le(&mut packed);
-    }
+    let memory_to_logical: [usize; N] =
+        std::array::from_fn(|axis| view.pencil().permutation().axes()[axis].index());
+    let Ok(()) = crate::index_decode_kernel::pack_logical(
+        &dims,
+        &memory_to_logical,
+        &mut indices,
+        view.as_slice(),
+        &mut packed,
+    ) else {
+        unreachable!("validated non-zero logical dimensions")
+    };
     debug_assert_eq!(packed.len(), bytes);
     Ok(packed)
 }
@@ -366,7 +391,6 @@ pub(crate) struct PhysicalDecodePlan<T: IoElement, const N: usize> {
     physical_indices: Vec<usize>,
     logical_spatial: [usize; N],
     memory_to_logical: [usize; N],
-    extra_rank: usize,
     elements: usize,
     bytes: usize,
     _element: std::marker::PhantomData<T>,
@@ -425,7 +449,6 @@ fn prepare_physical_decode_with<T: IoElement, const N: usize>(
         physical_indices,
         logical_spatial: [0usize; N],
         memory_to_logical,
-        extra_rank: extra.len(),
         elements,
         bytes,
         _element: std::marker::PhantomData,
@@ -453,9 +476,7 @@ impl<T: IoElement, const N: usize> PhysicalDecodePlan<T, N> {
             "validated destination length changed"
         );
 
-        for (physical_flat, slot) in destination.iter_mut().enumerate() {
-            *slot = self.decode_at(packed, physical_flat);
-        }
+        self.decode_physical(packed, 0, destination);
     }
 
     /// Consumes this plan and decodes into the concatenation of member slices
@@ -480,43 +501,28 @@ impl<T: IoElement, const N: usize> PhysicalDecodePlan<T, N> {
         let mut seen = 0usize;
         for member in members {
             assert_eq!(member.len(), per_member, "validated member length changed");
-            for (local, slot) in member.iter_mut().enumerate() {
-                *slot = self.decode_at(packed, seen + local);
-            }
+            self.decode_physical(packed, seen, member);
             seen += per_member;
         }
         assert_eq!(seen, self.elements, "validated collection length changed");
     }
 
-    fn decode_at(&mut self, packed: &[u8], physical_flat: usize) -> T {
+    /// Decodes physical flat indices `first..first + destination.len()`.
+    fn decode_physical(&mut self, packed: &[u8], first: usize, destination: &mut [T]) {
         // Validated products and lengths bound all indices and byte ranges.
-        set_indices_column_major(
-            physical_flat,
+        let Ok(()) = crate::index_decode_kernel::decode_run(
             &self.physical_dims,
+            &self.logical_dims,
+            &self.memory_to_logical,
             &mut self.physical_indices,
-        );
-
-        for (memory_axis, &logical_axis) in self.memory_to_logical.iter().enumerate() {
-            self.logical_spatial[logical_axis] = self.physical_indices[memory_axis];
-        }
-
-        // Validated products and lengths bound all indices and prefix strides.
-        let spatial_rank = self.logical_dims.len() - self.extra_rank;
-        let mut logical_flat = 0usize;
-        let mut stride = 1usize;
-        for (axis, &extent) in self.logical_dims.iter().enumerate() {
-            let index = if axis < spatial_rank {
-                self.logical_spatial[axis]
-            } else {
-                self.physical_indices[axis]
-            };
-            logical_flat += index * stride;
-            stride *= extent;
-        }
-
-        let start = logical_flat * T::WIDTH;
-        let end = start + T::WIDTH;
-        T::decode_le(&packed[start..end])
+            &mut self.logical_spatial,
+            T::WIDTH,
+            packed,
+            first,
+            destination,
+        ) else {
+            unreachable!("validated non-zero decode dimensions")
+        };
     }
 }
 
@@ -682,14 +688,6 @@ fn validate_members<T: IoElement, const N: usize, const M: usize>(
 thread_local! {
     /// Test-only injection of a decode-plan preparation failure on this rank.
     pub(crate) static PLAN_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(feature = "mpi")]
-fn set_indices_column_major(flat: usize, dims: &[usize], indices: &mut [usize]) {
-    // Callers decode only below a nonzero product of `dims`, into `dims.len()` slots.
-    let Ok(()) = crate::index_decode_kernel::set_indices_column_major(flat, dims, indices) else {
-        unreachable!("validated non-zero decode dimensions")
-    };
 }
 
 // Unit tests live in `format/tests/mod.rs` so this module keeps production

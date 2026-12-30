@@ -57,16 +57,8 @@ inductive WriterGridError where
 | Overflow : WriterGridError
 | Invalid : WriterGridError
 
-/-- [schema_kernel::NativeAxisSlot]
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 28:0-31:1
-    Visibility: public -/
-@[discriminant isize]
-inductive NativeAxisSlot where
-| Spatial : Std.Usize → NativeAxisSlot
-| Extra : Std.Usize → NativeAxisSlot
-
 /-- [schema_kernel::commit_state]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 33:0-41:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 27:0-35:1
     Visibility: public -/
 def commit_state (value : Std.U64) : Result CommitStateKernel := do
   if value = COMMIT_MARKER
@@ -77,14 +69,14 @@ def commit_state (value : Std.U64) : Result CommitStateKernel := do
     else ok CommitStateKernel.Invalid
 
 /-- [schema_kernel::rank_in_range]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 43:0-45:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 37:0-39:1
     Visibility: public -/
 def rank_in_range (rank : Std.U64) : Result Bool := do
   let i ← lift (UScalar.cast .U64 MAX_PROTOCOL_RANK)
   ok (rank <= i)
 
 /-- [schema_kernel::combined_rank_in_range]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 48:0-53:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 42:0-47:1
     Visibility: public -/
 def combined_rank_in_range
   (rank : Std.U64) (extra_rank : Std.U64) : Result Bool := do
@@ -94,7 +86,7 @@ def combined_rank_in_range
   | some total => rank_in_range total
 
 /-- [schema_kernel::same_extents]: loop body 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 61:4-68:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 55:4-62:1
     Visibility: public -/
 @[rust_loop_body]
 def same_extents_loop.body
@@ -114,7 +106,7 @@ def same_extents_loop.body
   else ok (done true)
 
 /-- [schema_kernel::same_extents]: loop 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 61:4-68:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 55:4-62:1
     Visibility: public -/
 @[rust_loop]
 def same_extents_loop
@@ -126,7 +118,7 @@ def same_extents_loop
     axis
 
 /-- [schema_kernel::same_extents]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 56:0-68:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 50:0-62:1
     Visibility: public -/
 def same_extents
   (stored : Slice Std.U64) (expected : Slice Std.Usize) : Result Bool := do
@@ -137,7 +129,7 @@ def same_extents
   else same_extents_loop stored expected 0#usize
 
 /-- [schema_kernel::left_product_fits]: loop body 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 74:4-82:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 68:4-76:1 -/
 @[rust_loop_body]
 def left_product_fits_loop.body
   (values : Slice Std.U64) (product : Std.U64) (axis : Std.Usize) :
@@ -155,7 +147,7 @@ def left_product_fits_loop.body
   else ok (done true)
 
 /-- [schema_kernel::left_product_fits]: loop 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 74:4-82:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 68:4-76:1 -/
 @[rust_loop]
 def left_product_fits_loop
   (values : Slice Std.U64) (product : Std.U64) (axis : Std.Usize) :
@@ -167,13 +159,13 @@ def left_product_fits_loop
     (product, axis)
 
 /-- [schema_kernel::left_product_fits]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 71:0-82:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 65:0-76:1 -/
 @[reducible]
 def left_product_fits (values : Slice Std.U64) : Result Bool := do
   left_product_fits_loop values 1#u64 0#usize
 
 /-- [schema_kernel::all_positive]: loop body 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 86:4-93:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 80:4-87:1 -/
 @[rust_loop_body]
 def all_positive_loop.body
   (values : Slice Std.U64) (axis : Std.Usize) :
@@ -190,7 +182,7 @@ def all_positive_loop.body
   else ok (done true)
 
 /-- [schema_kernel::all_positive]: loop 0:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 86:4-93:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 80:4-87:1 -/
 @[rust_loop]
 def all_positive_loop
   (values : Slice Std.U64) (axis : Std.Usize) : Result Bool := do
@@ -199,13 +191,13 @@ def all_positive_loop
     axis
 
 /-- [schema_kernel::all_positive]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 84:0-93:1 -/
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 78:0-87:1 -/
 @[reducible]
 def all_positive (values : Slice Std.U64) : Result Bool := do
   all_positive_loop values 0#usize
 
 /-- [schema_kernel::check_writer_grid]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 97:0-105:1
+    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 91:0-99:1
     Visibility: public -/
 def check_writer_grid
   (writer_grid : Slice Std.U64) (spatial_rank : Std.Usize) :
@@ -227,28 +219,5 @@ def check_writer_grid
         then ok (core.result.Result.Ok ())
         else ok (core.result.Result.Err WriterGridError.Invalid)
   else ok (core.result.Result.Err WriterGridError.Overflow)
-
-/-- [schema_kernel::native_axis_slot]:
-    Source: 'crates/pencil-io/src/schema_kernel.rs', lines 112:0-132:1
-    Visibility: public -/
-def native_axis_slot
-  (spatial_rank : Std.Usize) (extra_rank : Std.Usize) (native_pos : Std.Usize)
-  :
-  Result (Option NativeAxisSlot)
-  := do
-  let o ← lift (Usize.checked_add spatial_rank extra_rank)
-  match o with
-  | none => ok none
-  | some total =>
-    if native_pos >= total
-    then ok none
-    else
-      let i ← total - 1#usize
-      let logical ← i - native_pos
-      if logical < spatial_rank
-      then ok (some (NativeAxisSlot.Spatial logical))
-      else
-        let i1 ← logical - spatial_rank
-        ok (some (NativeAxisSlot.Extra i1))
 
 end PencilSpec.Impl.SchemaKernel

@@ -490,6 +490,28 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
     let payload = u64::from_le_bytes(head[32..40].try_into().unwrap());
     assert_eq!((payload, end), (80, 32 + head.len() + 80 + 8));
 
+    // pack_view emits the local logical column-major payload of permuted storage: logical
+    // [x, y, e] = [2, 3, 2] kept in memory order [y, x, e] (axes [1, 0]).
+    {
+        let topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
+        let axes = pencil_array::AxisPermutation::new([1, 0]).unwrap();
+        let pencil = Pencil::<2, 2>::new_permuted(topology, [2 * size, 3], [0, 1], axes).unwrap();
+        let mut array =
+            PencilArray::from_elem(pencil, ExtraShape::new([2]).unwrap(), 0i32).unwrap();
+        let tag = |x: usize, y: usize, e: usize| (100 * e + 10 * y + x) as i32;
+        let mut view = array.view_mut();
+        for (e, x, y) in
+            (0..2).flat_map(|e| (0..2).flat_map(move |x| (0..3).map(move |y| (e, x, y))))
+        {
+            *view.get_local_mut(&[e], [x, y]).unwrap() = tag(x, y, e);
+        }
+        let expected: Vec<u8> = (0..2)
+            .flat_map(|e| (0..3).flat_map(move |y| (0..2).map(move |x| tag(x, y, e))))
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        assert_eq!(crate::format::pack_view(&array.view()).unwrap(), expected);
+    }
+
     // #193: a zero extent anywhere makes the element count zero first, so
     // both an overflowing prefix before the zero and a leading zero decode as
     // an empty payload. A zero-less shape keeps the checked overflow

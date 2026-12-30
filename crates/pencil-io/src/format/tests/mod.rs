@@ -201,6 +201,44 @@ fn physical_decode_members_follow_the_combined_member_axis() {
     }
 }
 
+#[cfg(feature = "mpi")]
+#[test]
+fn native_subarray_reverses_logical_axes_and_checks_words_in_order() {
+    // Logical [x, y, e0, e1] with global [4, 6], local [2, 5] from (1, 1) and extra [2, 3]:
+    // native C order is e1, e0, y, x, then the 8-byte element axis.
+    let sub = native_subarray(5, &[4, 6], &[2, 3], &[2, 5], &[1..3, 1..6], 8).unwrap();
+    assert_eq!(sub.global, [3, 2, 6, 4, 8]);
+    assert_eq!(sub.local, [3, 2, 5, 2, 8]);
+    assert_eq!(sub.starts, [0, 0, 1, 1, 0]);
+
+    // Per native position the global, local and start words, then the element width.
+    let big = i32::MAX as usize + 1;
+    let what = |global: [usize; 2], extra: &[usize], local: [usize; 2], start: usize, width| {
+        match native_subarray(
+            3 + extra.len(),
+            &global,
+            extra,
+            &local,
+            &[0..1, start..start],
+            width,
+        ) {
+            Err(IoError::SizeLimit { what }) => what,
+            Err(other) => panic!("unexpected error {other:?}"),
+            Ok(_) => "ok",
+        }
+    };
+    assert_eq!(what([4, 6], &[], [2, 5], 0, 8), "ok");
+    assert_eq!(what([big, 6], &[], [2, big], 0, 8), "MPI local dimension");
+    assert_eq!(what([4, big], &[], [2, big], 0, 8), "MPI global dimension");
+    assert_eq!(what([big, 6], &[], [2, 5], big, 8), "MPI subarray start");
+    assert_eq!(what([4, 6], &[], [big, 5], 0, 8), "MPI local dimension");
+    assert_eq!(
+        what([4, 6], &[2, big], [2, 5], big, 8),
+        "MPI global dimension"
+    );
+    assert_eq!(what([4, 6], &[], [2, 5], 0, big), "MPI element width");
+}
+
 #[cfg(all(test, feature = "mpi"))]
 #[test]
 fn physical_decode_length_mismatch_preserves_destination() {
@@ -211,7 +249,6 @@ fn physical_decode_length_mismatch_preserves_destination() {
         physical_indices: vec![0],
         logical_spatial: [0],
         memory_to_logical: [0],
-        extra_rank: 0,
         elements: 2,
         bytes: 8,
         _element: std::marker::PhantomData,

@@ -329,6 +329,85 @@ pub fn checked_mpi_c_int(value: usize) -> Result<i32, MpiProtocolKernelError> {
     Ok(value as i32)
 }
 
+/// The first MPI byte-subarray word above `c_int`.
+pub enum SubarrayWordError {
+    GlobalDimension,
+    LocalDimension,
+    Start,
+    ElementWidth,
+}
+
+/// Writes the MPI byte-subarray words in native C order. Native position `p` below
+/// `global.len() + extra.len()` is logical axis `global.len() + extra.len() - 1 - p` of
+/// `[spatial..., extra...]`: spatial axis `a` gives `global[a]`, `local[a]` and `starts[a]`, extra
+/// axis `e` gives `extra[e]`, `extra[e]` and 0. The last position is the element byte axis
+/// (`width`, `width`, 0). Words are checked against `c_int` per position in the order global,
+/// local, start, and the width last, so `Err` names the first failing word. Each output has
+/// `global.len() + extra.len() + 1` words.
+#[allow(clippy::too_many_arguments)]
+pub fn mpi_subarray_words(
+    global: &[usize],
+    extra: &[usize],
+    local: &[usize],
+    starts: &[usize],
+    width: usize,
+    global_out: &mut [i32],
+    local_out: &mut [i32],
+    starts_out: &mut [i32],
+) -> Result<(), SubarrayWordError> {
+    let spatial = global.len();
+    let total = spatial + extra.len();
+    let mut pos = 0;
+    while pos < total {
+        let logical = total - 1 - pos;
+        let (g, l, s) = if logical < spatial {
+            (global[logical], local[logical], starts[logical])
+        } else {
+            let e = extra[logical - spatial];
+            (e, e, 0)
+        };
+        let g = match checked_mpi_c_int(g) {
+            Ok(word) => word,
+            Err(_) => return Err(SubarrayWordError::GlobalDimension),
+        };
+        let l = match checked_mpi_c_int(l) {
+            Ok(word) => word,
+            Err(_) => return Err(SubarrayWordError::LocalDimension),
+        };
+        let s = match checked_mpi_c_int(s) {
+            Ok(word) => word,
+            Err(_) => return Err(SubarrayWordError::Start),
+        };
+        global_out[pos] = g;
+        local_out[pos] = l;
+        starts_out[pos] = s;
+        pos += 1;
+    }
+    let width = match checked_mpi_c_int(width) {
+        Ok(word) => word,
+        Err(_) => return Err(SubarrayWordError::ElementWidth),
+    };
+    global_out[total] = width;
+    local_out[total] = width;
+    starts_out[total] = 0;
+    Ok(())
+}
+
+/// A rank skips the native subarray when it has no local bytes or an extra extent is zero.
+pub fn subarray_empty(local_bytes: usize, extra: &[usize]) -> bool {
+    if local_bytes == 0 {
+        return true;
+    }
+    let mut axis = 0;
+    while axis < extra.len() {
+        if extra[axis] == 0 {
+            return true;
+        }
+        axis += 1;
+    }
+    false
+}
+
 /// Checks the declared spatial/extra ranks and the metadata length they imply, returning the
 /// combined rank.
 pub fn named_record_layout(

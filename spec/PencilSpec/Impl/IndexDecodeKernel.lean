@@ -226,4 +226,366 @@ def set_indices_column_major
     ok (core.result.Result.Err IndexDecodeKernelError.LengthMismatch, indices)
   else set_indices_column_major_loop0 flat dims indices 0#usize
 
+/-- Trait declaration: [index_decode_kernel::LeDecode]
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 78:0-80:1
+    Visibility: public -/
+structure LeDecode (Self : Type _) where
+  decode_le : Slice Std.U8 → Result Self
+
+/-- Trait declaration: [index_decode_kernel::LeEncode]
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 84:0-86:1
+    Visibility: public -/
+structure LeEncode (Self : Type _) where
+  encode_le : Self → alloc.vec.Vec Std.U8 → Result (alloc.vec.Vec Std.U8)
+
+/-- [index_decode_kernel::memory_offset]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 95:4-104:5 -/
+@[rust_loop_body]
+def memory_offset_loop.body
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (indices : Slice Std.Usize) (offset : Std.Usize) (stride : Std.Usize)
+  (axis : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i := Slice.len logical_dims
+  if axis < i
+  then
+    let i1 := Slice.len memory_to_logical
+    let logical_axis ←
+      if axis < i1
+      then Slice.index_usize memory_to_logical axis
+      else ok axis
+    let i2 ← Slice.index_usize indices logical_axis
+    let i3 ← i2 * stride
+    let offset1 ← offset + i3
+    let i4 ← Slice.index_usize logical_dims logical_axis
+    let stride1 ← stride * i4
+    let axis1 ← axis + 1#usize
+    ok (cont (offset1, stride1, axis1))
+  else ok (done offset)
+
+/-- [index_decode_kernel::memory_offset]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 95:4-104:5 -/
+@[rust_loop]
+def memory_offset_loop
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (indices : Slice Std.Usize) (offset : Std.Usize) (stride : Std.Usize)
+  (axis : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (offset1, stride1, axis1) => memory_offset_loop.body logical_dims
+      memory_to_logical indices offset1 stride1 axis1)
+    (offset, stride, axis)
+
+/-- [index_decode_kernel::memory_offset]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 91:0-106:1 -/
+@[reducible]
+def memory_offset
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (indices : Slice Std.Usize) :
+  Result Std.Usize
+  := do
+  memory_offset_loop logical_dims memory_to_logical indices 0#usize 1#usize
+    0#usize
+
+/-- [index_decode_kernel::pack_logical]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 119:4-125:1
+    Visibility: public -/
+@[rust_loop_body]
+def pack_logical_loop.body
+  {T : Type _} (LeEncodeInst : LeEncode T) (logical_dims : Slice Std.Usize)
+  (memory_to_logical : Slice Std.Usize) (src : Slice T)
+  (indices : Slice Std.Usize) (out : alloc.vec.Vec Std.U8) (flat : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × (alloc.vec.Vec Std.U8) ×
+    Std.Usize) ((core.result.Result Unit IndexDecodeKernelError) × (Slice
+    Std.Usize) × (alloc.vec.Vec Std.U8)))
+  := do
+  let i := Slice.len src
+  if flat < i
+  then
+    let (r, indices1) ← set_indices_column_major flat logical_dims indices
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue _ =>
+      let i1 ← memory_offset logical_dims memory_to_logical indices1
+      let t ← Slice.index_usize src i1
+      let out1 ← LeEncodeInst.encode_le t out
+      let flat1 ← flat + 1#usize
+      ok (cont (indices1, out1, flat1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Unit (core.convert.FromSame IndexDecodeKernelError) residual
+      ok (done (r1, indices1, out))
+  else ok (done (core.result.Result.Ok (), indices, out))
+
+/-- [index_decode_kernel::pack_logical]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 119:4-125:1
+    Visibility: public -/
+@[rust_loop]
+def pack_logical_loop
+  {T : Type _} (LeEncodeInst : LeEncode T) (logical_dims : Slice Std.Usize)
+  (memory_to_logical : Slice Std.Usize) (indices : Slice Std.Usize)
+  (src : Slice T) (out : alloc.vec.Vec Std.U8) (flat : Std.Usize) :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice Std.Usize)
+    × (alloc.vec.Vec Std.U8))
+  := do
+  loop
+    (fun (indices1, out1, flat1) => pack_logical_loop.body LeEncodeInst
+      logical_dims memory_to_logical src indices1 out1 flat1)
+    (indices, out, flat)
+
+/-- [index_decode_kernel::pack_logical]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 111:0-125:1
+    Visibility: public -/
+@[reducible]
+def pack_logical
+  {T : Type _} (LeEncodeInst : LeEncode T) (coremarkerCopyInst :
+  core.marker.Copy T) (logical_dims : Slice Std.Usize)
+  (memory_to_logical : Slice Std.Usize) (indices : Slice Std.Usize)
+  (src : Slice T) (out : alloc.vec.Vec Std.U8) :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice Std.Usize)
+    × (alloc.vec.Vec Std.U8))
+  := do
+  pack_logical_loop LeEncodeInst logical_dims memory_to_logical indices src out
+    0#usize
+
+/-- [index_decode_kernel::decode_at]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 145:4-148:5
+    Visibility: public -/
+@[rust_loop_body]
+def decode_at_loop0.body
+  (memory_to_logical : Slice Std.Usize) (physical_indices : Slice Std.Usize)
+  (logical_spatial : Slice Std.Usize) (memory_axis : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Slice Std.Usize))
+  := do
+  let i := Slice.len memory_to_logical
+  if memory_axis < i
+  then
+    let i1 ← Slice.index_usize physical_indices memory_axis
+    let i2 ← Slice.index_usize memory_to_logical memory_axis
+    let s ← Slice.update logical_spatial i2 i1
+    let memory_axis1 ← memory_axis + 1#usize
+    ok (cont (s, memory_axis1))
+  else ok (done logical_spatial)
+
+/-- [index_decode_kernel::decode_at]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 145:4-148:5
+    Visibility: public -/
+@[rust_loop]
+def decode_at_loop0
+  (memory_to_logical : Slice Std.Usize) (physical_indices : Slice Std.Usize)
+  (logical_spatial : Slice Std.Usize) (memory_axis : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  loop
+    (fun (logical_spatial1, memory_axis1) => decode_at_loop0.body
+      memory_to_logical physical_indices logical_spatial1 memory_axis1)
+    (logical_spatial, memory_axis)
+
+/-- [index_decode_kernel::decode_at]: loop body 1:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 152:4-161:5
+    Visibility: public -/
+@[rust_loop_body]
+def decode_at_loop1.body
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (logical_flat : Std.Usize) (stride : Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize × Std.Usize) Std.Usize)
+  := do
+  let i := Slice.len logical_dims
+  if axis < i
+  then
+    let i1 := Slice.len memory_to_logical
+    let index ←
+      if axis < i1
+      then Slice.index_usize logical_spatial axis
+      else Slice.index_usize physical_indices axis
+    let i2 ← index * stride
+    let logical_flat1 ← logical_flat + i2
+    let i3 ← Slice.index_usize logical_dims axis
+    let stride1 ← stride * i3
+    let axis1 ← axis + 1#usize
+    ok (cont (logical_flat1, stride1, axis1))
+  else ok (done logical_flat)
+
+/-- [index_decode_kernel::decode_at]: loop 1:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 152:4-161:5
+    Visibility: public -/
+@[rust_loop]
+def decode_at_loop1
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (logical_flat : Std.Usize) (stride : Std.Usize) (axis : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (logical_flat1, stride1, axis1) => decode_at_loop1.body logical_dims
+      memory_to_logical physical_indices logical_spatial logical_flat1 stride1
+      axis1)
+    (logical_flat, stride, axis)
+
+/-- [index_decode_kernel::decode_at]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 133:0-164:1
+    Visibility: public -/
+def decode_at
+  {T : Type _} (LeDecodeInst : LeDecode T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (physical_flat : Std.Usize) :
+  Result ((core.result.Result T IndexDecodeKernelError) × (Slice Std.Usize) ×
+    (Slice Std.Usize))
+  := do
+  let (r, physical_indices1) ←
+    set_indices_column_major physical_flat physical_dims physical_indices
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue _ =>
+    let logical_spatial1 ←
+      decode_at_loop0 memory_to_logical physical_indices1 logical_spatial
+        0#usize
+    let logical_flat ←
+      decode_at_loop1 logical_dims memory_to_logical physical_indices1
+        logical_spatial1 0#usize 1#usize 0#usize
+    let start ← logical_flat * width
+    let i ← start + width
+    let s ←
+      core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.U8) packed { start, «end» := i }
+    let t ← LeDecodeInst.decode_le s
+    ok (core.result.Result.Ok t, physical_indices1, logical_spatial1)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        T (core.convert.FromSame IndexDecodeKernelError) residual
+    ok (r1, physical_indices1, logical_spatial)
+
+/-- [index_decode_kernel::decode_run]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 181:4-195:1
+    Visibility: public -/
+@[rust_loop_body]
+def decode_run_loop.body
+  {T : Type _} (LeDecodeInst : LeDecode T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (first : Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (destination : Slice T) (slot : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × (Slice Std.Usize) × (Slice T) ×
+    Std.Usize) ((core.result.Result Unit IndexDecodeKernelError) × (Slice
+    Std.Usize) × (Slice Std.Usize) × (Slice T)))
+  := do
+  let i := Slice.len destination
+  if slot < i
+  then
+    let i1 ← first + slot
+    let (r, physical_indices1, logical_spatial1) ←
+      decode_at LeDecodeInst physical_dims logical_dims memory_to_logical
+        physical_indices logical_spatial width packed i1
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let (t, index_mut_back) ← Slice.index_mut_usize destination slot
+      let destination1 := index_mut_back t
+      let s ← Slice.update destination1 slot val
+      let slot1 ← slot + 1#usize
+      ok (cont (physical_indices1, logical_spatial1, s, slot1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Unit (core.convert.FromSame IndexDecodeKernelError) residual
+      ok (done (r1, physical_indices1, logical_spatial1, destination))
+  else
+    ok (done (core.result.Result.Ok (), physical_indices, logical_spatial,
+      destination))
+
+/-- [index_decode_kernel::decode_run]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 181:4-195:1
+    Visibility: public -/
+@[rust_loop]
+def decode_run_loop
+  {T : Type _} (LeDecodeInst : LeDecode T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (first : Std.Usize)
+  (destination : Slice T) (slot : Std.Usize) :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × (Slice T))
+  := do
+  loop
+    (fun (physical_indices1, logical_spatial1, destination1, slot1) =>
+      decode_run_loop.body LeDecodeInst physical_dims logical_dims
+      memory_to_logical width packed first physical_indices1 logical_spatial1
+      destination1 slot1)
+    (physical_indices, logical_spatial, destination, slot)
+
+/-- [index_decode_kernel::decode_run]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 169:0-195:1
+    Visibility: public -/
+@[reducible]
+def decode_run
+  {T : Type _} (LeDecodeInst : LeDecode T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (first : Std.Usize)
+  (destination : Slice T) :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × (Slice T))
+  := do
+  decode_run_loop LeDecodeInst physical_dims logical_dims memory_to_logical
+    physical_indices logical_spatial width packed first destination 0#usize
+
+/-- Trait declaration: [index_decode_kernel::MemberSlices]
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 198:0-200:1
+    Visibility: public -/
+structure MemberSlices (Self : Type _) (T : Type _) where
+  member : Self → Std.Usize → Result (Slice T)
+
+/-- [index_decode_kernel::concat_members]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 209:4-212:5
+    Visibility: public -/
+@[rust_loop_body]
+def concat_members_loop.body
+  {T : Type _} {S : Type _} (corecloneCloneInst : core.clone.Clone T)
+  (MemberSlicesInst : MemberSlices S T) (members : S) (count : Std.Usize)
+  (storage : alloc.vec.Vec T) (index : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec T) × Std.Usize) (alloc.vec.Vec T))
+  := do
+  if index < count
+  then
+    let s ← MemberSlicesInst.member members index
+    let storage1 ←
+      alloc.vec.Vec.extend_from_slice corecloneCloneInst storage s
+    let index1 ← index + 1#usize
+    ok (cont (storage1, index1))
+  else ok (done storage)
+
+/-- [index_decode_kernel::concat_members]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 209:4-212:5
+    Visibility: public -/
+@[rust_loop]
+def concat_members_loop
+  {T : Type _} {S : Type _} (corecloneCloneInst : core.clone.Clone T)
+  (MemberSlicesInst : MemberSlices S T) (members : S) (count : Std.Usize)
+  (storage : alloc.vec.Vec T) (index : Std.Usize) :
+  Result (alloc.vec.Vec T)
+  := do
+  loop
+    (fun (storage1, index1) => concat_members_loop.body corecloneCloneInst
+      MemberSlicesInst members count storage1 index1)
+    (storage, index)
+
+/-- [index_decode_kernel::concat_members]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 203:0-213:1
+    Visibility: public -/
+@[reducible]
+def concat_members
+  {T : Type _} {S : Type _} (corecloneCloneInst : core.clone.Clone T)
+  (MemberSlicesInst : MemberSlices S T) (members : S) (count : Std.Usize)
+  (storage : alloc.vec.Vec T) :
+  Result (alloc.vec.Vec T)
+  := do
+  concat_members_loop corecloneCloneInst MemberSlicesInst members count storage
+    0#usize
+
 end PencilSpec.Impl.IndexDecodeKernel

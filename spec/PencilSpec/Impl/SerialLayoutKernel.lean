@@ -39,8 +39,16 @@ inductive SerialLayoutKernelError where
 | SerialPayloadBytes : SerialLayoutKernelError
 | RetiredScalar : SerialLayoutKernelError
 
+/-- [serial_layout_kernel::NativeAxisSlot]
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 16:0-19:1
+    Visibility: public -/
+@[discriminant isize]
+inductive NativeAxisSlot where
+| Spatial : Std.Usize → NativeAxisSlot
+| Extra : Std.Usize → NativeAxisSlot
+
 /-- [serial_layout_kernel::check_retired_scalar]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 17:0-26:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 23:0-32:1
     Visibility: public -/
 def check_retired_scalar
   (version : Slice Std.U64) (retired : Bool) :
@@ -62,7 +70,7 @@ def check_retired_scalar
   else ok (core.result.Result.Ok version_ok)
 
 /-- [serial_layout_kernel::validate_serial_rank]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 29:0-41:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 35:0-47:1
     Visibility: public -/
 def validate_serial_rank
   (global_rank : Std.Usize) (extra_rank : Std.Usize) :
@@ -80,7 +88,7 @@ def validate_serial_rank
   else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
 
 /-- [serial_layout_kernel::checked_combined_elements]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 43:0-50:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 49:0-56:1
     Visibility: public -/
 def checked_combined_elements
   (global_elements : Std.Usize) (extra_elements : Std.Usize) :
@@ -90,7 +98,7 @@ def checked_combined_elements
   core.option.Option.ok_or o SerialLayoutKernelError.GlobalElementLimit
 
 /-- [serial_layout_kernel::validate_serial_payload_bytes]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 53:0-71:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 59:0-77:1
     Visibility: public -/
 def validate_serial_payload_bytes
   (elements : Std.Usize) (len : Std.Usize) (width : Std.Usize) :
@@ -109,5 +117,28 @@ def validate_serial_payload_bytes
       then ok (core.result.Result.Ok bytes)
       else
         ok (core.result.Result.Err SerialLayoutKernelError.SerialPayloadBytes)
+
+/-- [serial_layout_kernel::native_axis_slot]:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 84:0-104:1
+    Visibility: public -/
+def native_axis_slot
+  (spatial_rank : Std.Usize) (extra_rank : Std.Usize) (native_pos : Std.Usize)
+  :
+  Result (Option NativeAxisSlot)
+  := do
+  let o ← lift (Usize.checked_add spatial_rank extra_rank)
+  match o with
+  | none => ok none
+  | some total =>
+    if native_pos >= total
+    then ok none
+    else
+      let i ← total - 1#usize
+      let logical ← i - native_pos
+      if logical < spatial_rank
+      then ok (some (NativeAxisSlot.Spatial logical))
+      else
+        let i1 ← logical - spatial_rank
+        ok (some (NativeAxisSlot.Extra i1))
 
 end PencilSpec.Impl.SerialLayoutKernel

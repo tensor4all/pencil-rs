@@ -216,6 +216,14 @@ fn stage_collection<T>(
     Ok(agree_local(comm, staged, "collection staging allocation")?)
 }
 
+impl<T, const N: usize, const M: usize> crate::index_decode_kernel::MemberSlices<T>
+    for &[PencilArrayView<'_, T, N, M>]
+{
+    fn member(&self, index: usize) -> &[T] {
+        self[index].as_slice()
+    }
+}
+
 fn prepare<T: IoElement, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
     path: &Path,
@@ -236,14 +244,11 @@ fn prepare<T: IoElement, const N: usize, const M: usize>(
         storage
             .try_reserve_exact(len)
             .map_err(|_| IoError::AllocationFailed { requested: bytes })?;
-        #[cfg_attr(not(test), allow(clippy::unused_enumerate_index))]
-        for (_index, view) in views.iter().enumerate() {
-            #[cfg(test)]
-            if STAGING_FAILURE.with(|failure| failure.get() == Some(_index)) {
-                return Err(IoError::AllocationFailed { requested: bytes });
-            }
-            storage.extend_from_slice(view.as_slice());
+        #[cfg(test)]
+        if STAGING_FAILURE.with(|failure| failure.get().is_some_and(|index| index < views.len())) {
+            return Err(IoError::AllocationFailed { requested: bytes });
         }
+        crate::index_decode_kernel::concat_members(&views, views.len(), &mut storage);
         let extra =
             ExtraShape::new(dims).map_err(|_| IoError::InvalidInput("collection extra shape"))?;
         let pencil = Pencil::new_permuted(
