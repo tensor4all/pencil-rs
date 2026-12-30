@@ -2549,15 +2549,22 @@ fn build_layout<const N: usize>(
         .checked_add(N)
         .filter(|&r| (1..=max_rank).contains(&r))
         .ok_or(IoError::SizeLimit { what: "HDF5 rank" })?;
-    let sub = crate::format::native_subarray(
-        rank, global, extra, local, ranges, to_hsize, to_hsize, to_hsize,
-    )?;
-    Ok(H5Layout {
-        global: sub.global,
-        local: sub.local,
-        starts: sub.starts,
+    let mut layout = H5Layout {
+        global: crate::format::try_vec_cap(rank)?,
+        local: crate::format::try_vec_cap(rank)?,
+        starts: crate::format::try_vec_cap(rank)?,
         empty: local_elements == 0 || extra.contains(&0),
-    })
+    };
+    for axis in crate::format::native_axes(global, extra) {
+        layout.global.push(to_hsize(axis.extent)?);
+        let (local_ext, start) = match axis.spatial {
+            Some(spatial) => (local[spatial], ranges[spatial].start),
+            None => (axis.extent, 0),
+        };
+        layout.local.push(to_hsize(local_ext)?);
+        layout.starts.push(to_hsize(start)?);
+    }
+    Ok(layout)
 }
 
 struct H5Layout {

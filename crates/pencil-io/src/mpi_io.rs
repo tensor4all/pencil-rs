@@ -2066,10 +2066,6 @@ pub(crate) fn checked_local_byte_count(elements: usize, width: usize) -> Result<
         .map_err(protocol_size_limit)
 }
 
-fn mpi_c_int(value: usize, what: &'static str) -> Result<c_int, IoError> {
-    size_limit(mpi_protocol_kernel::checked_mpi_c_int(value).ok(), what)
-}
-
 #[cfg(test)]
 thread_local! {
     static LOCAL_BYTE_LIMIT_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -2131,25 +2127,12 @@ pub(crate) fn build_layout<const N: usize>(
     let local_bytes = checked_local_byte_count(local_elements, width)?;
     let rank =
         mpi_protocol_kernel::mpi_subarray_rank(N, extra.len()).map_err(protocol_size_limit)?;
-    let mut sub = crate::format::native_subarray(
-        rank,
-        global,
-        extra,
-        local_shape,
-        ranges,
-        |extent| mpi_c_int(extent, "MPI global dimension"),
-        |extent| mpi_c_int(extent, "MPI local dimension"),
-        |start| mpi_c_int(start, "MPI subarray start"),
-    )?;
-    let elem_width = mpi_c_int(width, "MPI element width")?;
-    sub.global.push(elem_width);
-    sub.local.push(elem_width);
-    sub.starts.push(0);
+    let sub = crate::format::native_subarray(rank, global, extra, local_shape, ranges, width)?;
     Ok(MpiLayout {
         global: sub.global,
         local: sub.local,
         starts: sub.starts,
-        empty: local_bytes == 0 || extra.contains(&0),
+        empty: mpi_protocol_kernel::subarray_empty(local_bytes, extra),
     })
 }
 
@@ -2278,5 +2261,24 @@ mod tests {
             mpi_preparation_error(None, IoError::CollectivePrecondition { phase: "test" }),
             IoError::CollectivePrecondition { phase: "test" }
         ));
+    }
+
+    #[test]
+    fn build_layout_lists_native_words_and_the_empty_flag() {
+        // Logical [x, y, e0, e1] with global [4, 6], local [2, 5] from (1, 1) and extra [2, 3]:
+        // native C order is e1, e0, y, x, then the 8-byte element axis.
+        let layout = build_layout(&[4, 6], &[2, 3], &[2, 5], &[1..3, 1..6], 60, 8).unwrap();
+        assert_eq!(layout.global, [3, 2, 6, 4, 8]);
+        assert_eq!(layout.local, [3, 2, 5, 2, 8]);
+        assert_eq!(layout.starts, [0, 0, 1, 1, 0]);
+        assert!(!layout.empty);
+        let empty = |extra: &[usize], elements: usize| {
+            build_layout(&[4, 6], extra, &[2, 5], &[1..3, 1..6], elements, 8)
+                .unwrap()
+                .empty
+        };
+        assert!(empty(&[2, 3], 0), "no local bytes");
+        assert!(empty(&[3, 0], 5), "a zero extra extent after a nonzero one");
+        assert!(!empty(&[3, 1], 5));
     }
 }

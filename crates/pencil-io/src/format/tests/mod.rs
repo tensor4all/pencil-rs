@@ -2,17 +2,26 @@ use super::*;
 
 #[cfg(feature = "mpi")]
 fn pack_i32(values: impl IntoIterator<Item = i32>, count: usize, label: &str) -> Vec<u8> {
-    let mut packed = Vec::with_capacity(count * i32::WIDTH);
-    for value in values {
-        value.encode_le(&mut packed);
-    }
+    // Independent of the `IoElement` codec under test.
+    let packed: Vec<u8> = values.into_iter().flat_map(i32::to_le_bytes).collect();
     assert_eq!(packed.len(), count * i32::WIDTH, "{label}");
     packed
 }
 
 #[cfg(feature = "mpi")]
 fn decode_i32_at(packed: &[u8], flat: usize) -> i32 {
-    i32::decode_le(&packed[flat * i32::WIDTH..][..i32::WIDTH])
+    i32::from_le_bytes(
+        packed[flat * i32::WIDTH..][..i32::WIDTH]
+            .try_into()
+            .unwrap(),
+    )
+}
+
+#[cfg(feature = "mpi")]
+impl<T> crate::index_decode_kernel::MemberSlicesMut<T> for &mut [&mut [T]] {
+    fn member_mut(&mut self, index: usize) -> &mut [T] {
+        self[index]
+    }
 }
 
 #[test]
@@ -126,6 +135,30 @@ fn column_major_decode_uses_spatial_then_extra_prefix_strides() {
              logical offset {logical_offset} must land at physical offset {physical_offset}"
         );
     }
+
+    // The same layout with `i64` values whose eight bytes all differ.
+    let wide = |c: (usize, usize, usize, usize, usize)| {
+        -((tag(c.0, c.1, c.2, c.3, c.4) as i64) << 40 | 0x0102_0304)
+    };
+    let packed: Vec<u8> = coords().map(wide).flat_map(i64::to_le_bytes).collect();
+    let plan = prepare_physical_decode_with::<i64, 3>(
+        &extra,
+        &logical_spatial,
+        &physical_spatial,
+        [1, 2, 0],
+        elements,
+        &packed,
+    )
+    .expect("i64 physical decode plan");
+    let mut destination = vec![i64::MIN; elements];
+    plan.decode_into(&packed, &mut destination);
+    for c @ (x, y, z, e0, e1) in coords() {
+        assert_eq!(
+            destination[y + 3 * z + 12 * x + 24 * e0 + 48 * e1],
+            wide(c),
+            "CM_IO_V4_PHYSICAL_DECODE i64 x={x} y={y} z={z} e0={e0} e1={e1}"
+        );
+    }
 }
 
 #[cfg(feature = "mpi")]
@@ -139,7 +172,12 @@ fn physical_decode_members_follow_the_combined_member_axis() {
 
     let mut first = [-1i32; 6];
     let mut second = [-1i32; 6];
-    plan.decode_into_members(&packed, [&mut first[..], &mut second[..]], 6);
+    plan.decode_into_members(
+        &packed,
+        &mut &mut [&mut first[..], &mut second[..]][..],
+        2,
+        6,
+    );
 
     for (member, storage) in [&first, &second].into_iter().enumerate() {
         for x in 0..2usize {
@@ -148,6 +186,31 @@ fn physical_decode_members_follow_the_combined_member_axis() {
                     storage[y + 3 * x],
                     (x + 2 * y + 6 * member) as i32,
                     "CM_IO_V4_MEMBER_DECODE member={member} x={x} y={y}"
+                );
+            }
+        }
+    }
+
+    // The same two members with `i64` values whose eight bytes all differ.
+    let wide = |flat: usize| -((flat as i64 + 1) << 40 | 0x0102_0304);
+    let packed: Vec<u8> = (0..12).map(wide).flat_map(i64::to_le_bytes).collect();
+    let plan = prepare_physical_decode_with::<i64, 2>(&[2], &[2, 3], &[3, 2], [1, 0], 12, &packed)
+        .expect("i64 member decode plan");
+    let mut first = [-1i64; 6];
+    let mut second = [-1i64; 6];
+    plan.decode_into_members(
+        &packed,
+        &mut &mut [&mut first[..], &mut second[..]][..],
+        2,
+        6,
+    );
+    for (member, storage) in [&first, &second].into_iter().enumerate() {
+        for x in 0..2usize {
+            for y in 0..3usize {
+                assert_eq!(
+                    storage[y + 3 * x],
+                    wide(x + 2 * y + 6 * member),
+                    "CM_IO_V4_MEMBER_DECODE i64 member={member} x={x} y={y}"
                 );
             }
         }
@@ -178,11 +241,8 @@ fn physical_decode_members_follow_the_combined_member_axis() {
         prepare_physical_decode_with::<i32, 2>(&extra, &[2, 3], &[3, 2], [1, 0], elements, &packed)
             .expect("multi-extra member decode plan");
     let mut members = [[-1i32; 36]; 4];
-    plan.decode_into_members(
-        &packed,
-        members.iter_mut().map(|member| &mut member[..]),
-        per_member,
-    );
+    let mut slices: Vec<&mut [i32]> = members.iter_mut().map(|member| &mut member[..]).collect();
+    plan.decode_into_members(&packed, &mut slices.as_mut_slice(), 4, per_member);
 
     for (x, y, e0, e1, member) in coords() {
         let logical_flat = x + 2 * y + 6 * e0 + 18 * e1 + per_member * member;
@@ -201,6 +261,44 @@ fn physical_decode_members_follow_the_combined_member_axis() {
     }
 }
 
+#[cfg(feature = "mpi")]
+#[test]
+fn native_subarray_reverses_logical_axes_and_checks_words_in_order() {
+    // Logical [x, y, e0, e1] with global [4, 6], local [2, 5] from (1, 1) and extra [2, 3]:
+    // native C order is e1, e0, y, x, then the 8-byte element axis.
+    let sub = native_subarray(5, &[4, 6], &[2, 3], &[2, 5], &[1..3, 1..6], 8).unwrap();
+    assert_eq!(sub.global, [3, 2, 6, 4, 8]);
+    assert_eq!(sub.local, [3, 2, 5, 2, 8]);
+    assert_eq!(sub.starts, [0, 0, 1, 1, 0]);
+
+    // Per native position the global, local and start words, then the element width.
+    let big = i32::MAX as usize + 1;
+    let what = |global: [usize; 2], extra: &[usize], local: [usize; 2], start: usize, width| {
+        match native_subarray(
+            3 + extra.len(),
+            &global,
+            extra,
+            &local,
+            &[0..1, start..start],
+            width,
+        ) {
+            Err(IoError::SizeLimit { what }) => what,
+            Err(other) => panic!("unexpected error {other:?}"),
+            Ok(_) => "ok",
+        }
+    };
+    assert_eq!(what([4, 6], &[], [2, 5], 0, 8), "ok");
+    assert_eq!(what([big, 6], &[], [2, big], 0, 8), "MPI local dimension");
+    assert_eq!(what([4, big], &[], [2, big], 0, 8), "MPI global dimension");
+    assert_eq!(what([big, 6], &[], [2, 5], big, 8), "MPI subarray start");
+    assert_eq!(what([4, 6], &[], [big, 5], 0, 8), "MPI local dimension");
+    assert_eq!(
+        what([4, 6], &[2, big], [2, 5], big, 8),
+        "MPI global dimension"
+    );
+    assert_eq!(what([4, 6], &[], [2, 5], 0, big), "MPI element width");
+}
+
 #[cfg(all(test, feature = "mpi"))]
 #[test]
 fn physical_decode_length_mismatch_preserves_destination() {
@@ -211,7 +309,6 @@ fn physical_decode_length_mismatch_preserves_destination() {
         physical_indices: vec![0],
         logical_spatial: [0],
         memory_to_logical: [0],
-        extra_rank: 0,
         elements: 2,
         bytes: 8,
         _element: std::marker::PhantomData,
