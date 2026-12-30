@@ -122,6 +122,8 @@ import PencilSpec.Impl.Fft.FftRoute.R2rAndDht
 import PencilSpec.Impl.Fft.FftRoute.Words
 import PencilSpec.Impl.Fft.FftRoute.Route
 import PencilSpec.Impl.Fft.FftRoute.Descriptor
+import PencilSpec.Impl.Fft.FftRoute.Request
+import PencilSpec.Impl.Fft.FftRoute.Plan
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.Io.SchemaKernelRefinement
 import PencilSpec.Impl.TransposeKernel

@@ -28,7 +28,7 @@ use super::{
 };
 use crate::route_kernel::{
     self, AxisTransform, BackendSpec, DescriptorOptions, EngineKernelError, Orientation,
-    RouteKernelError, RunOptionsKernelError,
+    RequestedBoundary, RouteKernelError, RunOptionsKernelError,
 };
 use crate::{Complex, FftReal};
 
@@ -310,17 +310,17 @@ impl Fold {
         axis: usize,
         extra_count: usize,
     ) -> Result<Self, MpiFftError> {
-        let invalid = || MpiFftError::InvalidAxes {
-            axis: isize::try_from(axis).unwrap_or(isize::MAX),
-        };
-        let spatial = SpatialAxis::new::<N>(axis).map_err(|_| invalid())?;
-        let position = pencil
-            .permutation()
-            .inverse_position(spatial)
-            .map_err(|_| invalid())?;
-        match route_kernel::fold_dims(&pencil.local_shape_memory(), position, extra_count) {
+        let memory_axes = pencil.permutation().axes().map(SpatialAxis::index);
+        match route_kernel::fold_new(
+            &memory_axes,
+            axis,
+            &pencil.local_shape_memory(),
+            extra_count,
+        ) {
             Ok(dims) => Ok(Self { dims }),
-            Err(_) => Err(invalid()),
+            Err(_) => Err(MpiFftError::InvalidAxes {
+                axis: isize::try_from(axis).unwrap_or(isize::MAX),
+            }),
         }
     }
 
@@ -580,13 +580,6 @@ impl<T, const N: usize, const M: usize> MpiFftInPlaceArray<T, N, M> {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RequestedBoundary {
-    orientation: Orientation,
-    axis: usize,
-    n: usize,
-}
-
 enum Request<const N: usize> {
     Fft {
         mask: [bool; N],
@@ -626,53 +619,36 @@ fn resolve_request<const N: usize>(
     global_shape: [usize; N],
     orientation: Option<Orientation>,
 ) -> Result<Request<N>, MpiFftError> {
+    let shape = options.shape.as_deref();
     let listed = resolve_axes::<N>(
         if orientation == Some(Orientation::C2r) {
             None
         } else {
-            options.shape.as_deref()
+            shape
         },
         &options.axes,
     )?;
     let mut mask = [false; N];
-    for &axis in &listed {
-        mask[axis] = true;
-    }
-    let Some(orientation) = orientation else {
-        return Ok(Request::Fft {
-            mask,
-            norm: options.norm,
-            boundary: None,
-        });
+    let Ok(()) = route_kernel::assign_dht_axes(&listed, &mut mask) else {
+        unreachable!("resolved axes lie below N");
     };
-    let &axis = listed.last().ok_or(FftError::InvalidDimensions)?;
-    let n = match orientation {
-        Orientation::R2c => global_shape[axis],
-        Orientation::C2r => {
-            let shape = options.shape.as_deref().ok_or(MpiFftError::InvalidShape)?;
-            let (&n, transverse) = shape.split_last().ok_or(MpiFftError::InvalidShape)?;
-            if shape.len() != listed.len() || n == 0 {
-                return Err(MpiFftError::InvalidShape);
-            }
-            if transverse
-                .iter()
-                .zip(&listed)
-                .any(|(&length, &axis)| length != global_shape[axis])
-                || route_kernel::half_spectrum_len(n) != global_shape[axis]
-            {
-                return Err(reject_padded_shape());
-            }
-            n
-        }
+    let boundary = match route_kernel::request_boundary(
+        orientation,
+        &listed,
+        shape.is_some(),
+        shape.unwrap_or(&[]),
+        &global_shape,
+    ) {
+        Ok(boundary) => boundary,
+        Err(RouteKernelError::InvalidDimensions) => return Err(FftError::InvalidDimensions.into()),
+        Err(RouteKernelError::InvalidShape) => return Err(MpiFftError::InvalidShape),
+        Err(RouteKernelError::PaddedShape) => return Err(reject_padded_shape()),
+        Err(_) => unreachable!("resolved axes lie below N"),
     };
     Ok(Request::Fft {
         mask,
         norm: options.norm,
-        boundary: Some(RequestedBoundary {
-            orientation,
-            axis,
-            n,
-        }),
+        boundary,
     })
 }
 
@@ -682,13 +658,17 @@ fn resolve_axes<const N: usize>(
     disallowed_shape: Option<&[usize]>,
     axes: &[isize],
 ) -> Result<Vec<usize>, MpiFftError> {
-    if disallowed_shape.is_some() {
-        return Err(reject_padded_shape());
-    }
+    let shape_present = disallowed_shape.is_some();
     let mut seen = [false; N];
-    let mut listed = vec![0; if axes.is_empty() { N } else { axes.len() }];
-    match route_kernel::resolve_axes_into(N, axes, &mut seen, &mut listed) {
+    // A present shape is rejected before any axis is read, so it gets no listed buffer.
+    let mut listed = if shape_present {
+        Vec::new()
+    } else {
+        vec![0; if axes.is_empty() { N } else { axes.len() }]
+    };
+    match route_kernel::resolve_request_axes(N, shape_present, axes, &mut seen, &mut listed) {
         Ok(_) => Ok(listed),
+        Err(RouteKernelError::PaddedShape) => Err(reject_padded_shape()),
         Err(RouteKernelError::InvalidAxis { axis }) => Err(MpiFftError::InvalidAxes { axis }),
         Err(RouteKernelError::DuplicateAxis { axis }) => Err(MpiFftError::DuplicateAxes { axis }),
         Err(_) => unreachable!("resolve_axes_into only rejects axes on sized buffers"),
@@ -1078,7 +1058,7 @@ fn build_route<const N: usize, const M: usize>(
     let axes = &axes[..count];
     let (route, initial_target, real_pencil) = match boundary {
         None => {
-            let route = build_route_ordered(Ok(input), topology, global_shape, axes, permute_dims)?;
+            let route = build_route_ordered(input, topology, global_shape, axes, permute_dims)?;
             let initial_target = Arc::clone(&route.stages[0].output);
             (route, initial_target, None)
         }
@@ -1090,14 +1070,14 @@ fn build_route<const N: usize, const M: usize>(
             let mut complex_shape = global_shape;
             complex_shape[axis] = route_kernel::half_spectrum_len(n);
             let real_route = build_route_ordered(
-                Ok(Arc::clone(&input)),
+                Arc::clone(&input),
                 topology,
                 global_shape,
                 axes,
                 permute_dims,
             )?;
-            let complex_input =
-                Pencil::new_default(Arc::clone(topology), complex_shape).map_err(FftError::Pencil);
+            let complex_input = Pencil::new_default(Arc::clone(topology), complex_shape)
+                .map_err(FftError::Pencil)?;
             let mut route =
                 build_route_ordered(complex_input, topology, complex_shape, axes, permute_dims)?;
             // Stage 0 reads the real input after the real initial transition;
@@ -1112,7 +1092,7 @@ fn build_route<const N: usize, const M: usize>(
             axis,
             n,
         }) => {
-            let route = build_route_ordered(Ok(input), topology, global_shape, axes, permute_dims)?;
+            let route = build_route_ordered(input, topology, global_shape, axes, permute_dims)?;
             let boundary = &route.stages[route.stages.len() - 1].output;
             let mut real_shape = global_shape;
             real_shape[axis] = n;
