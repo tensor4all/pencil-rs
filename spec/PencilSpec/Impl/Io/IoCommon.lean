@@ -91,7 +91,7 @@ private theorem leValue_range8 (l : List Std.U8) (hl : l.length = 8) :
   rcases l with _|⟨a0,_|⟨a1,_|⟨a2,_|⟨a3,_|⟨a4,_|⟨a5,_|⟨a6,_|⟨a7,_|⟨a8,l⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;>
     simp_all [List.range_succ]
 
-private theorem to_le_bytes_leValue (value : Std.U64) :
+theorem to_le_bytes_leValue (value : Std.U64) :
     leValue ((core.num.U64.to_le_bytes value).val.map (·.val)) = value.val := by
   have h : (core.num.U64.to_le_bytes value).val = value.bv.toLEBytes.map (@UScalar.mk .U8) := by
     simp [core.num.U64.to_le_bytes, Array.from_val]

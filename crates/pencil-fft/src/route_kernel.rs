@@ -2,12 +2,27 @@
 //! (`PencilSpec.Impl.FftRouteKernel`).
 
 pub enum RouteKernelError {
-    InvalidAxis { axis: isize },
-    DuplicateAxis { axis: usize },
+    InvalidAxis {
+        axis: isize,
+    },
+    DuplicateAxis {
+        axis: usize,
+    },
     PreparationFailed,
     LengthMismatch,
-    InvalidKinds { axes: usize, actual: usize },
+    InvalidKinds {
+        axes: usize,
+        actual: usize,
+    },
     InvalidAxisIndex,
+    InvalidDimensions,
+    ZeroGlobalExtent {
+        axis: usize,
+    },
+    InvalidInputLayout,
+    InvalidShape,
+    /// A `shape` a plan does not take, or one that pads or crops.
+    PaddedShape,
 }
 
 /// Why a run's options are rejected.
@@ -60,6 +75,14 @@ pub enum AxisTransform {
     /// discriminant.
     R2r(u64),
     Hartley,
+}
+
+/// The real boundary of a real plan: its orientation, its real axis and the real length.
+#[derive(Clone, Copy)]
+pub struct RequestedBoundary {
+    pub orientation: Orientation,
+    pub axis: usize,
+    pub n: usize,
 }
 
 /// The descriptor words after the axis words, before `fill_descriptor` derives
@@ -218,6 +241,82 @@ pub fn resolve_axes_into(
         return Ok(rank);
     }
     resolve_listed(rank, axes, seen, out)
+}
+
+/// [`resolve_axes_into`] for a plan that takes no `shape`: a present shape is rejected before
+/// any axis is read.
+pub fn resolve_request_axes(
+    rank: usize,
+    shape_present: bool,
+    axes: &[isize],
+    seen: &mut [bool],
+    out: &mut [usize],
+) -> Result<usize, RouteKernelError> {
+    if shape_present {
+        return Err(RouteKernelError::PaddedShape);
+    }
+    resolve_axes_into(rank, axes, seen, out)
+}
+
+// Requires `listed.len() == shape.len()` and every listed axis below `global.len()`.
+fn transverse_match(shape: &[usize], listed: &[usize], global: &[usize]) -> bool {
+    let mut index = 0;
+    while index + 1 < shape.len() {
+        if shape[index] != global[listed[index]] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The real boundary of a resolved request on the input extents `global`: none without an
+/// orientation, otherwise the last listed axis. Its real length is the input extent for R2C.
+/// For C2R it is the last entry of the output `shape`, which lists one positive length per
+/// listed axis (`InvalidShape`), keeps every transverse input extent and has the input extent
+/// as its half spectrum (`PaddedShape`).
+pub fn request_boundary(
+    orientation: Option<Orientation>,
+    listed: &[usize],
+    shape_present: bool,
+    shape: &[usize],
+    global: &[usize],
+) -> Result<Option<RequestedBoundary>, RouteKernelError> {
+    let orientation = match orientation {
+        Some(orientation) => orientation,
+        None => return Ok(None),
+    };
+    if listed.is_empty() {
+        return Err(RouteKernelError::InvalidDimensions);
+    }
+    if !all_below(listed, global.len()) {
+        return Err(RouteKernelError::InvalidAxisIndex);
+    }
+    let axis = listed[listed.len() - 1];
+    match orientation {
+        Orientation::R2c => Ok(Some(RequestedBoundary {
+            orientation,
+            axis,
+            n: global[axis],
+        })),
+        Orientation::C2r => {
+            if !shape_present || shape.is_empty() {
+                return Err(RouteKernelError::InvalidShape);
+            }
+            let n = shape[shape.len() - 1];
+            if shape.len() != listed.len() || n == 0 {
+                return Err(RouteKernelError::InvalidShape);
+            }
+            if !transverse_match(shape, listed, global) || half_spectrum_len(n) != global[axis] {
+                return Err(RouteKernelError::PaddedShape);
+            }
+            Ok(Some(RequestedBoundary {
+                orientation,
+                axis,
+                n,
+            }))
+        }
+    }
 }
 
 /// Half-spectrum extent `n / 2 + 1` of a real axis of length `n`.
@@ -560,6 +659,22 @@ pub fn fill_descriptor(
     Ok(())
 }
 
+/// `Fold::new`: the fold at the memory position of `axis` in the memory-order axes
+/// `memory_axes` (a local copy of `AxisPermutation::inverse_position`); an axis that is not
+/// listed is `InvalidAxisIndex`.
+pub fn fold_new(
+    memory_axes: &[usize],
+    axis: usize,
+    memory_shape: &[usize],
+    extra_count: usize,
+) -> Result<[usize; 3], RouteKernelError> {
+    let position = match find_slot(memory_axes, axis) {
+        Some(position) => position,
+        None => return Err(RouteKernelError::InvalidAxisIndex),
+    };
+    fold_dims(memory_shape, position, extra_count)
+}
+
 /// Whether a fold holds no element.
 pub fn fold_is_empty(dims: [usize; 3]) -> bool {
     dims[0] == 0 || dims[1] == 0 || dims[2] == 0
@@ -671,6 +786,186 @@ pub fn route_step_decomp(
     };
     decomp[slot] = replacement;
     Ok(true)
+}
+
+fn is_identity(values: &[usize]) -> bool {
+    let mut index = 0;
+    while index < values.len() {
+        if values[index] != index {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+// Requires `first + values.len()` not to overflow.
+fn is_consecutive(values: &[usize], first: usize) -> bool {
+    let mut index = 0;
+    while index < values.len() {
+        if values[index] != first + index {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The checks `build_route_ordered` runs before it reads the axes, in order: at least two
+/// spatial axes and between one and `global.len() - 1` decomposed ones, no zero extent, the
+/// caller's own input (`same_input`), and a canonical input layout (identity permutation,
+/// decomposition over the trailing axes).
+pub fn route_geometry(
+    global: &[usize],
+    input_decomp: &[usize],
+    input_perm: &[usize],
+    same_input: bool,
+) -> Result<(), RouteKernelError> {
+    let rank = global.len();
+    let m = input_decomp.len();
+    if rank < 2 || m == 0 || m >= rank {
+        return Err(RouteKernelError::InvalidDimensions);
+    }
+    if let Some(axis) = find_slot(global, 0) {
+        return Err(RouteKernelError::ZeroGlobalExtent { axis });
+    }
+    if !same_input {
+        return Err(RouteKernelError::PreparationFailed);
+    }
+    if !is_identity(input_perm) || !is_consecutive(input_decomp, rank - m) {
+        return Err(RouteKernelError::InvalidInputLayout);
+    }
+    Ok(())
+}
+
+// Clears `seen` (one flag per axis), then marks `axes`; false at an axis out of range or
+// repeated.
+fn mark_distinct(axes: &[usize], seen: &mut [bool]) -> bool {
+    clear_flags(seen);
+    let mut index = 0;
+    while index < axes.len() {
+        if axes[index] >= seen.len() || seen[axes[index]] {
+            return false;
+        }
+        seen[axes[index]] = true;
+        index += 1;
+    }
+    true
+}
+
+// Requires `at + src.len() <= dst.len()`.
+fn copy_row(src: &[usize], dst: &mut [usize], at: usize) {
+    let mut index = 0;
+    while index < src.len() {
+        dst[at + index] = src[index];
+        index += 1;
+    }
+}
+
+// Requires `decomp` and `perm` to hold the input layout, `next.len() == perm.len()`, and row
+// room for `axes.len()` stages in `decomps`, `perms` and `distributed`.
+#[allow(clippy::too_many_arguments)]
+fn route_stages(
+    axes: &[usize],
+    permute: bool,
+    decomp: &mut [usize],
+    perm: &mut [usize],
+    next: &mut [usize],
+    decomps: &mut [usize],
+    perms: &mut [usize],
+    distributed: &mut [bool],
+) -> Result<(), RouteKernelError> {
+    let rank = perm.len();
+    let mut index = 0;
+    while index < axes.len() {
+        let axis = axes[index];
+        let previous = if index == 0 { 0 } else { axes[index - 1] };
+        let is_distributed = route_step_decomp(rank, index, axis, previous, decomp)?;
+        if permute {
+            move_to_front_perm(perm, axis, next)?;
+            copy_row(next, perm, 0);
+        } else {
+            fill_identity(perm);
+        }
+        copy_row(decomp, decomps, index * decomp.len());
+        copy_row(perm, perms, index * rank);
+        distributed[index] = is_distributed;
+        index += 1;
+    }
+    Ok(())
+}
+
+/// The stage count of a route over `axes`: one stage per axis, or one stage for no axis. An
+/// axis out of range or repeated is `PreparationFailed`. `seen` holds one flag per axis.
+pub fn route_len(axes: &[usize], seen: &mut [bool]) -> Result<usize, RouteKernelError> {
+    if !mark_distinct(axes, seen) {
+        return Err(RouteKernelError::PreparationFailed);
+    }
+    if axes.is_empty() {
+        return Ok(1);
+    }
+    Ok(axes.len())
+}
+
+/// The stages of `build_route_ordered` on a checked input layout and distinct axes
+/// (`route_len`), one row per stage: the output decomposition to `decomps`, the output
+/// permutation to `perms` (the identity unless `permute`) and whether the stage redistributes
+/// to `distributed`: one stage per axis, or the input layout as a single stage when `axes` is
+/// empty. A failed stage is `PreparationFailed`. `next` holds one entry per axis, `decomp` the
+/// input decomposition's length, and `decomps`, `perms` and `distributed` one row per stage.
+#[allow(clippy::too_many_arguments)]
+pub fn route_plan(
+    input_decomp: &[usize],
+    input_perm: &[usize],
+    axes: &[usize],
+    permute: bool,
+    decomp: &mut [usize],
+    perm: &mut [usize],
+    next: &mut [usize],
+    decomps: &mut [usize],
+    perms: &mut [usize],
+    distributed: &mut [bool],
+) -> Result<(), RouteKernelError> {
+    let rank = input_perm.len();
+    let m = input_decomp.len();
+    let rows = if axes.is_empty() { 1 } else { axes.len() };
+    if rank == 0
+        || decomp.len() != m
+        || perm.len() != rank
+        || next.len() != rank
+        || distributed.len() != rows
+    {
+        return Err(RouteKernelError::LengthMismatch);
+    }
+    let decomp_words = match rows.checked_mul(m) {
+        Some(words) => words,
+        None => return Err(RouteKernelError::LengthMismatch),
+    };
+    let perm_words = match rows.checked_mul(rank) {
+        Some(words) => words,
+        None => return Err(RouteKernelError::LengthMismatch),
+    };
+    if decomps.len() != decomp_words || perms.len() != perm_words {
+        return Err(RouteKernelError::LengthMismatch);
+    }
+    copy_row(input_decomp, decomp, 0);
+    copy_row(input_perm, perm, 0);
+    if axes.is_empty() {
+        copy_row(decomp, decomps, 0);
+        copy_row(perm, perms, 0);
+        distributed[0] = false;
+        return Ok(());
+    }
+    route_stages(
+        axes,
+        permute,
+        decomp,
+        perm,
+        next,
+        decomps,
+        perms,
+        distributed,
+    )
 }
 
 // Requires `end <= values.len()`. Pinned Aeneas does not model `?` on `Option`.
