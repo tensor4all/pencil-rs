@@ -147,9 +147,9 @@ private lemma exceptToOption_isSome' {ε α : Type} (x : Except ε α) :
     (exceptToOption x).isSome = x.isOk := by
   cases x <;> rfl
 
-/-- **`Preflight.agreePreflight`** (`agree_preflight`, as `MpiTopology::new` uses it): on every
-rank and for every set of local results, the result `agree_preflight` returns succeeds or fails
-exactly as `agreePreflight` does, with this rank's own value on success. -/
+/-- **`Preflight.agreePreflight`** (`agree_preflight`, as `MpiTopology::collective_result` uses
+it): on every rank and for every set of local results, the result `agree_preflight` returns
+succeeds or fails exactly as `agreePreflight` does, with this rank's own value on success. -/
 theorem agreePreflight_final (sem : MpiSemantics k) {ε α : Type} (peer : ε)
     (results : Fin k → Except ε α) (r : Fin k) :
     ∃ word : Fin k → Std.I32, (∀ s, gate_word (results s).isOk = ok (word s)) ∧

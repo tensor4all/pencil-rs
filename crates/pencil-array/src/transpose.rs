@@ -1819,6 +1819,7 @@ fn name_words(name: &'static str) -> impl Iterator<Item = u64> + Clone {
 }
 
 /// Returns whether every rank reported `true` through one MIN all-reduce.
+#[inline]
 pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid: bool) -> bool {
     matches!(
         crate::preflight::gate(comm, local_valid),
