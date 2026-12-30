@@ -638,4 +638,29 @@ theorem local_source_offset_localSlot {N M ranks : ℕ}
   local_source_offset_refines_layout (p.layout (order r).val) gl.val.val g lo hi perm shapeMem
     hg hlo hhi hperm hmem gl.prop.2 hprod
 
+open PencilSpec.Algorithm.Array.SpatialRemap.Routing in
+/-- `local_source_offset` of any decoded global coordinate `g`, with rank `r`'s box bounds,
+permutation and memory extents: `Ok` with `g`'s `localSlot` when `r` owns `g`, else
+`StructuralInconsistency` (the error `incoming_source_offsets` maps to `WrongOwner`), for a local
+block whose size fits `usize`. -/
+theorem local_source_offset_final {N M ranks : ℕ}
+    (p : PencilSpec.Algorithm.Array.TransposeDistributed.Pencil N M) (order : RankOrder p ranks)
+    (r : Fin ranks) (g : Global p) (gs lo hi perm shapeMem : Slice Std.Usize)
+    (hg : vals gs = List.ofFn g.val) (hlo : vals lo = List.ofFn (p.layout (order r).val).lo)
+    (hhi : vals hi = List.ofFn (p.layout (order r).val).hi)
+    (hperm : vals perm = List.ofFn (fun q => ((p.layout (order r).val).perm q).val))
+    (hmem : vals shapeMem = List.ofFn (p.layout (order r).val).memExt)
+    (hprod : localLen p order r ≤ Usize.max) :
+    (∀ h : p.Owns g.val (order r).val, ∃ v, local_source_offset gs lo hi perm shapeMem =
+      ok (.Ok v) ∧ v.val = (localSlot p order r ⟨g, h⟩).val) ∧
+    (¬ p.Owns g.val (order r).val →
+      local_source_offset gs lo hi perm shapeMem = ok (.Err .StructuralInconsistency)) := by
+  refine ⟨fun h => local_source_offset_localSlot p order r ⟨g, h⟩ gs lo hi perm shapeMem hg hlo
+    hhi hperm hmem hprod, fun h => local_source_offset_structural gs lo hi perm shapeMem
+      fun hb => h ⟨(order r).prop, fun a => ?_⟩⟩
+  obtain ⟨-, -, -, -, hall⟩ := hb
+  have := hall a.val (by rw [vals_length, ← vals_length, hg, List.length_ofFn]; exact a.isLt)
+  rw [hg, hlo, hhi, list_ofFn_get_fin, list_ofFn_get_fin, list_ofFn_get_fin] at this
+  exact ⟨this.1, this.2.1⟩
+
 end PencilSpec.Impl.Array.SpatialRemap.Coords

@@ -34,7 +34,7 @@ deriving instance Inhabited for RequestRoute
 
 open Finset in
 /-- In a monotone sequence, the indices whose value is below `s` are the first `card` indices. -/
-private lemma lt_iff_lt_card {n : ℕ} {f : Fin n → ℕ} (hf : Monotone f) (s : ℕ) (k : Fin n) :
+lemma lt_iff_lt_card {n : ℕ} {f : Fin n → ℕ} (hf : Monotone f) (s : ℕ) (k : Fin n) :
     f k < s ↔ k.val < (univ.filter fun j => f j < s).card := by
   constructor
   · intro hk
@@ -51,7 +51,7 @@ private lemma lt_iff_lt_card {n : ℕ} {f : Fin n → ℕ} (hf : Monotone f) (s 
     rw [Fin.card_Iio] at h; omega
 
 open Finset in
-private lemma card_lt_succ {n : ℕ} (f : Fin n → ℕ) (s : ℕ) :
+lemma card_lt_succ {n : ℕ} (f : Fin n → ℕ) (s : ℕ) :
     (univ.filter fun j => f j < s + 1).card =
       (univ.filter fun j => f j < s).card + (univ.filter fun j => f j = s).card := by
   rw [← card_union_of_disjoint (disjoint_filter.2 fun j _ h1 h2 => by omega)]
@@ -59,7 +59,7 @@ private lemma card_lt_succ {n : ℕ} (f : Fin n → ℕ) (s : ℕ) :
 
 open Finset in
 /-- The `k`-th element of an interval `[m, m + card)` of `Fin n` is `m + k`. -/
-private lemma orderEmbOfFin_interval {n m : ℕ} (S : Finset (Fin n)) (hle : m + S.card ≤ n)
+lemma orderEmbOfFin_interval {n m : ℕ} (S : Finset (Fin n)) (hle : m + S.card ≤ n)
     (hS : ∀ j : Fin n, j ∈ S ↔ m ≤ j.val ∧ j.val < m + S.card) (k : Fin S.card) :
     (S.orderEmbOfFin rfl k).val = m + k.val := by
   have h := orderEmbOfFin_unique (s := S) rfl

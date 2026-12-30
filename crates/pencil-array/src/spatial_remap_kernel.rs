@@ -1,5 +1,12 @@
 //! Standalone spatial remap kernels (`PencilSpec.Impl.SpatialRemapKernel`).
 
+/// Schema word of the fixed operation header and of the plan descriptor.
+pub const DESCRIPTOR_SCHEMA: u64 = 2;
+/// Layout word of the plan descriptor: column-major request indices.
+pub const LAYOUT_COLUMN_MAJOR: u64 = 0x434d_0001;
+/// Operation word of `SpatialRemapPlan::prepare`.
+pub const OP_PREPARE: u64 = 0x3601;
+
 pub enum SpatialRemapKernelError {
     StructuralInconsistency,
     SizeOverflow,
@@ -39,9 +46,145 @@ pub fn fill_request_buffers(
     Ok(())
 }
 
+/// Counts the routes of each owner into the zeroed `counts`, stopping at the first route whose
+/// owner is not below `counts.len()` or whose count would exceed `i32::MAX`.
+pub fn count_owners(
+    routes: &[RequestRoute],
+    counts: &mut [i32],
+) -> Result<(), SpatialRemapKernelError> {
+    let mut i = 0;
+    while i < routes.len() {
+        let owner = routes[i].owner;
+        if owner >= counts.len() {
+            return Err(SpatialRemapKernelError::StructuralInconsistency);
+        }
+        if counts[owner] == i32::MAX {
+            return Err(SpatialRemapKernelError::MpiCountOverflow);
+        }
+        counts[owner] += 1;
+        i += 1;
+    }
+    Ok(())
+}
+
 /// The descriptor word of an affine sign: its two's-complement byte.
 pub fn sign_word(sign: i8) -> u64 {
     (sign as u8) as u64
+}
+
+/// The two descriptor words of an affine offset: the low and high halves of its two's-complement
+/// bits.
+pub fn offset_words(offset: i128) -> (u64, u64) {
+    let bits = offset as u128;
+    (bits as u64, (bits >> 64) as u64)
+}
+
+fn copy_usizes(values: &[usize], out: &mut [u64], at: usize) -> usize {
+    let mut i = 0;
+    while i < values.len() {
+        out[at + i] = values[i] as u64;
+        i += 1;
+    }
+    at + values.len()
+}
+
+fn copy_bytes(bytes: &[u8], out: &mut [u64], at: usize) -> usize {
+    let mut i = 0;
+    while i < bytes.len() {
+        out[at + i] = bytes[i] as u64;
+        i += 1;
+    }
+    at + bytes.len()
+}
+
+fn copy_signs(signs: &[i8], out: &mut [u64], at: usize) -> usize {
+    let mut i = 0;
+    while i < signs.len() {
+        out[at + i] = sign_word(signs[i]);
+        i += 1;
+    }
+    at + signs.len()
+}
+
+fn copy_offsets(offsets: &[i128], out: &mut [u64], at: usize) -> usize {
+    let mut i = 0;
+    while i < offsets.len() {
+        let (low, high) = offset_words(offsets[i]);
+        out[at + 2 * i] = low;
+        out[at + 2 * i + 1] = high;
+        i += 1;
+    }
+    at + 2 * offsets.len()
+}
+
+/// Writes the plan descriptor: the header (schema, layout, prepare operation, the dimension
+/// counts `source_shape.len()` and `grid.len()`, `ranks`), the process grid, the shape,
+/// decomposition and permutation of both pencils, the extra rank and extents, the sign and offset
+/// words, the element size and alignment, then each type name's length and bytes. `out` must hold
+/// exactly that many words; it is unchanged on `Err`. Every `usize` fits a `u64` on supported
+/// targets.
+#[allow(clippy::too_many_arguments)]
+pub fn fill_plan_descriptor(
+    ranks: usize,
+    grid: &[usize],
+    source_shape: &[usize],
+    source_decomposition: &[usize],
+    source_permutation: &[usize],
+    destination_shape: &[usize],
+    destination_decomposition: &[usize],
+    destination_permutation: &[usize],
+    extra: &[usize],
+    signs: &[i8],
+    offsets: &[i128],
+    element_size: usize,
+    element_align: usize,
+    type_name: &[u8],
+    equivalent_name: &[u8],
+    out: &mut [u64],
+) -> Result<(), SpatialRemapKernelError> {
+    let len = 6
+        + grid.len() as u128
+        + source_shape.len() as u128
+        + source_decomposition.len() as u128
+        + source_permutation.len() as u128
+        + destination_shape.len() as u128
+        + destination_decomposition.len() as u128
+        + destination_permutation.len() as u128
+        + 1
+        + extra.len() as u128
+        + signs.len() as u128
+        + 2 * offsets.len() as u128
+        + 3
+        + type_name.len() as u128
+        + 1
+        + equivalent_name.len() as u128;
+    if len != out.len() as u128 {
+        return Err(SpatialRemapKernelError::StructuralInconsistency);
+    }
+    out[0] = DESCRIPTOR_SCHEMA;
+    out[1] = LAYOUT_COLUMN_MAJOR;
+    out[2] = OP_PREPARE;
+    out[3] = source_shape.len() as u64;
+    out[4] = grid.len() as u64;
+    out[5] = ranks as u64;
+    let at = copy_usizes(grid, out, 6);
+    let at = copy_usizes(source_shape, out, at);
+    let at = copy_usizes(source_decomposition, out, at);
+    let at = copy_usizes(source_permutation, out, at);
+    let at = copy_usizes(destination_shape, out, at);
+    let at = copy_usizes(destination_decomposition, out, at);
+    let at = copy_usizes(destination_permutation, out, at);
+    out[at] = extra.len() as u64;
+    let at = copy_usizes(extra, out, at + 1);
+    let at = copy_signs(signs, out, at);
+    let at = copy_offsets(offsets, out, at);
+    out[at] = element_size as u64;
+    out[at + 1] = element_align as u64;
+    out[at + 2] = type_name.len() as u64;
+    let at = copy_bytes(type_name, out, at + 3);
+    out[at] = equivalent_name.len() as u64;
+    copy_bytes(equivalent_name, out, at + 1);
+    Ok(())
 }
 
 /// Writes the column-major (first axis fastest) digits of `logical_linear` in `logical_shape`
@@ -90,6 +233,31 @@ fn write_digits(value: usize, shape: &[usize], out: &mut [usize]) {
         remainder /= extent;
         axis += 1;
     }
+}
+
+/// The global coordinate of local logical slot `logical_linear`: [`decode_local_logical`] into
+/// `out`, then `starts` added axis by axis (`SizeOverflow` on overflow).
+#[inline]
+pub fn destination_coordinate(
+    logical_linear: usize,
+    local_len: usize,
+    logical_shape: &[usize],
+    starts: &[usize],
+    out: &mut [usize],
+) -> Result<(), SpatialRemapKernelError> {
+    if starts.len() != out.len() {
+        return Err(SpatialRemapKernelError::StructuralInconsistency);
+    }
+    decode_local_logical(logical_linear, local_len, logical_shape, out)?;
+    let mut axis = 0usize;
+    while axis < out.len() {
+        out[axis] = match starts[axis].checked_add(out[axis]) {
+            Some(value) => value,
+            None => return Err(SpatialRemapKernelError::SizeOverflow),
+        };
+        axis += 1;
+    }
+    Ok(())
 }
 
 /// [`decode_local_logical`] of a request's global index; an index beyond `usize` is rejected
@@ -416,4 +584,101 @@ fn scale_segment(
         return Err(SpatialRemapKernelError::MpiCountOverflow);
     }
     Ok((elements as i32, offset as i32))
+}
+
+/// Checks that every offset is below `local_len`, the bound under which the payload copies index
+/// one local block. `prepare` runs it on both offset tables, so `apply_views` needs no check.
+pub fn check_offsets_below(
+    offsets: &[usize],
+    local_len: usize,
+) -> Result<(), SpatialRemapKernelError> {
+    let mut i = 0usize;
+    while i < offsets.len() {
+        if offsets[i] >= local_len {
+            return Err(SpatialRemapKernelError::StructuralInconsistency);
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// For every peer `p` with requests and every extra block `e`, copies the requested local values
+/// into the peer's payload segment:
+/// `dst[pay_displs[p] + e * req_counts[p] + j] = src[e * local_len + offsets[req_displs[p] + j]]`.
+/// `prepare` validated every index (counts, displacements, offsets and both lengths).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn pack_payload<T: Copy>(
+    extra_count: usize,
+    local_len: usize,
+    req_counts: &[i32],
+    req_displs: &[i32],
+    pay_displs: &[i32],
+    offsets: &[usize],
+    src: &[T],
+    dst: &mut [T],
+) {
+    let mut peer = 0usize;
+    while peer < req_counts.len() {
+        let req_count = req_counts[peer] as usize;
+        if req_count != 0 {
+            let req_start = req_displs[peer] as usize;
+            let pay_start = pay_displs[peer] as usize;
+            let offs = &offsets[req_start..req_start + req_count];
+            let mut extra = 0usize;
+            while extra < extra_count {
+                let local = extra * local_len;
+                let block = &src[local..local + local_len];
+                let pay = pay_start + extra * req_count;
+                let segment = &mut dst[pay..pay + req_count];
+                let mut j = 0usize;
+                while j < req_count {
+                    segment[j] = block[offs[j]];
+                    j += 1;
+                }
+                extra += 1;
+            }
+        }
+        peer += 1;
+    }
+}
+
+/// The inverse placement of [`pack_payload`]: for every peer `p` with requests and every extra
+/// block `e`, `dst[e * local_len + offsets[req_displs[p] + j]] = src[pay_displs[p] + e *
+/// req_counts[p] + j]`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn unpack_payload<T: Copy>(
+    extra_count: usize,
+    local_len: usize,
+    req_counts: &[i32],
+    req_displs: &[i32],
+    pay_displs: &[i32],
+    offsets: &[usize],
+    src: &[T],
+    dst: &mut [T],
+) {
+    let mut peer = 0usize;
+    while peer < req_counts.len() {
+        let req_count = req_counts[peer] as usize;
+        if req_count != 0 {
+            let req_start = req_displs[peer] as usize;
+            let pay_start = pay_displs[peer] as usize;
+            let offs = &offsets[req_start..req_start + req_count];
+            let mut extra = 0usize;
+            while extra < extra_count {
+                let pay = pay_start + extra * req_count;
+                let segment = &src[pay..pay + req_count];
+                let local = extra * local_len;
+                let block = &mut dst[local..local + local_len];
+                let mut j = 0usize;
+                while j < req_count {
+                    block[offs[j]] = segment[j];
+                    j += 1;
+                }
+                extra += 1;
+            }
+        }
+        peer += 1;
+    }
 }

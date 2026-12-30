@@ -120,6 +120,40 @@ pub fn partition_owner(
     Err(PartitionKernelError::CoordinateOutOfBounds)
 }
 
+/// Writes into `out[t]` the [`partition_owner`] of `global[decomposition[t]]` along topology axis
+/// `t` (that axis's global extent split into `grid[t]` parts), stopping at the first failing axis.
+/// `decomposition` and `grid` need `out.len()` entries, `global_shape` one per `global` entry.
+pub fn owner_coordinates(
+    global: &[usize],
+    global_shape: &[usize],
+    decomposition: &[usize],
+    grid: &[usize],
+    out: &mut [usize],
+) -> Result<(), PartitionKernelError> {
+    let len = out.len();
+    if decomposition.len() != len || grid.len() != len || global_shape.len() != global.len() {
+        return Err(PartitionKernelError::CoordinateOutOfBounds);
+    }
+    let mut axis = 0;
+    while axis < len {
+        out[axis] = axis_owner(global, global_shape, decomposition[axis], grid[axis])?;
+        axis += 1;
+    }
+    Ok(())
+}
+
+fn axis_owner(
+    global: &[usize],
+    global_shape: &[usize],
+    spatial: usize,
+    parts: usize,
+) -> Result<usize, PartitionKernelError> {
+    if spatial >= global.len() {
+        return Err(PartitionKernelError::CoordinateOutOfBounds);
+    }
+    partition_owner(global[spatial], global_shape[spatial], parts)
+}
+
 /// `acc + value`, or `None` when the `i32` sum overflows.
 #[inline]
 pub fn checked_add_i32(acc: i32, value: i32) -> Option<i32> {

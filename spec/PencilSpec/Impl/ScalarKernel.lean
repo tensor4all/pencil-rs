@@ -278,22 +278,112 @@ def partition_owner
         ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds)
       else partition_owner_loop index extent parts 0#usize parts
 
+/-- [scalar_kernel::axis_owner]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 145:0-155:1 -/
+def axis_owner
+  (global : Slice Std.Usize) (global_shape : Slice Std.Usize)
+  (spatial : Std.Usize) (parts : Std.Usize) :
+  Result (core.result.Result Std.Usize PartitionKernelError)
+  := do
+  let i := Slice.len global
+  if spatial >= i
+  then ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds)
+  else
+    let i1 ← Slice.index_usize global spatial
+    let i2 ← Slice.index_usize global_shape spatial
+    partition_owner i1 i2 parts
+
+/-- [scalar_kernel::owner_coordinates]: loop body 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 138:4-143:1
+    Visibility: public -/
+@[rust_loop_body]
+def owner_coordinates_loop.body
+  (global : Slice Std.Usize) (global_shape : Slice Std.Usize)
+  (decomposition : Slice Std.Usize) (grid : Slice Std.Usize) (len : Std.Usize)
+  (out : Slice Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) ((core.result.Result
+    Unit PartitionKernelError) × (Slice Std.Usize)))
+  := do
+  if axis < len
+  then
+    let i ← Slice.index_usize decomposition axis
+    let i1 ← Slice.index_usize grid axis
+    let r ← axis_owner global global_shape i i1
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let s ← Slice.update out axis val
+      let axis1 ← axis + 1#usize
+      ok (cont (s, axis1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Unit (core.convert.FromSame PartitionKernelError) residual
+      ok (done (r1, out))
+  else ok (done (core.result.Result.Ok (), out))
+
+/-- [scalar_kernel::owner_coordinates]: loop 0:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 138:4-143:1
+    Visibility: public -/
+@[rust_loop]
+def owner_coordinates_loop
+  (global : Slice Std.Usize) (global_shape : Slice Std.Usize)
+  (decomposition : Slice Std.Usize) (grid : Slice Std.Usize)
+  (out : Slice Std.Usize) (len : Std.Usize) (axis : Std.Usize) :
+  Result ((core.result.Result Unit PartitionKernelError) × (Slice Std.Usize))
+  := do
+  loop
+    (fun (out1, axis1) => owner_coordinates_loop.body global global_shape
+      decomposition grid len out1 axis1)
+    (out, axis)
+
+/-- [scalar_kernel::owner_coordinates]:
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 126:0-143:1
+    Visibility: public -/
+def owner_coordinates
+  (global : Slice Std.Usize) (global_shape : Slice Std.Usize)
+  (decomposition : Slice Std.Usize) (grid : Slice Std.Usize)
+  (out : Slice Std.Usize) :
+  Result ((core.result.Result Unit PartitionKernelError) × (Slice Std.Usize))
+  := do
+  let len := Slice.len out
+  let i := Slice.len decomposition
+  if i != len
+  then
+    ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds, out)
+  else
+    let i1 := Slice.len grid
+    if i1 != len
+    then
+      ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds,
+        out)
+    else
+      let i2 := Slice.len global_shape
+      let i3 := Slice.len global
+      if i2 != i3
+      then
+        ok (core.result.Result.Err PartitionKernelError.CoordinateOutOfBounds,
+          out)
+      else
+        owner_coordinates_loop global global_shape decomposition grid out len
+          0#usize
+
 /-- [scalar_kernel::checked_add_i32]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 125:0-127:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 159:0-161:1
     Visibility: public -/
 def checked_add_i32
   (acc : Std.I32) (value : Std.I32) : Result (Option Std.I32) := do
   ok (I32.checked_add acc value)
 
 /-- [scalar_kernel::checked_add_i64]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 131:0-133:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 165:0-167:1
     Visibility: public -/
 def checked_add_i64
   (acc : Std.I64) (value : Std.I64) : Result (Option Std.I64) := do
   ok (I64.checked_add acc value)
 
 /-- [scalar_kernel::checked_sum_i32]: loop body 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 143:4-151:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 177:4-185:1
     Visibility: public -/
 @[rust_loop_body]
 def checked_sum_i32_loop.body
@@ -312,7 +402,7 @@ def checked_sum_i32_loop.body
   else ok (done (some sum))
 
 /-- [scalar_kernel::checked_sum_i32]: loop 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 143:4-151:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 177:4-185:1
     Visibility: public -/
 @[rust_loop]
 def checked_sum_i32_loop
@@ -324,14 +414,14 @@ def checked_sum_i32_loop
     (sum, i)
 
 /-- [scalar_kernel::checked_sum_i32]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 140:0-151:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 174:0-185:1
     Visibility: public -/
 @[reducible]
 def checked_sum_i32 (values : Slice Std.I32) : Result (Option Std.I32) := do
   checked_sum_i32_loop values 0#i32 0#usize
 
 /-- [scalar_kernel::checked_sum_i64]: loop body 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 161:4-169:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 195:4-203:1
     Visibility: public -/
 @[rust_loop_body]
 def checked_sum_i64_loop.body
@@ -350,7 +440,7 @@ def checked_sum_i64_loop.body
   else ok (done (some sum))
 
 /-- [scalar_kernel::checked_sum_i64]: loop 0:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 161:4-169:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 195:4-203:1
     Visibility: public -/
 @[rust_loop]
 def checked_sum_i64_loop
@@ -362,7 +452,7 @@ def checked_sum_i64_loop
     (sum, i)
 
 /-- [scalar_kernel::checked_sum_i64]:
-    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 158:0-169:1
+    Source: 'crates/pencil-array/src/scalar_kernel.rs', lines 192:0-203:1
     Visibility: public -/
 @[reducible]
 def checked_sum_i64 (values : Slice Std.I64) : Result (Option Std.I64) := do
