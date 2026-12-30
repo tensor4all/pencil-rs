@@ -88,7 +88,7 @@ pub fn scalar_status(
 
 /// An accepted named record: its payload bytes and scalar status.
 pub struct NamedRecordCheck {
-    pub payload_bytes: usize,
+    pub payload_bytes: u64,
     pub scalar: NamedRecordScalar,
 }
 
@@ -413,9 +413,9 @@ fn checked_product(start: usize, values: &[usize]) -> Option<usize> {
     Some(product)
 }
 
-/// Accepts a record with a valid layout and name, a checked left-to-right element product, a
-/// known scalar status and `elements * width` bytes. A `declared_payload` must equal those
-/// bytes; `None` derives it instead.
+/// Accepts a record with a valid layout and name, a checked left-to-right `u64` element product, a
+/// known scalar status and `elements * width` bytes in `u64` on every target. A
+/// `declared_payload` must equal those bytes; `None` derives it instead.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 pub fn check_named_record(
@@ -430,11 +430,11 @@ pub fn check_named_record(
     if named_record_layout(global.len(), extra.len(), metadata_len).is_none() || !name_valid {
         return None;
     }
-    let elements = match checked_product(1, global) {
+    let elements = match checked_prefix_u64(1, global, u64::MAX) {
         Some(elements) => elements,
         None => return None,
     };
-    let elements = match checked_product(elements, extra) {
+    let elements = match checked_prefix_u64(elements, extra, u64::MAX) {
         Some(elements) => elements,
         None => return None,
     };
@@ -442,12 +442,12 @@ pub fn check_named_record(
         Some(scalar) => scalar,
         None => return None,
     };
-    let payload_bytes = match elements.checked_mul(width) {
+    let payload_bytes = match elements.checked_mul(width as u64) {
         Some(bytes) => bytes,
         None => return None,
     };
     let declared_matches = match declared_payload {
-        Some(declared) => declared == payload_bytes,
+        Some(declared) => declared as u64 == payload_bytes,
         None => true,
     };
     if !declared_matches {
@@ -1267,4 +1267,80 @@ pub fn first_incompatible<C: MemberCompatibility>(members: &C, count: usize) -> 
         index += 1;
     }
     u64::MAX
+}
+
+// Named MPI record keys, failure statuses and lookups (#445, 8b).
+
+fn utf8_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+/// The length (1 to 4) of the well-formed UTF-8 sequence that starts at `bytes[at]`, or 0. Overlong
+/// forms, surrogates and scalars above U+10FFFF are rejected. Callers keep `at < bytes.len()`.
+// Pinned Aeneas does not model `RangeInclusive::contains`.
+#[allow(clippy::manual_range_contains)]
+fn utf8_sequence_len(bytes: &[u8], at: usize) -> usize {
+    let lead = bytes[at];
+    let left = bytes.len() - at;
+    if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xe0 == 0xc0 {
+        if left > 1 && utf8_continuation(bytes[at + 1]) {
+            let scalar = (((lead & 0x1f) as u32) << 6) | ((bytes[at + 1] & 0x3f) as u32);
+            if scalar >= 0x80 { 2 } else { 0 }
+        } else {
+            0
+        }
+    } else if lead & 0xf0 == 0xe0 {
+        if left > 2 && utf8_continuation(bytes[at + 1]) && utf8_continuation(bytes[at + 2]) {
+            let scalar = (((lead & 0x0f) as u32) << 12)
+                | (((bytes[at + 1] & 0x3f) as u32) << 6)
+                | ((bytes[at + 2] & 0x3f) as u32);
+            if scalar >= 0x800 && (scalar < 0xd800 || scalar > 0xdfff) {
+                3
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if lead & 0xf8 == 0xf0 {
+        if left > 3
+            && utf8_continuation(bytes[at + 1])
+            && utf8_continuation(bytes[at + 2])
+            && utf8_continuation(bytes[at + 3])
+        {
+            let scalar = (((lead & 0x07) as u32) << 18)
+                | (((bytes[at + 1] & 0x3f) as u32) << 12)
+                | (((bytes[at + 2] & 0x3f) as u32) << 6)
+                | ((bytes[at + 3] & 0x3f) as u32);
+            if scalar >= 0x10000 && scalar <= 0x10ffff {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Whether `bytes` is well-formed UTF-8, as `str::from_utf8` decides.
+pub fn valid_utf8(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = utf8_sequence_len(bytes, at);
+        if len == 0 {
+            return false;
+        }
+        at += len;
+    }
+    true
+}
+
+/// The status word of a committed record whose scalar `code` this version no longer reads.
+pub fn unsupported_scalar_status(code: u64) -> u64 {
+    STATUS_UNSUPPORTED_SCALAR | code
 }
