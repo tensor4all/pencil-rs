@@ -359,3 +359,36 @@ pub fn extreme_outcome(global_count: usize, nan: u32) -> ExtremeOutcome {
 pub fn local_first(count: usize, rank: usize, size: usize) -> usize {
     if count == 0 { size } else { rank }
 }
+
+/// Whether a norm is NaN: the global NaN flag of the real (word 0) or imaginary (word 3) component
+/// is set. `finish_scaled_norm` returns NaN on it before reducing the scale.
+#[inline]
+pub fn norm_is_nan(flags: [u32; 6]) -> bool {
+    flags[0] != 0 || flags[3] != 0
+}
+
+/// How `finish_scaled_norm` resolves a norm without a NaN flag.
+pub enum NormEdgeOutcome {
+    PosInf,
+    Zero,
+    Scaled,
+}
+
+/// The edge of a norm without a NaN flag, from the global non-finite flags, whether the reduced
+/// scale is infinite or zero, and the global element count: an infinity flag or an infinite scale
+/// gives `+Inf`, then a zero scale or no element gives zero, else the scaled sum decides.
+#[inline]
+pub fn norm_edge(
+    flags: [u32; 6],
+    scale_is_infinite: bool,
+    scale_is_zero: bool,
+    global_count: usize,
+) -> NormEdgeOutcome {
+    if flags[1] != 0 || flags[2] != 0 || flags[4] != 0 || flags[5] != 0 || scale_is_infinite {
+        NormEdgeOutcome::PosInf
+    } else if scale_is_zero || global_count == 0 {
+        NormEdgeOutcome::Zero
+    } else {
+        NormEdgeOutcome::Scaled
+    }
+}

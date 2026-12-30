@@ -931,4 +931,261 @@ def advance_last_axis_first
       advance_last_axis_first_loop coordinates grid axis
     ok (core.result.Result.Ok b, coordinates1)
 
+/-- [layout_kernel::copy_run]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 529:4-532:5 -/
+@[rust_loop_body]
+def copy_run_loop.body
+  {T : Type _} (run : Slice T) (base : Std.Usize) (step : Std.Usize)
+  (destination : Slice T) (j : Std.Usize) :
+  Result (ControlFlow ((Slice T) × Std.Usize) (Slice T))
+  := do
+  let i := Slice.len run
+  if j < i
+  then
+    let t ← Slice.index_usize run j
+    let i1 ← j * step
+    let i2 ← base + i1
+    let s ← Slice.update destination i2 t
+    let j1 ← j + 1#usize
+    ok (cont (s, j1))
+  else ok (done destination)
+
+/-- [layout_kernel::copy_run]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 529:4-532:5 -/
+@[rust_loop]
+def copy_run_loop
+  {T : Type _} (destination : Slice T) (run : Slice T) (base : Std.Usize)
+  (step : Std.Usize) (j : Std.Usize) :
+  Result (Slice T)
+  := do
+  loop
+    (fun (destination1, j1) => copy_run_loop.body run base step destination1
+      j1)
+    (destination, j)
+
+/-- [layout_kernel::copy_run]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 527:0-533:1 -/
+@[reducible]
+def copy_run
+  {T : Type _} (coremarkerCopyInst : core.marker.Copy T)
+  (destination : Slice T) (run : Slice T) (base : Std.Usize) (step : Std.Usize)
+  :
+  Result (Slice T)
+  := do
+  copy_run_loop destination run base step 0#usize
+
+/-- [layout_kernel::stride_before]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 520:4-523:5 -/
+@[rust_loop_body]
+def stride_before_loop.body
+  (shape : Slice Std.Usize) (axis : Std.Usize) (stride : Std.Usize)
+  (before : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) Std.Usize)
+  := do
+  if before < axis
+  then
+    let i ← Slice.index_usize shape before
+    let stride1 ← stride * i
+    let before1 ← before + 1#usize
+    ok (cont (stride1, before1))
+  else ok (done stride)
+
+/-- [layout_kernel::stride_before]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 520:4-523:5 -/
+@[rust_loop]
+def stride_before_loop
+  (shape : Slice Std.Usize) (axis : Std.Usize) (stride : Std.Usize)
+  (before : Std.Usize) :
+  Result Std.Usize
+  := do
+  loop
+    (fun (stride1, before1) => stride_before_loop.body shape axis stride1
+      before1)
+    (stride, before)
+
+/-- [layout_kernel::stride_before]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 517:0-525:1 -/
+@[reducible]
+def stride_before
+  (shape : Slice Std.Usize) (axis : Std.Usize) : Result Std.Usize := do
+  stride_before_loop shape axis 1#usize 0#usize
+
+/-- [layout_kernel::copy_coords]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 510:4-513:5 -/
+@[rust_loop_body]
+def copy_coords_loop.body
+  (starts : Slice Std.Usize) (coords : Slice Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Slice Std.Usize))
+  := do
+  let i := Slice.len starts
+  if axis < i
+  then
+    let i1 ← Slice.index_usize starts axis
+    let s ← Slice.update coords axis i1
+    let axis1 ← axis + 1#usize
+    ok (cont (s, axis1))
+  else ok (done coords)
+
+/-- [layout_kernel::copy_coords]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 510:4-513:5 -/
+@[rust_loop]
+def copy_coords_loop
+  (starts : Slice Std.Usize) (coords : Slice Std.Usize) (axis : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  loop
+    (fun (coords1, axis1) => copy_coords_loop.body starts coords1 axis1)
+    (coords, axis)
+
+/-- [layout_kernel::copy_coords]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 508:0-514:1 -/
+@[reducible]
+def copy_coords
+  (starts : Slice Std.Usize) (coords : Slice Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  copy_coords_loop starts coords 0#usize
+
+/-- [layout_kernel::next_run]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 496:4-506:1
+    Visibility: public -/
+@[rust_loop_body]
+def next_run_loop.body
+  (starts : Slice Std.Usize) (extents : Slice Std.Usize)
+  (axes : Slice Std.Usize) (coords : Slice Std.Usize) (memory_axis : Std.Usize)
+  :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Bool × (Slice
+    Std.Usize)))
+  := do
+  let i := Slice.len axes
+  if memory_axis < i
+  then
+    let axis ← Slice.index_usize axes memory_axis
+    let i1 ← Slice.index_usize coords axis
+    let i2 ← i1 + 1#usize
+    let i3 ← Slice.index_usize starts axis
+    let i4 ← Slice.index_usize extents axis
+    let i5 ← i3 + i4
+    if i2 < i5
+    then
+      let i6 ← i1 + 1#usize
+      let coords1 ← Slice.update coords axis i6
+      ok (done (false, coords1))
+    else
+      let s ← Slice.update coords axis i3
+      let memory_axis1 ← memory_axis + 1#usize
+      ok (cont (s, memory_axis1))
+  else ok (done (true, coords))
+
+/-- [layout_kernel::next_run]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 496:4-506:1
+    Visibility: public -/
+@[rust_loop]
+def next_run_loop
+  (coords : Slice Std.Usize) (starts : Slice Std.Usize)
+  (extents : Slice Std.Usize) (axes : Slice Std.Usize)
+  (memory_axis : Std.Usize) :
+  Result (Bool × (Slice Std.Usize))
+  := do
+  loop
+    (fun (coords1, memory_axis1) => next_run_loop.body starts extents axes
+      coords1 memory_axis1)
+    (coords, memory_axis)
+
+/-- [layout_kernel::next_run]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 494:0-506:1
+    Visibility: public -/
+@[reducible]
+def next_run
+  (coords : Slice Std.Usize) (starts : Slice Std.Usize)
+  (extents : Slice Std.Usize) (axes : Slice Std.Usize) :
+  Result (Bool × (Slice Std.Usize))
+  := do
+  next_run_loop coords starts extents axes 1#usize
+
+/-- [layout_kernel::unpack_block]: loop body 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 480:4-489:1
+    Visibility: public -/
+@[rust_loop_body]
+def unpack_block_loop.body
+  {T : Type _} (coremarkerCopyInst : core.marker.Copy T) (physical : Slice T)
+  (starts : Slice Std.Usize) (extents : Slice Std.Usize)
+  (axes : Slice Std.Usize) (global_shape : Slice Std.Usize) (run : Std.Usize)
+  (step : Std.Usize) (global_spatial : Std.Usize) (destination : Slice T)
+  (coords : Slice Std.Usize) (extra_base : Std.Usize) (first : Std.Usize) :
+  Result (ControlFlow ((Slice T) × (Slice Std.Usize) × Std.Usize ×
+    Std.Usize) ((core.result.Result Unit LayoutKernelError) × (Slice T) ×
+    (Slice Std.Usize)))
+  := do
+  let i := Slice.len physical
+  if first < i
+  then
+    let r ← column_major_offset global_shape coords
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let base ← val + extra_base
+      let i1 ← first + run
+      let s ←
+        core.slice.index.Slice.index
+          (core.slice.index.SliceIndexRangeUsizeSlice T) physical
+          { start := first, «end» := i1 }
+      let destination1 ← copy_run coremarkerCopyInst destination s base step
+      let (b, coords1) ← next_run coords starts extents axes
+      let extra_base1 ←
+        if b
+        then extra_base + global_spatial
+        else ok extra_base
+      ok (cont (destination1, coords1, extra_base1, i1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Unit (core.convert.FromSame LayoutKernelError) residual
+      ok (done (r1, destination, coords))
+  else ok (done (core.result.Result.Ok (), destination, coords))
+
+/-- [layout_kernel::unpack_block]: loop 0:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 480:4-489:1
+    Visibility: public -/
+@[rust_loop]
+def unpack_block_loop
+  {T : Type _} (coremarkerCopyInst : core.marker.Copy T)
+  (destination : Slice T) (physical : Slice T) (starts : Slice Std.Usize)
+  (extents : Slice Std.Usize) (axes : Slice Std.Usize)
+  (global_shape : Slice Std.Usize) (coords : Slice Std.Usize) (run : Std.Usize)
+  (step : Std.Usize) (global_spatial : Std.Usize) (extra_base : Std.Usize)
+  (first : Std.Usize) :
+  Result ((core.result.Result Unit LayoutKernelError) × (Slice T) × (Slice
+    Std.Usize))
+  := do
+  loop
+    (fun (destination1, coords1, extra_base1, first1) => unpack_block_loop.body
+      coremarkerCopyInst physical starts extents axes global_shape run step
+      global_spatial destination1 coords1 extra_base1 first1)
+    (destination, coords, extra_base, first)
+
+/-- [layout_kernel::unpack_block]:
+    Source: 'crates/pencil-array/src/layout_kernel.rs', lines 462:0-489:1
+    Visibility: public -/
+def unpack_block
+  {T : Type _} (coremarkerCopyInst : core.marker.Copy T)
+  (destination : Slice T) (physical : Slice T) (starts : Slice Std.Usize)
+  (extents : Slice Std.Usize) (axes : Slice Std.Usize)
+  (global_shape : Slice Std.Usize) (coords : Slice Std.Usize) :
+  Result ((core.result.Result Unit LayoutKernelError) × (Slice T) × (Slice
+    Std.Usize))
+  := do
+  let b ← core.slice.Slice.is_empty physical
+  if b
+  then ok (core.result.Result.Ok (), destination, coords)
+  else
+    let i ← Slice.index_usize axes 0#usize
+    let run ← Slice.index_usize extents i
+    let step ← stride_before global_shape i
+    let i1 := Slice.len global_shape
+    let global_spatial ← stride_before global_shape i1
+    let coords1 ← copy_coords starts coords
+    unpack_block_loop coremarkerCopyInst destination physical starts extents
+      axes global_shape coords1 run step global_spatial 0#usize 0#usize
+
 end PencilSpec.Impl.LayoutKernel
