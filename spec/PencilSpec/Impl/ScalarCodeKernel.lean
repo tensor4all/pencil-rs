@@ -31,4 +31,51 @@ def scalar_width (code : Std.U64) : Result (Option Std.Usize) := do
   | 12#uscalar => ok (some 16#usize)
   | _ => ok none
 
+/-- [scalar_code_kernel::encode_i32_le]:
+    Source: 'crates/pencil-io/src/scalar_code_kernel.rs', lines 19:0-21:1
+    Visibility: public -/
+def encode_i32_le
+  (value : Std.I32) (out : alloc.vec.Vec Std.U8) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  let a ← lift (core.num.I32.to_le_bytes value)
+  let s ← lift (Array.to_slice a)
+  alloc.vec.Vec.extend_from_slice core.clone.CloneU8 out s
+
+/-- [scalar_code_kernel::encode_i64_le]:
+    Source: 'crates/pencil-io/src/scalar_code_kernel.rs', lines 26:0-28:1
+    Visibility: public -/
+def encode_i64_le
+  (value : Std.I64) (out : alloc.vec.Vec Std.U8) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  let a ← lift (core.num.I64.to_le_bytes value)
+  let s ← lift (Array.to_slice a)
+  alloc.vec.Vec.extend_from_slice core.clone.CloneU8 out s
+
+/-- [scalar_code_kernel::decode_i32_le]:
+    Source: 'crates/pencil-io/src/scalar_code_kernel.rs', lines 34:0-37:1
+    Visibility: public -/
+def decode_i32_le (bytes : Slice Std.U8) : Result Std.I32 := do
+  let last ← Slice.index_usize bytes 3#usize
+  let i ← Slice.index_usize bytes 0#usize
+  let i1 ← Slice.index_usize bytes 1#usize
+  let i2 ← Slice.index_usize bytes 2#usize
+  ok (core.num.I32.from_le_bytes (Array.make 4#usize [ i, i1, i2, last ]))
+
+/-- [scalar_code_kernel::decode_i64_le]:
+    Source: 'crates/pencil-io/src/scalar_code_kernel.rs', lines 42:0-47:1
+    Visibility: public -/
+def decode_i64_le (bytes : Slice Std.U8) : Result Std.I64 := do
+  let last ← Slice.index_usize bytes 7#usize
+  let i ← Slice.index_usize bytes 0#usize
+  let i1 ← Slice.index_usize bytes 1#usize
+  let i2 ← Slice.index_usize bytes 2#usize
+  let i3 ← Slice.index_usize bytes 3#usize
+  let i4 ← Slice.index_usize bytes 4#usize
+  let i5 ← Slice.index_usize bytes 5#usize
+  let i6 ← Slice.index_usize bytes 6#usize
+  ok (core.num.I64.from_le_bytes
+    (Array.make 8#usize [ i, i1, i2, i3, i4, i5, i6, last ]))
+
 end PencilSpec.Impl.ScalarCodeKernel
