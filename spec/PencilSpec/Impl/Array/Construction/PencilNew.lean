@@ -108,8 +108,7 @@ theorem rankAt_final (g coords : Slice Std.Usize) (out : Slice Std.I32) (rankOf 
   unfold rankAt
   rw [ite_eq_right (not_not.mpr hl)]
   rcases hr : res.1 with u | e <;> rw [hr] at hfin <;> dsimp only at hfin ⊢
-  · 
-    refine ⟨?_, by rw [hfin]⟩
+  · refine ⟨?_, by rw [hfin]⟩
     unfold RankCoordsPost at hpost
     rw [ite_eq_right (by omega)] at hpost
     split_ifs at hpost with hall

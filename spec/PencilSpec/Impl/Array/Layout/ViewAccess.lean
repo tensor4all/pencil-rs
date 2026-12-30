@@ -71,12 +71,13 @@ theorem permute_values_spec {T : Type} (inst : core.marker.Copy T) (axes : Slice
 
 /-- **`memoryOrder`** (`AxisPermutation::permute::<T>` for any `T: Copy`): with the permutation's
 memory-order axes, the kernel writes `memoryOrder perm logical`. -/
-theorem memoryOrder_final {T : Type} [Inhabited T] (inst : core.marker.Copy T) {N : ℕ}
+theorem memoryOrder_final {T : Type} (inst : core.marker.Copy T) {N : ℕ}
     (perm : Equiv.Perm (Fin N)) (axes : Slice Std.Usize) (logical memory : Slice T)
     (hax : vals axes = List.ofFn fun p => (perm p).val) (hl : logical.length = N)
     (hm : memory.length = N) :
     ∃ out, permute_values inst axes logical memory = ok out ∧
-      out.val = List.ofFn (memoryOrder perm fun a => logical.val[a.val]!) := by
+      out.val = List.ofFn (memoryOrder perm fun a =>
+        logical.val[a.val]'(by simp only [Slice.length] at hl; omega)) := by
   have hal : axes.length = N := by rw [← vals_length, hax, List.length_ofFn]
   have hget : ∀ p (hp : p < N), (vals axes)[p]! = (perm ⟨p, hp⟩).val := by
     intro p hp
@@ -89,8 +90,7 @@ theorem memoryOrder_final {T : Type} [Inhabited T] (inst : core.marker.Copy T) {
     have hql : (perm ⟨p, hp⟩).val < logical.val.length := by
       simp only [Slice.length] at hl; omega
     rw [hval p (by omega), hget p hp, List.getElem?_eq_getElem hql, List.getElem?_ofFn]
-    simp only [memoryOrder, hp, ↓reduceDIte, Option.some.injEq]
-    exact (getElem!_pos logical.val _ hql).symm
+    simp only [memoryOrder, hp, ↓reduceDIte]
   · rw [List.getElem?_eq_none (by simp only [Slice.length] at hlen hm; omega),
       List.getElem?_eq_none (by simp; omega)]
 
@@ -107,7 +107,7 @@ theorem memoryOrder_usize {N : ℕ} (perm : Equiv.Perm (Fin N)) (axes logical me
   simp only [Function.comp, memoryOrder]
   have hlt : (perm p).val < logical.val.length := by
     have := (perm p).isLt; simp only [Slice.length] at hl; omega
-  rw [vals_get logical _ hlt, getElem!_pos logical.val (perm p).val hlt]
+  rw [vals_get logical _ hlt]
 
 /-! ## `local_offset` -/
 
@@ -139,7 +139,7 @@ theorem local_offset_spec (es ei ms mi : Slice Std.Usize) (len : Std.Usize) :
     rcases r2 with so | e2
     · simp only [offsetOutcome, Option.some.injEq] at o2
       rw [← o2]
-      simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+      simp only [bind_ok]
       refine checked_mul_cases' eo len _ _ (fun hn => ?_) (fun z hz hle => ?_)
       · wp_ok
         rw [ite_eq_left (by omega)]; rfl
@@ -151,7 +151,7 @@ theorem local_offset_spec (es ei ms mi : Slice Std.Usize) (len : Std.Usize) :
           simp [offsetOutcome, hw, hz]
     · rcases e2 with ⟨x, y⟩ | ⟨x, y, z⟩ | ⟨x, y, z⟩ | _ | _ | _ | _ <;>
         simp only [offsetOutcome, reduceCtorEq] at o2 <;>
-        · simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok,
+        · simp only [bind_ok,
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
             core.convert.FromSame.from]
           simp only [bind_tc_ok]
@@ -436,8 +436,9 @@ theorem fromSlice_final (P : Pencil N M) (c : Fin M → ℕ) (extra : List ℕ) 
     rw [ite_eq_left hbig]
 
 /-- **`grid`** (`PencilArrayView::local_grid`): `LocalGrid::from_pencil` checks the coordinate
-lengths with `first_length_mismatch` (`none` exactly at the first bad axis), then takes the
-grid length as `checked_product` of the pencil's memory shape, the local length. On `some` the
+lengths with `first_length_mismatch` (`Some(axis)` at the first bad axis, `None` when every
+length matches), then takes the grid length as `checked_product` of the pencil's memory shape,
+the local length. On `some` the
 entries are what `LocalGridIter` reads from the stored local coordinate slices at the `i`-th
 memory-order state (`Layout.LocalGrid.grid_spec`). -/
 theorem grid_final {β : Type} (P : Pencil N M) (c : Fin M → ℕ) (axes : Fin N → List β)
