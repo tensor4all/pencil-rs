@@ -96,15 +96,13 @@ fn descriptor_bytes(n: usize, extra_rank: usize) -> usize {
 
 // Rank 0 differs in one header word only: `N`, with the extra rank keeping the descriptor length,
 // or the descriptor length. The header mismatch returns before any rank reserves its descriptor,
-// which would fail here.
+// which would fail here. An agreed control fails exactly that reservation, so a drift of
+// `descriptor_bytes` from the wire format cannot make the mismatch cases pass vacuously.
 fn header_mismatch_precedes_descriptor(
     topology: &Arc<MpiTopology<1>>,
     rank: usize,
     size: usize,
 ) -> Vec<String> {
-    if size == 1 {
-        return Vec::new();
-    }
     let line = Pencil::<1, 1>::new(Arc::clone(topology), [3], [0]).unwrap();
     let plane = Pencil::<2, 1>::new(Arc::clone(topology), [3, 2], [0]).unwrap();
     let array = |p: &Arc<Pencil<1, 1>>, dims: &[usize]| {
@@ -114,6 +112,20 @@ fn header_mismatch_precedes_descriptor(
     let plane_scalar =
         PencilArray::from_elem(Arc::clone(&plane), ExtraShape::scalar(), 1_i64).unwrap();
     let mut failures = Vec::new();
+    let (result, matched, failed) = with_injection(
+        InjectionMode::Fail,
+        descriptor_bytes(1, 0),
+        align_of::<u32>(),
+        || global_sum(&scalar.view()),
+    );
+    if result != Err(CollectiveError::PreparationFailed) || (matched, failed) != (1, 1) {
+        failures.push(format!(
+            "agreed control: {result:?}, {matched} matched, {failed} failed reservations"
+        ));
+    }
+    if size == 1 {
+        return failures;
+    }
     let mut check = |case: &str, bytes: usize, run: &dyn Fn() -> Result<i64, CollectiveError>| {
         let (result, _, failed) =
             with_injection(InjectionMode::Fail, bytes, align_of::<u32>(), run);

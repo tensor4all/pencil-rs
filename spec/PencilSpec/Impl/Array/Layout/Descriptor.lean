@@ -568,12 +568,20 @@ private lemma count_max_val : COUNT_MAX.val = 2 ^ 31 - 1 := by simp [COUNT_MAX]
 /-- **`LayoutPreflight.descriptorReady`** for `descriptor_ready` (`collective_descriptor` of
 `prepare_layout`): a built descriptor of `words` halves is ready when the length is known, the
 descriptor has it, MPI can count it and the two reduction buffers are allocated. `built` is the
-allocation of the descriptor (a failed one leaves no descriptor, so the kernel does not run) and
-`zeros` that of the two buffers. -/
-theorem descriptor_ready_final (words : Std.Usize) (expected : Option Std.Usize)
-    (payload : List ℕ) (hwords : words.val = payload.length) (built zeros : Bool) :
-    ∃ r, descriptor_ready words expected = ok r ∧
-      descriptorReady (expected.map (·.val)) payload (built && zeros) = (built && r && zeros) := by
+length of the built descriptor, `none` when none was built (a failed reservation, or no expected
+length); then the kernel does not run and no length exists, since the payload may exceed
+`usize::MAX`. `zeros` is the allocation of the two buffers. -/
+theorem descriptor_ready_final (built : Option Std.Usize) (expected : Option Std.Usize)
+    (payload : List ℕ) (hwords : ∀ words, built = some words → words.val = payload.length)
+    (zeros : Bool) :
+    match built with
+    | none => descriptorReady (expected.map (·.val)) payload false = false
+    | some words => ∃ r, descriptor_ready words expected = ok r ∧
+        descriptorReady (expected.map (·.val)) payload zeros = (r && zeros) := by
+  cases built with
+  | none => cases expected <;> simp [descriptorReady]
+  | some words =>
+  have hwords := hwords words rfl
   cases expected with
   | none => exact ⟨false, rfl, by simp [descriptorReady]⟩
   | some len =>
@@ -582,10 +590,10 @@ theorem descriptor_ready_final (words : Std.Usize) (expected : Option Std.Usize)
       have : (len ≤ COUNT_MAX) ↔ len.val < 2 ^ 31 := by
         rw [UScalar.le_equiv, count_max_val]; omega
       subst heq
-      cases built <;> cases zeros <;> simp [descriptorReady, ← hwords, this]
+      cases zeros <;> simp [descriptorReady, ← hwords, this]
     · refine ⟨false, by simp [descriptor_ready, heq], ?_⟩
       have : payload.length ≠ len.val := fun h => heq (by rw [usize_eq_iff, hwords, h])
-      cases built <;> cases zeros <;> simp [descriptorReady, this]
+      cases zeros <;> simp [descriptorReady, this]
 
 /-! ## Combined descriptors of `prepare_map_reduce_many` -/
 
@@ -739,49 +747,55 @@ private lemma bytes_halves (l : List Std.U8) :
     rw [List.map_cons, List.flatten_cons, hav, hhv, hcast, List.map_cons,
       show b.val :: bs.map (·.val) = [b.val] ++ bs.map (·.val) from rfl, halves_append]
 
-private lemma fill_outs {α : Type} (op : ℕ) (args : List FillArgs)
+private lemma fill_bufs {α : Type} (op : ℕ) (args : List FillArgs)
     (inputs : List (MapReduce.Input α))
     (hargs : List.Forall₂ (fun a i => a.Describes
       { (MapReduce.Input.call i) with operation := op, root := 0 }) args inputs)
-    (outs : List (Slice Std.U32))
-    (hfill : List.Forall₂ (fun a o => ∃ out, fill_layout_descriptor a.shape a.decomposition
-      a.permutation a.extra a.grid a.operation a.root a.layouts a.element a.result a.callback out =
-        ok (.Ok (), o)) args outs) :
-    outs.map hvals = inputs.map fun i =>
-      halves ({ i.call with operation := op, root := 0 } : Call).words := by
-  induction hargs generalizing outs with
-  | nil => cases hfill; rfl
+    (bufs : List (Slice Std.U32))
+    (hbufs : List.Forall₂ (fun i buf =>
+      buf.length =
+        ({ (MapReduce.Input.call i) with operation := op, root := 0 } : Call).payload.length)
+      inputs bufs) :
+    ∃ outs, List.Forall₂ (fun (ab : FillArgs × Slice Std.U32) o =>
+        fill_layout_descriptor ab.1.shape ab.1.decomposition ab.1.permutation ab.1.extra ab.1.grid
+          ab.1.operation ab.1.root ab.1.layouts ab.1.element ab.1.result ab.1.callback ab.2 =
+            ok (.Ok (), o)) (args.zip bufs) outs ∧
+      outs.map hvals = inputs.map fun i =>
+        halves ({ i.call with operation := op, root := 0 } : Call).words := by
+  induction hargs generalizing bufs with
+  | nil => cases hbufs; exact ⟨[], .nil, rfl⟩
   | cons hd _ ih =>
-    cases hfill with
-    | cons hf hrest =>
-      obtain ⟨out, hk⟩ := hf
-      obtain ⟨r, out', hk', hr⟩ := fill_layout_descriptor_words_final _ _ hd out
-      rw [hk] at hk'
-      obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Result.ok_injective hk')
-      split_ifs at hr with hl
-      · simp [hr.2, ih _ hrest]
-      · exact absurd hr.1 (by simp)
+    cases hbufs with
+    | cons hlen hrest =>
+      obtain ⟨out, hk, ho⟩ := fill_layout_descriptor_payload_final _ _ hd _ hlen
+      obtain ⟨outs, hf, hm⟩ := ih _ hrest
+      exact ⟨out :: outs, .cons hk hf, by simp [ho, hm, Call.payload]⟩
 
 /-- **`MapReduce.Rank.words`** for `fill_layout_descriptor` and `word_halves`
 (`combine_descriptors` of `prepare_map_reduce_many`): every input's descriptor is built with the
-call's operation and root word `0` and appended in input order (`Vec::extend`), then each byte of
-the neutral value is appended as its two halves; the result is the halves of `c.words bits`. -/
+call's operation and root word `0` into a buffer of its payload's length and appended in input
+order (`Vec::extend`), then each byte of the neutral value is appended as its two halves; every
+fill returns `Ok` and the result is the halves of `c.words bits`. -/
 theorem rank_words_final {α β : Type} (c : MapReduce.Rank α β) (bits : β → List ℕ)
     (args : List FillArgs)
     (hargs : List.Forall₂ (fun a i => a.Describes
       { (MapReduce.Input.call i) with operation := c.operation, root := 0 }) args c.inputs)
-    (outs : List (Slice Std.U32))
-    (hfill : List.Forall₂ (fun a o => ∃ out, fill_layout_descriptor a.shape a.decomposition
-      a.permutation a.extra a.grid a.operation a.root a.layouts a.element a.result a.callback out =
-        ok (.Ok (), o)) args outs)
+    (bufs : List (Slice Std.U32))
+    (hbufs : List.Forall₂ (fun i buf => buf.length =
+      ({ (MapReduce.Input.call i) with operation := c.operation, root := 0 } : Call).payload.length)
+      c.inputs bufs)
     (bytes : Slice Std.U8) (hbytes : bvals bytes = bits c.neutral) :
-    ∃ hs : List (Std.Array Std.U32 2#usize),
+    ∃ (outs : List (Slice Std.U32)) (hs : List (Std.Array Std.U32 2#usize)),
+      List.Forall₂ (fun (ab : FillArgs × Slice Std.U32) o =>
+        fill_layout_descriptor ab.1.shape ab.1.decomposition ab.1.permutation ab.1.extra ab.1.grid
+          ab.1.operation ab.1.root ab.1.layouts ab.1.element ab.1.result ab.1.callback ab.2 =
+            ok (.Ok (), o)) (args.zip bufs) outs ∧
       bytes.val.mapM (fun b => word_halves (UScalar.cast .U64 b)) = ok hs ∧
       (outs.map hvals).flatten ++ (hs.map fun h => h.val.map (·.val)).flatten =
         halves (c.words bits) := by
-  have houts := fill_outs c.operation args c.inputs hargs outs hfill
+  obtain ⟨outs, hf, houts⟩ := fill_bufs c.operation args c.inputs hargs bufs hbufs
   obtain ⟨hs, hh, hhv⟩ := bytes_halves bytes.val
-  refine ⟨hs, hh, ?_⟩
+  refine ⟨outs, hs, hf, hh, ?_⟩
   rw [houts, hhv, MapReduce.Rank.words, halves_append, halves_flatten, List.map_map]
   congr 1
   exact congrArg halves hbytes

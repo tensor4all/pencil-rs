@@ -10,8 +10,9 @@ fn pick<X>(first: bool, x: X, y: X) -> X {
 }
 
 /// `prepare_layout` returns the global count when every rank builds the same descriptor, and a
-/// mismatch when rank 0 differs in one field only. Every case keeps the descriptor length, so the
-/// header agrees and the descriptor words decide.
+/// mismatch when rank 0 differs in one field only. Every case keeps the descriptor length; the
+/// operation case fails in the header, which carries the operation word, and every other case
+/// passes the header and fails in the descriptor payload.
 #[test]
 #[ignore = "run in an isolated MPI test process"]
 fn prepare_layout_agrees_on_every_descriptor_field() {
