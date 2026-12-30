@@ -203,20 +203,7 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
             options.shape.as_deref(),
             &options.axes,
             options.norm,
-            |listed| {
-                let mut kind_index = [None; N];
-                match route_kernel::assign_r2r_kind_indices(
-                    listed,
-                    options.kinds.len(),
-                    &mut kind_index,
-                ) {
-                    Ok(()) => Ok(kind_index.map(|i| i.map(|i| R2rOp::R2r(options.kinds[i])))),
-                    Err(RouteKernelError::InvalidKinds { axes, actual }) => {
-                        Err(MpiFftError::InvalidKinds { axes, actual })
-                    }
-                    Err(_) => unreachable!("resolved axes lie below N"),
-                }
-            },
+            Some(&options.kinds),
         )
     }
 
@@ -248,13 +235,7 @@ impl<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usize>
             options.shape.as_deref(),
             &options.axes,
             options.norm,
-            |listed| {
-                let mut flags = [false; N];
-                let Ok(()) = route_kernel::assign_dht_axes(listed, &mut flags) else {
-                    unreachable!("resolved axes lie below N");
-                };
-                Ok(flags.map(|selected| selected.then_some(R2rOp::Dht)))
-            },
+            None,
         )
     }
 }
@@ -267,7 +248,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
     shape: Option<&[usize]>,
     axes: &[isize],
     norm: R2rNorm,
-    map_axes: impl FnOnce(&[usize]) -> Result<[Option<R2rOp>; N], MpiFftError>,
+    kinds: Option<&[R2rKind]>,
 ) -> Result<MpiFftPlan<T, T, N, M>, MpiFftError> {
     let (core, local) = build_core::<<T as R2rScalar>::Real, N, M, _>(
         input,
@@ -277,7 +258,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
         |_| {
             let listed = resolve_axes::<N>(shape, axes)?;
             Ok(Request::RealSame {
-                axes: map_axes(&listed)?,
+                axes: real_same_axes::<N>(&listed, kinds)?,
                 norm,
                 complex: T::IS_COMPLEX,
             })
@@ -306,6 +287,29 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
             })
         }),
     )
+}
+
+/// The operation of each axis: `kinds` binds R2R kinds to the listed axes (one shared kind or one
+/// per listed axis), and `None` selects the Hartley transform on every listed axis.
+fn real_same_axes<const N: usize>(
+    listed: &[usize],
+    kinds: Option<&[R2rKind]>,
+) -> Result<[Option<R2rOp>; N], MpiFftError> {
+    let Some(kinds) = kinds else {
+        let mut flags = [false; N];
+        let Ok(()) = route_kernel::assign_dht_axes(listed, &mut flags) else {
+            unreachable!("resolved axes lie below N");
+        };
+        return Ok(flags.map(|selected| selected.then_some(R2rOp::Dht)));
+    };
+    let mut kind_index = [None; N];
+    match route_kernel::assign_r2r_kind_indices(listed, kinds.len(), &mut kind_index) {
+        Ok(()) => Ok(kind_index.map(|i| i.map(|i| R2rOp::R2r(kinds[i])))),
+        Err(RouteKernelError::InvalidKinds { axes, actual }) => {
+            Err(MpiFftError::InvalidKinds { axes, actual })
+        }
+        Err(_) => unreachable!("resolved axes lie below N"),
+    }
 }
 
 #[cfg(test)]

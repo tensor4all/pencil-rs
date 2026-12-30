@@ -294,85 +294,83 @@ fn registered_pencils<'a, const N: usize, const M: usize>(
     Ok(registered.into_boxed_slice())
 }
 
+fn map_route_error(error: route_kernel::RouteKernelError) -> FftError {
+    match error {
+        route_kernel::RouteKernelError::InvalidDimensions => FftError::InvalidDimensions,
+        route_kernel::RouteKernelError::ZeroGlobalExtent { axis } => {
+            FftError::Pencil(PencilError::ZeroGlobalExtent { axis })
+        }
+        route_kernel::RouteKernelError::InvalidInputLayout => FftError::InvalidInputLayout,
+        _ => FftError::PreparationFailed,
+    }
+}
+
+/// Checks the input geometry, then plans one stage per axis in `axes` order (`route_kernel`)
+/// and builds each stage's pencil from the previous one.
 fn build_route_ordered<const N: usize, const M: usize>(
-    input: Result<Arc<Pencil<N, M>>, FftError>,
+    input: Arc<Pencil<N, M>>,
     topology: &Arc<MpiTopology<M>>,
     global_shape: [usize; N],
     axes: &[usize],
     permute_dims: bool,
 ) -> Result<RouteCandidate<N, M>, FftError> {
-    if N < 2 || M == 0 || M >= N {
-        return Err(FftError::InvalidDimensions);
-    }
-    if let Some(axis) = global_shape.iter().position(|&extent| extent == 0) {
-        return Err(FftError::Pencil(PencilError::ZeroGlobalExtent { axis }));
-    }
-    let input = input?;
-    if !Arc::ptr_eq(input.topology(), topology) || input.global_shape() != &global_shape {
-        return Err(FftError::PreparationFailed);
-    }
-    if input.permutation().axes().map(SpatialAxis::index) != std::array::from_fn(|axis| axis)
-        || input.decomposition().map(SpatialAxis::index) != std::array::from_fn(|slot| N - M + slot)
-    {
-        return Err(FftError::InvalidInputLayout);
-    }
+    let input_decomp = input.decomposition().map(SpatialAxis::index);
+    let input_perm = input.permutation().axes().map(SpatialAxis::index);
+    let same_input =
+        Arc::ptr_eq(input.topology(), topology) && input.global_shape() == &global_shape;
+    route_kernel::route_geometry(&global_shape, &input_decomp, &input_perm, same_input)
+        .map_err(map_route_error)?;
     let mut seen = [false; N];
-    for &axis in axes {
-        if axis >= N || std::mem::replace(&mut seen[axis], true) {
-            return Err(FftError::PreparationFailed);
-        }
-    }
-    let route_len = axes.len().max(1);
+    let mut decomp = [0; M];
+    let mut perm = [0; N];
+    let mut next = [0; N];
+    let mut decomps = [[0; M]; N];
+    let mut perms = [[0; N]; N];
+    let mut flags = [false; N];
+    let route_len = route_kernel::route_plan(
+        &input_decomp,
+        &input_perm,
+        axes,
+        permute_dims,
+        &mut seen,
+        &mut decomp,
+        &mut perm,
+        &mut next,
+        decomps.as_flattened_mut(),
+        perms.as_flattened_mut(),
+        &mut flags,
+    )
+    .map_err(map_route_error)?;
     let mut stages = try_vec(route_len)?;
     let mut distributed = try_vec(route_len)?;
 
     let mut current = input;
-    if axes.is_empty() {
-        stages.push(RouteStage {
-            axis: 0,
-            source: Arc::clone(&current),
-            output: Arc::clone(&current),
-        });
-        distributed.push(false);
-    } else {
-        for (index, &axis) in axes.iter().enumerate() {
-            let source = Arc::clone(&current);
-            let mut decomposition = current.decomposition().map(SpatialAxis::index);
-            let previous = if index == 0 { 0 } else { axes[index - 1] };
-            let is_distributed =
-                match route_kernel::route_step_decomp(N, index, axis, previous, &mut decomposition)
-                {
-                    Ok(is_distributed) => is_distributed,
-                    Err(_) => return Err(FftError::PreparationFailed),
-                };
-            let permutation = if permute_dims {
-                let previous_axes = current.permutation().axes().map(SpatialAxis::index);
-                let mut next_axes = [0; N];
-                let Ok(()) = route_kernel::move_to_front_perm(&previous_axes, axis, &mut next_axes)
-                else {
-                    unreachable!("a stage axis below N occurs once in a permutation")
-                };
-                AxisPermutation::new(next_axes)
+    for index in 0..route_len {
+        let source = Arc::clone(&current);
+        // With no axis the single stage keeps the input pencil itself.
+        let (axis, next) = match axes.get(index) {
+            None => (0, Arc::clone(&current)),
+            Some(&axis) => {
+                let permutation = AxisPermutation::new(perms[index])
                     .map_err(PencilError::InvalidPermutation)
-                    .map_err(FftError::Pencil)?
-            } else {
-                AxisPermutation::identity()
-            };
-            let next = current
-                .reconfigured(PencilConfig {
-                    global_shape,
-                    decomposition,
-                    permutation,
-                })
-                .map_err(FftError::Pencil)?;
-            stages.push(RouteStage {
-                axis,
-                source,
-                output: Arc::clone(&next),
-            });
-            distributed.push(is_distributed);
-            current = next;
-        }
+                    .map_err(FftError::Pencil)?;
+                let next = current
+                    .reconfigured(PencilConfig {
+                        global_shape,
+                        decomposition: decomps[index],
+                        permutation,
+                    })
+                    .map_err(FftError::Pencil)?;
+                (axis, next)
+            }
+        };
+        stages.push(RouteStage {
+            axis,
+            source,
+            output: Arc::clone(&next),
+        });
+        distributed.push(flags[index]);
+        current = next;
     }
     Ok(RouteCandidate {
         stages: stages.into_boxed_slice(),

@@ -6,7 +6,7 @@ use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
 use super::*;
 use crate::distributed::{CollectionError, FftError, MPI_TEST_LOCK, TransposeMethod};
 use crate::{Complex, DistributedLayout, FftNorm, FftnOptions};
-use tenferro_fft::R2rKind;
+use tenferro_fft::{DhtnOptions, R2rKind, R2rnOptions};
 
 thread_local! {
     /// The word lists this thread passed to `agree_words` since recording began.
@@ -267,6 +267,638 @@ fn broken_engine(mut engine: CpuEngine) -> CpuEngine {
     }));
     assert!(unwind.is_err() && engine.is_broken());
     engine
+}
+
+/// `resolve_axes` and `resolve_request` (`route_kernel::{resolve_request_axes,
+/// request_boundary}`): a refused shape first, then the axes in listed order, then the real
+/// boundary of a real plan.
+#[test]
+fn request_resolution_orders_its_rejections() {
+    let resolve = |shape: Option<&[usize]>, axes: &[isize]| resolve_axes::<3>(shape, axes);
+    // A shape is refused before the invalid axis is read.
+    assert!(matches!(
+        resolve(Some(&[4]), &[5]),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        resolve(None, &[3]),
+        Err(MpiFftError::InvalidAxes { axis: 3 })
+    ));
+    assert!(matches!(
+        resolve(None, &[-4]),
+        Err(MpiFftError::InvalidAxes { axis: -4 })
+    ));
+    assert!(matches!(
+        resolve(None, &[0, -3, 7]),
+        Err(MpiFftError::DuplicateAxes { axis: 0 })
+    ));
+    assert!(matches!(
+        resolve(None, &[7, 0, 0]),
+        Err(MpiFftError::InvalidAxes { axis: 7 })
+    ));
+    assert_eq!(resolve(None, &[]).expect("all axes"), vec![0, 1, 2]);
+    assert_eq!(resolve(None, &[-1, 0]).expect("listed axes"), vec![2, 0]);
+
+    let options = |axes: Vec<isize>, shape: Option<Vec<usize>>| {
+        FftnOptions::default().axes(axes).shape(shape)
+    };
+    let request = |options: &FftnOptions, global: [usize; 3], orientation| {
+        resolve_request::<3>(options, global, orientation)
+    };
+    let fft = |result: Result<Request<3>, MpiFftError>| match result.expect("request") {
+        Request::Fft { mask, boundary, .. } => {
+            (mask, boundary.map(|b| (b.orientation, b.axis, b.n)))
+        }
+        Request::RealSame { .. } => panic!("an FFT request"),
+    };
+    let global = [4, 5, 6];
+    assert_eq!(
+        fft(request(&options(vec![2, 0], None), global, None)),
+        ([true, false, true], None)
+    );
+    assert!(matches!(
+        request(&options(vec![9], Some(vec![4])), global, None),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert_eq!(
+        fft(request(
+            &options(vec![-1, 1], None),
+            global,
+            Some(Orientation::R2c)
+        )),
+        ([false, true, true], Some((Orientation::R2c, 1, 5)))
+    );
+    assert!(matches!(
+        request(
+            &options(vec![0], Some(vec![4])),
+            global,
+            Some(Orientation::R2c)
+        ),
+        Err(MpiFftError::Unsupported(_))
+    ));
+
+    // C2R on the half spectrum [4, 5, 4]: the axes first, then the output shape.
+    let half = [4, 5, 4];
+    let c2r = |axes: Vec<isize>, shape: Option<Vec<usize>>| {
+        request(&options(axes, shape), half, Some(Orientation::C2r))
+    };
+    assert!(matches!(
+        c2r(vec![0, 0], None),
+        Err(MpiFftError::DuplicateAxes { axis: 0 })
+    ));
+    assert!(matches!(
+        c2r(vec![0, 3], Some(vec![4, 7])),
+        Err(MpiFftError::InvalidAxes { axis: 3 })
+    ));
+    assert!(matches!(
+        c2r(vec![0, 2], None),
+        Err(MpiFftError::InvalidShape)
+    ));
+    assert!(matches!(
+        c2r(vec![0, 2], Some(vec![])),
+        Err(MpiFftError::InvalidShape)
+    ));
+    assert!(matches!(
+        c2r(vec![0, 2], Some(vec![7])),
+        Err(MpiFftError::InvalidShape)
+    ));
+    // A zero real length is invalid even when the transverse length pads.
+    assert!(matches!(
+        c2r(vec![0, 2], Some(vec![5, 0])),
+        Err(MpiFftError::InvalidShape)
+    ));
+    assert!(matches!(
+        c2r(vec![0, 2], Some(vec![5, 7])),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        c2r(vec![0, 2], Some(vec![4, 8])),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert_eq!(
+        fft(c2r(vec![0, 2], Some(vec![4, 7]))),
+        ([true, false, true], Some((Orientation::C2r, 2, 7)))
+    );
+    assert_eq!(
+        fft(c2r(vec![2, 1], Some(vec![4, 9]))),
+        ([false, true, true], Some((Orientation::C2r, 1, 9)))
+    );
+    // The transverse length is compared with the listed axis's extent, not the position's.
+    assert_eq!(
+        fft(c2r(vec![1, 2], Some(vec![5, 7]))),
+        ([false, true, true], Some((Orientation::C2r, 2, 7)))
+    );
+
+    // No spatial axis: a real plan has no real axis.
+    assert!(matches!(
+        resolve_request::<0>(&FftnOptions::default(), [], Some(Orientation::R2c)),
+        Err(MpiFftError::Fft(FftError::InvalidDimensions))
+    ));
+    assert!(matches!(
+        resolve_request::<0>(&FftnOptions::default(), [], None),
+        Ok(Request::Fft { boundary: None, .. })
+    ));
+}
+
+/// The decomposition and memory order of a pencil, as axis indices.
+fn pencil_layout<const N: usize, const M: usize>(
+    pencil: &Pencil<N, M>,
+) -> (Vec<usize>, Vec<usize>) {
+    (
+        pencil
+            .decomposition()
+            .iter()
+            .map(|axis| axis.index())
+            .collect(),
+        pencil
+            .permutation()
+            .axes()
+            .iter()
+            .map(|axis| axis.index())
+            .collect(),
+    )
+}
+
+/// Each stage's axis, output shape, decomposition and memory order, and whether it
+/// redistributes.
+type StageRow = (usize, Vec<usize>, Vec<usize>, Vec<usize>, bool);
+
+fn route_rows<const N: usize, const M: usize>(
+    route: &crate::distributed::RouteCandidate<N, M>,
+) -> Vec<StageRow> {
+    route
+        .stages
+        .iter()
+        .zip(route.distributed.iter())
+        .map(|(stage, &distributed)| {
+            let (decomposition, permutation) = pencil_layout(&stage.output);
+            (
+                stage.axis,
+                stage.output.global_shape().to_vec(),
+                decomposition,
+                permutation,
+                distributed,
+            )
+        })
+        .collect()
+}
+
+/// Runs `check` on a one-dimensional grid over every rank.
+fn on_world(check: impl FnOnce(&mpi::topology::SimpleCommunicator, &Arc<MpiTopology<1>>)) {
+    let _lock = MPI_TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+    let universe = mpi::initialize().expect("MPI initialization failed");
+    let world = universe.world();
+    {
+        let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+        let topology = MpiTopology::<1>::new(&world, [ranks]).expect("one-dimensional grid");
+        check(&world, &topology);
+    }
+}
+
+/// `build_route_ordered` (`route_kernel::{route_geometry, route_plan}`) and `Fold::new`
+/// (`route_kernel::fold_new`), called directly.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn ordered_routes_and_folds_follow_the_route_kernels() {
+    on_world(|world, topology| {
+        ordered_routes_follow_route_plan(world, topology);
+        folds_follow_fold_new(topology);
+    });
+}
+
+/// `build_route` (`route_kernel::{route_axes, route_geometry, route_plan}`), called directly.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn unified_routes_follow_the_route_kernels() {
+    on_world(|_, topology| unified_routes_follow_build_route(topology));
+}
+
+/// `MpiFftPlan::r2rn` then `MpiFftPlan::dhtn` through `build`
+/// (`route_kernel::{resolve_request_axes, assign_r2r_kind_indices, assign_dht_axes}`).
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn r2r_requests_follow_the_request_kernels() {
+    on_world(|_, topology| {
+        r2rn_orders_request_rejections(topology);
+        dhtn_orders_request_rejections(topology);
+    });
+}
+
+/// `MpiFftPlan::dhtn` alone (`route_kernel::{resolve_request_axes, assign_dht_axes}`).
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn dht_requests_follow_the_request_kernels() {
+    on_world(|_, topology| dhtn_orders_request_rejections(topology));
+}
+
+/// `build_core` through `fftn` and `irfftn`: the request before the engine argument and
+/// `classify_engine` (`route_kernel::classify_backend`).
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn fft_constructors_resolve_the_request_before_the_engine() {
+    on_world(|_, topology| fft_constructors_order_request_rejections(topology));
+}
+
+fn ordered_routes_follow_route_plan(
+    world: &mpi::topology::SimpleCommunicator,
+    topology: &Arc<MpiTopology<1>>,
+) {
+    let shape = [4, 5, 6];
+    let input = Pencil::new_default(Arc::clone(topology), shape).expect("pencil");
+    let ordered = |input: &Arc<Pencil<3, 1>>, global, axes: &[usize], permute| {
+        build_route_ordered(Arc::clone(input), topology, global, axes, permute)
+    };
+    let route = ordered(&input, shape, &[1, 2], true).expect("route");
+    assert_eq!(
+        route_rows(&route),
+        vec![
+            (1, shape.to_vec(), vec![2], vec![1, 0, 2], false),
+            (2, shape.to_vec(), vec![1], vec![2, 1, 0], true),
+        ]
+    );
+    assert!(Arc::ptr_eq(&route.stages[0].source, &input));
+    assert!(Arc::ptr_eq(
+        &route.stages[1].source,
+        &route.stages[0].output
+    ));
+    let route = ordered(&input, shape, &[2, 0, 1], true).expect("route");
+    assert_eq!(
+        route_rows(&route),
+        vec![
+            (2, shape.to_vec(), vec![0], vec![2, 0, 1], true),
+            (0, shape.to_vec(), vec![2], vec![0, 2, 1], true),
+            (1, shape.to_vec(), vec![2], vec![1, 0, 2], false),
+        ]
+    );
+    let route = ordered(&input, shape, &[2, 0, 1], false).expect("route");
+    assert_eq!(
+        route_rows(&route),
+        vec![
+            (2, shape.to_vec(), vec![0], vec![0, 1, 2], true),
+            (0, shape.to_vec(), vec![2], vec![0, 1, 2], true),
+            (1, shape.to_vec(), vec![2], vec![0, 1, 2], false),
+        ]
+    );
+    let route = ordered(&input, shape, &[], true).expect("route");
+    assert_eq!(
+        route_rows(&route),
+        vec![(0, shape.to_vec(), vec![2], vec![0, 1, 2], false)]
+    );
+    assert!(Arc::ptr_eq(&route.stages[0].output, &input));
+    for axes in [&[1, 1][..], &[3], &[0, 2, 0]] {
+        assert!(matches!(
+            ordered(&input, shape, axes, true),
+            Err(FftError::PreparationFailed)
+        ));
+    }
+
+    // The geometry checks, each before the next one that also fails.
+    let line = Pencil::<1, 1>::new_default(Arc::clone(topology), [3]).expect("pencil");
+    assert!(matches!(
+        build_route_ordered(line, topology, [0], &[0], true),
+        Err(FftError::InvalidDimensions)
+    ));
+    let permuted = Pencil::new_permuted(
+        Arc::clone(topology),
+        shape,
+        [2],
+        pencil_array::AxisPermutation::new([1, 0, 2]).expect("permutation"),
+    )
+    .expect("pencil");
+    assert!(matches!(
+        ordered(&permuted, [4, 0, 6], &[0], true),
+        Err(FftError::Pencil(
+            pencil_array::PencilError::ZeroGlobalExtent { axis: 1 }
+        ))
+    ));
+    assert!(matches!(
+        ordered(&permuted, [4, 5, 7], &[0, 0], true),
+        Err(FftError::PreparationFailed)
+    ));
+    let other =
+        MpiTopology::<1>::new(world, *topology.process_grid()).expect("one-dimensional grid");
+    let foreign = Pencil::new_default(other, shape).expect("pencil");
+    assert!(matches!(
+        ordered(&foreign, shape, &[0], true),
+        Err(FftError::PreparationFailed)
+    ));
+    assert!(matches!(
+        ordered(&permuted, shape, &[0, 0], true),
+        Err(FftError::InvalidInputLayout)
+    ));
+    let moved = Pencil::new(Arc::clone(topology), shape, [0]).expect("pencil");
+    assert!(matches!(
+        ordered(&moved, shape, &[0, 0], true),
+        Err(FftError::InvalidInputLayout)
+    ));
+}
+
+fn unified_routes_follow_build_route(topology: &Arc<MpiTopology<1>>) {
+    let real_shape = [4, 5, 6];
+    let half_shape = [4, 5, 4];
+    let request = |boundary| Request::<3>::Fft {
+        mask: [true; 3],
+        norm: FftNorm::Backward,
+        boundary,
+    };
+    let boundary = |orientation| {
+        Some(RequestedBoundary {
+            orientation,
+            axis: 2,
+            n: 6,
+        })
+    };
+    let build = |shape, request: &Request<3>, permute| {
+        let input = Pencil::new_default(Arc::clone(topology), shape).expect("pencil");
+        let parts =
+            build_route(Arc::clone(&input), topology, shape, request, permute).expect("route");
+        (input, parts)
+    };
+
+    let (input, parts) = build(real_shape, &request(None), true);
+    assert_eq!(
+        route_rows(&parts.route),
+        vec![
+            (0, real_shape.to_vec(), vec![2], vec![0, 1, 2], false),
+            (1, real_shape.to_vec(), vec![2], vec![1, 0, 2], false),
+            (2, real_shape.to_vec(), vec![1], vec![2, 1, 0], true),
+        ]
+    );
+    assert!(Arc::ptr_eq(&parts.route.stages[0].source, &input));
+    assert!(Arc::ptr_eq(
+        &parts.initial_target,
+        &parts.route.stages[0].output
+    ));
+    assert!(parts.real_pencil.is_none());
+
+    // R2C: the real axis first; stage 0 reads the real input and keeps the real route's
+    // redistribution, every output is complex, and the real side is the real stage 0.
+    let (input, parts) = build(real_shape, &request(boundary(Orientation::R2c)), true);
+    assert_eq!(
+        route_rows(&parts.route),
+        vec![
+            (2, half_shape.to_vec(), vec![0], vec![2, 0, 1], true),
+            (0, half_shape.to_vec(), vec![2], vec![0, 2, 1], true),
+            (1, half_shape.to_vec(), vec![2], vec![1, 0, 2], false),
+        ]
+    );
+    assert!(Arc::ptr_eq(&parts.route.stages[0].source, &input));
+    let real = parts.real_pencil.as_ref().expect("real side");
+    assert!(Arc::ptr_eq(&parts.initial_target, real));
+    assert_eq!(real.global_shape(), &real_shape);
+    assert_eq!(pencil_layout(real), (vec![0], vec![2, 0, 1]));
+
+    // C2R: transverse axes descending, then the real axis; the real side keeps the last
+    // stage's layout on the real shape.
+    let (input, parts) = build(half_shape, &request(boundary(Orientation::C2r)), true);
+    assert_eq!(
+        route_rows(&parts.route),
+        vec![
+            (1, half_shape.to_vec(), vec![2], vec![1, 0, 2], false),
+            (0, half_shape.to_vec(), vec![2], vec![0, 1, 2], false),
+            (2, half_shape.to_vec(), vec![0], vec![2, 0, 1], true),
+        ]
+    );
+    assert!(Arc::ptr_eq(&parts.route.stages[0].source, &input));
+    assert!(Arc::ptr_eq(
+        &parts.initial_target,
+        &parts.route.stages[0].output
+    ));
+    let real = parts.real_pencil.as_ref().expect("real side");
+    assert_eq!(real.global_shape(), &real_shape);
+    assert_eq!(pencil_layout(real), (vec![0], vec![2, 0, 1]));
+
+    let (_, parts) = build(half_shape, &request(boundary(Orientation::C2r)), false);
+    assert_eq!(
+        route_rows(&parts.route),
+        vec![
+            (1, half_shape.to_vec(), vec![2], vec![0, 1, 2], false),
+            (0, half_shape.to_vec(), vec![2], vec![0, 1, 2], false),
+            (2, half_shape.to_vec(), vec![0], vec![0, 1, 2], true),
+        ]
+    );
+
+    // The geometry check runs on the input before any route.
+    let line = Pencil::<1, 1>::new_default(Arc::clone(topology), [3]).expect("pencil");
+    let line_request = Request::<1>::Fft {
+        mask: [true],
+        norm: FftNorm::Backward,
+        boundary: None,
+    };
+    assert!(matches!(
+        build_route(line, topology, [3], &line_request, true),
+        Err(MpiFftError::Fft(FftError::InvalidDimensions))
+    ));
+}
+
+fn folds_follow_fold_new(topology: &Arc<MpiTopology<1>>) {
+    let pencil = Pencil::new_permuted(
+        Arc::clone(topology),
+        [4, 5, 6],
+        [2],
+        pencil_array::AxisPermutation::new([1, 0, 2]).expect("permutation"),
+    )
+    .expect("pencil");
+    let [m0, m1, m2] = pencil.local_shape_memory();
+    // Memory order [1, 0, 2]: axis 0 is memory position 1, axis 1 position 0.
+    assert_eq!(
+        Fold::new(&pencil, 0, 3).expect("fold").dims,
+        [m0, m1, m2 * 3]
+    );
+    assert_eq!(
+        Fold::new(&pencil, 1, 3).expect("fold").dims,
+        [1, m0, m1 * m2 * 3]
+    );
+    assert_eq!(
+        Fold::new(&pencil, 2, 3).expect("fold").dims,
+        [m0 * m1, m2, 3]
+    );
+    assert!(matches!(
+        Fold::new(&pencil, 3, 3),
+        Err(MpiFftError::InvalidAxes { axis: 3 })
+    ));
+    assert!(
+        matches!(
+            Fold::new(&pencil, 0, usize::MAX),
+            Err(MpiFftError::InvalidAxes { axis: 0 })
+        ) == (m2 > 1)
+    );
+}
+
+fn fft_constructors_order_request_rejections(topology: &Arc<MpiTopology<1>>) {
+    let shape = [4, 5, 6];
+    let extra = ExtraShape::scalar();
+    let layout = DistributedLayout::default();
+    let mut engine = CpuEngine::serial();
+    let fftn = |options: &FftnOptions, engine: Result<&mut CpuEngine, MpiFftError>| {
+        MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+            Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+            extra.clone(),
+            options,
+            layout,
+            engine,
+        )
+        .map(|_| ())
+    };
+    // The request is resolved before the engine is read or classified.
+    let mut broken = broken_engine(CpuEngine::serial());
+    assert!(matches!(
+        fftn(&FftnOptions::default().axes(vec![3]), Ok(&mut broken)),
+        Err(MpiFftError::InvalidAxes { axis: 3 })
+    ));
+    assert!(matches!(
+        fftn(
+            &FftnOptions::default().shape(Some(vec![4])),
+            Err(MpiFftError::InvalidShape)
+        ),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        fftn(&FftnOptions::default(), Err(MpiFftError::InvalidShape)),
+        Err(MpiFftError::InvalidShape)
+    ));
+    assert!(matches!(
+        fftn(&FftnOptions::default(), Ok(&mut broken)),
+        Err(MpiFftError::BrokenEngine)
+    ));
+    let mut unknown = engine_with_unknown_provider();
+    assert!(matches!(
+        fftn(&FftnOptions::default(), Ok(&mut unknown)),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(fftn(&FftnOptions::default().axes(vec![-1]), Ok(&mut engine)).is_ok());
+    let irfftn = |options: &FftnOptions, engine: &mut CpuEngine| {
+        MpiFftPlan::<Complex<f64>, f64, 3, 1>::irfftn(
+            Pencil::new_default(Arc::clone(topology), [4, 5, 4]).expect("pencil"),
+            extra.clone(),
+            options,
+            layout,
+            Ok(engine),
+        )
+        .map(|_| ())
+    };
+    assert!(matches!(
+        irfftn(
+            &FftnOptions::default().shape(Some(vec![4, 5, 8])),
+            &mut engine
+        ),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        irfftn(&FftnOptions::default().shape(Some(vec![4, 5])), &mut engine),
+        Err(MpiFftError::InvalidShape)
+    ));
+    assert!(
+        irfftn(
+            &FftnOptions::default().shape(Some(vec![4, 5, 7])),
+            &mut engine
+        )
+        .is_ok()
+    );
+}
+
+fn r2rn_orders_request_rejections(topology: &Arc<MpiTopology<1>>) {
+    let mut engine = CpuEngine::serial();
+    let r2rn = |options: &R2rnOptions, engine: &mut CpuEngine| {
+        MpiFftPlan::<f64, f64, 3, 1>::r2rn(
+            Pencil::new_default(Arc::clone(topology), [4, 5, 6]).expect("pencil"),
+            ExtraShape::scalar(),
+            options,
+            DistributedLayout::default(),
+            Ok(engine),
+        )
+        .map(|plan| plan.core.descriptor[6..9].to_vec())
+    };
+    // A shape is refused before the axes, and the axes before the kinds.
+    assert!(matches!(
+        r2rn(
+            &R2rnOptions::default().axes(vec![3]).shape(Some(vec![4])),
+            &mut engine
+        ),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        r2rn(
+            &R2rnOptions::default()
+                .axes(vec![0, 0])
+                .kinds(vec![R2rKind::DctII; 3]),
+            &mut engine
+        ),
+        Err(MpiFftError::DuplicateAxes { axis: 0 })
+    ));
+    assert!(matches!(
+        r2rn(
+            &R2rnOptions::default()
+                .axes(vec![0, 2])
+                .kinds(vec![R2rKind::DctII; 3]),
+            &mut engine
+        ),
+        Err(MpiFftError::InvalidKinds { axes: 2, actual: 3 })
+    ));
+    // Axis words: 2 + kind (DCT-II is 1, DST-I is 4) on the listed axes, 0 elsewhere.
+    assert_eq!(
+        r2rn(&R2rnOptions::default().axes(vec![2, 0]), &mut engine).expect("plan"),
+        vec![3, 0, 3]
+    );
+    assert_eq!(
+        r2rn(
+            &R2rnOptions::default()
+                .axes(vec![-1, 1])
+                .kinds(vec![R2rKind::DstI, R2rKind::DctII]),
+            &mut engine
+        )
+        .expect("plan"),
+        vec![0, 3, 6]
+    );
+}
+
+fn dhtn_orders_request_rejections(topology: &Arc<MpiTopology<1>>) {
+    let mut engine = CpuEngine::serial();
+    let dhtn = |options: &DhtnOptions, engine: &mut CpuEngine| {
+        MpiFftPlan::<f64, f64, 3, 1>::dhtn(
+            Pencil::new_default(Arc::clone(topology), [4, 5, 6]).expect("pencil"),
+            ExtraShape::scalar(),
+            options,
+            DistributedLayout::default(),
+            Ok(engine),
+        )
+        .map(|plan| plan.core.descriptor[6..9].to_vec())
+    };
+    // A shape is refused before the axes.
+    assert!(matches!(
+        dhtn(
+            &DhtnOptions::default().axes(vec![3]).shape(Some(vec![4])),
+            &mut engine
+        ),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        dhtn(
+            &DhtnOptions::default().shape(Some(vec![4, 5, 6])),
+            &mut engine
+        ),
+        Err(MpiFftError::Unsupported(_))
+    ));
+    assert!(matches!(
+        dhtn(&DhtnOptions::default().axes(vec![-4]), &mut engine),
+        Err(MpiFftError::InvalidAxes { axis: -4 })
+    ));
+    assert!(matches!(
+        dhtn(&DhtnOptions::default().axes(vec![1, -2]), &mut engine),
+        Err(MpiFftError::DuplicateAxes { axis: 1 })
+    ));
+    // Axis words: 10 on the Hartley axes, 0 elsewhere.
+    assert_eq!(
+        dhtn(&DhtnOptions::default().axes(vec![1]), &mut engine).expect("plan"),
+        vec![0, 10, 0]
+    );
+    assert_eq!(
+        dhtn(&DhtnOptions::default().axes(vec![-1, 0]), &mut engine).expect("plan"),
+        vec![10, 0, 10]
+    );
 }
 
 /// The descriptor words of every family in push order (`build_descriptor`).

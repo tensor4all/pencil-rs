@@ -19,7 +19,7 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.FftRouteKernel
 
 /-- [fft_route_kernel::RouteKernelError]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 4:0-11:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 4:0-26:1
     Visibility: public -/
 @[discriminant isize]
 inductive RouteKernelError where
@@ -29,9 +29,14 @@ inductive RouteKernelError where
 | LengthMismatch : RouteKernelError
 | InvalidKinds : Std.Usize → Std.Usize → RouteKernelError
 | InvalidAxisIndex : RouteKernelError
+| InvalidDimensions : RouteKernelError
+| ZeroGlobalExtent : Std.Usize → RouteKernelError
+| InvalidInputLayout : RouteKernelError
+| InvalidShape : RouteKernelError
+| PaddedShape : RouteKernelError
 
 /-- [fft_route_kernel::RunOptionsKernelError]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 14:0-17:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 29:0-32:1
     Visibility: public -/
 @[discriminant isize]
 inductive RunOptionsKernelError where
@@ -39,7 +44,7 @@ inductive RunOptionsKernelError where
 | OverlapWithoutPointToPoint : RunOptionsKernelError
 
 /-- [fft_route_kernel::EngineKernelError]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 20:0-24:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 35:0-39:1
     Visibility: public -/
 @[discriminant isize]
 inductive EngineKernelError where
@@ -48,7 +53,7 @@ inductive EngineKernelError where
 | UnknownProvider : EngineKernelError
 
 /-- [fft_route_kernel::Orientation]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 28:0-35:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 43:0-50:1
     Visibility: public -/
 @[discriminant isize]
 inductive Orientation where
@@ -56,28 +61,28 @@ inductive Orientation where
 | C2r : Orientation
 
 /-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::Orientation}::clone]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:9-27:14
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:9-42:14
     Visibility: public -/
 def Orientation.Insts.CoreCloneClone.clone
   (self : Orientation) : Result Orientation := do
   ok self
 
 /-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::Orientation}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:9-27:14 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:9-42:14 -/
 @[reducible]
 def Orientation.Insts.CoreCloneClone : core.clone.Clone Orientation := {
   clone := Orientation.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::Orientation}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:16-27:20 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:16-42:20 -/
 @[reducible]
 def Orientation.Insts.CoreMarkerCopy : core.marker.Copy Orientation := {
   cloneInst := Orientation.Insts.CoreCloneClone
 }
 
 /-- [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::Orientation}::fmt]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:22-27:27
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:22-42:27
     Visibility: public -/
 def Orientation.Insts.CoreFmtDebug.fmt
   (self : Orientation) (f : core.fmt.Formatter) :
@@ -88,14 +93,14 @@ def Orientation.Insts.CoreFmtDebug.fmt
   | Orientation.C2r => core.fmt.Formatter.write_str f (toStr "C2r")
 
 /-- Trait implementation: [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::Orientation}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:22-27:27 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:22-42:27 -/
 @[reducible]
 def Orientation.Insts.CoreFmtDebug : core.fmt.Debug Orientation := {
   fmt := Orientation.Insts.CoreFmtDebug.fmt
 }
 
 /-- [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::Orientation> for fft_route_kernel::Orientation}::eq]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:29-27:38
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:29-42:38
     Visibility: public -/
 def Orientation.Insts.CoreCmpPartialEqOrientation.eq
   (self : Orientation) (other : Orientation) : Result Bool := do
@@ -104,7 +109,7 @@ def Orientation.Insts.CoreCmpPartialEqOrientation.eq
   ok (self1 = other1)
 
 /-- Trait implementation: [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::Orientation> for fft_route_kernel::Orientation}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:29-27:38 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:29-42:38 -/
 @[reducible]
 def Orientation.Insts.CoreCmpPartialEqOrientation : core.cmp.PartialEq
   Orientation Orientation := {
@@ -112,14 +117,14 @@ def Orientation.Insts.CoreCmpPartialEqOrientation : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::marker::StructuralPartialEq for fft_route_kernel::Orientation}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:29-27:38 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:29-42:38 -/
 @[reducible]
 def Orientation.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq Orientation := {
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::cmp::Eq for fft_route_kernel::Orientation}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 27:40-27:42 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 42:40-42:42 -/
 @[reducible]
 impl_def Orientation.Insts.CoreCmpEq : core.cmp.Eq Orientation := {
   partialEqInst := Orientation.Insts.CoreCmpPartialEqOrientation
@@ -128,7 +133,7 @@ impl_def Orientation.Insts.CoreCmpEq : core.cmp.Eq Orientation := {
 }
 
 /-- [fft_route_kernel::TransitionKind]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 38:0-42:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 53:0-57:1
     Visibility: public -/
 @[discriminant isize]
 inductive TransitionKind where
@@ -137,7 +142,7 @@ inductive TransitionKind where
 | Distributed : TransitionKind
 
 /-- [fft_route_kernel::BackendSpec]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 47:0-51:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 62:0-66:1
     Visibility: public -/
 structure BackendSpec where
   fftw : Bool
@@ -145,28 +150,28 @@ structure BackendSpec where
   threads : Std.Usize
 
 /-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::BackendSpec}::clone]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:9-46:14
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:9-61:14
     Visibility: public -/
 def BackendSpec.Insts.CoreCloneClone.clone
   (self : BackendSpec) : Result BackendSpec := do
   ok self
 
 /-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::BackendSpec}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:9-46:14 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:9-61:14 -/
 @[reducible]
 def BackendSpec.Insts.CoreCloneClone : core.clone.Clone BackendSpec := {
   clone := BackendSpec.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::BackendSpec}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:16-46:20 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:16-61:20 -/
 @[reducible]
 def BackendSpec.Insts.CoreMarkerCopy : core.marker.Copy BackendSpec := {
   cloneInst := BackendSpec.Insts.CoreCloneClone
 }
 
 /-- [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::BackendSpec}::fmt]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:22-46:27
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:22-61:27
     Visibility: public -/
 def BackendSpec.Insts.CoreFmtDebug.fmt
   (self : BackendSpec) (f : core.fmt.Formatter) :
@@ -179,14 +184,14 @@ def BackendSpec.Insts.CoreFmtDebug.fmt
     "BackendSpec fftw measure threads") dyn dyn1 dyn2
 
 /-- Trait implementation: [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::BackendSpec}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:22-46:27 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:22-61:27 -/
 @[reducible]
 def BackendSpec.Insts.CoreFmtDebug : core.fmt.Debug BackendSpec := {
   fmt := BackendSpec.Insts.CoreFmtDebug.fmt
 }
 
 /-- [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::BackendSpec> for fft_route_kernel::BackendSpec}::eq]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:29-46:38
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:29-61:38
     Visibility: public -/
 def BackendSpec.Insts.CoreCmpPartialEqBackendSpec.eq
   (self : BackendSpec) (other : BackendSpec) : Result Bool := do
@@ -198,7 +203,7 @@ def BackendSpec.Insts.CoreCmpPartialEqBackendSpec.eq
   else ok false
 
 /-- Trait implementation: [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::BackendSpec> for fft_route_kernel::BackendSpec}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:29-46:38 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:29-61:38 -/
 @[reducible]
 def BackendSpec.Insts.CoreCmpPartialEqBackendSpec : core.cmp.PartialEq
   BackendSpec BackendSpec := {
@@ -206,21 +211,21 @@ def BackendSpec.Insts.CoreCmpPartialEqBackendSpec : core.cmp.PartialEq
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::marker::StructuralPartialEq for fft_route_kernel::BackendSpec}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:29-46:38 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:29-61:38 -/
 @[reducible]
 def BackendSpec.Insts.CoreMarkerStructuralPartialEq :
   core.marker.StructuralPartialEq BackendSpec := {
 }
 
 /-- [fft_route_kernel::{impl core::cmp::Eq for fft_route_kernel::BackendSpec}::assert_fields_are_eq]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:40-46:42
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:40-61:42
     Visibility: public -/
 def BackendSpec.Insts.CoreCmpEq.assert_fields_are_eq
   (self : BackendSpec) : Result Unit := do
   ok ()
 
 /-- Trait implementation: [fft_route_kernel::{impl core::cmp::Eq for fft_route_kernel::BackendSpec}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 46:40-46:42 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 61:40-61:42 -/
 @[reducible]
 def BackendSpec.Insts.CoreCmpEq : core.cmp.Eq BackendSpec := {
   partialEqInst := BackendSpec.Insts.CoreCmpPartialEqBackendSpec
@@ -228,7 +233,7 @@ def BackendSpec.Insts.CoreCmpEq : core.cmp.Eq BackendSpec := {
 }
 
 /-- [fft_route_kernel::AxisTransform]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 55:0-63:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 70:0-78:1
     Visibility: public -/
 @[discriminant isize]
 inductive AxisTransform where
@@ -238,28 +243,59 @@ inductive AxisTransform where
 | Hartley : AxisTransform
 
 /-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::AxisTransform}::clone]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 54:9-54:14
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 69:9-69:14
     Visibility: public -/
 def AxisTransform.Insts.CoreCloneClone.clone
   (self : AxisTransform) : Result AxisTransform := do
   ok self
 
 /-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::AxisTransform}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 54:9-54:14 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 69:9-69:14 -/
 @[reducible]
 def AxisTransform.Insts.CoreCloneClone : core.clone.Clone AxisTransform := {
   clone := AxisTransform.Insts.CoreCloneClone.clone
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::AxisTransform}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 54:16-54:20 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 69:16-69:20 -/
 @[reducible]
 def AxisTransform.Insts.CoreMarkerCopy : core.marker.Copy AxisTransform := {
   cloneInst := AxisTransform.Insts.CoreCloneClone
 }
 
+/-- [fft_route_kernel::RequestedBoundary]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 82:0-86:1
+    Visibility: public -/
+structure RequestedBoundary where
+  orientation : Orientation
+  axis : Std.Usize
+  n : Std.Usize
+
+/-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::RequestedBoundary}::clone]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 81:9-81:14
+    Visibility: public -/
+def RequestedBoundary.Insts.CoreCloneClone.clone
+  (self : RequestedBoundary) : Result RequestedBoundary := do
+  ok self
+
+/-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::RequestedBoundary}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 81:9-81:14 -/
+@[reducible]
+def RequestedBoundary.Insts.CoreCloneClone : core.clone.Clone RequestedBoundary
+  := {
+  clone := RequestedBoundary.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::RequestedBoundary}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 81:16-81:20 -/
+@[reducible]
+def RequestedBoundary.Insts.CoreMarkerCopy : core.marker.Copy RequestedBoundary
+  := {
+  cloneInst := RequestedBoundary.Insts.CoreCloneClone
+}
+
 /-- [fft_route_kernel::DescriptorOptions]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 68:0-79:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 91:0-102:1
     Visibility: public -/
 structure DescriptorOptions where
   orientation : Option Orientation
@@ -273,14 +309,14 @@ structure DescriptorOptions where
   tag : Std.U64
 
 /-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::DescriptorOptions}::clone]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 67:9-67:14
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 90:9-90:14
     Visibility: public -/
 def DescriptorOptions.Insts.CoreCloneClone.clone
   (self : DescriptorOptions) : Result DescriptorOptions := do
   ok self
 
 /-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::DescriptorOptions}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 67:9-67:14 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 90:9-90:14 -/
 @[reducible]
 def DescriptorOptions.Insts.CoreCloneClone : core.clone.Clone DescriptorOptions
   := {
@@ -288,7 +324,7 @@ def DescriptorOptions.Insts.CoreCloneClone : core.clone.Clone DescriptorOptions
 }
 
 /-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::DescriptorOptions}]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 67:16-67:20 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 90:16-90:20 -/
 @[reducible]
 def DescriptorOptions.Insts.CoreMarkerCopy : core.marker.Copy DescriptorOptions
   := {
@@ -296,12 +332,12 @@ def DescriptorOptions.Insts.CoreMarkerCopy : core.marker.Copy DescriptorOptions
 }
 
 /-- [fft_route_kernel::DESCRIPTOR_SCHEMA]
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 82:0-82:37
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 105:0-105:37
     Visibility: public -/
 @[global_simps, irreducible] def DESCRIPTOR_SCHEMA : Std.U64 := 6#u64
 
 /-- [fft_route_kernel::resolve_axis]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 85:0-99:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 108:0-122:1
     Visibility: public -/
 def resolve_axis
   (rank : Std.Usize) (axis : Std.Isize) : Result (Option Std.Usize) := do
@@ -325,7 +361,7 @@ def resolve_axis
     else ok none
 
 /-- [fft_route_kernel::clear_flags]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 103:4-106:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 126:4-129:5 -/
 @[rust_loop_body]
 def clear_flags_loop.body
   (flags : Slice Bool) (index : Std.Usize) :
@@ -340,7 +376,7 @@ def clear_flags_loop.body
   else ok (done flags)
 
 /-- [fft_route_kernel::clear_flags]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 103:4-106:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 126:4-129:5 -/
 @[rust_loop]
 def clear_flags_loop
   (flags : Slice Bool) (index : Std.Usize) : Result (Slice Bool) := do
@@ -349,13 +385,13 @@ def clear_flags_loop
     (flags, index)
 
 /-- [fft_route_kernel::clear_flags]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 101:0-107:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 124:0-130:1 -/
 @[reducible]
 def clear_flags (flags : Slice Bool) : Result (Slice Bool) := do
   clear_flags_loop flags 0#usize
 
 /-- [fft_route_kernel::clear_option_usize]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 111:4-115:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 134:4-138:5 -/
 @[rust_loop_body]
 def clear_option_usize_loop.body
   (out : Slice (Option Std.Usize)) (index : Std.Usize) :
@@ -373,7 +409,7 @@ def clear_option_usize_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::clear_option_usize]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 111:4-115:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 134:4-138:5 -/
 @[rust_loop]
 def clear_option_usize_loop
   (out : Slice (Option Std.Usize)) (index : Std.Usize) :
@@ -384,14 +420,14 @@ def clear_option_usize_loop
     (out, index)
 
 /-- [fft_route_kernel::clear_option_usize]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 109:0-116:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 132:0-139:1 -/
 @[reducible]
 def clear_option_usize
   (out : Slice (Option Std.Usize)) : Result (Slice (Option Std.Usize)) := do
   clear_option_usize_loop out 0#usize
 
 /-- [fft_route_kernel::bind_kind_indices]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 121:4-124:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 144:4-147:5 -/
 @[rust_loop_body]
 def bind_kind_indices_loop.body
   (listed_axes : Slice Std.Usize) (single : Bool)
@@ -412,7 +448,7 @@ def bind_kind_indices_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::bind_kind_indices]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 121:4-124:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 144:4-147:5 -/
 @[rust_loop]
 def bind_kind_indices_loop
   (listed_axes : Slice Std.Usize) (single : Bool)
@@ -425,7 +461,7 @@ def bind_kind_indices_loop
     (out, index)
 
 /-- [fft_route_kernel::bind_kind_indices]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 119:0-125:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 142:0-148:1 -/
 @[reducible]
 def bind_kind_indices
   (listed_axes : Slice Std.Usize) (single : Bool)
@@ -435,7 +471,7 @@ def bind_kind_indices
   bind_kind_indices_loop listed_axes single out 0#usize
 
 /-- [fft_route_kernel::set_listed_flags]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 130:4-133:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 153:4-156:5 -/
 @[rust_loop_body]
 def set_listed_flags_loop.body
   (listed_axes : Slice Std.Usize) (out : Slice Bool) (index : Std.Usize) :
@@ -451,7 +487,7 @@ def set_listed_flags_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::set_listed_flags]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 130:4-133:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 153:4-156:5 -/
 @[rust_loop]
 def set_listed_flags_loop
   (listed_axes : Slice Std.Usize) (out : Slice Bool) (index : Std.Usize) :
@@ -462,7 +498,7 @@ def set_listed_flags_loop
     (out, index)
 
 /-- [fft_route_kernel::set_listed_flags]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 128:0-134:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 151:0-157:1 -/
 @[reducible]
 def set_listed_flags
   (listed_axes : Slice Std.Usize) (out : Slice Bool) :
@@ -471,7 +507,7 @@ def set_listed_flags
   set_listed_flags_loop listed_axes out 0#usize
 
 /-- [fft_route_kernel::all_below]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 613:4-620:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 728:4-735:1 -/
 @[rust_loop_body]
 def all_below_loop.body
   (values : Slice Std.Usize) (bound : Std.Usize) (index : Std.Usize) :
@@ -488,7 +524,7 @@ def all_below_loop.body
   else ok (done true)
 
 /-- [fft_route_kernel::all_below]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 613:4-620:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 728:4-735:1 -/
 @[rust_loop]
 def all_below_loop
   (values : Slice Std.Usize) (bound : Std.Usize) (index : Std.Usize) :
@@ -499,14 +535,14 @@ def all_below_loop
     index
 
 /-- [fft_route_kernel::all_below]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 611:0-620:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 726:0-735:1 -/
 @[reducible]
 def all_below
   (values : Slice Std.Usize) (bound : Std.Usize) : Result Bool := do
   all_below_loop values bound 0#usize
 
 /-- [fft_route_kernel::assign_r2r_kind_indices]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 139:0-156:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 162:0-179:1
     Visibility: public -/
 def assign_r2r_kind_indices
   (listed_axes : Slice Std.Usize) (kinds_len : Std.Usize)
@@ -548,7 +584,7 @@ def assign_r2r_kind_indices
         out_kind_index)
 
 /-- [fft_route_kernel::assign_dht_axes]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 159:0-169:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 182:0-192:1
     Visibility: public -/
 def assign_dht_axes
   (listed_axes : Slice Std.Usize) (out_selected : Slice Bool) :
@@ -565,7 +601,7 @@ def assign_dht_axes
     ok (core.result.Result.Err RouteKernelError.InvalidAxisIndex, out_selected)
 
 /-- [fft_route_kernel::fill_identity]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 173:4-176:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 196:4-199:5 -/
 @[rust_loop_body]
 def fill_identity_loop.body
   (out : Slice Std.Usize) (index : Std.Usize) :
@@ -580,7 +616,7 @@ def fill_identity_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::fill_identity]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 173:4-176:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 196:4-199:5 -/
 @[rust_loop]
 def fill_identity_loop
   (out : Slice Std.Usize) (index : Std.Usize) : Result (Slice Std.Usize) := do
@@ -589,13 +625,13 @@ def fill_identity_loop
     (out, index)
 
 /-- [fft_route_kernel::fill_identity]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 171:0-177:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 194:0-200:1 -/
 @[reducible]
 def fill_identity (out : Slice Std.Usize) : Result (Slice Std.Usize) := do
   fill_identity_loop out 0#usize
 
 /-- [fft_route_kernel::resolve_listed]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-200:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-223:1 -/
 @[rust_loop_body]
 def resolve_listed_loop.body
   (rank : Std.Usize) (axes : Slice Std.Isize) (seen : Slice Bool)
@@ -628,7 +664,7 @@ def resolve_listed_loop.body
        ok (done (core.result.Result.Ok i1, seen, out))
 
 /-- [fft_route_kernel::resolve_listed]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-200:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-223:1 -/
 @[rust_loop]
 def resolve_listed_loop
   (rank : Std.Usize) (axes : Slice Std.Isize) (seen : Slice Bool)
@@ -642,7 +678,7 @@ def resolve_listed_loop
     (seen, out, index)
 
 /-- [fft_route_kernel::resolve_listed]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 180:0-200:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 203:0-223:1 -/
 @[reducible]
 def resolve_listed
   (rank : Std.Usize) (axes : Slice Std.Isize) (seen : Slice Bool)
@@ -653,7 +689,7 @@ def resolve_listed
   resolve_listed_loop rank axes seen out 0#usize
 
 /-- [fft_route_kernel::resolve_axes_into]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 205:0-221:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 228:0-244:1
     Visibility: public -/
 def resolve_axes_into
   (rank : Std.Usize) (axes : Slice Std.Isize) (seen : Slice Bool)
@@ -680,15 +716,130 @@ def resolve_axes_into
         ok (core.result.Result.Ok rank, seen1, out1)
       else resolve_listed rank axes seen1 out
 
+/-- [fft_route_kernel::resolve_request_axes]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 248:0-259:1
+    Visibility: public -/
+def resolve_request_axes
+  (rank : Std.Usize) (shape_present : Bool) (axes : Slice Std.Isize)
+  (seen : Slice Bool) (out : Slice Std.Usize) :
+  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Bool) ×
+    (Slice Std.Usize))
+  := do
+  if shape_present
+  then ok (core.result.Result.Err RouteKernelError.PaddedShape, seen, out)
+  else resolve_axes_into rank axes seen out
+
+/-- [fft_route_kernel::transverse_match]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 264:4-271:1 -/
+@[rust_loop_body]
+def transverse_match_loop.body
+  (shape : Slice Std.Usize) (listed : Slice Std.Usize)
+  (global : Slice Std.Usize) (index : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i ← index + 1#usize
+  let i1 := Slice.len shape
+  if i < i1
+  then
+    let i2 ← Slice.index_usize shape index
+    let i3 ← Slice.index_usize listed index
+    let i4 ← Slice.index_usize global i3
+    if i2 != i4
+    then ok (done false)
+    else ok (cont i)
+  else ok (done true)
+
+/-- [fft_route_kernel::transverse_match]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 264:4-271:1 -/
+@[rust_loop]
+def transverse_match_loop
+  (shape : Slice Std.Usize) (listed : Slice Std.Usize)
+  (global : Slice Std.Usize) (index : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun index1 => transverse_match_loop.body shape listed global index1)
+    index
+
+/-- [fft_route_kernel::transverse_match]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 262:0-271:1 -/
+@[reducible]
+def transverse_match
+  (shape : Slice Std.Usize) (listed : Slice Std.Usize)
+  (global : Slice Std.Usize) :
+  Result Bool
+  := do
+  transverse_match_loop shape listed global 0#usize
+
 /-- [fft_route_kernel::half_spectrum_len]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 224:0-226:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 323:0-325:1
     Visibility: public -/
 def half_spectrum_len (n : Std.Usize) : Result Std.Usize := do
   let i ← n / 2#usize
   i + 1#usize
 
+/-- [fft_route_kernel::request_boundary]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 278:0-320:1
+    Visibility: public -/
+def request_boundary
+  (orientation : Option Orientation) (listed : Slice Std.Usize)
+  (shape_present : Bool) (shape : Slice Std.Usize) (global : Slice Std.Usize) :
+  Result (core.result.Result (Option RequestedBoundary) RouteKernelError)
+  := do
+  match orientation with
+  | none => ok (core.result.Result.Ok none)
+  | some orientation1 =>
+    let b ← core.slice.Slice.is_empty listed
+    if b
+    then ok (core.result.Result.Err RouteKernelError.InvalidDimensions)
+    else
+      let i := Slice.len global
+      let b1 ← all_below listed i
+      if b1
+      then
+        let i1 := Slice.len listed
+        let i2 ← i1 - 1#usize
+        let axis ← Slice.index_usize listed i2
+        match orientation1 with
+        | Orientation.R2c =>
+          let i3 ← Slice.index_usize global axis
+          ok (core.result.Result.Ok (some
+            { orientation := Orientation.R2c, axis, n := i3 }))
+        | Orientation.C2r =>
+          if shape_present
+          then
+            let b2 ← core.slice.Slice.is_empty shape
+            if b2
+            then ok (core.result.Result.Err RouteKernelError.InvalidShape)
+            else
+              let i3 := Slice.len shape
+              let i4 ← i3 - 1#usize
+              let n ← Slice.index_usize shape i4
+              let i5 := Slice.len shape
+              let i6 := Slice.len listed
+              if i5 != i6
+              then ok (core.result.Result.Err RouteKernelError.InvalidShape)
+              else
+                if n = 0#usize
+                then ok (core.result.Result.Err RouteKernelError.InvalidShape)
+                else
+                  let b3 ← transverse_match shape listed global
+                  if b3
+                  then
+                    let i7 ← half_spectrum_len n
+                    let i8 ← Slice.index_usize global axis
+                    if i7 != i8
+                    then
+                      ok (core.result.Result.Err RouteKernelError.PaddedShape)
+                    else
+                      ok (core.result.Result.Ok (some
+                        { orientation := Orientation.C2r, axis, n }))
+                  else ok (core.result.Result.Err RouteKernelError.PaddedShape)
+          else ok (core.result.Result.Err RouteKernelError.InvalidShape)
+      else ok (core.result.Result.Err RouteKernelError.InvalidAxisIndex)
+
 /-- [fft_route_kernel::operation_word]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 230:0-234:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 329:0-333:1
     Visibility: public -/
 def operation_word
   (operation : Std.U32) (timing : Bool) (overlap : Bool) : Result Std.U64 := do
@@ -703,7 +854,7 @@ def operation_word
   ok (i2 ||| i3)
 
 /-- [fft_route_kernel::operation_code]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 238:0-254:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 337:0-353:1
     Visibility: public -/
 def operation_code
   (collection : Bool) (in_place : Bool) (inverse : Bool) : Result Std.U32 := do
@@ -726,7 +877,7 @@ def operation_code
          else ok 140#u32
 
 /-- [fft_route_kernel::validate_run]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 258:0-272:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 357:0-371:1
     Visibility: public -/
 def validate_run
   (overlap : Bool) (in_place : Bool) (point_to_point : Bool) :
@@ -745,7 +896,7 @@ def validate_run
   else ok (core.result.Result.Ok ())
 
 /-- [fft_route_kernel::count_word]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 275:0-281:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 374:0-380:1
     Visibility: public -/
 def count_word (count : Std.Usize) : Result Std.U64 := do
   let i ← lift (UScalar.cast .U128 count)
@@ -755,7 +906,7 @@ def count_word (count : Std.Usize) : Result Std.U64 := do
   else ok core.num.U64.MAX
 
 /-- [fft_route_kernel::plan_header_words]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 285:0-297:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 384:0-396:1
     Visibility: public -/
 def plan_header_words
   (operation : Std.U64) (n : Std.Usize) (m : Std.Usize)
@@ -771,7 +922,7 @@ def plan_header_words
   ok (Array.make 5#usize [ DESCRIPTOR_SCHEMA, operation, i, i1, len1 ])
 
 /-- [fft_route_kernel::collection_header_words]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 301:0-314:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 400:0-413:1
     Visibility: public -/
 def collection_header_words
   (operation : Std.U64) (sources : Std.Usize) (destinations : Std.Usize)
@@ -783,7 +934,7 @@ def collection_header_words
   ok (Array.make 5#usize [ DESCRIPTOR_SCHEMA, operation, i, i1, family ])
 
 /-- [fft_route_kernel::method_word]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 317:0-319:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 416:0-418:1
     Visibility: public -/
 def method_word (point_to_point : Bool) : Result Std.U64 := do
   if point_to_point
@@ -791,7 +942,7 @@ def method_word (point_to_point : Bool) : Result Std.U64 := do
   else ok 0#u64
 
 /-- [fft_route_kernel::backend_words]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 323:0-333:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 422:0-432:1
     Visibility: public -/
 def backend_words
   (backend : BackendSpec) : Result (Array Std.U64 3#usize) := do
@@ -805,7 +956,7 @@ def backend_words
   else ok (Array.repeat 3#usize 0#u64)
 
 /-- [fft_route_kernel::classify_backend]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 338:0-367:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 437:0-466:1
     Visibility: public -/
 def classify_backend
   (broken : Bool) (installed : Option BackendSpec) (engine_threads : Std.Usize)
@@ -831,7 +982,7 @@ def classify_backend
       else ok (core.result.Result.Ok backend)
 
 /-- [fft_route_kernel::transition_kind]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 371:0-379:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 470:0-478:1
     Visibility: public -/
 def transition_kind
   (distributed : Bool) (same_layout : Bool) : Result TransitionKind := do
@@ -843,7 +994,7 @@ def transition_kind
     else ok TransitionKind.Local
 
 /-- [fft_route_kernel::push_ascending]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-391:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-490:5 -/
 @[rust_loop_body]
 def push_ascending_loop.body
   (mask : Slice Bool) (skip : Std.Usize) (out : Slice Std.Usize)
@@ -871,7 +1022,7 @@ def push_ascending_loop.body
   else ok (done (count, out))
 
 /-- [fft_route_kernel::push_ascending]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-391:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-490:5 -/
 @[rust_loop]
 def push_ascending_loop
   (mask : Slice Bool) (skip : Std.Usize) (out : Slice Std.Usize)
@@ -884,7 +1035,7 @@ def push_ascending_loop
     (out, count, axis)
 
 /-- [fft_route_kernel::push_ascending]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 382:0-393:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 481:0-492:1 -/
 @[reducible]
 def push_ascending
   (mask : Slice Bool) (skip : Std.Usize) (out : Slice Std.Usize)
@@ -894,7 +1045,7 @@ def push_ascending
   push_ascending_loop mask skip out start 0#usize
 
 /-- [fft_route_kernel::push_descending]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-405:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-504:5 -/
 @[rust_loop_body]
 def push_descending_loop.body
   (mask : Slice Bool) (skip : Std.Usize) (out : Slice Std.Usize)
@@ -918,7 +1069,7 @@ def push_descending_loop.body
   else ok (done (count, out))
 
 /-- [fft_route_kernel::push_descending]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-405:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-504:5 -/
 @[rust_loop]
 def push_descending_loop
   (mask : Slice Bool) (skip : Std.Usize) (out : Slice Std.Usize)
@@ -931,7 +1082,7 @@ def push_descending_loop
     (out, count, axis)
 
 /-- [fft_route_kernel::push_descending]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 396:0-407:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 495:0-506:1 -/
 def push_descending
   (mask : Slice Bool) (skip : Std.Usize) (out : Slice Std.Usize) :
   Result (Std.Usize × (Slice Std.Usize))
@@ -940,7 +1091,7 @@ def push_descending
   push_descending_loop mask skip out 0#usize axis
 
 /-- [fft_route_kernel::route_axes]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 413:0-440:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 512:0-539:1
     Visibility: public -/
 def route_axes
   (mask : Slice Bool) (orientation : Option Orientation)
@@ -974,7 +1125,7 @@ def route_axes
           ok (core.result.Result.Ok i3, out2)
 
 /-- [fft_route_kernel::descriptor_len]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 445:0-459:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 544:0-558:1
     Visibility: public -/
 def descriptor_len
   (n : Std.Usize) (m : Std.Usize) (extra_rank : Std.Usize) :
@@ -994,7 +1145,7 @@ def descriptor_len
       | some len2 => ok (Usize.checked_add len2 13#usize)
 
 /-- [fft_route_kernel::axis_word]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 461:0-468:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 560:0-567:1 -/
 def axis_word (axis : AxisTransform) : Result Std.U64 := do
   match axis with
   | AxisTransform.Untransformed => ok 0#u64
@@ -1003,7 +1154,7 @@ def axis_word (axis : AxisTransform) : Result Std.U64 := do
   | AxisTransform.Hartley => ok 10#u64
 
 /-- [fft_route_kernel::value_words]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 472:0-484:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 571:0-583:1 -/
 def value_words
   (orientation : Option Orientation) (complex : Bool) :
   Result (Array Std.U64 2#usize)
@@ -1019,7 +1170,7 @@ def value_words
     | Orientation.C2r => ok (Array.make 2#usize [ 1#u64, 2#u64 ])
 
 /-- [fft_route_kernel::copy_counts]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 489:4-492:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 588:4-591:5 -/
 @[rust_loop_body]
 def copy_counts_loop.body
   (values : Slice Std.Usize) («at» : Std.Usize) (out : Slice Std.U64)
@@ -1038,7 +1189,7 @@ def copy_counts_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::copy_counts]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 489:4-492:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 588:4-591:5 -/
 @[rust_loop]
 def copy_counts_loop
   (values : Slice Std.Usize) (out : Slice Std.U64) («at» : Std.Usize)
@@ -1050,7 +1201,7 @@ def copy_counts_loop
     (out, index)
 
 /-- [fft_route_kernel::copy_counts]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 487:0-494:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 586:0-593:1 -/
 def copy_counts
   (values : Slice Std.Usize) (out : Slice Std.U64) («at» : Std.Usize) :
   Result (Std.Usize × (Slice Std.U64))
@@ -1061,7 +1212,7 @@ def copy_counts
   ok (i1, out1)
 
 /-- [fft_route_kernel::copy_axis_words]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 499:4-502:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 598:4-601:5 -/
 @[rust_loop_body]
 def copy_axis_words_loop.body
   (axes : Slice AxisTransform) («at» : Std.Usize) (out : Slice Std.U64)
@@ -1080,7 +1231,7 @@ def copy_axis_words_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::copy_axis_words]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 499:4-502:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 598:4-601:5 -/
 @[rust_loop]
 def copy_axis_words_loop
   (axes : Slice AxisTransform) (out : Slice Std.U64) («at» : Std.Usize)
@@ -1092,7 +1243,7 @@ def copy_axis_words_loop
     (out, index)
 
 /-- [fft_route_kernel::copy_axis_words]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 497:0-504:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 596:0-603:1 -/
 def copy_axis_words
   (axes : Slice AxisTransform) (out : Slice Std.U64) («at» : Std.Usize) :
   Result (Std.Usize × (Slice Std.U64))
@@ -1103,7 +1254,7 @@ def copy_axis_words
   ok (i1, out1)
 
 /-- [fft_route_kernel::copy_trailing]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 523:4-526:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 622:4-625:5 -/
 @[rust_loop_body]
 def copy_trailing_loop.body
   («at» : Std.Usize) (words : Array Std.U64 11#usize) (out : Slice Std.U64)
@@ -1120,7 +1271,7 @@ def copy_trailing_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::copy_trailing]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 523:4-526:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 622:4-625:5 -/
 @[rust_loop]
 def copy_trailing_loop
   (out : Slice Std.U64) («at» : Std.Usize) (words : Array Std.U64 11#usize)
@@ -1132,7 +1283,7 @@ def copy_trailing_loop
     (out, index)
 
 /-- [fft_route_kernel::copy_trailing]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 507:0-527:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 606:0-626:1 -/
 def copy_trailing
   (options : DescriptorOptions) (out : Slice Std.U64) («at» : Std.Usize) :
   Result (Slice Std.U64)
@@ -1154,7 +1305,7 @@ def copy_trailing
       ]) 0#usize
 
 /-- [fft_route_kernel::fill_descriptor]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 534:0-561:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 633:0-660:1
     Visibility: public -/
 def fill_descriptor
   (shape : Slice Std.Usize) (grid : Slice Std.Usize) (extra : Slice Std.Usize)
@@ -1192,8 +1343,129 @@ def fill_descriptor
         let out7 ← copy_trailing options out6 at3
         ok (core.result.Result.Ok (), out7)
 
+/-- [fft_route_kernel::checked_product]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 969:4-977:1 -/
+@[rust_loop_body]
+def checked_product_loop.body
+  (values : Slice Std.Usize) («end» : Std.Usize) (product : Std.Usize)
+  (index : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) (Option Std.Usize))
+  := do
+  if index < «end»
+  then
+    let i ← Slice.index_usize values index
+    let o ← lift (Usize.checked_mul product i)
+    match o with
+    | none => ok (done none)
+    | some next => let index1 ← index + 1#usize
+                   ok (cont (next, index1))
+  else ok (done (some product))
+
+/-- [fft_route_kernel::checked_product]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 969:4-977:1 -/
+@[rust_loop]
+def checked_product_loop
+  (values : Slice Std.Usize) («end» : Std.Usize) (product : Std.Usize)
+  (index : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun (product1, index1) => checked_product_loop.body values «end»
+      product1 index1)
+    (product, index)
+
+/-- [fft_route_kernel::checked_product]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 966:0-977:1 -/
+@[reducible]
+def checked_product
+  (values : Slice Std.Usize) (start : Std.Usize) («end» : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  checked_product_loop values «end» 1#usize start
+
+/-- [fft_route_kernel::fold_dims]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 981:0-1002:1
+    Visibility: public -/
+def fold_dims
+  (memory_shape : Slice Std.Usize) (position : Std.Usize)
+  (extra_count : Std.Usize) :
+  Result (core.result.Result (Array Std.Usize 3#usize) RouteKernelError)
+  := do
+  let i := Slice.len memory_shape
+  if position >= i
+  then ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+  else
+    let o ← checked_product memory_shape 0#usize position
+    match o with
+    | none => ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+    | some leading =>
+      let i1 ← position + 1#usize
+      let i2 := Slice.len memory_shape
+      let o1 ← checked_product memory_shape i1 i2
+      match o1 with
+      | none => ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+      | some trailing =>
+        let o2 ← lift (Usize.checked_mul trailing extra_count)
+        match o2 with
+        | none =>
+          ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+        | some trailing1 =>
+          let i3 ← Slice.index_usize memory_shape position
+          ok (core.result.Result.Ok
+            (Array.make 3#usize [ leading, i3, trailing1 ]))
+
+/-- [fft_route_kernel::find_slot]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 739:4-746:1 -/
+@[rust_loop_body]
+def find_slot_loop.body
+  (values : Slice Std.Usize) (value : Std.Usize) (index : Std.Usize) :
+  Result (ControlFlow Std.Usize (Option Std.Usize))
+  := do
+  let i := Slice.len values
+  if index < i
+  then
+    let i1 ← Slice.index_usize values index
+    if i1 = value
+    then ok (done (some index))
+    else let index1 ← index + 1#usize
+         ok (cont index1)
+  else ok (done none)
+
+/-- [fft_route_kernel::find_slot]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 739:4-746:1 -/
+@[rust_loop]
+def find_slot_loop
+  (values : Slice Std.Usize) (value : Std.Usize) (index : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun index1 => find_slot_loop.body values value index1)
+    index
+
+/-- [fft_route_kernel::find_slot]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 737:0-746:1 -/
+@[reducible]
+def find_slot
+  (values : Slice Std.Usize) (value : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  find_slot_loop values value 0#usize
+
+/-- [fft_route_kernel::fold_new]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 665:0-676:1
+    Visibility: public -/
+def fold_new
+  (memory_axes : Slice Std.Usize) (axis : Std.Usize)
+  (memory_shape : Slice Std.Usize) (extra_count : Std.Usize) :
+  Result (core.result.Result (Array Std.Usize 3#usize) RouteKernelError)
+  := do
+  let o ← find_slot memory_axes axis
+  match o with
+  | none => ok (core.result.Result.Err RouteKernelError.InvalidAxisIndex)
+  | some position => fold_dims memory_shape position extra_count
+
 /-- [fft_route_kernel::fold_is_empty]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 564:0-566:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 679:0-681:1
     Visibility: public -/
 def fold_is_empty (dims : Array Std.Usize 3#usize) : Result Bool := do
   let i ← Array.index_usize dims 0#usize
@@ -1207,7 +1479,7 @@ def fold_is_empty (dims : Array Std.Usize 3#usize) : Result Bool := do
          ok (i2 = 0#usize)
 
 /-- [fft_route_kernel::count_occurrences]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 571:4-576:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 686:4-691:5 -/
 @[rust_loop_body]
 def count_occurrences_loop.body
   (values : Slice Std.Usize) (value : Std.Usize) (count : Std.Usize)
@@ -1226,7 +1498,7 @@ def count_occurrences_loop.body
   else ok (done count)
 
 /-- [fft_route_kernel::count_occurrences]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 571:4-576:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 686:4-691:5 -/
 @[rust_loop]
 def count_occurrences_loop
   (values : Slice Std.Usize) (value : Std.Usize) (count : Std.Usize)
@@ -1239,14 +1511,14 @@ def count_occurrences_loop
     (count, index)
 
 /-- [fft_route_kernel::count_occurrences]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 568:0-578:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 683:0-693:1 -/
 @[reducible]
 def count_occurrences
   (values : Slice Std.Usize) (value : Std.Usize) : Result Std.Usize := do
   count_occurrences_loop values value 0#usize 0#usize
 
 /-- [fft_route_kernel::copy_others]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 584:4-590:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 699:4-705:5 -/
 @[rust_loop_body]
 def copy_others_loop.body
   (prev : Slice Std.Usize) (axis : Std.Usize) (out : Slice Std.Usize)
@@ -1271,7 +1543,7 @@ def copy_others_loop.body
   else ok (done out)
 
 /-- [fft_route_kernel::copy_others]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 584:4-590:5 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 699:4-705:5 -/
 @[rust_loop]
 def copy_others_loop
   (prev : Slice Std.Usize) (axis : Std.Usize) (out : Slice Std.Usize)
@@ -1284,7 +1556,7 @@ def copy_others_loop
     (out, position, index)
 
 /-- [fft_route_kernel::copy_others]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 581:0-591:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 696:0-706:1 -/
 @[reducible]
 def copy_others
   (prev : Slice Std.Usize) (axis : Std.Usize) (out : Slice Std.Usize) :
@@ -1293,7 +1565,7 @@ def copy_others
   copy_others_loop prev axis out 1#usize 0#usize
 
 /-- [fft_route_kernel::move_to_front_perm]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 595:0-609:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 710:0-724:1
     Visibility: public -/
 def move_to_front_perm
   (prev : Slice Std.Usize) (axis : Std.Usize) (out : Slice Std.Usize) :
@@ -1312,45 +1584,8 @@ def move_to_front_perm
       let out2 ← copy_others prev axis out1
       ok (core.result.Result.Ok (), out2)
 
-/-- [fft_route_kernel::find_slot]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 624:4-631:1 -/
-@[rust_loop_body]
-def find_slot_loop.body
-  (values : Slice Std.Usize) (value : Std.Usize) (index : Std.Usize) :
-  Result (ControlFlow Std.Usize (Option Std.Usize))
-  := do
-  let i := Slice.len values
-  if index < i
-  then
-    let i1 ← Slice.index_usize values index
-    if i1 = value
-    then ok (done (some index))
-    else let index1 ← index + 1#usize
-         ok (cont index1)
-  else ok (done none)
-
-/-- [fft_route_kernel::find_slot]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 624:4-631:1 -/
-@[rust_loop]
-def find_slot_loop
-  (values : Slice Std.Usize) (value : Std.Usize) (index : Std.Usize) :
-  Result (Option Std.Usize)
-  := do
-  loop
-    (fun index1 => find_slot_loop.body values value index1)
-    index
-
-/-- [fft_route_kernel::find_slot]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 622:0-631:1 -/
-@[reducible]
-def find_slot
-  (values : Slice Std.Usize) (value : Std.Usize) :
-  Result (Option Std.Usize)
-  := do
-  find_slot_loop values value 0#usize
-
 /-- [fft_route_kernel::first_free_axis]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 635:4-642:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 750:4-757:1 -/
 @[rust_loop_body]
 def first_free_axis_loop.body
   (rank : Std.Usize) (decomp : Slice Std.Usize) (candidate : Std.Usize) :
@@ -1367,7 +1602,7 @@ def first_free_axis_loop.body
   else ok (done none)
 
 /-- [fft_route_kernel::first_free_axis]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 635:4-642:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 750:4-757:1 -/
 @[rust_loop]
 def first_free_axis_loop
   (rank : Std.Usize) (decomp : Slice Std.Usize) (candidate : Std.Usize) :
@@ -1378,7 +1613,7 @@ def first_free_axis_loop
     candidate
 
 /-- [fft_route_kernel::first_free_axis]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 633:0-642:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 748:0-757:1 -/
 @[reducible]
 def first_free_axis
   (rank : Std.Usize) (decomp : Slice Std.Usize) :
@@ -1387,7 +1622,7 @@ def first_free_axis
   first_free_axis_loop rank decomp 0#usize
 
 /-- [fft_route_kernel::route_step_decomp]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 647:0-674:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 762:0-789:1
     Visibility: public -/
 def route_step_decomp
   (rank : Std.Usize) (stage_index : Std.Usize) (axis : Std.Usize)
@@ -1431,79 +1666,399 @@ def route_step_decomp
               ok (core.result.Result.Ok true, decomp1)
     else ok (core.result.Result.Err RouteKernelError.PreparationFailed, decomp)
 
-/-- [fft_route_kernel::checked_product]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 681:4-689:1 -/
+/-- [fft_route_kernel::is_identity]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 793:4-800:1 -/
 @[rust_loop_body]
-def checked_product_loop.body
-  (values : Slice Std.Usize) («end» : Std.Usize) (product : Std.Usize)
-  (index : Std.Usize) :
-  Result (ControlFlow (Std.Usize × Std.Usize) (Option Std.Usize))
+def is_identity_loop.body
+  (values : Slice Std.Usize) (index : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
   := do
-  if index < «end»
+  let i := Slice.len values
+  if index < i
   then
-    let i ← Slice.index_usize values index
-    let o ← lift (Usize.checked_mul product i)
-    match o with
-    | none => ok (done none)
-    | some next => let index1 ← index + 1#usize
-                   ok (cont (next, index1))
-  else ok (done (some product))
+    let i1 ← Slice.index_usize values index
+    if i1 != index
+    then ok (done false)
+    else let index1 ← index + 1#usize
+         ok (cont index1)
+  else ok (done true)
 
-/-- [fft_route_kernel::checked_product]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 681:4-689:1 -/
+/-- [fft_route_kernel::is_identity]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 793:4-800:1 -/
 @[rust_loop]
-def checked_product_loop
-  (values : Slice Std.Usize) («end» : Std.Usize) (product : Std.Usize)
-  (index : Std.Usize) :
-  Result (Option Std.Usize)
+def is_identity_loop
+  (values : Slice Std.Usize) (index : Std.Usize) : Result Bool := do
+  loop
+    (fun index1 => is_identity_loop.body values index1)
+    index
+
+/-- [fft_route_kernel::is_identity]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 791:0-800:1 -/
+@[reducible]
+def is_identity (values : Slice Std.Usize) : Result Bool := do
+  is_identity_loop values 0#usize
+
+/-- [fft_route_kernel::is_consecutive]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 805:4-812:1 -/
+@[rust_loop_body]
+def is_consecutive_loop.body
+  (values : Slice Std.Usize) (first : Std.Usize) (index : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len values
+  if index < i
+  then
+    let i1 ← Slice.index_usize values index
+    let i2 ← first + index
+    if i1 != i2
+    then ok (done false)
+    else let index1 ← index + 1#usize
+         ok (cont index1)
+  else ok (done true)
+
+/-- [fft_route_kernel::is_consecutive]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 805:4-812:1 -/
+@[rust_loop]
+def is_consecutive_loop
+  (values : Slice Std.Usize) (first : Std.Usize) (index : Std.Usize) :
+  Result Bool
   := do
   loop
-    (fun (product1, index1) => checked_product_loop.body values «end»
-      product1 index1)
-    (product, index)
+    (fun index1 => is_consecutive_loop.body values first index1)
+    index
 
-/-- [fft_route_kernel::checked_product]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 678:0-689:1 -/
+/-- [fft_route_kernel::is_consecutive]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 803:0-812:1 -/
 @[reducible]
-def checked_product
-  (values : Slice Std.Usize) (start : Std.Usize) («end» : Std.Usize) :
-  Result (Option Std.Usize)
-  := do
-  checked_product_loop values «end» 1#usize start
+def is_consecutive
+  (values : Slice Std.Usize) (first : Std.Usize) : Result Bool := do
+  is_consecutive_loop values first 0#usize
 
-/-- [fft_route_kernel::fold_dims]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 693:0-714:1
+/-- [fft_route_kernel::route_geometry]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 818:0-839:1
     Visibility: public -/
-def fold_dims
-  (memory_shape : Slice Std.Usize) (position : Std.Usize)
-  (extra_count : Std.Usize) :
-  Result (core.result.Result (Array Std.Usize 3#usize) RouteKernelError)
+def route_geometry
+  (global : Slice Std.Usize) (input_decomp : Slice Std.Usize)
+  (input_perm : Slice Std.Usize) (same_input : Bool) :
+  Result (core.result.Result Unit RouteKernelError)
   := do
-  let i := Slice.len memory_shape
-  if position >= i
-  then ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+  let rank := Slice.len global
+  let m := Slice.len input_decomp
+  if rank < 2#usize
+  then ok (core.result.Result.Err RouteKernelError.InvalidDimensions)
   else
-    let o ← checked_product memory_shape 0#usize position
-    match o with
-    | none => ok (core.result.Result.Err RouteKernelError.PreparationFailed)
-    | some leading =>
-      let i1 ← position + 1#usize
-      let i2 := Slice.len memory_shape
-      let o1 ← checked_product memory_shape i1 i2
-      match o1 with
-      | none => ok (core.result.Result.Err RouteKernelError.PreparationFailed)
-      | some trailing =>
-        let o2 ← lift (Usize.checked_mul trailing extra_count)
-        match o2 with
+    if m = 0#usize
+    then ok (core.result.Result.Err RouteKernelError.InvalidDimensions)
+    else
+      if m >= rank
+      then ok (core.result.Result.Err RouteKernelError.InvalidDimensions)
+      else
+        let o ← find_slot global 0#usize
+        match o with
         | none =>
-          ok (core.result.Result.Err RouteKernelError.PreparationFailed)
-        | some trailing1 =>
-          let i3 ← Slice.index_usize memory_shape position
-          ok (core.result.Result.Ok
-            (Array.make 3#usize [ leading, i3, trailing1 ]))
+          if same_input
+          then
+            let b ← is_identity input_perm
+            if b
+            then
+              let i ← rank - m
+              let b1 ← is_consecutive input_decomp i
+              if b1
+              then ok (core.result.Result.Ok ())
+              else
+                ok (core.result.Result.Err RouteKernelError.InvalidInputLayout)
+            else
+              ok (core.result.Result.Err RouteKernelError.InvalidInputLayout)
+          else ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+        | some axis =>
+          ok (core.result.Result.Err (RouteKernelError.ZeroGlobalExtent axis))
+
+/-- [fft_route_kernel::mark_distinct]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 846:4-854:1 -/
+@[rust_loop_body]
+def mark_distinct_loop.body
+  (axes : Slice Std.Usize) (seen : Slice Bool) (index : Std.Usize) :
+  Result (ControlFlow ((Slice Bool) × Std.Usize) (Bool × (Slice Bool)))
+  := do
+  let i := Slice.len axes
+  if index < i
+  then
+    let i1 ← Slice.index_usize axes index
+    let i2 := Slice.len seen
+    if i1 >= i2
+    then ok (done (false, seen))
+    else
+      let b ← Slice.index_usize seen i1
+      if b
+      then ok (done (false, seen))
+      else
+        let s ← Slice.update seen i1 true
+        let index1 ← index + 1#usize
+        ok (cont (s, index1))
+  else ok (done (true, seen))
+
+/-- [fft_route_kernel::mark_distinct]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 846:4-854:1 -/
+@[rust_loop]
+def mark_distinct_loop
+  (axes : Slice Std.Usize) (seen : Slice Bool) (index : Std.Usize) :
+  Result (Bool × (Slice Bool))
+  := do
+  loop
+    (fun (seen1, index1) => mark_distinct_loop.body axes seen1 index1)
+    (seen, index)
+
+/-- [fft_route_kernel::mark_distinct]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 843:0-854:1 -/
+def mark_distinct
+  (axes : Slice Std.Usize) (seen : Slice Bool) :
+  Result (Bool × (Slice Bool))
+  := do
+  let seen1 ← clear_flags seen
+  mark_distinct_loop axes seen1 0#usize
+
+/-- [fft_route_kernel::copy_row]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 859:4-862:5 -/
+@[rust_loop_body]
+def copy_row_loop.body
+  (src : Slice Std.Usize) («at» : Std.Usize) (dst : Slice Std.Usize)
+  (index : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × Std.Usize) (Slice Std.Usize))
+  := do
+  let i := Slice.len src
+  if index < i
+  then
+    let i1 ← Slice.index_usize src index
+    let i2 ← «at» + index
+    let s ← Slice.update dst i2 i1
+    let index1 ← index + 1#usize
+    ok (cont (s, index1))
+  else ok (done dst)
+
+/-- [fft_route_kernel::copy_row]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 859:4-862:5 -/
+@[rust_loop]
+def copy_row_loop
+  (src : Slice Std.Usize) (dst : Slice Std.Usize) («at» : Std.Usize)
+  (index : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  loop
+    (fun (dst1, index1) => copy_row_loop.body src «at» dst1 index1)
+    (dst, index)
+
+/-- [fft_route_kernel::copy_row]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 857:0-863:1 -/
+@[reducible]
+def copy_row
+  (src : Slice Std.Usize) (dst : Slice Std.Usize) («at» : Std.Usize) :
+  Result (Slice Std.Usize)
+  := do
+  copy_row_loop src dst «at» 0#usize
+
+/-- [fft_route_kernel::route_stages]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-896:1 -/
+@[rust_loop_body]
+def route_stages_loop.body
+  (axes : Slice Std.Usize) (permute : Bool) (rank : Std.Usize)
+  (decomp : Slice Std.Usize) (perm : Slice Std.Usize) (next : Slice Std.Usize)
+  (decomps : Slice Std.Usize) (perms : Slice Std.Usize)
+  (distributed : Slice Bool) (index : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × (Slice Std.Usize) × (Slice
+    Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Bool) ×
+    Std.Usize) ((core.result.Result Std.Usize RouteKernelError) × (Slice
+    Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize)
+    × (Slice Std.Usize) × (Slice Bool)))
+  := do
+  let i := Slice.len axes
+  if index < i
+  then
+    let axis ← Slice.index_usize axes index
+    let previous ←
+      if index = 0#usize
+      then ok 0#usize
+      else do
+           let i1 ← index - 1#usize
+           Slice.index_usize axes i1
+    let (r, decomp1) ← route_step_decomp rank index axis previous decomp
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      if permute
+      then
+        let (r1, next1) ← move_to_front_perm perm axis next
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue _ =>
+          let perm1 ← copy_row next1 perm 0#usize
+          let i1 := Slice.len decomp1
+          let i2 ← index * i1
+          let decomps1 ← copy_row decomp1 decomps i2
+          let i3 ← index * rank
+          let perms1 ← copy_row perm1 perms i3
+          let s ← Slice.update distributed index val
+          let index1 ← index + 1#usize
+          ok (cont (decomp1, perm1, next1, decomps1, perms1, s, index1))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r2 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              Std.Usize (core.convert.FromSame RouteKernelError) residual
+          ok (done (r2, decomp1, perm, next1, decomps, perms, distributed))
+      else
+        let perm1 ← fill_identity perm
+        let i1 := Slice.len decomp1
+        let i2 ← index * i1
+        let decomps1 ← copy_row decomp1 decomps i2
+        let i3 ← index * rank
+        let perms1 ← copy_row perm1 perms i3
+        let s ← Slice.update distributed index val
+        let index1 ← index + 1#usize
+        ok (cont (decomp1, perm1, next, decomps1, perms1, s, index1))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Std.Usize (core.convert.FromSame RouteKernelError) residual
+      ok (done (r1, decomp1, perm, next, decomps, perms, distributed))
+  else
+    let i1 := Slice.len axes
+    ok (done (core.result.Result.Ok i1, decomp, perm, next, decomps, perms,
+      distributed))
+
+/-- [fft_route_kernel::route_stages]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-896:1 -/
+@[rust_loop]
+def route_stages_loop
+  (axes : Slice Std.Usize) (permute : Bool) (decomp : Slice Std.Usize)
+  (perm : Slice Std.Usize) (next : Slice Std.Usize) (decomps : Slice Std.Usize)
+  (perms : Slice Std.Usize) (distributed : Slice Bool) (rank : Std.Usize)
+  (index : Std.Usize) :
+  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
+    Std.Usize) × (Slice Bool))
+  := do
+  loop
+    (fun (decomp1, perm1, next1, decomps1, perms1, distributed1, index1) =>
+      route_stages_loop.body axes permute rank decomp1 perm1 next1 decomps1
+      perms1 distributed1 index1)
+    (decomp, perm, next, decomps, perms, distributed, index)
+
+/-- [fft_route_kernel::route_stages]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 868:0-896:1 -/
+def route_stages
+  (axes : Slice Std.Usize) (permute : Bool) (decomp : Slice Std.Usize)
+  (perm : Slice Std.Usize) (next : Slice Std.Usize) (decomps : Slice Std.Usize)
+  (perms : Slice Std.Usize) (distributed : Slice Bool) :
+  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
+    Std.Usize) × (Slice Bool))
+  := do
+  let rank := Slice.len perm
+  route_stages_loop axes permute decomp perm next decomps perms distributed
+    rank 0#usize
+
+/-- [fft_route_kernel::route_plan]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 906:0-962:1
+    Visibility: public -/
+def route_plan
+  (input_decomp : Slice Std.Usize) (input_perm : Slice Std.Usize)
+  (axes : Slice Std.Usize) (permute : Bool) (seen : Slice Bool)
+  (decomp : Slice Std.Usize) (perm : Slice Std.Usize) (next : Slice Std.Usize)
+  (decomps : Slice Std.Usize) (perms : Slice Std.Usize)
+  (distributed : Slice Bool) :
+  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Bool) ×
+    (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
+    Std.Usize) × (Slice Std.Usize) × (Slice Bool))
+  := do
+  let rank := Slice.len input_perm
+  let m := Slice.len input_decomp
+  if rank = 0#usize
+  then
+    ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen, decomp,
+      perm, next, decomps, perms, distributed)
+  else
+    let i := Slice.len seen
+    if i != rank
+    then
+      ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen, decomp,
+        perm, next, decomps, perms, distributed)
+    else
+      let i1 := Slice.len decomp
+      if i1 != m
+      then
+        ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
+          decomp, perm, next, decomps, perms, distributed)
+      else
+        let i2 := Slice.len perm
+        if i2 != rank
+        then
+          ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
+            decomp, perm, next, decomps, perms, distributed)
+        else
+          let i3 := Slice.len next
+          if i3 != rank
+          then
+            ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
+              decomp, perm, next, decomps, perms, distributed)
+          else
+            let i4 := Slice.len distributed
+            if i4 != rank
+            then
+              ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
+                decomp, perm, next, decomps, perms, distributed)
+            else
+              let o ← lift (Usize.checked_mul rank m)
+              match o with
+              | none =>
+                ok (core.result.Result.Err RouteKernelError.LengthMismatch,
+                  seen, decomp, perm, next, decomps, perms, distributed)
+              | some words =>
+                let o1 ← lift (Usize.checked_mul rank rank)
+                match o1 with
+                | none =>
+                  ok (core.result.Result.Err RouteKernelError.LengthMismatch,
+                    seen, decomp, perm, next, decomps, perms, distributed)
+                | some words1 =>
+                  let i5 := Slice.len decomps
+                  if i5 != words
+                  then
+                    ok (core.result.Result.Err RouteKernelError.LengthMismatch,
+                      seen, decomp, perm, next, decomps, perms, distributed)
+                  else
+                    let i6 := Slice.len perms
+                    if i6 != words1
+                    then
+                      ok (core.result.Result.Err
+                        RouteKernelError.LengthMismatch, seen, decomp, perm,
+                        next, decomps, perms, distributed)
+                    else
+                      let (b, seen1) ← mark_distinct axes seen
+                      if b
+                      then
+                        let decomp1 ← copy_row input_decomp decomp 0#usize
+                        let perm1 ← copy_row input_perm perm 0#usize
+                        let b1 ← core.slice.Slice.is_empty axes
+                        if b1
+                        then
+                          let decomps1 ← copy_row decomp1 decomps 0#usize
+                          let perms1 ← copy_row perm1 perms 0#usize
+                          let distributed1 ←
+                            Slice.update distributed 0#usize false
+                          ok (core.result.Result.Ok 1#usize, seen1, decomp1,
+                            perm1, next, decomps1, perms1, distributed1)
+                        else
+                          let (r, decomp2, perm2, next1, decomps1, perms1,
+                            distributed1) ←
+                            route_stages axes permute decomp1 perm1 next
+                              decomps perms distributed
+                          ok (r, seen1, decomp2, perm2, next1, decomps1,
+                            perms1, distributed1)
+                      else
+                        ok (core.result.Result.Err
+                          RouteKernelError.PreparationFailed, seen1, decomp,
+                          perm, next, decomps, perms, distributed)
 
 /-- [fft_route_kernel::fold_strides]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 717:0-726:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1005:0-1014:1
     Visibility: public -/
 def fold_strides
   (dims : Array Std.Usize 3#usize) :
@@ -1529,7 +2084,7 @@ def fold_strides
           (Array.make 3#usize [ 1#isize, leading, block ]))
 
 /-- [fft_route_kernel::fold_len]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 729:0-738:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1017:0-1026:1
     Visibility: public -/
 def fold_len
   (dims : Array Std.Usize 3#usize) :

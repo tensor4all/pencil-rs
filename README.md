@@ -525,6 +525,16 @@ for n in 1 4 6; do
     cargo test -p pencil-fft --features system --lib --locked \
       distributed::unified::tests::collection_words_and_options_follow_the_wire_format \
       -- --exact --ignored --nocapture --test-threads=1
+  # Route planning and request resolution against the route kernels, one
+  # MPI initialization per test.
+  for test in ordered_routes_and_folds_follow_the_route_kernels \
+      unified_routes_follow_the_route_kernels r2r_requests_follow_the_request_kernels \
+      dht_requests_follow_the_request_kernels \
+      fft_constructors_resolve_the_request_before_the_engine; do
+    timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+      cargo test -p pencil-fft --features system --lib --locked \
+        "distributed::unified::tests::$test" -- --exact --ignored --nocapture --test-threads=1
+  done
 done
 
 # Keep timeouts on noncollective local_transpose too so deadlocks fail fast.
@@ -574,6 +584,12 @@ cargo test -p pencil-fft --features system,fftw --test fftw_local --locked \
 for test in engine_classification_orders_its_rejections execution_engine_must_match_the_plan_backend; do
   cargo test -p pencil-fft --features system,fftw --lib --locked \
     "distributed::unified::tests::$test" -- --exact --test-threads=1
+done
+for n in 1 4 6; do
+  timeout --kill-after=5s 120s mpiexec --oversubscribe -n "$n" \
+    cargo test -p pencil-fft --features system,fftw --lib --locked \
+      distributed::unified::tests::fft_constructors_resolve_the_request_before_the_engine \
+      -- --exact --ignored --test-threads=1
 done
 ```
 
