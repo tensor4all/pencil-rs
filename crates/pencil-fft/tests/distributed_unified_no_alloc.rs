@@ -11,7 +11,7 @@ mod counting_alloc;
 use std::sync::Arc;
 
 use array::elem_array;
-use counting_alloc::measure;
+use counting_alloc::{measure, measure_at_least};
 use mpi::topology::Communicator;
 use pencil_array::{ExtraShape, MpiTopology, Pencil};
 use pencil_fft::{
@@ -261,6 +261,31 @@ fn real_same_counts(
     alloc_harness::measure_real_same_rounds(&plan, &mut engine, inverse_first, false, |_| 1.0)
 }
 
+/// A plan that refuses `shape` does so before it sizes a buffer for the listed axes.
+fn shape_rejection_reserves_no_axis_buffer(world: &mpi::topology::SimpleCommunicator) {
+    let ranks = usize::try_from(world.size()).unwrap();
+    let topology = MpiTopology::<1>::new(world, [ranks]).unwrap();
+    let axes = vec![0; 4093];
+    let listed_bytes = axes.len() * std::mem::size_of::<usize>();
+    let options = FftnOptions::default().shape(Some(vec![4])).axes(axes);
+    let mut engine = CpuEngine::serial();
+    let input = Pencil::new_default(topology, [4, 4, 4]).unwrap();
+    let allocations = measure_at_least(listed_bytes, || {
+        let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+            input,
+            ExtraShape::scalar(),
+            &options,
+            DistributedLayout::default(),
+            Ok(&mut engine),
+        );
+        assert!(matches!(plan, Err(pencil_fft::MpiFftError::Unsupported(_))));
+    });
+    assert_eq!(
+        allocations, 0,
+        "allocations of {listed_bytes} bytes or more"
+    );
+}
+
 #[test]
 fn distributed_unified_no_alloc_one_mpi_binary() {
     let (universe, provided) = mpi::initialize_with_threading(mpi::Threading::Funneled)
@@ -331,6 +356,7 @@ fn distributed_unified_no_alloc_one_mpi_binary() {
         );
         real_cases(&world);
         hybrid_counts(&world);
+        shape_rejection_reserves_no_axis_buffer(&world);
         for dht in [false, true] {
             for n in [1, 4] {
                 for inverse_first in [false, true] {
