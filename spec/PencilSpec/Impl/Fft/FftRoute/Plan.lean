@@ -377,11 +377,11 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
     (A : List (Fin N)) (hA : A.length ≤ N) (axes : Slice Std.Usize) (ha : vals axes = A.map (·.val))
     (dc pm nx dcs pms : Slice Std.Usize) (ds : Slice Bool)
     (hdc : vals dc = decompRow input) (hpm : vals pm = permRow input) (hnx : nx.length = N)
-    (hdcs : dcs.length = N * M) (hpms : pms.length = N * N) (hds : ds.length = N) :
+    (hdcs : dcs.length = A.length * M) (hpms : pms.length = A.length * N) (hds : ds.length = A.length) :
     route_stages axes pd dc pm nx dcs pms ds ⦃ res =>
       match routeLoop pd none input A with
       | none => res.1 = .Err .PreparationFailed
-      | some stages => res.1 = .Ok (Slice.len axes) ∧ stages.length = A.length ∧
+      | some stages => res.1 = .Ok () ∧ stages.length = A.length ∧
           (vals res.2.2.2.2.1).take (A.length * M) =
             (stages.map fun s => decompRow s.output).flatten ∧
           (vals res.2.2.2.2.2.1).take (A.length * N) =
@@ -390,16 +390,16 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
   have hdl : dc.length = M := by simpa [decompRow] using congrArg List.length hdc
   have hpl : pm.length = N := by simpa [permRow] using congrArg List.length hpm
   have hal : axes.length = A.length := by simpa using congrArg List.length ha
-  have hmaxN : N * N ≤ Usize.max := hpms ▸ Slice.length_ineq pms
-  have hmaxM : N * M ≤ Usize.max := hdcs ▸ Slice.length_ineq dcs
+  have hmaxN : A.length * N ≤ Usize.max := hpms ▸ Slice.length_ineq pms
+  have hmaxM : A.length * M ≤ Usize.max := hdcs ▸ Slice.length_ineq dcs
   unfold route_stages
   simp only
   wp_loop route_stages_loop
     measure (fun st : Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Slice Std.Usize ×
       Slice Std.Usize × Slice Bool × Std.Usize => axes.length - st.2.2.2.2.2.2.val)
     inv (fun st => st.2.2.2.2.2.2.val ≤ A.length ∧ st.1.length = M ∧ st.2.1.length = N ∧
-      st.2.2.1.length = N ∧ st.2.2.2.1.length = N * M ∧ st.2.2.2.2.1.length = N * N ∧
-      st.2.2.2.2.2.1.length = N ∧
+      st.2.2.1.length = N ∧ st.2.2.2.1.length = A.length * M ∧ st.2.2.2.2.1.length = A.length * N ∧
+      st.2.2.2.2.2.1.length = A.length ∧
       ∃ (done : List (RouteStage N M)) (cur : StageLayout N M),
         done.length = st.2.2.2.2.2.2.val ∧
         routeLoop pd none input A =
@@ -451,7 +451,7 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
       | none =>
         rw [hs] at hpost
         obtain ⟨rfl, rfl⟩ := hpost
-        wp_try_err_ok Std.Usize RouteKernelError RouteKernelError.PreparationFailed
+        wp_try_err_ok Unit RouteKernelError RouteKernelError.PreparationFailed
         rw [hloop, hstep, hs]
         simp
       | some st =>
@@ -466,13 +466,13 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
             rw [hp1, permRow, hperm']
             simp [show pm'.val.length = N from hpml, List.ofFn_eq_map, List.map_coe_finRange_eq_range]
 
-          have hmul1 : i.val * M ≤ N * M := Nat.mul_le_mul_right M (by omega)
-          have hmul2 : i.val * N ≤ N * N := Nat.mul_le_mul_right N (by omega)
-          have hk1 : i.val * M + M ≤ N * M := by
-            have := Nat.mul_le_mul_right M (show i.val + 1 ≤ N by omega)
+          have hmul1 : i.val * M ≤ A.length * M := Nat.mul_le_mul_right M (by omega)
+          have hmul2 : i.val * N ≤ A.length * N := Nat.mul_le_mul_right N (by omega)
+          have hk1 : i.val * M + M ≤ A.length * M := by
+            have := Nat.mul_le_mul_right M (show i.val + 1 ≤ A.length by omega)
             rw [Nat.succ_mul] at this; exact this
-          have hk2 : i.val * N + N ≤ N * N := by
-            have := Nat.mul_le_mul_right N (show i.val + 1 ≤ N by omega)
+          have hk2 : i.val * N + N ≤ A.length * N := by
+            have := Nat.mul_le_mul_right N (show i.val + 1 ≤ A.length by omega)
             rw [Nat.succ_mul] at this; exact this
           have hd'l : d'.length = M := by simpa [decompRow_length] using congrArg List.length hd'
           have hlenD : (Slice.len d').val = M := by rw [Slice.len_val]; exact hd'l
@@ -499,13 +499,13 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
             funext l
             simp
           · have hvd : (vals d').length = M := by simp [hd'l]
-            have hvD : (vals dcs').length = N * M := by simp [hdcsl]
+            have hvD : (vals dcs').length = A.length * M := by simp [hdcsl]
             have hsplice := take_splice (vals dcs') (vals d') (i.val * M) (by rw [hvd]; omega)
             rw [hvd] at hsplice
             rw [hD.2, hk, hi1, Nat.succ_mul, show d'.length = M from hd'l, hsplice, hdcst, hd']
             simp [decompRow]
           · have hvp : (vals p1).length = N := by simp [hp1l]
-            have hvP : (vals pms').length = N * N := by simp [hpmsl]
+            have hvP : (vals pms').length = A.length * N := by simp [hpmsl]
             have hsplice := take_splice (vals pms') (vals p1) (i.val * N) (by rw [hvp]; omega)
             rw [hvp] at hsplice
             rw [hP.2, hk2', hi1, Nat.succ_mul, show p1.length = N from hp1l, hsplice, hpmst, hp1v]
@@ -525,13 +525,13 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
             rw [hp1.2, show permRow st.output = vals out' from hout'.symm]
             simp [show (vals pm').length = N by simp [hpml], hout'l]
 
-          have hmul1 : i.val * M ≤ N * M := Nat.mul_le_mul_right M (by omega)
-          have hmul2 : i.val * N ≤ N * N := Nat.mul_le_mul_right N (by omega)
-          have hk1 : i.val * M + M ≤ N * M := by
-            have := Nat.mul_le_mul_right M (show i.val + 1 ≤ N by omega)
+          have hmul1 : i.val * M ≤ A.length * M := Nat.mul_le_mul_right M (by omega)
+          have hmul2 : i.val * N ≤ A.length * N := Nat.mul_le_mul_right N (by omega)
+          have hk1 : i.val * M + M ≤ A.length * M := by
+            have := Nat.mul_le_mul_right M (show i.val + 1 ≤ A.length by omega)
             rw [Nat.succ_mul] at this; exact this
-          have hk2 : i.val * N + N ≤ N * N := by
-            have := Nat.mul_le_mul_right N (show i.val + 1 ≤ N by omega)
+          have hk2 : i.val * N + N ≤ A.length * N := by
+            have := Nat.mul_le_mul_right N (show i.val + 1 ≤ A.length by omega)
             rw [Nat.succ_mul] at this; exact this
           have hd'l : d'.length = M := by simpa [decompRow_length] using congrArg List.length hd'
           have hlenD : (Slice.len d').val = M := by rw [Slice.len_val]; exact hd'l
@@ -558,13 +558,13 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
             funext l
             simp
           · have hvd : (vals d').length = M := by simp [hd'l]
-            have hvD : (vals dcs').length = N * M := by simp [hdcsl]
+            have hvD : (vals dcs').length = A.length * M := by simp [hdcsl]
             have hsplice := take_splice (vals dcs') (vals d') (i.val * M) (by rw [hvd]; omega)
             rw [hvd] at hsplice
             rw [hD.2, hk, hi1, Nat.succ_mul, show d'.length = M from hd'l, hsplice, hdcst, hd']
             simp [decompRow]
           · have hvp : (vals p1).length = N := by simp [hp1l]
-            have hvP : (vals pms').length = N * N := by simp [hpmsl]
+            have hvP : (vals pms').length = A.length * N := by simp [hpmsl]
             have hsplice := take_splice (vals pms') (vals p1) (i.val * N) (by rw [hvp]; omega)
             rw [hvp] at hsplice
             rw [hP.2, hk2', hi1, Nat.succ_mul, show p1.length = N from hp1l, hsplice, hpmst, hp1v]
@@ -584,178 +584,217 @@ private lemma route_stages_spec [NeZero N] (pd : Bool) (input : StageLayout N M)
       by simp, by simp⟩
     simp [prevAt]
 
-private lemma routeLoop_length [NeZero N] (pd : Bool) :
-    ∀ (cur : StageLayout N M) (axes : List (Fin N)) (prev : Option (Fin N))
-      (stages : List (RouteStage N M)), routeLoop pd prev cur axes = some stages →
-      stages.length = axes.length
-  | _, [], _, stages, h => by simp [routeLoop] at h; simp [← h]
-  | cur, a :: rest, prev, stages, h => by
-    simp only [routeLoop] at h
-    cases hs : routeStep pd prev cur a with
-    | none => simp [hs] at h
-    | some s =>
-      rw [hs, Option.bind_some] at h
-      cases ht : routeLoop pd (some a) s.output rest with
-      | none => simp [ht] at h
-      | some tail =>
-        rw [ht, Option.map_some, Option.some.injEq] at h
-        rw [← h, List.length_cons, routeLoop_length pd s.output rest (some a) tail ht,
-          List.length_cons]
-
-/-- `route_plan` on value rows: the length checks pass for the buffers `build_route_ordered`
-passes, a repeated axis is `PreparationFailed`, and otherwise the stages are `routeLoop`'s, or
-the input layout as one stage for no axis. -/
-private lemma route_plan_spec [NeZero N] (input : StageLayout N M) (axes : List (Fin N)) (pd : Bool)
-    (inDecomp inPerm axesS : Slice Std.Usize) (seen : Slice Bool)
-    (decomp perm next decomps perms : Slice Std.Usize) (dist : Slice Bool)
-    (hd : vals inDecomp = decompRow input) (hp : vals inPerm = permRow input)
-    (ha : vals axesS = axes.map (·.val)) (hseen : seen.length = N) (hdecomp : decomp.length = M)
-    (hperm : perm.length = N) (hnext : next.length = N) (hdecomps : decomps.length = N * M)
-    (hperms : perms.length = N * N) (hdist : dist.length = N) :
-    route_plan inDecomp inPerm axesS pd seen decomp perm next decomps perms dist ⦃ res =>
-      match buildRouteOrdered input axes pd with
-      | none => res.1 = .Err .PreparationFailed
-      | some stages => ∃ count : Std.Usize, res.1 = .Ok count ∧ count.val = stages.length ∧
-          stages.length ≤ N ∧
-          (vals res.2.2.2.2.2.1).take (stages.length * M) =
-            (stages.map fun s => decompRow s.output).flatten ∧
-          (vals res.2.2.2.2.2.2.1).take (stages.length * N) =
-            (stages.map fun s => permRow s.output).flatten ∧
-          res.2.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed) ⦄ := by
-  have hN : 0 < N := Nat.pos_of_ne_zero (NeZero.ne N)
-  have hil : inPerm.length = N := by simpa [permRow] using congrArg List.length hp
-  have hdl : inDecomp.length = M := by simpa [decompRow] using congrArg List.length hd
-  have hmaxM : N * M ≤ Usize.max := hdecomps ▸ Slice.length_ineq decomps
-  have hmaxN : N * N ≤ Usize.max := hperms ▸ Slice.length_ineq perms
-  have hlenI : (Slice.len inPerm).val = N := by rw [Slice.len_val]; exact hil
-  have hlenD : (Slice.len inDecomp).val = M := by rw [Slice.len_val]; exact hdl
-  have hne0 : ¬ Slice.len inPerm = 0#usize := by
-    intro h; have := congrArg UScalar.val h; rw [hlenI] at this; simp at this; omega
-  unfold route_plan
-  simp only [hne0, ↓reduceIte, usize_bne_false (x := Slice.len seen) (y := Slice.len inPerm) (by simp [hseen, hil]),
-    usize_bne_false (x := Slice.len decomp) (y := Slice.len inDecomp) (by simp [hdecomp, hdl]),
-    usize_bne_false (x := Slice.len perm) (y := Slice.len inPerm) (by simp [hperm, hil]),
-    usize_bne_false (x := Slice.len next) (y := Slice.len inPerm) (by simp [hnext, hil]),
-    usize_bne_false (x := Slice.len dist) (y := Slice.len inPerm) (by simp [hdist, hil]),
-    Bool.false_eq_true]
-  wp_checked_mul' hov | w hw hle
-  · rw [hlenI, hlenD] at hov; omega
-  wp_checked_mul' hov | w1 hw1 hle1
-  · rw [hlenI] at hov; omega
-  simp only [usize_bne_false (x := Slice.len decomps) (y := w) (by simp [hw, hlenI, hlenD, hdecomps]),
-    usize_bne_false (x := Slice.len perms) (y := w1) (by simp [hw1, hlenI, hperms]),
-    Bool.false_eq_true, ↓reduceIte]
+/-- `route_len`: a repeated axis, or one at or above `seen.length = N`, is `PreparationFailed`;
+otherwise the stage count, one per axis and one for no axis. -/
+private lemma route_len_spec (axes : List (Fin N)) (axesS : Slice Std.Usize) (seen : Slice Bool)
+    (ha : vals axesS = axes.map (·.val)) (hseen : seen.length = N) :
+    route_len axesS seen ⦃ r => if axes.Nodup then
+      ∃ rows : Std.Usize, r.1 = .Ok rows ∧ rows.val = max axes.length 1
+      else r.1 = .Err .PreparationFailed ⦄ := by
+  unfold route_len
   wp_bind (mark_distinct_spec axesS seen) as ⟨b, seen1⟩ hb
   have hnd : (vals axesS).Nodup ↔ axes.Nodup := by
     rw [ha]; exact List.nodup_map_iff Fin.val_injective
   have hall : ∀ a ∈ vals axesS, a < seen.length := by
     intro a h; rw [ha] at h; obtain ⟨x, -, rfl⟩ := List.mem_map.1 h; rw [hseen]; exact x.isLt
-  unfold buildRouteOrdered
+  have hal : axesS.length = axes.length := by simpa using congrArg List.length ha
   by_cases hdup : axes.Nodup
   · have hb' : b = true := hb.2 ⟨hnd.2 hdup, hall⟩
-    simp only [hb', ↓reduceIte, hdup]
+    simp only [hb', ↓reduceIte, hdup, core.slice.Slice.is_empty, bind_ok]
+    by_cases hz : axesS.length = 0
+    · simp only [hz, decide_true, ↓reduceIte]
+      wp_ok ⟨1#usize, rfl, by simp; omega⟩
+    · simp only [hz, decide_false, Bool.false_eq_true, ↓reduceIte]
+      wp_ok ⟨Slice.len axesS, rfl, by rw [Slice.len_val]; omega⟩
+  · have hb' : b = false := Bool.eq_false_iff.2 fun h => hdup (hnd.1 (hb.1 h).1)
+    subst hb'
+    simp only [hdup, ↓reduceIte]
+    exact (WP.spec_ok _).2 rfl
+
+/-- `route_plan` on value rows and distinct axes: the length checks pass for rows of
+`max |axes| 1` stages, and the stages are `routeLoop`'s, or the input layout as one stage for no
+axis. -/
+private lemma route_plan_spec [NeZero N] (input : StageLayout N M) (axes : List (Fin N)) (pd : Bool)
+    (hnd : axes.Nodup) (inDecomp inPerm axesS : Slice Std.Usize)
+    (decomp perm next decomps perms : Slice Std.Usize) (dist : Slice Bool)
+    (hd : vals inDecomp = decompRow input) (hp : vals inPerm = permRow input)
+    (ha : vals axesS = axes.map (·.val)) (hdecomp : decomp.length = M)
+    (hperm : perm.length = N) (hnext : next.length = N)
+    (hdecomps : decomps.length = max axes.length 1 * M)
+    (hperms : perms.length = max axes.length 1 * N) (hdist : dist.length = max axes.length 1) :
+    route_plan inDecomp inPerm axesS pd decomp perm next decomps perms dist ⦃ res =>
+      match buildRouteOrdered input axes pd with
+      | none => res.1 = .Err .PreparationFailed
+      | some stages => res.1 = .Ok () ∧ stages.length = max axes.length 1 ∧
+          (vals res.2.2.2.2.1).take (stages.length * M) =
+            (stages.map fun s => decompRow s.output).flatten ∧
+          (vals res.2.2.2.2.2.1).take (stages.length * N) =
+            (stages.map fun s => permRow s.output).flatten ∧
+          res.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed) ⦄ := by
+  have hN : 0 < N := Nat.pos_of_ne_zero (NeZero.ne N)
+  have hil : inPerm.length = N := by simpa [permRow] using congrArg List.length hp
+  have hdl : inDecomp.length = M := by simpa [decompRow] using congrArg List.length hd
+  have hlenI : (Slice.len inPerm).val = N := by rw [Slice.len_val]; exact hil
+  have hlenD : (Slice.len inDecomp).val = M := by rw [Slice.len_val]; exact hdl
+  have hne0 : ¬ Slice.len inPerm = 0#usize := by
+    intro h; have := congrArg UScalar.val h; rw [hlenI] at this; simp at this; omega
+  have hmaxM : max axes.length 1 * M ≤ Usize.max := hdecomps ▸ Slice.length_ineq decomps
+  have hmaxN : max axes.length 1 * N ≤ Usize.max := hperms ▸ Slice.length_ineq perms
+  have hlenA : axes.length ≤ N := by simpa using hnd.length_le_card
+  have hal : axesS.length = axes.length := by simpa using congrArg List.length ha
+  unfold route_plan buildRouteOrdered
+  simp only [hnd, ↓reduceIte, core.slice.Slice.is_empty, bind_ok]
+  cases axes with
+  | nil =>
+    have hz : axesS.length = 0 := by simpa using hal
+    simp only [List.length_nil, Nat.zero_le, Nat.max_eq_right, Nat.one_mul] at hdecomps hperms
+    simp only [List.length_nil, Nat.zero_le, Nat.max_eq_right] at hdist
+    simp only [hz, decide_true, ↓reduceIte, hne0, bind_ok,
+      usize_bne_false (x := Slice.len decomp) (y := Slice.len inDecomp) (by simp [hdecomp, hdl]),
+      usize_bne_false (x := Slice.len perm) (y := Slice.len inPerm) (by simp [hperm, hil]),
+      usize_bne_false (x := Slice.len next) (y := Slice.len inPerm) (by simp [hnext, hil]),
+      usize_bne_false (x := Slice.len dist) (y := 1#usize) (by simp [hdist]),
+      Bool.false_eq_true]
+    wp_checked_mul' hov | w hw hle
+    · have h1 : M ≤ Usize.max := by simpa using hmaxM
+      rw [hlenD] at hov; simp at hov; omega
+    wp_checked_mul' hov | w1 hw1 hle1
+    · have h1 : N ≤ Usize.max := by simpa using hmaxN
+      rw [hlenI] at hov; simp at hov; omega
+    simp only [usize_bne_false (x := Slice.len decomps) (y := w) (by simp [hw, hlenD, hdecomps]),
+      usize_bne_false (x := Slice.len perms) (y := w1) (by simp [hw1, hlenI, hperms]),
+      Bool.false_eq_true, ↓reduceIte]
     wp_bind (copy_row_spec inDecomp decomp 0#usize (by simp [hdl, hdecomp])) => dc0 hdc0
     wp_bind (copy_row_spec inPerm perm 0#usize (by simp [hil, hperm])) => pm0 hpm0
     have hdc0v : vals dc0 = decompRow input := by
       rw [hdc0.2, ← hd]; simp [show (vals decomp).length = M by simp [hdecomp], hdl]
     have hpm0v : vals pm0 = permRow input := by
       rw [hpm0.2, ← hp]; simp [show (vals perm).length = N by simp [hperm], hil]
-    have hlenA : axes.length ≤ N := by
-      simpa using hdup.length_le_card
-    simp only [core.slice.Slice.is_empty, bind_ok]
-    cases axes with
-    | nil =>
-      have hz : axesS.length = 0 := by simpa using congrArg List.length ha
-      simp only [hz, decide_true, ↓reduceIte]
-      wp_bind (copy_row_spec dc0 decomps 0#usize (by simp [hdc0.1, hdecomp, hdecomps]; nlinarith))
-        => D hD
-      wp_bind (copy_row_spec pm0 perms 0#usize (by simp [hpm0.1, hperm, hperms]; nlinarith))
-        => P hP
-      wp_bind (Slice.update_spec dist 0#usize false (by simp [hdist]; omega)) => d1 hd1
-      wp_ok
-      refine ⟨1#usize, rfl, rfl, by simp; omega, ?_, ?_, ?_⟩
-      · rw [hD.2]; simp [hdc0v]; exact List.take_left' (by simp [decompRow])
-      · rw [hP.2]; simp [hpm0v]; exact List.take_left' (by simp [permRow])
-      · rw [hd1]
-        obtain ⟨y, ys, hys⟩ := List.exists_cons_of_length_pos (show 0 < dist.val.length by
-          simp [Slice.length] at hdist; omega)
-        simp [hys]
-    | cons a rest =>
-      have hz : ¬ axesS.length = 0 := by
-        intro h
-        have := congrArg List.length ha
-        rw [vals_length, List.length_map, h] at this
-        simp at this
-      simp only [hz, decide_false, Bool.false_eq_true, ↓reduceIte]
-      wp_bind (route_stages_spec pd input (a :: rest) hlenA axesS ha dc0 pm0 next
-        decomps perms dist hdc0v hpm0v hnext hdecomps hperms hdist) as ⟨r, d2, p2, n2, D, P, ds2⟩ hpost
-      wp_ok
-      simp only at hpost ⊢
-      cases hl : routeLoop pd none input (a :: rest) with
-      | none => rw [hl] at hpost; exact hpost
-      | some stages =>
-        rw [hl] at hpost
-        obtain ⟨hr, hlen, hD, hP, hds⟩ := hpost
-        refine ⟨Slice.len axesS, hr, ?_, by omega, ?_, ?_, ?_⟩
-        · rw [hlen, Slice.len_val]; simpa using congrArg List.length ha
-        · rw [hlen]; exact hD
-        · rw [hlen]; exact hP
-        · rw [hlen]; exact hds
-  · have hb' : b = false := Bool.eq_false_iff.2 fun h => hdup (hnd.1 (hb.1 h).1)
-    subst hb'
-    simp only [hdup, ↓reduceIte]
-    exact (WP.spec_ok _).2 rfl
+    wp_bind (copy_row_spec dc0 decomps 0#usize (by simp [hdc0.1, hdecomp, hdecomps])) => D hD
+    wp_bind (copy_row_spec pm0 perms 0#usize (by simp [hpm0.1, hperm, hperms])) => P hP
+    wp_bind (Slice.update_spec dist 0#usize false (by simp [hdist])) => d1 hd1
+    wp_ok
+    refine ⟨rfl, by simp, ?_, ?_, ?_⟩
+    · rw [hD.2]; simp [hdc0v]; exact List.take_left' (by simp [decompRow])
+    · rw [hP.2]; simp [hpm0v]; exact List.take_left' (by simp [permRow])
+    · rw [hd1]
+      obtain ⟨y, ys, hys⟩ := List.exists_cons_of_length_pos (show 0 < dist.val.length by
+        simp [Slice.length] at hdist; omega)
+      simp [hys]
+  | cons a rest =>
+    have hz : ¬ axesS.length = 0 := by rw [hal]; simp
+    have hmx : max (a :: rest).length 1 = (a :: rest).length := Nat.max_eq_left (by simp)
+    rw [hmx] at hdecomps hperms hdist hmaxM hmaxN
+    have hrows : (Slice.len axesS).val = (a :: rest).length := by rw [Slice.len_val]; exact hal
+    simp only [hz, decide_false, Bool.false_eq_true, ↓reduceIte, hne0, bind_ok,
+      usize_bne_false (x := Slice.len decomp) (y := Slice.len inDecomp) (by simp [hdecomp, hdl]),
+      usize_bne_false (x := Slice.len perm) (y := Slice.len inPerm) (by simp [hperm, hil]),
+      usize_bne_false (x := Slice.len next) (y := Slice.len inPerm) (by simp [hnext, hil]),
+      usize_bne_false (x := Slice.len dist) (y := Slice.len axesS) (by rw [hrows]; simp [hdist])]
+    wp_checked_mul' hov | w hw hle
+    · rw [hlenD, hrows] at hov; omega
+    wp_checked_mul' hov | w1 hw1 hle1
+    · rw [hlenI, hrows] at hov; omega
+    simp only [usize_bne_false (x := Slice.len decomps) (y := w)
+        (by simp only [Slice.len_val, hw, hlenD, hrows, hdecomps]),
+      usize_bne_false (x := Slice.len perms) (y := w1)
+        (by simp only [Slice.len_val, hw1, hlenI, hrows, hperms]),
+      Bool.false_eq_true, ↓reduceIte]
+    wp_bind (copy_row_spec inDecomp decomp 0#usize (by simp [hdl, hdecomp])) => dc0 hdc0
+    wp_bind (copy_row_spec inPerm perm 0#usize (by simp [hil, hperm])) => pm0 hpm0
+    have hdc0v : vals dc0 = decompRow input := by
+      rw [hdc0.2, ← hd]; simp [show (vals decomp).length = M by simp [hdecomp], hdl]
+    have hpm0v : vals pm0 = permRow input := by
+      rw [hpm0.2, ← hp]; simp [show (vals perm).length = N by simp [hperm], hil]
+    apply WP.spec_mono (route_stages_spec pd input (a :: rest) hlenA axesS ha dc0 pm0 next
+      decomps perms dist hdc0v hpm0v hnext hdecomps hperms hdist)
+    rintro ⟨r, d2, p2, n2, D, P, ds2⟩ hpost
+    simp only at hpost ⊢
+    cases hl : routeLoop pd none input (a :: rest) with
+    | none => rw [hl] at hpost; exact hpost
+    | some stages =>
+      rw [hl] at hpost
+      obtain ⟨hr, hlen, hD, hP, hds⟩ := hpost
+      refine ⟨hr, by rw [hlen, hmx], ?_, ?_, ?_⟩
+      · rw [hlen]; exact hD
+      · rw [hlen]; exact hP
+      · rw [hlen]; exact hds
 
 /-! ## Coverage finals (#445) -/
 
-/-- `route_plan` as `build_route_ordered` calls it (after `route_geometry`): stack buffers of
-`N` flags and axes, `M` decomposition slots, `N` rows of `M` and of `N` words and `N` flags. A
-repeated axis or a failed step is `PreparationFailed`, exactly when `buildRouteOrdered` is
-`none`; otherwise the count is the number of stages (at most `N`) and row `i` holds stage `i`'s
-output decomposition, memory order and redistribution flag. -/
+/-- `build_route_ordered`'s planning after `route_geometry`: `route_len` on `N` flags rejects a
+repeated axis as `PreparationFailed`, exactly when `buildRouteOrdered` rejects the axis list;
+on distinct axes it returns the stage count `max |axes| 1`, and `route_plan` on `M`
+decomposition slots, `N` memory-order words and rows for that many stages (`M` and `N` words and
+one flag each) is `PreparationFailed` exactly when `buildRouteOrdered` is `none`; otherwise the
+count is the number of stages (at most `N`) and row `i` holds stage `i`'s output decomposition,
+memory order and redistribution flag. -/
 theorem route_plan_buildRouteOrdered_final [NeZero N] (input : StageLayout N M)
     (axes : List (Fin N)) (pd : Bool) (inDecomp inPerm axesS : Slice Std.Usize)
-    (seen : Slice Bool) (decomp perm next decomps perms : Slice Std.Usize) (dist : Slice Bool)
-    (hd : vals inDecomp = decompRow input) (hp : vals inPerm = permRow input)
-    (ha : vals axesS = axes.map (·.val)) (hseen : seen.length = N) (hdecomp : decomp.length = M)
-    (hperm : perm.length = N) (hnext : next.length = N) (hdecomps : decomps.length = N * M)
-    (hperms : perms.length = N * N) (hdist : dist.length = N) :
-    ∃ res, route_plan inDecomp inPerm axesS pd seen decomp perm next decomps perms dist = ok res ∧
-      match buildRouteOrdered input axes pd with
-      | none => res.1 = .Err .PreparationFailed
-      | some stages => ∃ count : Std.Usize, res.1 = .Ok count ∧ count.val = stages.length ∧
-          stages.length ≤ N ∧
-          (vals res.2.2.2.2.2.1).take (stages.length * M) =
-            (stages.map fun s => decompRow s.output).flatten ∧
-          (vals res.2.2.2.2.2.2.1).take (stages.length * N) =
-            (stages.map fun s => permRow s.output).flatten ∧
-          res.2.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed) :=
-  wp_spec_to_exists (route_plan_spec input axes pd inDecomp inPerm axesS seen decomp perm next
-    decomps perms dist hd hp ha hseen hdecomp hperm hnext hdecomps hperms hdist)
+    (seen : Slice Bool) (hd : vals inDecomp = decompRow input) (hp : vals inPerm = permRow input)
+    (ha : vals axesS = axes.map (·.val)) (hseen : seen.length = N) :
+    ∃ r, route_len axesS seen = ok r ∧
+      if axes.Nodup then
+        ∃ rows : Std.Usize, r.1 = .Ok rows ∧ rows.val = max axes.length 1 ∧
+        ∀ (decomp perm next decomps perms : Slice Std.Usize) (dist : Slice Bool),
+          decomp.length = M → perm.length = N → next.length = N →
+          decomps.length = rows.val * M → perms.length = rows.val * N → dist.length = rows.val →
+          ∃ res, route_plan inDecomp inPerm axesS pd decomp perm next decomps perms dist = ok res ∧
+            match buildRouteOrdered input axes pd with
+            | none => res.1 = .Err .PreparationFailed
+            | some stages => res.1 = .Ok () ∧ stages.length = rows.val ∧
+                (vals res.2.2.2.2.1).take (stages.length * M) =
+                  (stages.map fun s => decompRow s.output).flatten ∧
+                (vals res.2.2.2.2.2.1).take (stages.length * N) =
+                  (stages.map fun s => permRow s.output).flatten ∧
+                res.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed)
+      else r.1 = .Err .PreparationFailed ∧ buildRouteOrdered input axes pd = none := by
+  obtain ⟨r, hr, hpost⟩ := wp_spec_to_exists (route_len_spec axes axesS seen ha hseen)
+  refine ⟨r, hr, ?_⟩
+  by_cases hnd : axes.Nodup
+  · simp only [hnd, ↓reduceIte] at hpost ⊢
+    obtain ⟨rows, hrows, hv⟩ := hpost
+    refine ⟨rows, hrows, hv, fun decomp perm next decomps perms dist hdc hpm hnx hdcs hpms hds => ?_⟩
+    rw [hv] at hdcs hpms hds
+    obtain ⟨res, hres, hpost⟩ := wp_spec_to_exists (route_plan_spec input axes pd hnd inDecomp
+      inPerm axesS decomp perm next decomps perms dist hd hp ha hdc hpm hnx hdcs hpms hds)
+    refine ⟨res, hres, ?_⟩
+    rw [← hv] at hpost
+    exact hpost
+  · simp only [hnd, ↓reduceIte] at hpost ⊢
+    exact ⟨hpost, by unfold buildRouteOrdered; simp only [hnd, ↓reduceIte]⟩
 
-/-- `build_route_ordered`'s stage loop (`route_stages` inside `route_plan`) on distinct axes:
-one `routeStep` per axis from the input layout, so for a non-empty axis list the stages are
-`routeLoop`'s, written row by row; a failed step is `PreparationFailed`. -/
+/-- `build_route_ordered`'s stage loop (`route_stages` inside `route_plan`) on distinct
+non-empty axes: `route_len` returns one stage per axis, and on rows for them `route_plan` runs
+one `routeStep` per axis from the input layout, so the stages are `routeLoop`'s, written row by
+row; a failed step is `PreparationFailed`. -/
 theorem route_plan_routeLoop_final [NeZero N] (input : StageLayout N M) (axes : List (Fin N))
     (pd : Bool) (hne : axes ≠ []) (hnd : axes.Nodup) (inDecomp inPerm axesS : Slice Std.Usize)
-    (seen : Slice Bool) (decomp perm next decomps perms : Slice Std.Usize) (dist : Slice Bool)
-    (hd : vals inDecomp = decompRow input) (hp : vals inPerm = permRow input)
-    (ha : vals axesS = axes.map (·.val)) (hseen : seen.length = N) (hdecomp : decomp.length = M)
-    (hperm : perm.length = N) (hnext : next.length = N) (hdecomps : decomps.length = N * M)
-    (hperms : perms.length = N * N) (hdist : dist.length = N) :
-    ∃ res, route_plan inDecomp inPerm axesS pd seen decomp perm next decomps perms dist = ok res ∧
-      match routeLoop pd none input axes with
-      | none => res.1 = .Err .PreparationFailed
-      | some stages => ∃ count : Std.Usize, res.1 = .Ok count ∧ count.val = stages.length ∧
-          stages.length = axes.length ∧
-          (vals res.2.2.2.2.2.1).take (stages.length * M) =
-            (stages.map fun s => decompRow s.output).flatten ∧
-          (vals res.2.2.2.2.2.2.1).take (stages.length * N) =
-            (stages.map fun s => permRow s.output).flatten ∧
-          res.2.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed) := by
-  obtain ⟨res, hres, hpost⟩ := route_plan_buildRouteOrdered_final input axes pd inDecomp inPerm
-    axesS seen decomp perm next decomps perms dist hd hp ha hseen hdecomp hperm hnext hdecomps
-    hperms hdist
+    (seen : Slice Bool) (hd : vals inDecomp = decompRow input) (hp : vals inPerm = permRow input)
+    (ha : vals axesS = axes.map (·.val)) (hseen : seen.length = N) :
+    ∃ r, route_len axesS seen = ok r ∧
+      ∃ rows : Std.Usize, r.1 = .Ok rows ∧ rows.val = axes.length ∧
+      ∀ (decomp perm next decomps perms : Slice Std.Usize) (dist : Slice Bool),
+        decomp.length = M → perm.length = N → next.length = N →
+        decomps.length = rows.val * M → perms.length = rows.val * N → dist.length = rows.val →
+        ∃ res, route_plan inDecomp inPerm axesS pd decomp perm next decomps perms dist = ok res ∧
+          match routeLoop pd none input axes with
+          | none => res.1 = .Err .PreparationFailed
+          | some stages => res.1 = .Ok () ∧ stages.length = axes.length ∧
+              (vals res.2.2.2.2.1).take (stages.length * M) =
+                (stages.map fun s => decompRow s.output).flatten ∧
+              (vals res.2.2.2.2.2.1).take (stages.length * N) =
+                (stages.map fun s => permRow s.output).flatten ∧
+              res.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed) := by
+  obtain ⟨r, hr, hpost⟩ := route_plan_buildRouteOrdered_final input axes pd inDecomp inPerm
+    axesS seen hd hp ha hseen
+  simp only [hnd, ↓reduceIte] at hpost
+  obtain ⟨rows, hrows, hv, hplan⟩ := hpost
+  have hlen : max axes.length 1 = axes.length :=
+    Nat.max_eq_left (Nat.one_le_iff_ne_zero.2 (mt List.length_eq_zero_iff.1 hne))
+  refine ⟨r, hr, rows, hrows, hv.trans hlen,
+    fun decomp perm next decomps perms dist hdc hpm hnx hdcs hpms hds => ?_⟩
+  obtain ⟨res, hres, hpost⟩ := hplan decomp perm next decomps perms dist hdc hpm hnx hdcs hpms hds
   refine ⟨res, hres, ?_⟩
   have hb : buildRouteOrdered input axes pd = routeLoop pd none input axes := by
     unfold buildRouteOrdered
@@ -768,9 +807,8 @@ theorem route_plan_routeLoop_final [NeZero N] (input : StageLayout N M) (axes : 
   | none => rw [hl] at hpost; exact hpost
   | some stages =>
     rw [hl] at hpost
-    obtain ⟨count, hr, hc, -, hD, hP, hds⟩ := hpost
-    refine ⟨count, hr, hc, ?_, hD, hP, hds⟩
-    exact routeLoop_length pd input axes none stages hl
+    obtain ⟨hr, hc, hD, hP, hds⟩ := hpost
+    exact ⟨hr, hc.trans (hv.trans hlen), hD, hP, hds⟩
 
 /-! ## `fold_new` -/
 
@@ -846,17 +884,17 @@ open PencilSpec.Algorithm.Fft.DistributedFftRoute.UnifiedBuildRoute (routeAxes u
   routeAxes_nodup routeAxes_ne_nil buildRouteOrdered_reshape)
 open FftRoute.Route (kernelOrientation)
 
-/-- `route_plan`'s result records `stages`: the count, and each stage's output decomposition,
+/-- `route_plan`'s result records `stages`: success, and each stage's output decomposition,
 memory order and redistribution flag, row by row. -/
 def StageRows (stages : List (RouteStage N M))
-    (res : core.result.Result Std.Usize RouteKernelError × Slice Bool × Slice Std.Usize ×
-      Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Slice Bool) : Prop :=
-  ∃ count : Std.Usize, res.1 = .Ok count ∧ count.val = stages.length ∧
-    (vals res.2.2.2.2.2.1).take (stages.length * M) =
+    (res : core.result.Result Unit RouteKernelError × Slice Std.Usize × Slice Std.Usize ×
+      Slice Std.Usize × Slice Std.Usize × Slice Std.Usize × Slice Bool) : Prop :=
+  res.1 = .Ok () ∧
+    (vals res.2.2.2.2.1).take (stages.length * M) =
       (stages.map fun s => decompRow s.output).flatten ∧
-    (vals res.2.2.2.2.2.2.1).take (stages.length * N) =
+    (vals res.2.2.2.2.2.1).take (stages.length * N) =
       (stages.map fun s => permRow s.output).flatten ∧
-    res.2.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed)
+    res.2.2.2.2.2.2.val.take stages.length = stages.map (·.distributed)
 
 private lemma stageRows_congr {stages stages' : List (RouteStage N M)} {res}
     (hd : stages'.map (fun s => decompRow s.output) = stages.map (fun s => decompRow s.output))
@@ -864,8 +902,8 @@ private lemma stageRows_congr {stages stages' : List (RouteStage N M)} {res}
     (hb : stages'.map (·.distributed) = stages.map (·.distributed))
     (h : StageRows stages res) : StageRows stages' res := by
   have hl : stages'.length = stages.length := by simpa using congrArg List.length hb
-  obtain ⟨count, h1, h2, h3, h4, h5⟩ := h
-  exact ⟨count, h1, hl ▸ h2, by rw [hl, hd]; exact h3, by rw [hl, hp]; exact h4, by rw [hl, hb]; exact h5⟩
+  obtain ⟨h1, h3, h4, h5⟩ := h
+  exact ⟨h1, by rw [hl, hd]; exact h3, by rw [hl, hp]; exact h4, by rw [hl, hb]; exact h5⟩
 
 /-- The half-spectrum shape of an R2C plan on `input`: the real axis (last listed) has
 `n / 2 + 1` entries. -/
@@ -891,8 +929,9 @@ private lemma geometry_reshape (input : StageLayout N M) (shape : Fin N → ℕ)
 private lemma stageLayout_reshape_self (l : StageLayout N M) : l.reshape l.shape = l := rfl
 
 /-- `build_route` on an input that passed `route_geometry`: `route_axes` writes the route axes,
-`route_plan` gives the stage rows of the input layout (an R2C plan calls `route_geometry` and
-`route_plan` again on the half-spectrum input `Pencil::new_default` builds, with the same
+`route_len` counts one stage per route axis, `route_plan` on rows for them gives the stage rows
+of the input layout (an R2C plan calls `route_geometry`,
+`route_len` and `route_plan` again on the half-spectrum input `Pencil::new_default` builds, with the same
 decomposition, memory order and axes, hence the same rows), and the stages, initial target and
 real side are `unifiedBuildRoute`'s: every stage pencil has its row's layout on the stage shape;
 an R2C plan's stage 0 reads the input and its real side and initial target are stage 0's layout
@@ -904,21 +943,24 @@ theorem build_route_unifiedBuildRoute_final [NeZero N] (input : StageLayout N M)
     (hmask : mask.val = List.ofFn fun a : Fin N => decide (a ∈ resolved))
     (hreal : o ≠ none → realAxis.val = (resolved.getLast hne).val) (hout : axesOut.length = N)
     (global decomp perm axesS : Slice Std.Usize) (seen : Slice Bool)
-    (dc pm nx dcs pms : Slice Std.Usize) (ds : Slice Bool)
     (hg : vals global = List.ofFn input.shape)
     (hd : vals decomp = decompRow input) (hp : vals perm = permRow input)
-    (haS : vals axesS = (routeAxes resolved hne o).map (·.val))
-    (hseen : seen.length = N) (hdc : dc.length = M) (hpm : pm.length = N) (hnx : nx.length = N)
-    (hdcs : dcs.length = N * M) (hpms : pms.length = N * N) (hds : ds.length = N) :
+    (haS : vals axesS = (routeAxes resolved hne o).map (·.val)) (hseen : seen.length = N) :
     ∃ count ra, route_axes mask (kernelOrientation o) realAxis axesOut = ok (.Ok count, ra) ∧
       (vals ra).take count.val = (routeAxes resolved hne o).map (·.val) ∧
       route_geometry global decomp perm true = ok (.Ok ()) ∧
       (∀ complexGlobal : Slice Std.Usize, o = some .r2c →
         vals complexGlobal = List.ofFn (complexShapeOf input resolved hne) →
         route_geometry complexGlobal decomp perm true = ok (.Ok ())) ∧
+      ∃ rows seen', route_len axesS seen = ok (.Ok rows, seen') ∧
+      rows.val = (routeAxes resolved hne o).length ∧
+      ∀ (dc pm nx dcs pms : Slice Std.Usize) (ds : Slice Bool),
+        dc.length = M → pm.length = N → nx.length = N →
+        dcs.length = rows.val * M → pms.length = rows.val * N → ds.length = rows.val →
       ∃ res parts first last,
-        route_plan decomp perm axesS pd seen dc pm nx dcs pms ds = ok res ∧
+        route_plan decomp perm axesS pd dc pm nx dcs pms ds = ok res ∧
         unifiedBuildRoute input resolved hne o n pd = some parts ∧ StageRows parts.stages res ∧
+        parts.stages.length = rows.val ∧
         parts.stages.head? = some first ∧ parts.stages.getLast? = some last ∧
         Chained input parts.stages ∧
         (∀ s ∈ parts.stages, s.output.shape = stageShape input resolved hne o) ∧
@@ -940,12 +982,13 @@ theorem build_route_unifiedBuildRoute_final [NeZero N] (input : StageLayout N M)
     buildRouteOrdered_rust_valid hMN input hcan A (routeAxes_nodup resolved hne o) pd
   have hAne : A ≠ [] := routeAxes_ne_nil resolved hne o
   rw [ite_eq_right hAne] at hmap
-  obtain ⟨res, hres, hpost⟩ := route_plan_buildRouteOrdered_final input A pd decomp perm axesS seen
-    dc pm nx dcs pms ds hd hp haS hseen hdc hpm hnx hdcs hpms hds
-  rw [hrun] at hpost
-  have hrows : StageRows stages res := by
-    obtain ⟨c, h1, h2, -, h3, h4, h5⟩ := hpost
-    exact ⟨c, h1, h2, h3, h4, h5⟩
+  obtain ⟨rl, hrl, hplan⟩ := route_plan_buildRouteOrdered_final input A pd decomp perm axesS seen
+    hd hp haS hseen
+  have hndA : A.Nodup := routeAxes_nodup resolved hne o
+  simp only [hndA, ↓reduceIte] at hplan
+  obtain ⟨rows, hrows1, hrv, hplan⟩ := hplan
+  have hrv' : rows.val = A.length :=
+    hrv.trans (Nat.max_eq_left (Nat.one_le_iff_ne_zero.2 (mt List.length_eq_zero_iff.1 hAne)))
   obtain ⟨first, rest, rfl⟩ : ∃ first rest, stages = first :: rest := by
     cases stages with
     | nil => exact absurd (by simpa using hmap.symm) hAne
@@ -954,7 +997,8 @@ theorem build_route_unifiedBuildRoute_final [NeZero N] (input : StageLayout N M)
     ⟨_, List.getLast?_eq_some_getLast (List.cons_ne_nil _ _)⟩
   have hshape := PencilSpec.Algorithm.Fft.PlanBuild.chained_shape _ input hch hall
   have hfsrc : first.source = input := hch.1
-  refine ⟨count, r.2, by rw [hr, ← hc], htk, by rw [hrg, hpg]; rfl, ?_, ?_⟩
+  refine ⟨count, r.2, by rw [hr, ← hc], htk, by rw [hrg, hpg]; rfl, ?_, rows, rl.2,
+    by rw [hrl, ← hrows1], hrv', ?_⟩
   · intro complexGlobal ho hcg
     have hcpos : ∀ a, 0 < complexShapeOf input resolved hne a := by
       intro a
@@ -966,9 +1010,16 @@ theorem build_route_unifiedBuildRoute_final [NeZero N] (input : StageLayout N M)
       (input.reshape (complexShapeOf input resolved hne)) complexGlobal decomp perm true hcg hd hp
     rw [geometry_reshape input _ hcpos hgeo] at hpg'
     rw [hrg', hpg']; rfl
+  intro dc pm nx dcs pms ds hdc hpm hnx hdcs hpms hds
+  obtain ⟨res, hres, hpost⟩ := hplan dc pm nx dcs pms ds hdc hpm hnx hdcs hpms hds
+  rw [hrun] at hpost
+  have hrows : StageRows (first :: rest) res := by
+    obtain ⟨h1, -, h3, h4, h5⟩ := hpost
+    exact ⟨h1, h3, h4, h5⟩
+  have hlen2 : (first :: rest).length = rows.val := hpost.2.1
   rcases o with _ | _ | _
-  · refine ⟨res, ⟨first :: rest, first.output, none⟩, first, last, hres, ?_, hrows, rfl, hlast,
-      hch, fun s hs => hshape s hs, rfl, rfl⟩
+  · refine ⟨res, ⟨first :: rest, first.output, none⟩, first, last, hres, ?_, hrows, hlen2, rfl,
+      hlast, hch, fun s hs => hshape s hs, rfl, rfl⟩
     simp [unifiedBuildRoute, ← hA, hrun]
   · set cs := complexShapeOf input resolved hne with hcs
     have hcr := buildRouteOrdered_reshape input A pd cs
@@ -976,7 +1027,7 @@ theorem build_route_unifiedBuildRoute_final [NeZero N] (input : StageLayout N M)
     let first' : RouteStage N M := { first.reshape cs with source := input, distributed := first.distributed }
     refine ⟨res, ⟨first' :: rest.map (RouteStage.reshape cs), first.output, some first.output⟩,
       first', (first' :: rest.map (RouteStage.reshape cs)).getLast (List.cons_ne_nil _ _), hres, ?_,
-      ?_, rfl, List.getLast?_eq_some_getLast _, ?_, ?_, ?_, ?_⟩
+      ?_, by simpa using hlen2, rfl, List.getLast?_eq_some_getLast _, ?_, ?_, ?_, ?_⟩
     · simp only [hcs, complexShapeOf] at hcr
       simp [unifiedBuildRoute, ← hA, hrun, hcr, first', complexShapeOf, cs]
     · refine stageRows_congr ?_ ?_ ?_ hrows <;> simp [first', RouteStage.reshape, StageLayout.reshape,
@@ -995,8 +1046,8 @@ theorem build_route_unifiedBuildRoute_final [NeZero N] (input : StageLayout N M)
         ← hshape first (by simp)]
       rfl
   · refine ⟨res, ⟨first :: rest, first.output, some (last.output.reshape
-      (Function.update input.shape (resolved.getLast hne) n))⟩, first, last, hres, ?_, hrows, rfl,
-      hlast, hch, fun s hs => hshape s hs, rfl, rfl⟩
+      (Function.update input.shape (resolved.getLast hne) n))⟩, first, last, hres, ?_, hrows, hlen2,
+      rfl, hlast, hch, fun s hs => hshape s hs, rfl, rfl⟩
     simp [unifiedBuildRoute, ← hA, hrun, hlast]
 
 open PencilSpec.Algorithm.Fft.PlanBuild (Call)
@@ -1028,13 +1079,15 @@ theorem build_route_route_final [NeZero N] (c : Call N M) (q : Request N)
             (vals ra).take count.val = (routeAxes q.listed ne (orientationOf q.transform)).map (·.val)) ∧
           unifiedBuildRoute (layoutOf c.input) q.listed ne (orientationOf q.transform)
             (q.full (q.listed.getLast ne)) c.permuteDims = some parts ∧
-          ∀ (axesS : Slice Std.Usize) (seen : Slice Bool) (dc pm nx dcs pms : Slice Std.Usize)
-            (ds : Slice Bool),
+          ∀ (axesS : Slice Std.Usize) (seen : Slice Bool),
             vals axesS = (routeAxes q.listed ne (orientationOf q.transform)).map (·.val) →
-            seen.length = N → dc.length = M → pm.length = N → nx.length = N →
-            dcs.length = N * M → pms.length = N * N → ds.length = N →
-            ∃ res, route_plan decomp perm axesS c.permuteDims seen dc pm nx dcs pms ds = ok res ∧
-              StageRows parts.stages res := by
+            seen.length = N →
+            ∃ rows seen', route_len axesS seen = ok (.Ok rows, seen') ∧
+            ∀ (dc pm nx dcs pms : Slice Std.Usize) (ds : Slice Bool),
+              dc.length = M → pm.length = N → nx.length = N →
+              dcs.length = rows.val * M → pms.length = rows.val * N → ds.length = rows.val →
+              ∃ res, route_plan decomp perm axesS c.permuteDims dc pm nx dcs pms ds = ok res ∧
+                StageRows parts.stages res ∧ parts.stages.length = rows.val := by
   obtain ⟨rg, hrg, hpg⟩ := route_geometry_geometryError_final (layoutOf c.input) global decomp perm
     true hg hd hp
   refine ⟨rg, hrg, ?_⟩
@@ -1067,14 +1120,16 @@ theorem build_route_route_final [NeZero N] (c : Call N M) (q : Request N)
       · obtain ⟨r, hr, count, hc, -, -, -, htk⟩ := FftRoute.Route.route_axes_routeAxes_final q.listed
           ne' _ mask realAxis axesOut hmask (hreal ne') hout
         exact ⟨count, r.2, by rw [hr, ← hc], htk⟩
-      · intro axesS seen dc pm nx dcs pms ds haS hseen hdc hpm hnx hdcs hpms hds
-        obtain ⟨-, -, -, -, -, -, res, parts', -, -, hres, hu', hrows, -⟩ :=
+      · intro axesS seen haS hseen
+        obtain ⟨-, -, -, -, -, -, rows, seen', hrl, -, hplan⟩ :=
           build_route_unifiedBuildRoute_final (layoutOf c.input) q.listed ne'
             (orientationOf q.transform) (q.full (q.listed.getLast ne')) c.permuteDims hgeo mask
-            realAxis axesOut hmask (hreal ne') hout global decomp perm axesS seen dc pm nx
-            dcs pms ds hg hd hp haS hseen hdc hpm hnx hdcs hpms hds
+            realAxis axesOut hmask (hreal ne') hout global decomp perm axesS seen hg hd hp haS hseen
+        refine ⟨rows, seen', hrl, fun dc pm nx dcs pms ds hdc hpm hnx hdcs hpms hds => ?_⟩
+        obtain ⟨res, parts', -, -, hres, hu', hrows, hlen, -⟩ :=
+          hplan dc pm nx dcs pms ds hdc hpm hnx hdcs hpms hds
         rw [hu] at hu'
         cases Option.some.inj hu'
-        exact ⟨res, hres, hrows⟩
+        exact ⟨res, hres, hrows, hlen⟩
 
 end PencilSpec.Impl.Fft.FftRoute.Plan

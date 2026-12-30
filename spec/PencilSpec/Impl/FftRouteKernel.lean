@@ -1344,7 +1344,7 @@ def fill_descriptor
         ok (core.result.Result.Ok (), out7)
 
 /-- [fft_route_kernel::checked_product]: loop body 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 969:4-977:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 976:4-984:1 -/
 @[rust_loop_body]
 def checked_product_loop.body
   (values : Slice Std.Usize) («end» : Std.Usize) (product : Std.Usize)
@@ -1362,7 +1362,7 @@ def checked_product_loop.body
   else ok (done (some product))
 
 /-- [fft_route_kernel::checked_product]: loop 0:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 969:4-977:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 976:4-984:1 -/
 @[rust_loop]
 def checked_product_loop
   (values : Slice Std.Usize) («end» : Std.Usize) (product : Std.Usize)
@@ -1375,7 +1375,7 @@ def checked_product_loop
     (product, index)
 
 /-- [fft_route_kernel::checked_product]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 966:0-977:1 -/
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 973:0-984:1 -/
 @[reducible]
 def checked_product
   (values : Slice Std.Usize) (start : Std.Usize) («end» : Std.Usize) :
@@ -1384,7 +1384,7 @@ def checked_product
   checked_product_loop values «end» 1#usize start
 
 /-- [fft_route_kernel::fold_dims]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 981:0-1002:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 988:0-1009:1
     Visibility: public -/
 def fold_dims
   (memory_shape : Slice Std.Usize) (position : Std.Usize)
@@ -1866,9 +1866,9 @@ def route_stages_loop.body
   (distributed : Slice Bool) (index : Std.Usize) :
   Result (ControlFlow ((Slice Std.Usize) × (Slice Std.Usize) × (Slice
     Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Bool) ×
-    Std.Usize) ((core.result.Result Std.Usize RouteKernelError) × (Slice
-    Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize)
-    × (Slice Std.Usize) × (Slice Bool)))
+    Std.Usize) ((core.result.Result Unit RouteKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
+    Std.Usize) × (Slice Bool)))
   := do
   let i := Slice.len axes
   if index < i
@@ -1902,7 +1902,7 @@ def route_stages_loop.body
         | core.ops.control_flow.ControlFlow.Break residual =>
           let r2 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-              Std.Usize (core.convert.FromSame RouteKernelError) residual
+              Unit (core.convert.FromSame RouteKernelError) residual
           ok (done (r2, decomp1, perm, next1, decomps, perms, distributed))
       else
         let perm1 ← fill_identity perm
@@ -1917,11 +1917,10 @@ def route_stages_loop.body
     | core.ops.control_flow.ControlFlow.Break residual =>
       let r1 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-          Std.Usize (core.convert.FromSame RouteKernelError) residual
+          Unit (core.convert.FromSame RouteKernelError) residual
       ok (done (r1, decomp1, perm, next, decomps, perms, distributed))
   else
-    let i1 := Slice.len axes
-    ok (done (core.result.Result.Ok i1, decomp, perm, next, decomps, perms,
+    ok (done (core.result.Result.Ok (), decomp, perm, next, decomps, perms,
       distributed))
 
 /-- [fft_route_kernel::route_stages]: loop 0:
@@ -1932,8 +1931,8 @@ def route_stages_loop
   (perm : Slice Std.Usize) (next : Slice Std.Usize) (decomps : Slice Std.Usize)
   (perms : Slice Std.Usize) (distributed : Slice Bool) (rank : Std.Usize)
   (index : Std.Usize) :
-  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Std.Usize)
-    × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
+  Result ((core.result.Result Unit RouteKernelError) × (Slice Std.Usize) ×
+    (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
     Std.Usize) × (Slice Bool))
   := do
   loop
@@ -1948,117 +1947,118 @@ def route_stages
   (axes : Slice Std.Usize) (permute : Bool) (decomp : Slice Std.Usize)
   (perm : Slice Std.Usize) (next : Slice Std.Usize) (decomps : Slice Std.Usize)
   (perms : Slice Std.Usize) (distributed : Slice Bool) :
-  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Std.Usize)
-    × (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
+  Result ((core.result.Result Unit RouteKernelError) × (Slice Std.Usize) ×
+    (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
     Std.Usize) × (Slice Bool))
   := do
   let rank := Slice.len perm
   route_stages_loop axes permute decomp perm next decomps perms distributed
     rank 0#usize
 
+/-- [fft_route_kernel::route_len]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 900:0-908:1
+    Visibility: public -/
+def route_len
+  (axes : Slice Std.Usize) (seen : Slice Bool) :
+  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Bool))
+  := do
+  let (b, seen1) ← mark_distinct axes seen
+  if b
+  then
+    let b1 ← core.slice.Slice.is_empty axes
+    if b1
+    then ok (core.result.Result.Ok 1#usize, seen1)
+    else let i := Slice.len axes
+         ok (core.result.Result.Ok i, seen1)
+  else ok (core.result.Result.Err RouteKernelError.PreparationFailed, seen1)
+
 /-- [fft_route_kernel::route_plan]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 906:0-962:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 917:0-969:1
     Visibility: public -/
 def route_plan
   (input_decomp : Slice Std.Usize) (input_perm : Slice Std.Usize)
-  (axes : Slice Std.Usize) (permute : Bool) (seen : Slice Bool)
-  (decomp : Slice Std.Usize) (perm : Slice Std.Usize) (next : Slice Std.Usize)
-  (decomps : Slice Std.Usize) (perms : Slice Std.Usize)
-  (distributed : Slice Bool) :
-  Result ((core.result.Result Std.Usize RouteKernelError) × (Slice Bool) ×
+  (axes : Slice Std.Usize) (permute : Bool) (decomp : Slice Std.Usize)
+  (perm : Slice Std.Usize) (next : Slice Std.Usize) (decomps : Slice Std.Usize)
+  (perms : Slice Std.Usize) (distributed : Slice Bool) :
+  Result ((core.result.Result Unit RouteKernelError) × (Slice Std.Usize) ×
     (Slice Std.Usize) × (Slice Std.Usize) × (Slice Std.Usize) × (Slice
-    Std.Usize) × (Slice Std.Usize) × (Slice Bool))
+    Std.Usize) × (Slice Bool))
   := do
   let rank := Slice.len input_perm
   let m := Slice.len input_decomp
+  let b ← core.slice.Slice.is_empty axes
+  let rows ← if b
+               then ok 1#usize
+               else ok (Slice.len axes)
   if rank = 0#usize
   then
-    ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen, decomp,
-      perm, next, decomps, perms, distributed)
+    ok (core.result.Result.Err RouteKernelError.LengthMismatch, decomp, perm,
+      next, decomps, perms, distributed)
   else
-    let i := Slice.len seen
-    if i != rank
+    let i := Slice.len decomp
+    if i != m
     then
-      ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen, decomp,
-        perm, next, decomps, perms, distributed)
+      ok (core.result.Result.Err RouteKernelError.LengthMismatch, decomp, perm,
+        next, decomps, perms, distributed)
     else
-      let i1 := Slice.len decomp
-      if i1 != m
+      let i1 := Slice.len perm
+      if i1 != rank
       then
-        ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
-          decomp, perm, next, decomps, perms, distributed)
+        ok (core.result.Result.Err RouteKernelError.LengthMismatch, decomp,
+          perm, next, decomps, perms, distributed)
       else
-        let i2 := Slice.len perm
+        let i2 := Slice.len next
         if i2 != rank
         then
-          ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
-            decomp, perm, next, decomps, perms, distributed)
+          ok (core.result.Result.Err RouteKernelError.LengthMismatch, decomp,
+            perm, next, decomps, perms, distributed)
         else
-          let i3 := Slice.len next
-          if i3 != rank
+          let i3 := Slice.len distributed
+          if i3 != rows
           then
-            ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
-              decomp, perm, next, decomps, perms, distributed)
+            ok (core.result.Result.Err RouteKernelError.LengthMismatch, decomp,
+              perm, next, decomps, perms, distributed)
           else
-            let i4 := Slice.len distributed
-            if i4 != rank
-            then
-              ok (core.result.Result.Err RouteKernelError.LengthMismatch, seen,
+            let o ← lift (Usize.checked_mul rows m)
+            match o with
+            | none =>
+              ok (core.result.Result.Err RouteKernelError.LengthMismatch,
                 decomp, perm, next, decomps, perms, distributed)
-            else
-              let o ← lift (Usize.checked_mul rank m)
-              match o with
+            | some words =>
+              let o1 ← lift (Usize.checked_mul rows rank)
+              match o1 with
               | none =>
                 ok (core.result.Result.Err RouteKernelError.LengthMismatch,
-                  seen, decomp, perm, next, decomps, perms, distributed)
-              | some words =>
-                let o1 ← lift (Usize.checked_mul rank rank)
-                match o1 with
-                | none =>
+                  decomp, perm, next, decomps, perms, distributed)
+              | some words1 =>
+                let i4 := Slice.len decomps
+                if i4 != words
+                then
                   ok (core.result.Result.Err RouteKernelError.LengthMismatch,
-                    seen, decomp, perm, next, decomps, perms, distributed)
-                | some words1 =>
-                  let i5 := Slice.len decomps
-                  if i5 != words
+                    decomp, perm, next, decomps, perms, distributed)
+                else
+                  let i5 := Slice.len perms
+                  if i5 != words1
                   then
                     ok (core.result.Result.Err RouteKernelError.LengthMismatch,
-                      seen, decomp, perm, next, decomps, perms, distributed)
+                      decomp, perm, next, decomps, perms, distributed)
                   else
-                    let i6 := Slice.len perms
-                    if i6 != words1
+                    let decomp1 ← copy_row input_decomp decomp 0#usize
+                    let perm1 ← copy_row input_perm perm 0#usize
+                    if b
                     then
-                      ok (core.result.Result.Err
-                        RouteKernelError.LengthMismatch, seen, decomp, perm,
-                        next, decomps, perms, distributed)
+                      let decomps1 ← copy_row decomp1 decomps 0#usize
+                      let perms1 ← copy_row perm1 perms 0#usize
+                      let distributed1 ←
+                        Slice.update distributed 0#usize false
+                      ok (core.result.Result.Ok (), decomp1, perm1, next,
+                        decomps1, perms1, distributed1)
                     else
-                      let (b, seen1) ← mark_distinct axes seen
-                      if b
-                      then
-                        let decomp1 ← copy_row input_decomp decomp 0#usize
-                        let perm1 ← copy_row input_perm perm 0#usize
-                        let b1 ← core.slice.Slice.is_empty axes
-                        if b1
-                        then
-                          let decomps1 ← copy_row decomp1 decomps 0#usize
-                          let perms1 ← copy_row perm1 perms 0#usize
-                          let distributed1 ←
-                            Slice.update distributed 0#usize false
-                          ok (core.result.Result.Ok 1#usize, seen1, decomp1,
-                            perm1, next, decomps1, perms1, distributed1)
-                        else
-                          let (r, decomp2, perm2, next1, decomps1, perms1,
-                            distributed1) ←
-                            route_stages axes permute decomp1 perm1 next
-                              decomps perms distributed
-                          ok (r, seen1, decomp2, perm2, next1, decomps1,
-                            perms1, distributed1)
-                      else
-                        ok (core.result.Result.Err
-                          RouteKernelError.PreparationFailed, seen1, decomp,
-                          perm, next, decomps, perms, distributed)
+                      route_stages axes permute decomp1 perm1 next decomps
+                        perms distributed
 
 /-- [fft_route_kernel::fold_strides]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1005:0-1014:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1012:0-1021:1
     Visibility: public -/
 def fold_strides
   (dims : Array Std.Usize 3#usize) :
@@ -2084,7 +2084,7 @@ def fold_strides
           (Array.make 3#usize [ 1#isize, leading, block ]))
 
 /-- [fft_route_kernel::fold_len]:
-    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1017:0-1026:1
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1024:0-1033:1
     Visibility: public -/
 def fold_len
   (dims : Array Std.Usize 3#usize) :

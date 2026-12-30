@@ -321,28 +321,31 @@ fn build_route_ordered<const N: usize, const M: usize>(
     route_kernel::route_geometry(&global_shape, &input_decomp, &input_perm, same_input)
         .map_err(map_route_error)?;
     let mut seen = [false; N];
+    let route_len = route_kernel::route_len(axes, &mut seen).map_err(map_route_error)?;
+    let mut stages = try_vec(route_len)?;
+    let mut distributed = try_vec(route_len)?;
+    // One row per stage on the heap: `N` rows of `N` words overflow the stack for large `N`.
+    let mut decomps = try_vec(route_len.saturating_mul(M))?;
+    let mut perms = try_vec(route_len.saturating_mul(N))?;
+    distributed.resize(route_len, false);
+    decomps.resize(route_len * M, 0);
+    perms.resize(route_len * N, 0);
     let mut decomp = [0; M];
     let mut perm = [0; N];
     let mut next = [0; N];
-    let mut decomps = [[0; M]; N];
-    let mut perms = [[0; N]; N];
-    let mut flags = [false; N];
-    let route_len = route_kernel::route_plan(
+    route_kernel::route_plan(
         &input_decomp,
         &input_perm,
         axes,
         permute_dims,
-        &mut seen,
         &mut decomp,
         &mut perm,
         &mut next,
-        decomps.as_flattened_mut(),
-        perms.as_flattened_mut(),
-        &mut flags,
+        &mut decomps,
+        &mut perms,
+        &mut distributed,
     )
     .map_err(map_route_error)?;
-    let mut stages = try_vec(route_len)?;
-    let mut distributed = try_vec(route_len)?;
 
     let mut current = input;
     for index in 0..route_len {
@@ -351,13 +354,14 @@ fn build_route_ordered<const N: usize, const M: usize>(
         let (axis, next) = match axes.get(index) {
             None => (0, Arc::clone(&current)),
             Some(&axis) => {
-                let permutation = AxisPermutation::new(perms[index])
-                    .map_err(PencilError::InvalidPermutation)
-                    .map_err(FftError::Pencil)?;
+                let permutation =
+                    AxisPermutation::new(std::array::from_fn(|i| perms[index * N + i]))
+                        .map_err(PencilError::InvalidPermutation)
+                        .map_err(FftError::Pencil)?;
                 let next = current
                     .reconfigured(PencilConfig {
                         global_shape,
-                        decomposition: decomps[index],
+                        decomposition: std::array::from_fn(|t| decomps[index * M + t]),
                         permutation,
                     })
                     .map_err(FftError::Pencil)?;
@@ -369,7 +373,6 @@ fn build_route_ordered<const N: usize, const M: usize>(
             source,
             output: Arc::clone(&next),
         });
-        distributed.push(flags[index]);
         current = next;
     }
     Ok(RouteCandidate {

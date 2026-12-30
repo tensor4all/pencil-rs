@@ -471,12 +471,13 @@ private lemma request_boundary_total (o : Option Orientation) (listed : Slice St
 /-! ## Coverage finals (#445) -/
 
 /-- `resolve_axes`: a present shape is `PaddedShape` before any axis is read (the wrapper's
-`Unsupported`); otherwise `resolve_axes_into`, which on `rank = N ≤ isize::MAX` returns
+`Unsupported`), whatever `out` holds (the wrapper passes an empty one); otherwise `resolve_axes_into`, which on `rank = N ≤ isize::MAX` returns
 `resolveAxes`'s listed axes or the first invalid or repeated axis. -/
 theorem resolve_request_axes_resolveAxesNoShape_final (rank : Std.Usize) (shapePresent : Bool)
     (shape : Option (List ℕ)) (axes : Slice Std.Isize) (seen : Slice Bool) (out : Slice Std.Usize)
     (hrank : rank.val = N) (hmax : (N : ℤ) ≤ Isize.max) (hshape : shapePresent = shape.isSome)
-    (hseen : seen.length = N) (hout : out.length = if axes.length = 0 then N else axes.length) :
+    (hseen : seen.length = N)
+    (hout : shapePresent = false → out.length = if axes.length = 0 then N else axes.length) :
     ∃ r seen' out', resolve_request_axes rank shapePresent axes seen out = ok (r, seen', out') ∧
       match resolveAxesNoShape N (axes.val.map (·.val)) shape with
       | .ok l => r = .Ok (if axes.length = 0 then rank else Slice.len axes) ∧
@@ -493,12 +494,12 @@ theorem resolve_request_axes_resolveAxesNoShape_final (rank : Std.Usize) (shapeP
     subst hshape
     cases hr : PencilSpec.Spec.Fft.FftApi.resolveAxes rank.val (axes.val.map (·.val)) with
     | none =>
-      obtain ⟨e, s', o', he, hke, f, hf⟩ := axes_err rank axes seen out hmax hseen hout hr
+      obtain ⟨e, s', o', he, hke, f, hf⟩ := axes_err rank axes seen out hmax hseen (hout rfl) hr
       refine ⟨_, s', o', he, ?_⟩
       simp only [resolveAxesNoShape, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hr]
       exact ⟨e, rfl, hke, .inr ⟨f, hf⟩⟩
     | some l =>
-      obtain ⟨s', o', he, ho⟩ := axes_ok rank axes seen out hmax hseen hout hr
+      obtain ⟨s', o', he, ho⟩ := axes_ok rank axes seen out hmax hseen (hout rfl) hr
       refine ⟨_, s', o', he, ?_⟩
       simp only [resolveAxesNoShape, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, hr]
       exact ⟨trivial, ho⟩
@@ -507,7 +508,7 @@ private lemma r2rn_core (kinds : List R2rKind) (rank : Std.Usize)
     (shape : Option (List ℕ)) (axes : Slice Std.Isize) (seen : Slice Bool)
     (listed : Slice Std.Usize) (kindsLen : Std.Usize) (kindOut : Slice (Option Std.Usize))
     (hrank : rank.val = N) (hmax : (N : ℤ) ≤ Isize.max) (hseen : seen.length = N)
-    (hlisted : listed.length = if axes.length = 0 then N else axes.length)
+    (hlisted : shape.isSome = false → listed.length = if axes.length = 0 then N else axes.length)
     (hk : kindsLen.val = kinds.length) (hko : kindOut.length = N) :
     ∃ r seen' out', resolve_request_axes rank shape.isSome axes seen listed = ok (r, seen', out') ∧
       ∃ rk ko, assign_r2r_kind_indices out' kindsLen kindOut = ok (rk, ko) ∧
@@ -563,7 +564,7 @@ theorem r2rn_r2rRequestValidate_final (kinds : List R2rKind) (rank : Std.Usize)
     (shape : Option (List ℕ)) (axes : Slice Std.Isize) (seen : Slice Bool)
     (listed : Slice Std.Usize) (kindsLen : Std.Usize) (kindOut : Slice (Option Std.Usize))
     (hrank : rank.val = N) (hmax : (N : ℤ) ≤ Isize.max) (hseen : seen.length = N)
-    (hlisted : listed.length = if axes.length = 0 then N else axes.length)
+    (hlisted : shape.isSome = false → listed.length = if axes.length = 0 then N else axes.length)
     (hk : kindsLen.val = kinds.length) (hko : kindOut.length = N) :
     ∃ r seen' out', resolve_request_axes rank shape.isSome axes seen listed = ok (r, seen', out') ∧
       ∃ rk ko, assign_r2r_kind_indices out' kindsLen kindOut = ok (rk, ko) ∧
@@ -585,7 +586,7 @@ theorem dhtn_dhtRequestValidate_final (rank : Std.Usize) (shape : Option (List �
     (axes : Slice Std.Isize) (seen : Slice Bool) (listed : Slice Std.Usize)
     (flags : Slice Bool) (hrank : rank.val = N)
     (hmax : (N : ℤ) ≤ Isize.max) (hseen : seen.length = N)
-    (hlisted : listed.length = if axes.length = 0 then N else axes.length)
+    (hlisted : shape.isSome = false → listed.length = if axes.length = 0 then N else axes.length)
     (hflags : flags.length = N) :
     ∃ r seen' out', resolve_request_axes rank shape.isSome axes seen listed = ok (r, seen', out') ∧
       ∃ rd fl, assign_dht_axes out' flags = ok (rd, fl) ∧
@@ -620,7 +621,7 @@ theorem build_resolveRequest_final (global : Coord N) (norm : R2rNorm)
     (axes : Slice Std.Isize) (seen : Slice Bool) (listed : Slice Std.Usize)
     (kindsLen : Std.Usize) (kindOut : Slice (Option Std.Usize)) (flags : Slice Bool)
     (hrank : rank.val = N) (hmax : (N : ℤ) ≤ Isize.max) (hseen : seen.length = N)
-    (hlisted : listed.length = if axes.length = 0 then N else axes.length)
+    (hlisted : shape.isSome = false → listed.length = if axes.length = 0 then N else axes.length)
     (hk : ∀ ks, kinds = some ks → kindsLen.val = ks.length) (hko : kindOut.length = N)
     (hflags : flags.length = N) :
     ∃ r seen' out', resolve_request_axes rank shape.isSome axes seen listed = ok (r, seen', out') ∧
@@ -690,7 +691,8 @@ theorem resolve_request_resolveRequest_final (global : Coord N) (norm : FftNorm)
     (listed : Slice Std.Usize) (mask : Slice Bool) (hrank : rank.val = N)
     (hmax : (N : ℤ) ≤ Isize.max) (hshape : vals shape = rawShape.getD [])
     (hglobal : vals globalS = List.ofFn global) (hseen : seen.length = N)
-    (hlisted : listed.length = if axes.length = 0 then N else axes.length)
+    (hlisted : (match o with | some .C2r => false | _ => rawShape.isSome) = false →
+      listed.length = if axes.length = 0 then N else axes.length)
     (hmask : mask.length = N) :
     ∃ r seen' out', resolve_request_axes rank
         (match o with | some .C2r => false | _ => rawShape.isSome) axes seen listed =

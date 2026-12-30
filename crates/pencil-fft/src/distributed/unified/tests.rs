@@ -465,8 +465,26 @@ fn on_world(check: impl FnOnce(&mpi::topology::SimpleCommunicator, &Arc<MpiTopol
 fn ordered_routes_and_folds_follow_the_route_kernels() {
     on_world(|world, topology| {
         ordered_routes_follow_route_plan(world, topology);
+        large_rank_single_axis_plans_build(topology);
         folds_follow_fold_new(topology);
     });
+}
+
+/// `fftn` at rank 1024 over one axis: `build_route_ordered` keeps one row per stage on the
+/// heap, so the route fits a default 8 MiB stack (`N` rows of `N` words took 8 MiB).
+fn large_rank_single_axis_plans_build(topology: &Arc<MpiTopology<1>>) {
+    let mut shape = [1; 1024];
+    shape[0] = 4;
+    let mut engine = CpuEngine::serial();
+    let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 1024, 1>::fftn(
+        Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+        ExtraShape::scalar(),
+        &FftnOptions::default().axes(vec![0]),
+        DistributedLayout::default(),
+        Ok(&mut engine),
+    )
+    .expect("rank-1024 plan");
+    assert_eq!(plan.core.stages.len(), 1);
 }
 
 /// `build_route` (`route_kernel::{route_axes, route_geometry, route_plan}`), called directly.
@@ -770,6 +788,31 @@ fn fft_constructors_order_request_rejections(topology: &Arc<MpiTopology<1>>) {
         Err(MpiFftError::Unsupported(_))
     ));
     assert!(fftn(&FftnOptions::default().axes(vec![-1]), Ok(&mut engine)).is_ok());
+    #[cfg(feature = "fftw")]
+    {
+        let mut measure = fftw_engine(FftwPlanning::Measure, 1, 1);
+        let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+            Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+            extra.clone(),
+            &FftnOptions::default(),
+            layout,
+            Ok(&mut measure),
+        )
+        .expect("FFTW plan");
+        assert_eq!(
+            plan.core.backend,
+            BackendSpec {
+                fftw: true,
+                measure: true,
+                threads: 1,
+            }
+        );
+        let mut two_pools = fftw_engine(FftwPlanning::Estimate, 2, 2);
+        assert!(matches!(
+            fftn(&FftnOptions::default(), Ok(&mut two_pools)),
+            Err(MpiFftError::Unsupported(TWO_THREAD_POOLS))
+        ));
+    }
     let irfftn = |options: &FftnOptions, engine: &mut CpuEngine| {
         MpiFftPlan::<Complex<f64>, f64, 3, 1>::irfftn(
             Pencil::new_default(Arc::clone(topology), [4, 5, 4]).expect("pencil"),

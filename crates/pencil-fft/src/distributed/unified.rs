@@ -658,15 +658,15 @@ fn resolve_axes<const N: usize>(
     disallowed_shape: Option<&[usize]>,
     axes: &[isize],
 ) -> Result<Vec<usize>, MpiFftError> {
+    let shape_present = disallowed_shape.is_some();
     let mut seen = [false; N];
-    let mut listed = vec![0; if axes.is_empty() { N } else { axes.len() }];
-    match route_kernel::resolve_request_axes(
-        N,
-        disallowed_shape.is_some(),
-        axes,
-        &mut seen,
-        &mut listed,
-    ) {
+    // A present shape is rejected before any axis is read, so it gets no listed buffer.
+    let mut listed = if shape_present {
+        Vec::new()
+    } else {
+        vec![0; if axes.is_empty() { N } else { axes.len() }]
+    };
+    match route_kernel::resolve_request_axes(N, shape_present, axes, &mut seen, &mut listed) {
         Ok(_) => Ok(listed),
         Err(RouteKernelError::PaddedShape) => Err(reject_padded_shape()),
         Err(RouteKernelError::InvalidAxis { axis }) => Err(MpiFftError::InvalidAxes { axis }),

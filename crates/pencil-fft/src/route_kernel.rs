@@ -874,7 +874,7 @@ fn route_stages(
     decomps: &mut [usize],
     perms: &mut [usize],
     distributed: &mut [bool],
-) -> Result<usize, RouteKernelError> {
+) -> Result<(), RouteKernelError> {
     let rank = perm.len();
     let mut index = 0;
     while index < axes.len() {
@@ -892,54 +892,61 @@ fn route_stages(
         distributed[index] = is_distributed;
         index += 1;
     }
+    Ok(())
+}
+
+/// The stage count of a route over `axes`: one stage per axis, or one stage for no axis. An
+/// axis out of range or repeated is `PreparationFailed`. `seen` holds one flag per axis.
+pub fn route_len(axes: &[usize], seen: &mut [bool]) -> Result<usize, RouteKernelError> {
+    if !mark_distinct(axes, seen) {
+        return Err(RouteKernelError::PreparationFailed);
+    }
+    if axes.is_empty() {
+        return Ok(1);
+    }
     Ok(axes.len())
 }
 
-/// The stages of `build_route_ordered` on a checked input layout, one row per stage: the
-/// output decomposition to `decomps`, the output permutation to `perms` (the identity unless
-/// `permute`) and whether the stage redistributes to `distributed`. Returns the stage count:
-/// one stage per axis, or the input layout as a single stage when `axes` is empty. An axis
-/// out of range or repeated is `PreparationFailed`, as is a failed stage. `seen`, `next` and
-/// `distributed` hold one entry per axis, `decomp` the input decomposition's length, and
-/// `decomps` and `perms` one row per axis.
+/// The stages of `build_route_ordered` on a checked input layout and distinct axes
+/// (`route_len`), one row per stage: the output decomposition to `decomps`, the output
+/// permutation to `perms` (the identity unless `permute`) and whether the stage redistributes
+/// to `distributed`: one stage per axis, or the input layout as a single stage when `axes` is
+/// empty. A failed stage is `PreparationFailed`. `next` holds one entry per axis, `decomp` the
+/// input decomposition's length, and `decomps`, `perms` and `distributed` one row per stage.
 #[allow(clippy::too_many_arguments)]
 pub fn route_plan(
     input_decomp: &[usize],
     input_perm: &[usize],
     axes: &[usize],
     permute: bool,
-    seen: &mut [bool],
     decomp: &mut [usize],
     perm: &mut [usize],
     next: &mut [usize],
     decomps: &mut [usize],
     perms: &mut [usize],
     distributed: &mut [bool],
-) -> Result<usize, RouteKernelError> {
+) -> Result<(), RouteKernelError> {
     let rank = input_perm.len();
     let m = input_decomp.len();
+    let rows = if axes.is_empty() { 1 } else { axes.len() };
     if rank == 0
-        || seen.len() != rank
         || decomp.len() != m
         || perm.len() != rank
         || next.len() != rank
-        || distributed.len() != rank
+        || distributed.len() != rows
     {
         return Err(RouteKernelError::LengthMismatch);
     }
-    let decomp_words = match rank.checked_mul(m) {
+    let decomp_words = match rows.checked_mul(m) {
         Some(words) => words,
         None => return Err(RouteKernelError::LengthMismatch),
     };
-    let perm_words = match rank.checked_mul(rank) {
+    let perm_words = match rows.checked_mul(rank) {
         Some(words) => words,
         None => return Err(RouteKernelError::LengthMismatch),
     };
     if decomps.len() != decomp_words || perms.len() != perm_words {
         return Err(RouteKernelError::LengthMismatch);
-    }
-    if !mark_distinct(axes, seen) {
-        return Err(RouteKernelError::PreparationFailed);
     }
     copy_row(input_decomp, decomp, 0);
     copy_row(input_perm, perm, 0);
@@ -947,7 +954,7 @@ pub fn route_plan(
         copy_row(decomp, decomps, 0);
         copy_row(perm, perms, 0);
         distributed[0] = false;
-        return Ok(1);
+        return Ok(());
     }
     route_stages(
         axes,
