@@ -1347,6 +1347,63 @@ fn assert_counts(core: &TransposePlanCore<2, 1>, counts: &ExchangeCounts, extra:
     }
 }
 
+/// The peer table of a plan: peer `j` has rank and coordinate `j`, this rank's source box
+/// intersected with peer `j`'s destination box and the converse, their sizes and their prefix sums
+/// in coordinate order; the workspace lengths are the local lengths times the extra count.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn plan_peers_follow_the_regions() {
+    let universe = mpi::initialize().unwrap();
+    let ([source, destination], cores) = world_plans(&universe.world());
+    let pairs = |ranges: [Range<usize>; 2]| ranges.map(|range| (range.start, range.end));
+    let inter = |a: [(usize, usize); 2], b: [(usize, usize); 2]| {
+        std::array::from_fn::<_, 2, _>(|axis| {
+            let start = a[axis].0.max(b[axis].0);
+            (start, a[axis].1.min(b[axis].1).max(start))
+        })
+    };
+    let size = |region: [(usize, usize); 2]| region.iter().map(|(s, e)| e - s).product::<usize>();
+    let stored = |region: &[AxisRange; 2]| region.map(|range| (range.start, range.end));
+    for core in cores {
+        assert_eq!(core.segments.len(), universe.world().size() as usize);
+        let (mut send_displacement, mut receive_displacement) = (0, 0);
+        for (j, peer) in core.segments.iter().enumerate() {
+            let send = inter(
+                pairs(source.local_ranges().clone()),
+                pairs(destination.ranges_at([j]).unwrap()),
+            );
+            let receive = inter(
+                pairs(source.ranges_at([j]).unwrap()),
+                pairs(destination.local_ranges().clone()),
+            );
+            assert_eq!(stored(&core.send_regions()[j]), send);
+            assert_eq!(stored(&core.receive_regions()[j]), receive);
+            assert_eq!((peer.rank, peer.coordinate), (j, j));
+            assert_eq!(
+                (peer.send_len, peer.receive_len),
+                (size(send), size(receive))
+            );
+            assert_eq!(
+                (peer.send_displacement, peer.receive_displacement),
+                (send_displacement, receive_displacement)
+            );
+            send_displacement += size(send);
+            receive_displacement += size(receive);
+        }
+        assert_eq!(
+            (send_displacement, receive_displacement),
+            (source.local_len(), destination.local_len())
+        );
+        let requirements = core
+            .workspace_requirements(&ExtraShape::new([3]).unwrap())
+            .unwrap();
+        assert_eq!(
+            (requirements.send_len, requirements.receive_len),
+            (source.local_len() * 3, destination.local_len() * 3)
+        );
+    }
+}
+
 /// `prepare_common` on one plan: exact requirements and per-rank counts, the workspace check, a
 /// cache hit, and the cached key after hits, early errors and errors after the reset.
 #[test]
