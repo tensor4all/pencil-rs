@@ -89,8 +89,9 @@ fn gather_writes_every_block_entry_at_its_offset() {
     }
 }
 
-/// `l2_norm`'s edges: a NaN wins over an infinity, an infinite reduced scale (here an overflowing
-/// complex magnitude) gives `+Inf`, a zero scale or no element gives zero, else the scaled sum.
+/// `l2_norm`'s edges: a NaN in either component wins over an infinity, an infinite reduced scale
+/// (here an overflowing complex magnitude) gives `+Inf`, a zero scale or no element gives zero,
+/// else the scaled sum.
 #[test]
 #[ignore = "run in an isolated MPI test process"]
 fn l2_norm_edges_follow_the_flag_and_scale_order() {
@@ -118,7 +119,9 @@ fn l2_norm_edges_follow_the_flag_and_scale_order() {
     assert_eq!(norm(c(f64::MAX, f64::MAX), c(1.0, 0.0)), f64::INFINITY);
     assert_eq!(norm(c(0.0, f64::NEG_INFINITY), c(1.0, 0.0)), f64::INFINITY);
     assert_eq!(norm(c(0.0, -0.0), c(0.0, 0.0)), 0.0);
+    assert_eq!(norm(c(f64::INFINITY, 0.0), c(1.0, 0.0)), f64::INFINITY);
     assert!(norm(c(f64::NAN, 0.0), c(f64::INFINITY, 0.0)).is_nan());
+    assert!(norm(c(0.0, f64::NAN), c(f64::INFINITY, 0.0)).is_nan());
     let empty = PencilArray::from_vec(
         Arc::clone(&pencil),
         ExtraShape::new([0]).unwrap(),

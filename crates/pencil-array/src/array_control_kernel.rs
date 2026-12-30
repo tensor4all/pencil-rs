@@ -360,6 +360,13 @@ pub fn local_first(count: usize, rank: usize, size: usize) -> usize {
     if count == 0 { size } else { rank }
 }
 
+/// Whether a norm is NaN: the global NaN flag of the real (word 0) or imaginary (word 3) component
+/// is set. `finish_scaled_norm` returns NaN on it before reducing the scale.
+#[inline]
+pub fn norm_is_nan(flags: [u32; 6]) -> bool {
+    flags[0] != 0 || flags[3] != 0
+}
+
 /// How `finish_scaled_norm` resolves a norm without a NaN flag.
 pub enum NormEdgeOutcome {
     PosInf,

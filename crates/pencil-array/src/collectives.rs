@@ -2059,7 +2059,7 @@ fn finish_scaled_norm<R: NormOutput, C: CommunicatorCollectives>(
     local_scaled: impl FnOnce(f64) -> f64,
 ) -> R {
     let flags = collective_flags(communicator, local_flags);
-    if flags[0] != 0 || flags[3] != 0 {
+    if array_control_kernel::norm_is_nan(flags) {
         return R::from_f64(f64::NAN);
     }
     let mut global_scale = 0.0_f64;

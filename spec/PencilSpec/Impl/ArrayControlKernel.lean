@@ -823,8 +823,18 @@ def local_first
   then ok size
   else ok rank
 
+/-- [array_control_kernel::norm_is_nan]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 366:0-368:1
+    Visibility: public -/
+def norm_is_nan (flags : Array Std.U32 6#usize) : Result Bool := do
+  let i ← Array.index_usize flags 0#usize
+  if i != 0#u32
+  then ok true
+  else let i1 ← Array.index_usize flags 3#usize
+       ok (i1 != 0#u32)
+
 /-- [array_control_kernel::NormEdgeOutcome]
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 364:0-368:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 371:0-375:1
     Visibility: public -/
 @[discriminant isize]
 inductive NormEdgeOutcome where
@@ -833,7 +843,7 @@ inductive NormEdgeOutcome where
 | Scaled : NormEdgeOutcome
 
 /-- [array_control_kernel::norm_edge]:
-    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 374:0-387:1
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 381:0-394:1
     Visibility: public -/
 def norm_edge
   (flags : Array Std.U32 6#usize) (scale_is_infinite : Bool)

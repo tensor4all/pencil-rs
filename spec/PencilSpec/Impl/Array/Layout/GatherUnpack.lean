@@ -743,8 +743,8 @@ lemma writes_get {α : Type} (idx : ℕ → ℕ) (k : ℕ) (xs d : List α)
 /-- **`Collectives.Gather.unpackCoord`** for `gather` (`unpack_block`'s cursor). `unpack_block`
 starts the cursor at the box starts, the coordinates of entry `0`. From the coordinates of the
 first entry `i` of a run (a multiple of the first memory extent), `next_run` returns the
-coordinates of the next run's first entry `i + memExt 0`, wrapping to entry `0` at the end of an
-extra block, and `true` exactly then. The other entries of a run have the coordinates of its first
+coordinates of the next run's first entry `i + memExt 0` in a cursor of the same length, wrapping
+to entry `0` at the end of an extra block, and `true` exactly then. The other entries of a run have the coordinates of its first
 entry moved along the first memory axis, which `unpack_block` reaches through the offset step. -/
 theorem unpackCoord_final {n : ℕ} (L : Layout (n + 1))
     (coords starts extents axes : Slice Std.Usize)
@@ -756,7 +756,7 @@ theorem unpackCoord_final {n : ℕ} (L : Layout (n + 1))
     (hc : ∀ a : Fin (n + 1), (coords.val[a.val]!).val = unpackCoord L i a) :
     unpackCoord L 0 = L.lo ∧
     (∃ coords', next_run coords starts extents axes =
-        ok (decide ((i + L.memExt 0) % L.localLen = 0), coords') ∧
+        ok (decide ((i + L.memExt 0) % L.localLen = 0), coords') ∧ coords'.length = n + 1 ∧
       ∀ a : Fin (n + 1), (coords'.val[a.val]!).val =
         unpackCoord L ((i + L.memExt 0) % L.localLen) a) ∧
     ∀ j < L.memExt 0, unpackCoord L (i + j) =
@@ -767,7 +767,7 @@ theorem unpackCoord_final {n : ℕ} (L : Layout (n + 1))
     (next_run_spec L coords starts extents axes hcl hal hs hsl he hel ha hfit _
       (digit_lt L hpos i) (fun a => hc a))
   simp only at hb hc1
-  refine ⟨c1, ?_, fun a => ?_⟩
+  refine ⟨c1, ?_, hc1l, fun a => ?_⟩
   · rw [hok, hb, decide_eq_decide.2 (unpackCoord_wrap L hpos i hi)]
   · rw [hc1 a, unpackCoord_mod L hpos]
     simp only [unpackCoord]
