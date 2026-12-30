@@ -234,7 +234,7 @@ fn reference_region_offsets<const N: usize>(
     permutation: &AxisPermutation<N>,
     region: &[Range<usize>; N],
 ) -> Vec<usize> {
-    let spatial_len = region_spatial_len(region).expect("valid region");
+    let spatial_len = region_spatial_len(&axis_ranges(region)).expect("valid region");
     (0..spatial_len)
         .map(|linear| {
             let global = column_major_region_index(region, linear);
@@ -250,26 +250,67 @@ fn reference_region_offsets<const N: usize>(
         .collect()
 }
 
+/// A unit-test peer table: one segment and both regions per peer, in rank order.
+struct TestPeers<const N: usize> {
+    segments: Vec<PeerSegment>,
+    send: Vec<[AxisRange; N]>,
+    receive: Vec<[AxisRange; N]>,
+}
+
+impl<const N: usize> TestPeers<N> {
+    /// Peers in rank and coordinate order with prefix-sum displacements.
+    fn from_regions(
+        regions: impl IntoIterator<Item = ([Range<usize>; N], [Range<usize>; N])>,
+    ) -> Self {
+        let mut peers = Self {
+            segments: Vec::new(),
+            send: Vec::new(),
+            receive: Vec::new(),
+        };
+        let (mut send_displacement, mut receive_displacement) = (0, 0);
+        for (rank, (send, receive)) in regions.into_iter().enumerate() {
+            let (send, receive) = (axis_ranges(&send), axis_ranges(&receive));
+            let (send_len, receive_len) = (
+                region_spatial_len(&send).unwrap(),
+                region_spatial_len(&receive).unwrap(),
+            );
+            peers.segments.push(PeerSegment {
+                rank,
+                coordinate: rank,
+                send_len,
+                receive_len,
+                send_displacement,
+                receive_displacement,
+            });
+            peers.send.push(send);
+            peers.receive.push(receive);
+            send_displacement += send_len;
+            receive_displacement += receive_len;
+        }
+        peers
+    }
+}
+
+fn range_array<const N: usize>(region: &[AxisRange; N]) -> [Range<usize>; N] {
+    region.map(|range| range.start..range.end)
+}
+
 fn reference_transfer<const PACK: bool>(
-    peers: &[PeerMetadata<3>],
+    peers: &TestPeers<3>,
     layout: &LocalLayout<'_, 3>,
     extra_count: usize,
     input: &[u32],
     out_len: usize,
 ) -> Vec<u32> {
     let mut out = vec![0u32; out_len];
-    for peer in peers {
+    for (i, peer) in peers.segments.iter().enumerate() {
         let (len, disp, region) = if PACK {
-            (
-                peer.send_spatial_len,
-                peer.send_spatial_displacement,
-                &peer.send_region,
-            )
+            (peer.send_len, peer.send_displacement, &peers.send[i])
         } else {
             (
-                peer.receive_spatial_len,
-                peer.receive_spatial_displacement,
-                &peer.receive_region,
+                peer.receive_len,
+                peer.receive_displacement,
+                &peers.receive[i],
             )
         };
         if len == 0 {
@@ -279,7 +320,7 @@ fn reference_transfer<const PACK: bool>(
             layout.local_ranges,
             &layout.shape_memory,
             layout.permutation,
-            region,
+            &range_array(region),
         );
         for extra_linear in 0..extra_count {
             for (linear, &offset) in offsets.iter().enumerate() {
@@ -316,25 +357,9 @@ fn pack_and_unpack_match_elementwise_reference() {
         [1..3, 1..3, 4..4],
     ];
 
-    let (mut peers, mut send_disp, mut recv_disp) = (Vec::new(), 0usize, 0usize);
-    for (i, (sr, rr)) in send_regions.into_iter().zip(receive_regions).enumerate() {
-        let (sl, rl) = (
-            region_spatial_len(&sr).unwrap(),
-            region_spatial_len(&rr).unwrap(),
-        );
-        peers.push(PeerMetadata {
-            peer_rank: Count::try_from(i).unwrap(),
-            peer_coordinate: i,
-            send_region: sr,
-            receive_region: rr,
-            send_spatial_len: sl,
-            receive_spatial_len: rl,
-            send_spatial_displacement: send_disp,
-            receive_spatial_displacement: recv_disp,
-        });
-        send_disp += sl;
-        recv_disp += rl;
-    }
+    let peers = TestPeers::from_regions(send_regions.into_iter().zip(receive_regions));
+    let send_disp: usize = peers.segments.iter().map(|peer| peer.send_len).sum();
+    let recv_disp: usize = peers.segments.iter().map(|peer| peer.receive_len).sum();
 
     for permutation in all_permutations::<3>() {
         let layout = LocalLayout {
@@ -350,7 +375,8 @@ fn pack_and_unpack_match_elementwise_reference() {
             let expected_send =
                 reference_transfer::<true>(&peers, &layout, extra_count, &source, send_len);
             transfer_region_regions::<_, 3, true>(
-                &peers,
+                &peers.segments,
+                &peers.send,
                 None,
                 None,
                 &layout,
@@ -375,7 +401,8 @@ fn pack_and_unpack_match_elementwise_reference() {
                 storage.len(),
             );
             transfer_region_regions::<_, 3, false>(
-                &peers,
+                &peers.segments,
+                &peers.receive,
                 None,
                 None,
                 &layout,
@@ -405,16 +432,8 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
         for depth in [0, 1, 3, 4, 7, 8, 9] {
             let region = [3..10, 4..7, 2..2 + depth];
             let offsets = reference_region_offsets(&local, &shape, &perm, &region);
-            let peer = PeerMetadata {
-                peer_rank: 0,
-                peer_coordinate: 0,
-                send_region: region.clone(),
-                receive_region: region,
-                send_spatial_len: offsets.len(),
-                receive_spatial_len: offsets.len(),
-                send_spatial_displacement: 0,
-                receive_spatial_displacement: 0,
-            };
+            let peers = TestPeers::from_regions([(region.clone(), region)]);
+            assert_eq!(peers.segments[0].send_len, offsets.len());
             for batch in [0, 1, 3] {
                 let source: Vec<_> = (0..batch * len).collect();
                 let payload_len = batch * offsets.len();
@@ -433,10 +452,10 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                             }
                         }
                     }
-                    let peers = std::slice::from_ref(&peer);
                     let identity = [0, 1, 2];
                     transfer_region_regions::<_, 3, true>(
-                        peers,
+                        &peers.segments,
+                        &peers.send,
                         skip,
                         None,
                         &layout,
@@ -447,7 +466,8 @@ fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
                         &mut Serial,
                     );
                     transfer_region_regions::<_, 3, false>(
-                        peers,
+                        &peers.segments,
+                        &peers.receive,
                         skip,
                         None,
                         &layout,
@@ -508,9 +528,9 @@ fn self_region_copy_matches_elementwise_reference() {
                     }
                 }
                 copy_self_region_regions(
-                    (&src_layout, &region),
+                    (&src_layout, &axis_ranges(&region)),
                     &source,
-                    (&dst_layout, &region),
+                    (&dst_layout, &axis_ranges(&region)),
                     &mut destination,
                     extra_count,
                     &mut Serial,
@@ -543,20 +563,13 @@ fn region_walk_wraps_length_one_axis_without_overflow() {
     // `huge`. Advancing across that axis adds to `huge - 2`.
     let start = huge - 2;
     let region = [start..huge, 0..1, 0..1];
-    let peer = PeerMetadata {
-        peer_rank: Count::try_from(0).expect("peer rank fits an MPI count"),
-        peer_coordinate: 0,
-        send_region: region.clone(),
-        receive_region: region,
-        send_spatial_len: 2,
-        receive_spatial_len: 2,
-        send_spatial_displacement: 0,
-        receive_spatial_displacement: 0,
-    };
+    let peers = TestPeers::from_regions([(region.clone(), region)]);
+    assert_eq!(peers.segments[0].send_len, 2);
     let storage = vec![(); huge];
     let mut send_buffer = vec![(); 2];
     transfer_region_regions::<_, 3, true>(
-        &[peer],
+        &peers.segments,
+        &peers.send,
         None,
         None,
         &layout,
@@ -568,51 +581,60 @@ fn region_walk_wraps_length_one_axis_without_overflow() {
     );
 }
 
-/// One-dimensional peers whose send and receive segments are identical.
+/// Peers whose send and receive segments are identical, in rank and coordinate order.
 /// Each tuple is `(spatial_count, spatial_displacement)`.
-#[allow(clippy::single_range_in_vec_init)]
-fn count_test_peers(segments: &[(usize, usize)]) -> Vec<PeerMetadata<1>> {
+fn count_test_peers(segments: &[(usize, usize)]) -> Vec<PeerSegment> {
     segments
         .iter()
         .enumerate()
-        .map(|(index, &(count, displacement))| PeerMetadata {
-            peer_rank: Count::try_from(index).unwrap(),
-            peer_coordinate: index,
-            send_region: [0..count],
-            receive_region: [0..count],
-            send_spatial_len: count,
-            receive_spatial_len: count,
-            send_spatial_displacement: displacement,
-            receive_spatial_displacement: displacement,
+        .map(|(index, &(count, displacement))| PeerSegment {
+            rank: index,
+            coordinate: index,
+            send_len: count,
+            receive_len: count,
+            send_displacement: displacement,
+            receive_displacement: displacement,
         })
         .collect()
 }
 
 /// Keeps the boundary value on one direction and zeroes the other.
-#[allow(clippy::single_range_in_vec_init)]
-fn zero_direction(peers: &mut [PeerMetadata<1>], send_side: bool) {
+fn zero_direction(peers: &mut [PeerSegment], send_side: bool) {
     for peer in peers {
         if send_side {
-            peer.receive_region = [0..0];
-            peer.receive_spatial_len = 0;
-            peer.receive_spatial_displacement = 0;
+            peer.receive_len = 0;
+            peer.receive_displacement = 0;
         } else {
-            peer.send_region = [0..0];
-            peer.send_spatial_len = 0;
-            peer.send_spatial_displacement = 0;
+            peer.send_len = 0;
+            peer.send_displacement = 0;
         }
     }
 }
 
-/// Runs `prepare_exchange_counts` into fresh storage.
-fn prepare_counts<const N: usize>(
-    peers: &[PeerMetadata<N>],
+/// Runs `prepare_exchange_counts` into fresh storage after the requirements, with the last peer
+/// as the self peer and the requirements as the storage lengths.
+fn prepare_counts(
+    peers: &[PeerSegment],
     batch: usize,
     coordinate_extent: usize,
     mode: CommunicationMode,
 ) -> Result<ExchangeCounts, TransposeError> {
+    let requirements = workspace_requirements_for_peers(peers, batch, mode)?;
+    let key = ExchangeKey {
+        extra_count: batch,
+        source_len: requirements.send_len,
+        destination_len: requirements.receive_len,
+    };
     let mut counts = ExchangeCounts::default();
-    prepare_exchange_counts(peers, batch, coordinate_extent, mode, None, &mut counts)?;
+    prepare_exchange_counts(
+        peers,
+        key,
+        coordinate_extent,
+        mode,
+        peers.len() - 1,
+        requirements,
+        &mut counts,
+    )?;
     Ok(counts)
 }
 
@@ -630,8 +652,8 @@ fn both_modes() -> [CommunicationMode; 2] {
     ]
 }
 
-fn assert_requirements<const N: usize>(
-    peers: &[PeerMetadata<N>],
+fn assert_requirements(
+    peers: &[PeerSegment],
     batch: usize,
     mode: CommunicationMode,
     expected: Result<(usize, usize), TransposeError>,
@@ -645,8 +667,8 @@ fn assert_requirements<const N: usize>(
     );
 }
 
-fn assert_prepared_err<const N: usize>(
-    peers: &[PeerMetadata<N>],
+fn assert_prepared_err(
+    peers: &[PeerSegment],
     batch: usize,
     coordinate_extent: usize,
     mode: CommunicationMode,
@@ -658,28 +680,27 @@ fn assert_prepared_err<const N: usize>(
     );
 }
 
+/// Alltoallv moves the self peer's data by the direct copy, so its counts end zeroed.
 fn assert_exchange_mode(
     counts: &ExchangeCounts,
     mode: CommunicationMode,
     expected_counts: &[usize],
     expected_disps: &[usize],
 ) {
-    assert_eq!(counts.send_counts, count_values(expected_counts));
-    assert_eq!(counts.receive_counts, count_values(expected_counts));
+    let mut expected = count_values(expected_counts);
     let disps = if mode == CommunicationMode::AllToAllv {
+        *expected.last_mut().unwrap() = 0;
         count_values(expected_disps)
     } else {
         Vec::new()
     };
+    assert_eq!(counts.send_counts, expected);
+    assert_eq!(counts.receive_counts, expected);
     assert_eq!(counts.send_displacements, disps);
     assert_eq!(counts.receive_displacements, disps);
 }
 
-fn assert_count_overflow<const N: usize>(
-    peers: &[PeerMetadata<N>],
-    batch: usize,
-    mode: CommunicationMode,
-) {
+fn assert_count_overflow(peers: &[PeerSegment], batch: usize, mode: CommunicationMode) {
     assert_requirements(peers, batch, mode, Err(TransposeError::CountOverflow));
     assert_prepared_err(
         peers,
@@ -706,22 +727,37 @@ fn count_limits_accept_issue_peer_sizes() {
 fn reused_exchange_counts_hold_only_the_latest_exchange() {
     let mut counts = ExchangeCounts::default();
     let peers = count_test_peers(&[(2, 0), (3, 2)]);
+    let requirements = TransposeWorkspaceRequirements {
+        send_len: 5,
+        receive_len: 5,
+    };
+    let key = |len| ExchangeKey {
+        extra_count: 1,
+        source_len: len,
+        destination_len: len,
+    };
     prepare_exchange_counts(
         &peers,
-        1,
+        key(5),
         2,
         CommunicationMode::AllToAllv,
-        None,
+        1,
+        requirements,
         &mut counts,
     )
     .unwrap();
     let peers = count_test_peers(&[(4, 0)]);
+    let requirements = TransposeWorkspaceRequirements {
+        send_len: 4,
+        receive_len: 4,
+    };
     prepare_exchange_counts(
         &peers,
-        1,
+        key(4),
         1,
         CommunicationMode::PointToPoint,
-        None,
+        0,
+        requirements,
         &mut counts,
     )
     .unwrap();
@@ -760,8 +796,7 @@ fn count_limits_bound_peer_counts_and_arithmetic() {
         let peers = count_test_peers(&[(maximum, 0)]);
         assert_requirements(&peers, 1, mode, Ok((maximum, maximum)));
         let prepared = prepare_counts(&peers, 1, peers.len(), mode).unwrap();
-        assert_eq!(prepared.send_counts, count_values(&[maximum]));
-        assert_eq!(prepared.receive_counts, count_values(&[maximum]));
+        assert_exchange_mode(&prepared, mode, &[maximum], &[0]);
     }
 
     let overflow_cases: &[(&[(usize, usize)], usize)] = &[
@@ -824,10 +859,10 @@ fn count_limits_check_send_and_receive_independently() {
 #[test]
 fn count_limits_reject_invalid_peer_indices() {
     for mode in both_modes() {
-        for (rank, coord) in [(-1, 0), (1, 0), (0, 1)] {
+        for (rank, coord) in [(usize::MAX, 0), (1, 0), (0, 1)] {
             let mut peers = count_test_peers(&[(1, 0)]);
-            peers[0].peer_rank = rank;
-            peers[0].peer_coordinate = coord;
+            peers[0].rank = rank;
+            peers[0].coordinate = coord;
             assert_requirements(&peers, 1, mode, Ok((1, 1)));
             assert_prepared_err(&peers, 1, 1, mode, TransposeError::PreparationFailed);
         }
@@ -836,50 +871,55 @@ fn count_limits_reject_invalid_peer_indices() {
 
 #[test]
 fn checked_count_and_partition_count_boundaries() {
+    use TransposeError::{CountOverflow, PreparationFailed};
     let maximum = usize::try_from(Count::MAX).unwrap();
     let above_maximum = maximum + 1;
 
     for mode in both_modes() {
-        let wide = |ok: Count| {
+        // Only Alltoallv passes the displacement to MPI.
+        let wide = |ok| {
             if mode == CommunicationMode::AllToAllv {
-                Err(TransposeError::CountOverflow)
+                Err(CountOverflow)
             } else {
-                Ok(ok)
+                ok
             }
         };
-        assert_eq!(checked_count(maximum, 0, mode), Ok(Count::MAX));
+        let requirements = |segments: &[(usize, usize)]| {
+            workspace_requirements_for_peers(&count_test_peers(segments), 1, mode)
+                .map(|req| (req.send_len, req.receive_len))
+        };
+        assert_eq!(requirements(&[(maximum, 0)]), Ok((maximum, maximum)));
+        assert_eq!(requirements(&[(above_maximum, 0)]), Err(CountOverflow));
+        assert_eq!(requirements(&[(0, above_maximum)]), wide(Ok((0, 0))));
+        assert_eq!(requirements(&[(1, usize::MAX)]), Err(CountOverflow));
         assert_eq!(
-            checked_count(above_maximum, 0, mode),
-            Err(TransposeError::CountOverflow)
-        );
-        assert_eq!(checked_count(0, above_maximum, mode), wide(0));
-        assert_eq!(
-            checked_count(1, usize::MAX, mode),
-            Err(TransposeError::CountOverflow)
+            requirements(&[(1, 0), (maximum, 1)]),
+            Ok((above_maximum, above_maximum))
         );
 
-        for (count, disp, limit, want) in [
-            (maximum, 0, maximum, Ok(Count::MAX)),
-            (1, maximum, above_maximum, Ok(1)),
-            (1, maximum, maximum, Err(TransposeError::PreparationFailed)),
-            (0, maximum, maximum, Ok(0)),
+        // Each partition must end inside the requirements, which sum the counts.
+        let prepared = |segments: &[(usize, usize)]| {
+            let peers = count_test_peers(segments);
+            prepare_counts(&peers, 1, peers.len(), mode).map(|_| ())
+        };
+        for (segments, want) in [
+            (&[(maximum, 0)][..], Ok(())),
+            (&[(1, 0), (maximum, 1)], Ok(())),
+            (&[(1, 0), (maximum, 2)], Err(PreparationFailed)),
+            (&[(1, 1)], Err(PreparationFailed)),
+            (&[(0, 0)], Ok(())),
+            (&[(0, maximum)], Err(PreparationFailed)),
             (
-                0,
-                maximum,
-                maximum - 1,
-                Err(TransposeError::PreparationFailed),
+                &[(0, above_maximum)],
+                if mode == CommunicationMode::AllToAllv {
+                    Err(CountOverflow)
+                } else {
+                    Err(PreparationFailed)
+                },
             ),
-            (1, above_maximum, maximum + 2, wide(1)),
-            (
-                1,
-                usize::MAX,
-                usize::MAX,
-                Err(TransposeError::CountOverflow),
-            ),
-            (0, usize::MAX, usize::MAX, wide(0)),
-            (0, 0, 0, Ok(0)),
+            (&[(1, usize::MAX)], Err(CountOverflow)),
         ] {
-            assert_eq!(checked_partition_count(count, disp, limit, mode), want);
+            assert_eq!(prepared(segments), want, "{segments:?}");
         }
     }
 }
@@ -896,7 +936,7 @@ fn make_3d_walk(
         permutation: perm,
         local_len: shape.iter().product(),
     };
-    region_walk(&layout, region).unwrap()
+    region_walk(&layout, &axis_ranges(region)).unwrap()
 }
 
 #[test]
@@ -908,7 +948,7 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
     let region = [5..22, 6..23, 3..20]; // extents [17, 17, 17] (> RECURSION_BASE=16)
     let local_shape_logical = [20usize, 19, 18];
     let local_len: usize = local_shape_logical.iter().product();
-    let region_len = region_spatial_len(&region).unwrap();
+    let region_len = region_spatial_len(&axis_ranges(&region)).unwrap();
 
     for src_perm in &perms {
         let src_mem = src_perm.permute(local_shape_logical);
@@ -1000,7 +1040,7 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
             permutation: &p2_id,
             local_len: 19 * 23,
         },
-        &r2,
+        &axis_ranges(&r2),
     )
     .unwrap();
     let w2_tr = region_walk(
@@ -1010,7 +1050,7 @@ fn copy_2d_oblivious_recursive_extents_match_reference() {
             permutation: &p2_tr,
             local_len: 19 * 23,
         },
-        &r2,
+        &axis_ranges(&r2),
     )
     .unwrap();
     let src2: Vec<usize> = (1..=19 * 23).collect();
@@ -1090,53 +1130,40 @@ fn distributed_oblivious_copies_use_copy_not_clone_from() {
 fn exchange_counts_reset_invalidates_cached_key() {
     let mut counts = ExchangeCounts::default();
     let peers = count_test_peers(&[(2, 0), (3, 2)]);
-    prepare_exchange_counts(
-        &peers,
-        2,
-        2,
-        CommunicationMode::AllToAllv,
-        None,
-        &mut counts,
-    )
-    .unwrap();
-    let prior_send = counts.send_counts.clone();
-    let prior_receive = counts.receive_counts.clone();
-    let cached_key = ValidatedExchangeKey {
+    let requirements = TransposeWorkspaceRequirements {
+        send_len: 10,
+        receive_len: 10,
+    };
+    let key = ExchangeKey {
         extra_count: 2,
         source_len: 10,
         destination_len: 10,
     };
-    counts.validated = Some(cached_key);
+    prepare_exchange_counts(
+        &peers,
+        key,
+        2,
+        CommunicationMode::AllToAllv,
+        1,
+        requirements,
+        &mut counts,
+    )
+    .unwrap();
+    counts.validated = Some(key);
 
-    // Pre-reset failure (overflow in workspace_requirements_for_peers) leaves prior
-    // counts and validated key intact.
-    assert!(
+    // A failure after the reset (peer coordinate 1 >= coordinate_extent 1) must
+    // clear `validated` automatically without requiring a manual reset.
+    assert_eq!(
         prepare_exchange_counts(
             &peers,
-            usize::MAX,
-            2,
-            CommunicationMode::AllToAllv,
-            None,
-            &mut counts,
-        )
-        .is_err()
-    );
-    assert_eq!(counts.validated, Some(cached_key));
-    assert_eq!(counts.send_counts, prior_send);
-    assert_eq!(counts.receive_counts, prior_receive);
-
-    // Post-reset failure (peer coordinate 1 >= coordinate_extent 1) must clear
-    // `validated` automatically without requiring a manual reset.
-    assert!(
-        prepare_exchange_counts(
-            &peers,
-            2,
+            key,
             1,
             CommunicationMode::AllToAllv,
-            None,
-            &mut counts
-        )
-        .is_err()
+            1,
+            requirements,
+            &mut counts,
+        ),
+        Err(TransposeError::PreparationFailed)
     );
     assert_eq!(counts.validated, None);
 }
@@ -1158,7 +1185,7 @@ fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
             permutation: p_src,
             local_len: src_len,
         };
-        let w_src_logical = region_walk(&src_layout, &region).unwrap();
+        let w_src_logical = region_walk(&src_layout, &axis_ranges(&region)).unwrap();
         for p_dst in &perms {
             let dst_layout = LocalLayout {
                 local_ranges: &dst_ranges,
@@ -1166,13 +1193,15 @@ fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
                 permutation: p_dst,
                 local_len: dst_len,
             };
-            let w_dst_logical = region_walk(&dst_layout, &region).unwrap();
+            let w_dst_logical = region_walk(&dst_layout, &axis_ranges(&region)).unwrap();
             let mut expected = vec![0usize; dst_len];
             copy_region_between(&w_src_logical, &w_dst_logical, &src_data, &mut expected);
 
             let wire_perm = choose_wire_permutation(p_src, p_dst);
-            let w_src = permuted_region_walk(&src_layout, &region, &wire_perm).unwrap();
-            let w_dst = permuted_region_walk(&dst_layout, &region, &wire_perm).unwrap();
+            let w_src =
+                permuted_region_walk(&src_layout, &axis_ranges(&region), &wire_perm).unwrap();
+            let w_dst =
+                permuted_region_walk(&dst_layout, &axis_ranges(&region), &wire_perm).unwrap();
             assert!(
                 w_src.run_stride == 1 || w_dst.run_stride == 1,
                 "expected contiguous pack or unpack for {:?} -> {:?}",
@@ -1190,6 +1219,407 @@ fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
                 p_src.axes(),
                 p_dst.axes()
             );
+        }
+    }
+}
+
+/// The execution descriptor of the iterator chain that `execute_descriptor_word` replaced: the
+/// head words, the plan descriptor, each extra shape with its rank, the element size and
+/// alignment, then each type name's byte length and bytes packed eight per little-endian word.
+fn reference_execute_descriptor(
+    operation: u64,
+    (n, m): (usize, usize),
+    plan: &[u64],
+    extras: [&[usize]; 2],
+    (size, align): (usize, usize),
+    names: [&str; 2],
+) -> Vec<u64> {
+    let mut words = vec![DESCRIPTOR_SCHEMA, operation, n as u64, m as u64];
+    words.extend_from_slice(plan);
+    for extra in extras {
+        words.push(extra.len() as u64);
+        words.extend(extra.iter().map(|&extent| extent as u64));
+    }
+    words.extend([size as u64, align as u64]);
+    for name in names {
+        words.push(name.len() as u64);
+        words.extend(name.as_bytes().chunks(8).map(|bytes| {
+            let mut word = [0; 8];
+            word[..bytes.len()].copy_from_slice(bytes);
+            u64::from_le_bytes(word)
+        }));
+    }
+    words
+}
+
+#[test]
+fn execute_descriptor_words_match_the_reference_layout() {
+    let plan: Vec<u64> = (100..130).collect();
+    let names = [
+        "",
+        "u8",
+        "f64sssss",
+        "num_complex::Complex<f64>",
+        "a::b::C<0123456789abcdef>",
+    ];
+    for plan in [&plan[..0], &plan[..1], &plan[..]] {
+        for extras in [
+            [&[][..], &[][..]],
+            [&[3, 4][..], &[5][..]],
+            [&[7; 9][..], &[0][..]],
+        ] {
+            for element in names {
+                for output in names {
+                    let len = transpose_kernel::execute_descriptor_len(
+                        plan.len(),
+                        extras[0].len(),
+                        extras[1].len(),
+                        element.len(),
+                        output.len(),
+                    );
+                    let words: Vec<u64> = (0..len)
+                        .map(|index| {
+                            transpose_kernel::execute_descriptor_word(
+                                index,
+                                0x10004,
+                                3,
+                                2,
+                                plan,
+                                extras[0],
+                                extras[1],
+                                16,
+                                8,
+                                element.as_bytes(),
+                                output.as_bytes(),
+                            )
+                        })
+                        .collect();
+                    let expected = reference_execute_descriptor(
+                        0x10004,
+                        (3, 2),
+                        plan,
+                        extras,
+                        (16, 8),
+                        [element, output],
+                    );
+                    assert_eq!(words, expected, "{element:?} {output:?} {extras:?}");
+                    assert_eq!(
+                        transpose_kernel::execute_header(0x10004, 3, 2, len),
+                        [DESCRIPTOR_SCHEMA, 0x10004, 3, 2, expected.len() as u64]
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Two-dimensional plans over every rank of the world, decomposing axis 0 into axis 1.
+fn world_plans(
+    world: &mpi::topology::SimpleCommunicator,
+) -> ([Arc<Pencil<2, 1>>; 2], [TransposePlanCore<2, 1>; 2]) {
+    let topology = crate::MpiTopology::<1>::new(world, [world.size() as usize]).unwrap();
+    let source = Pencil::new(Arc::clone(&topology), [6, 8], [0]).unwrap();
+    let destination = Pencil::new(topology, [6, 8], [1]).unwrap();
+    let core =
+        |mode| TransposePlanCore::new(Arc::clone(&source), Arc::clone(&destination), mode).unwrap();
+    let cores = [
+        core(CommunicationMode::AllToAllv),
+        core(CommunicationMode::PointToPoint),
+    ];
+    ([source, destination], cores)
+}
+
+fn cached_key<const N: usize, const M: usize>(
+    core: &TransposePlanCore<N, M>,
+) -> Option<ExchangeKey> {
+    core.counts.lock().unwrap().validated
+}
+
+/// Each peer's send and receive counts for `extra` elements per point; Alltoallv zeroes the self
+/// counts.
+fn assert_counts(core: &TransposePlanCore<2, 1>, counts: &ExchangeCounts, extra: usize) {
+    let self_rank = core.segments[core.self_peer_index].rank;
+    for peer in &core.segments {
+        let zeroed = core.mode == CommunicationMode::AllToAllv && peer.rank == self_rank;
+        let scaled = |len: usize| if zeroed { 0 } else { (len * extra) as Count };
+        assert_eq!(counts.send_counts[peer.rank], scaled(peer.send_len));
+        assert_eq!(counts.receive_counts[peer.rank], scaled(peer.receive_len));
+    }
+}
+
+/// `prepare_common` on one plan: exact requirements and per-rank counts, the workspace check, a
+/// cache hit, and the cached key after hits, early errors and errors after the reset.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn prepare_common_counts_checks_and_cache() {
+    let universe = mpi::initialize().unwrap();
+    let ([source, destination], cores) = world_plans(&universe.world());
+    for mut core in cores {
+        let check = core.mode == CommunicationMode::AllToAllv;
+        let extra = ExtraShape::new([3]).unwrap();
+        let (src, dst) = (source.local_len() * 3, destination.local_len() * 3);
+        let key = ExchangeKey {
+            extra_count: 3,
+            source_len: src,
+            destination_len: dst,
+        };
+        let full = TransposeWorkspace::from_vecs(vec![0u8; src], vec![0u8; dst]);
+        assert_eq!(cached_key(&core), None);
+        {
+            let prepared = core.prepare_common(&extra, src, dst, &full).unwrap();
+            assert_eq!(
+                (
+                    prepared.requirements.send_len,
+                    prepared.requirements.receive_len
+                ),
+                (src, dst)
+            );
+            let counts = &prepared.counts;
+            assert_counts(&core, counts, 3);
+            for peer in &core.segments {
+                if check {
+                    assert_eq!(
+                        counts.send_displacements[peer.rank],
+                        (peer.send_displacement * 3) as Count
+                    );
+                    assert_eq!(
+                        counts.receive_displacements[peer.rank],
+                        (peer.receive_displacement * 3) as Count
+                    );
+                } else {
+                    assert!(counts.send_displacements.is_empty());
+                }
+            }
+        }
+        assert_eq!(cached_key(&core), Some(key));
+
+        // A hit checks only the workspace and keeps the key, also when the workspace is short.
+        let short = |send: usize, receive: usize| {
+            TransposeWorkspace::from_vecs(vec![0u8; send], vec![0u8; receive])
+        };
+        let too_small = |send_len, receive_len| TransposeError::WorkspaceTooSmall {
+            send_required: src,
+            send_len,
+            receive_required: dst,
+            receive_len,
+        };
+        assert!(core.prepare_common(&extra, src, dst, &full).is_ok());
+        if src > 0 {
+            let err = core
+                .prepare_common(&extra, src, dst, &short(src - 1, dst))
+                .unwrap_err();
+            assert_eq!(err, too_small(src - 1, dst));
+        }
+        if dst > 0 {
+            let err = core
+                .prepare_common(&extra, src, dst, &short(src, dst - 1))
+                .unwrap_err();
+            assert_eq!(err, too_small(src, dst - 1));
+        }
+        assert_eq!(cached_key(&core), Some(key));
+
+        // A miss whose workspace check fails keeps the key.
+        let two = ExtraShape::new([2]).unwrap();
+        let (src2, dst2) = (source.local_len() * 2, destination.local_len() * 2);
+        if src2 > 0 {
+            let err = core
+                .prepare_common(&two, src2, dst2, &short(src2 - 1, dst2))
+                .unwrap_err();
+            assert!(matches!(err, TransposeError::WorkspaceTooSmall { .. }));
+        }
+        assert_eq!(cached_key(&core), Some(key));
+
+        // A miss whose counts overflow fails before the reset and keeps the key and the counts.
+        let vectors = |core: &TransposePlanCore<2, 1>| {
+            let counts = core.counts.lock().unwrap();
+            [
+                counts.send_counts.clone(),
+                counts.receive_counts.clone(),
+                counts.send_displacements.clone(),
+                counts.receive_displacements.clone(),
+            ]
+        };
+        let before = vectors(&core);
+        let huge = ExtraShape::new([usize::MAX]).unwrap();
+        assert_eq!(
+            core.prepare_common(&huge, src, dst, &full).unwrap_err(),
+            TransposeError::CountOverflow
+        );
+        assert_eq!(cached_key(&core), Some(key));
+        assert_eq!(vectors(&core), before);
+
+        // Storage lengths that are not the requirements fail after the reset, which clears the key.
+        let wide = short(src + 3, dst);
+        assert_eq!(
+            core.prepare_common(&extra, src + 3, dst, &wide)
+                .unwrap_err(),
+            TransposeError::PreparationFailed
+        );
+        assert_eq!(cached_key(&core), None);
+
+        // Two peers on one rank make a count vector miss a rank.
+        if core.segments.len() > 1 {
+            let saved = core.segments[1].rank;
+            core.segments[1].rank = core.segments[0].rank;
+            assert_eq!(
+                core.prepare_common(&extra, src, dst, &full).unwrap_err(),
+                TransposeError::PreparationFailed
+            );
+            core.segments[1].rank = saved;
+        }
+        // A send region outside the local box fails the region check.
+        let saved = core.regions[0];
+        let width = source.global_shape()[0];
+        core.regions[0] = saved.map(|range| AxisRange {
+            start: range.start + width,
+            end: range.end + width,
+        });
+        if core.segments[0].send_len > 0 {
+            assert_eq!(
+                core.prepare_common(&extra, src, dst, &full).unwrap_err(),
+                TransposeError::PreparationFailed
+            );
+            assert_eq!(cached_key(&core), None);
+        }
+        core.regions[0] = saved;
+        assert!(core.prepare_common(&extra, src, dst, &full).is_ok());
+        assert_eq!(cached_key(&core), Some(key));
+    }
+}
+
+/// `prepare_execution`: the source layout, the destination layout and the extra shapes are
+/// checked in that order before `prepare_common`.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn prepare_execution_checks_layouts_in_order() {
+    let universe = mpi::initialize().unwrap();
+    let ([source, destination], cores) = world_plans(&universe.world());
+    let extra = ExtraShape::new([2]).unwrap();
+    let wide = ExtraShape::new([2, 1]).unwrap();
+    let array = |pencil: &Arc<Pencil<2, 1>>, extra: &ExtraShape| {
+        crate::PencilArray::from_elem(Arc::clone(pencil), extra.clone(), 0u8).unwrap()
+    };
+    for core in cores {
+        let req = core.workspace_requirements(&extra).unwrap();
+        let ws = TransposeWorkspace::from_vecs(vec![0u8; req.send_len], vec![0u8; req.receive_len]);
+        let (src, mut dst) = (array(&source, &extra), array(&destination, &extra));
+        let (mut wrong_src, wrong_dst) = (array(&destination, &extra), array(&source, &extra));
+        let run = |s: &crate::PencilArray<u8, 2, 1>, d: &mut crate::PencilArray<u8, 2, 1>| {
+            core.prepare_execution(&s.view(), &d.view_mut(), &ws)
+                .map(|prepared| prepared.requirements)
+        };
+        assert_eq!(run(&src, &mut dst), Ok(req));
+        assert_eq!(
+            run(&wrong_src, &mut dst),
+            Err(TransposeError::SourceLayoutMismatch)
+        );
+        let mut wrong = wrong_dst;
+        assert_eq!(
+            run(&src, &mut wrong),
+            Err(TransposeError::DestinationLayoutMismatch)
+        );
+        assert_eq!(
+            run(&wrong_src, &mut wrong),
+            Err(TransposeError::SourceLayoutMismatch)
+        );
+        let mut wide_dst = array(&destination, &wide);
+        assert_eq!(
+            run(&src, &mut wide_dst),
+            Err(TransposeError::ExtraShapeMismatch)
+        );
+        wrong_src = array(&destination, &wide);
+        assert_eq!(
+            run(&wrong_src, &mut wide_dst),
+            Err(TransposeError::SourceLayoutMismatch)
+        );
+        let empty = TransposeWorkspace::<u8>::from_vecs(Vec::new(), Vec::new());
+        let result = core
+            .prepare_execution(&src.view(), &dst.view_mut(), &empty)
+            .map(|prepared| prepared.requirements);
+        if req.send_len + req.receive_len > 0 {
+            assert!(matches!(
+                result,
+                Err(TransposeError::WorkspaceTooSmall { .. })
+            ));
+        }
+        // Another extra shape misses the cached key and refills the counts.
+        let three = ExtraShape::new([3]).unwrap();
+        let req3 = core.workspace_requirements(&three).unwrap();
+        let ws3 =
+            TransposeWorkspace::from_vecs(vec![0u8; req3.send_len], vec![0u8; req3.receive_len]);
+        let (src3, mut dst3) = (array(&source, &three), array(&destination, &three));
+        let prepared = core
+            .prepare_execution(&src3.view(), &dst3.view_mut(), &ws3)
+            .unwrap();
+        assert_eq!(prepared.requirements, req3);
+        assert_counts(&core, &prepared.counts, 3);
+    }
+}
+
+/// `prepare_in_place`: a poisoned array, then the active layout, then the registered
+/// destination, before `prepare_common` on both layouts' storage lengths.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn prepare_in_place_checks_state_and_layouts() {
+    let universe = mpi::initialize().unwrap();
+    let ([source, destination], cores) = world_plans(&universe.world());
+    let extra = ExtraShape::new([2]).unwrap();
+    let many = |pencils: Vec<&Arc<Pencil<2, 1>>>, active| {
+        let pencils: Vec<_> = pencils.into_iter().map(Arc::clone).collect();
+        ManyPencilArray::from_elem(pencils, active, extra.clone(), 0u8).unwrap()
+    };
+    for core in cores {
+        let req = core.workspace_requirements(&extra).unwrap();
+        let ws = TransposeWorkspace::from_vecs(vec![0u8; req.send_len], vec![0u8; req.receive_len]);
+        let run = |array: &ManyPencilArray<u8, 2, 1>| {
+            core.prepare_in_place(array, &ws)
+                .map(|prepared| (prepared.destination_index, prepared.exchange.requirements))
+        };
+        assert_eq!(run(&many(vec![&source, &destination], 0)), Ok((1, req)));
+        assert_eq!(run(&many(vec![&destination, &source], 1)), Ok((0, req)));
+        assert_eq!(
+            run(&many(vec![&source, &destination], 1)),
+            Err(TransposeError::SourceLayoutMismatch)
+        );
+        assert_eq!(
+            run(&many(vec![&source], 0)),
+            Err(TransposeError::DestinationLayoutMismatch)
+        );
+        assert_eq!(
+            run(&many(vec![&destination], 0)),
+            Err(TransposeError::SourceLayoutMismatch)
+        );
+        let mut poisoned = many(vec![&source, &destination], 0);
+        // The write guard ends without a commit: the array stays poisoned.
+        let _ = poisoned.begin_in_place_write().unwrap();
+        assert_eq!(
+            run(&poisoned),
+            Err(TransposeError::Array(ArrayError::Poisoned))
+        );
+        // Another extra shape misses the cached key and refills the counts; the hit after it checks
+        // the workspace.
+        let three = ExtraShape::new([3]).unwrap();
+        let req3 = core.workspace_requirements(&three).unwrap();
+        let ws3 =
+            TransposeWorkspace::from_vecs(vec![0u8; req3.send_len], vec![0u8; req3.receive_len]);
+        let array3 = ManyPencilArray::from_elem(
+            vec![Arc::clone(&source), Arc::clone(&destination)],
+            0,
+            three,
+            0u8,
+        )
+        .unwrap();
+        {
+            let prepared = core.prepare_in_place(&array3, &ws3).unwrap();
+            assert_eq!(prepared.exchange.requirements, req3);
+            assert_counts(&core, &prepared.exchange.counts, 3);
+        }
+        let empty = TransposeWorkspace::<u8>::from_vecs(Vec::new(), Vec::new());
+        if req3.send_len + req3.receive_len > 0 {
+            assert!(matches!(
+                core.prepare_in_place(&array3, &empty).map(|_| ()),
+                Err(TransposeError::WorkspaceTooSmall { .. })
+            ));
         }
     }
 }
