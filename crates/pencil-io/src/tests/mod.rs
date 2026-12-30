@@ -1552,3 +1552,156 @@ fn mixed_zero_extra_branch_returns_extra_shape_mismatch_on_every_rank() {
     file.close().expect("close the zero-extra fixture");
     cleanup_owned_temp_dir(&world, &directory);
 }
+
+// #445 8f: the options descriptor of `agree_controls`. A descriptor of
+// 16 + 8 * extra + sum(16 + key + value) bytes is accepted up to 64 KiB.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_controls_sizes_validates_and_encodes_the_descriptor() {
+    use crate::options::{MpiIoMode, agree_controls};
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let hint = |key: &str, value: &str| (key.to_owned(), value.to_owned());
+    let words = |count: usize| vec![7u64; count];
+    let agree = |mode, hints: &[(String, String)], extra: &[u64]| {
+        agree_controls(&world, mode, hints, extra)
+    };
+    let size_limit = |result: Result<(), IoError>| matches!(result, Err(IoError::SizeLimit { what }) if what == "options descriptor");
+    let invalid = |result: Result<(), IoError>| {
+        matches!(
+            result,
+            Err(IoError::InvalidInput("invalid or duplicate MPI hint"))
+        )
+    };
+
+    let collective = MpiIoMode::Collective;
+    agree(collective, &[], &[]).unwrap();
+    agree(
+        collective,
+        &[hint("access", "read"), hint("striping_unit", "4096")],
+        &[3, 5],
+    )
+    .unwrap();
+    // Size boundaries at 65536: 16 + 8 * 8190, 16 + 8 * 8187 + (16 + 2 + 6) and
+    // 16 + 8 * 8175 + 5 * (16 + 2 + 6).
+    agree(collective, &[], &words(8190)).unwrap();
+    assert!(size_limit(agree(collective, &[], &words(8191))));
+    agree(collective, &[hint("kk", "vvvvvv")], &words(8187)).unwrap();
+    assert!(size_limit(agree(
+        collective,
+        &[hint("kk", "vvvvvvv")],
+        &words(8187)
+    )));
+    assert!(size_limit(agree(
+        collective,
+        &[hint("kkk", "vvvvvv")],
+        &words(8187)
+    )));
+    let hints: Vec<_> = (0..5).map(|i| hint(&format!("k{i}"), "vvvvvv")).collect();
+    agree(collective, &hints, &words(8175)).unwrap();
+    assert!(size_limit(agree(collective, &hints, &words(8176))));
+    // The size check precedes the hint check.
+    assert!(size_limit(agree(
+        collective,
+        &[hint("", "x")],
+        &words(8190)
+    )));
+    // Each hint is checked against the key before it.
+    assert!(invalid(agree(collective, &[hint("", "x")], &[])));
+    assert!(invalid(agree(
+        collective,
+        &[hint("a", "x"), hint("a", "y")],
+        &[]
+    )));
+    assert!(invalid(agree(
+        collective,
+        &[hint("b", "x"), hint("a", "y")],
+        &[]
+    )));
+    assert!(invalid(agree(
+        collective,
+        &[hint("a", "x"), hint("b", "y"), hint("c", "")],
+        &[]
+    )));
+    assert!(invalid(agree(
+        collective,
+        &[hint("a", "x"), hint("c", "y"), hint("b", "z")],
+        &[]
+    )));
+    agree(
+        collective,
+        &[hint("a", "x"), hint("b", "y"), hint("c", "z")],
+        &[],
+    )
+    .unwrap();
+
+    // Every field of the descriptor reaches the comparison.
+    if world.size() > 1 {
+        let first = world.rank() == 0;
+        let pick = |a: &str, b: &str| if first { a.to_owned() } else { b.to_owned() };
+        let mismatch = |result: Result<(), IoError>| {
+            every_rank(&world, || {
+                matches!(result, Err(IoError::CollectiveDescriptorMismatch))
+            })
+        };
+        let independent = MpiIoMode::Independent;
+        mismatch(agree(
+            if first { collective } else { independent },
+            &[],
+            &[],
+        ));
+        mismatch(agree(collective, &[], &[if first { 1 } else { 2 }]));
+        mismatch(agree(collective, &[], &[1, if first { 1 } else { 2 }]));
+        mismatch(agree(collective, &[], &[if first { 1 } else { 2 }, 1]));
+        mismatch(agree(
+            collective,
+            &[],
+            &[if first { 1 } else { 1 | 1 << 56 }],
+        ));
+        // The same bytes after the two leading words, as one hint or as three extra words: only
+        // the hint-count word tells them apart.
+        let as_words = [
+            7,
+            u64::from_le_bytes(*b"abcdefg\x01"),
+            u64::from_le_bytes([0, 0, 0, 0, 0, 0, 0, b'x']),
+        ];
+        mismatch(if first {
+            agree(collective, &[hint("abcdefg", "x")], &[])
+        } else {
+            agree(collective, &[], &as_words)
+        });
+        mismatch(agree(
+            collective,
+            &[(pick("ab", "ac"), "v".to_owned())],
+            &[],
+        ));
+        mismatch(agree(
+            collective,
+            &[("k".to_owned(), pick("read", "rite"))],
+            &[],
+        ));
+        mismatch(agree(
+            collective,
+            &[(pick("a", "abc"), pick("bcdef", "def"))],
+            &[],
+        ));
+        mismatch(agree(
+            collective,
+            &[hint("a", "x"), (pick("b", "c"), "y".to_owned())],
+            &[],
+        ));
+        mismatch(agree(
+            collective,
+            &[hint("a", "x"), ("b".to_owned(), pick("y", "z"))],
+            &[],
+        ));
+        let one: Vec<_> = if first {
+            vec![hint("a", "bcdefghij")]
+        } else {
+            vec![hint("a", "b")]
+        };
+        let pad = if first { 0 } else { 1 };
+        mismatch(agree(collective, &one, &words(pad)));
+        agree(collective, &[hint("a", "x"), hint("b", "y")], &[1, 2]).unwrap();
+    }
+}

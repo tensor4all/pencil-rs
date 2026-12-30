@@ -1028,6 +1028,124 @@ pub fn valid_mpi_hint_bytes(
         && (!has_prev || bytes_lex_lt(prev_key, key))
 }
 
+/// The key and value bytes of MPI hint `index`.
+pub trait OptionHints {
+    fn key(&self, index: usize) -> &[u8];
+    fn value(&self, index: usize) -> &[u8];
+}
+
+fn add_hint_sizes<H: OptionHints>(
+    base: usize,
+    hints: &H,
+    count: usize,
+) -> Result<usize, MpiProtocolKernelError> {
+    let mut size = base;
+    let mut index = 0;
+    while index < count {
+        size = options_descriptor_add_hint(size, hints.key(index).len(), hints.value(index).len())?;
+        index += 1;
+    }
+    Ok(size)
+}
+
+/// The options descriptor length: the base words, then each of `count` hints in order.
+pub fn options_descriptor_size<H: OptionHints>(
+    extra_len: usize,
+    hints: &H,
+    count: usize,
+) -> Result<usize, MpiProtocolKernelError> {
+    match options_descriptor_base_size(extra_len) {
+        Ok(base) => add_hint_sizes(base, hints, count),
+        Err(e) => Err(e),
+    }
+}
+
+// Callers keep `at + src.len() <= out.len()`. Copying through the checked
+// subslice lets the optimizer drop the per-byte bounds checks.
+fn put_bytes(out: &mut [u8], at: usize, src: &[u8]) -> usize {
+    let end = at + src.len();
+    let dst = &mut out[at..end];
+    let mut i = 0;
+    while i < src.len() {
+        dst[i] = src[i];
+        i += 1;
+    }
+    end
+}
+
+// `put_word` through a checked subslice, which lets the optimizer merge the
+// eight stores; callers keep `at + 8 <= out.len()`.
+fn put_word_at(out: &mut [u8], at: usize, value: u64) {
+    let word = value.to_le_bytes();
+    let dst = &mut out[at..at + 8];
+    dst[0] = word[0];
+    dst[1] = word[1];
+    dst[2] = word[2];
+    dst[3] = word[3];
+    dst[4] = word[4];
+    dst[5] = word[5];
+    dst[6] = word[6];
+    dst[7] = word[7];
+}
+
+fn put_extra_words(out: &mut [u8], at: usize, extra: &[u64]) -> usize {
+    let mut at = at;
+    let mut i = 0;
+    while i < extra.len() {
+        put_word_at(out, at, extra[i]);
+        at += 8;
+        i += 1;
+    }
+    at
+}
+
+// Checks each hint against the key before it, then writes its key length, key,
+// value length and value; stops at the first invalid hint.
+fn put_hints<H: OptionHints>(
+    out: &mut [u8],
+    at: usize,
+    hints: &H,
+    count: usize,
+    max_key: usize,
+    max_val: usize,
+) -> bool {
+    let mut at = at;
+    let mut index = 0;
+    while index < count {
+        let key = hints.key(index);
+        let value = hints.value(index);
+        let prev = if index > 0 { index - 1 } else { 0 };
+        if !valid_mpi_hint_bytes(key, value, max_key, max_val, index > 0, hints.key(prev)) {
+            return false;
+        }
+        put_word_at(out, at, key.len() as u64);
+        at = put_bytes(out, at + 8, key);
+        put_word_at(out, at, value.len() as u64);
+        at = put_bytes(out, at + 8, value);
+        index += 1;
+    }
+    true
+}
+
+/// Writes the options descriptor: the mode and hint-count words, the `extra` words, then each
+/// hint's key length, key, value length and value. Returns false at the first hint that fails
+/// `valid_mpi_hint_bytes` against the key before it. `out` has the length of
+/// `options_descriptor_size`.
+pub fn write_options_descriptor<H: OptionHints>(
+    out: &mut [u8],
+    mode: u64,
+    extra: &[u64],
+    hints: &H,
+    count: usize,
+    max_key: usize,
+    max_val: usize,
+) -> bool {
+    put_word_at(out, 0, mode);
+    put_word_at(out, 8, count as u64);
+    let at = put_extra_words(out, 16, extra);
+    put_hints(out, at, hints, count, max_key, max_val)
+}
+
 /// The length and NUL rules of a dataset name; the caller checks UTF-8.
 pub fn valid_named_key_structure(bytes: &[u8]) -> bool {
     !bytes.is_empty() && (bytes.len() as u64) <= MAX_NAME && !contains_nul_u8(bytes)

@@ -10,8 +10,8 @@ import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.Hdf5ControlsRefinement
 
 /-! Refinement of the MPI-IO option, named key, catalog length and failure status functions of
-`Impl.MpiProtocolKernel`, for both `usize` widths, to `Algorithm.Io.{IoControls,IoSession}` and
-`Spec.Io.IoSession`. Every kernel returns an outer `ok`. -/
+`Impl.MpiProtocolKernel`, for both `usize` widths, to `Algorithm.Io.{IoControls,IoSession,Agreement}`
+and `Spec.Io.IoSession`. Every kernel returns an outer `ok`. -/
 namespace PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement
 
 open Aeneas Aeneas.Std Result ControlFlow
@@ -51,104 +51,6 @@ theorem options_descriptor_add_hint_spec (current key_len val_len : Std.Usize) :
   have := usize_max_ge
   apply wp_spec_to_exists; unfold options_descriptor_add_hint maxOptionsDescriptorBytes
   simp only [hm]; step*; all_goals kernel_result_finish [resultVal]
-
-/-- The hint loop of `options.rs::agree_controls` after the base size. -/
-def hintSizes : Std.Usize → List (Std.Usize × Std.Usize) →
-    Result (core.result.Result Std.Usize MpiProtocolKernelError)
-  | size, [] => ok (.Ok size)
-  | size, (key_len, val_len) :: rest => do
-    let next ← options_descriptor_add_hint size key_len val_len
-    match next with
-    | .Ok next => hintSizes next rest
-    | .Err e => ok (.Err e)
-
-/-- Hand-written Lean mirror (F10) of the descriptor size loop of `options.rs::agree_controls`:
-the base kernel, then one hint kernel per hint. Kernel-level for the pending ledger rows
-`IoControls.optionsControlSize` and `Agreement.Controls.size`; not a refinement of the production
-wrapper. -/
-def descriptorSize (extra_len : Std.Usize) (hints : List (Std.Usize × Std.Usize)) :
-    Result (core.result.Result Std.Usize MpiProtocolKernelError) := do
-  let base ← options_descriptor_base_size extra_len
-  match base with
-  | .Ok base => hintSizes base hints
-  | .Err e => ok (.Err e)
-
-private theorem options_hintSizes_spec (size : Std.Usize) (hints : List (Std.Usize × Std.Usize))
-    (hsize : size.val ≤ maxOptionsDescriptorBytes) :
-    ∃ r, hintSizes size hints = ok r ∧
-      resultVal (·.val) r =
-        let total := size.val + (hints.map fun h => 16 + h.1.val + h.2.val).sum
-        if total ≤ maxOptionsDescriptorBytes then .Ok total else .Err .DescriptorSizeLimit := by
-  induction hints generalizing size with
-  | nil => exact ⟨.Ok size, rfl, by simp [hsize, resultVal]⟩
-  | cons h rest ih =>
-    obtain ⟨k, v⟩ := h
-    obtain ⟨r, hr, hrv⟩ := options_descriptor_add_hint_spec size k v
-    simp only [hintSizes, hr, bind_ok]
-    cases r with
-    | Ok next =>
-      have hle : size.val + 16 + k.val + v.val ≤ maxOptionsDescriptorBytes := by
-        by_contra hc; simp [hc, resultVal] at hrv
-      simp only [hle, ↓reduceIte, resultVal, core.result.Result.Ok.injEq] at hrv
-      obtain ⟨r', hr', hr'v⟩ := ih next (by omega)
-      refine ⟨r', hr', ?_⟩
-      rw [hr'v, hrv]
-      simp only [List.map_cons, List.sum_cons]
-      congr 1 <;> simp only [Nat.add_assoc]
-    | Err e =>
-      have hgt : ¬ size.val + 16 + k.val + v.val ≤ maxOptionsDescriptorBytes := by
-        intro hc; simp [hc, resultVal] at hrv
-      simp only [hgt, ↓reduceIte, resultVal, core.result.Result.Err.injEq] at hrv
-      refine ⟨.Err e, rfl, ?_⟩
-      simp only [List.map_cons, List.sum_cons, hrv]
-      split_ifs
-      · omega
-      · rfl
-
-/-- Kernel-level (F10): the mirror `descriptorSize`'s base and hint kernels bounded by
-`optionsDescriptorSize`, pending 8f. -/
-theorem descriptor_size_mirror_bounded (extra_len : Std.Usize)
-    (hints : List (Std.Usize × Std.Usize)) :
-    ∃ r, descriptorSize extra_len hints = ok r ∧
-      resultVal (·.val) r =
-        let size := optionsDescriptorSize extra_len.val (hints.map fun h => (h.1.val, h.2.val))
-        if size ≤ maxOptionsDescriptorBytes then .Ok size else .Err .DescriptorSizeLimit := by
-  obtain ⟨r, hr, hrv⟩ := options_descriptor_base_size_spec extra_len
-  simp only [descriptorSize, hr, bind_ok, optionsDescriptorSize, List.map_map]
-  cases r with
-  | Ok base =>
-    have hle : 16 + 8 * extra_len.val ≤ maxOptionsDescriptorBytes := by
-      by_contra hc; simp [hc, resultVal] at hrv
-    simp only [hle, ↓reduceIte, resultVal, core.result.Result.Ok.injEq] at hrv
-    obtain ⟨r', hr', hr'v⟩ := options_hintSizes_spec base hints (by omega)
-    exact ⟨r', hr', by rw [hr'v, hrv]; rfl⟩
-  | Err e =>
-    have hgt : ¬ 16 + 8 * extra_len.val ≤ maxOptionsDescriptorBytes := by
-      intro hc; simp [hc, resultVal] at hrv
-    simp only [hgt, ↓reduceIte, resultVal, core.result.Result.Err.injEq] at hrv
-    refine ⟨.Err e, rfl, ?_⟩
-    simp only [hrv]
-    split_ifs
-    · omega
-    · rfl
-
-/-- Kernel-level (F10): the mirror `descriptorSize` matches the pre-agreement model
-`optionsControlSize`, pending 8f. -/
-theorem descriptor_size_mirror_matches_preAgreement (extra_len : Std.Usize)
-    (hints : List (Std.Usize × Std.Usize)) :
-    ∃ r, descriptorSize extra_len hints = ok r ∧
-      resultVal (·.val) r =
-        match optionsControlSize extra_len.val (hints.map fun h => (h.1.val, h.2.val)) with
-        | some size => .Ok size
-        | none => .Err .DescriptorSizeLimit := by
-  obtain ⟨r, hr, hvalue⟩ := descriptor_size_mirror_bounded extra_len hints
-  refine ⟨r, hr, ?_⟩
-  rw [hvalue]
-  unfold optionsControlSize
-  rw [maxOptionsDescriptorBytes_eq_public]
-  dsimp only
-  let size := optionsDescriptorSize extra_len.val (hints.map fun h => (h.1.val, h.2.val))
-  by_cases fits : size ≤ PublicPerRankDescriptorMax <;> simp [size, fits]
 
 def prevBytes (has_prev : Bool) (prev_key : Slice Std.U8) : Option Bytes :=
   if has_prev then some (toBytes prev_key) else none
@@ -490,5 +392,578 @@ theorem valid_named_key_structure_checkName_final (key : String) (bytes : Slice 
   unfold PencilSpec.Algorithm.Io.NamedCollections.checkName
   rw [← hv]
   cases b <;> simp
+
+open PencilSpec.Algorithm.Io.Agreement (Controls le64 le64_length)
+
+/-! ## The options descriptor of `options.rs::agree_controls` -/
+
+/-- The `callback` glue: the `OptionHints` instance of `agree_controls` (`options.rs::HintBytes`)
+answers hint `i` with the key and value bytes of `hints[i]`. -/
+def HintBytes {H : Type} (inst : OptionHints H) (h : H) (hints : List (Bytes × Bytes)) : Prop :=
+  ∀ (i : Std.Usize) (hi : i.val < hints.length),
+    (∃ s, inst.key h i = ok s ∧ toBytes s = (hints[i.val]'hi).1) ∧
+    (∃ s, inst.value h i = ok s ∧ toBytes s = (hints[i.val]'hi).2)
+
+private def hintsTotal (hints : List (Bytes × Bytes)) : ℕ :=
+  (hints.map fun x => 16 + x.1.length + x.2.length).sum
+
+private def sizeOutcome (total : ℕ) : core.result.Result ℕ MpiProtocolKernelError :=
+  if total ≤ maxOptionsDescriptorBytes then .Ok total else .Err .DescriptorSizeLimit
+
+private theorem hintsTotal_drop (hints : List (Bytes × Bytes)) (i : ℕ) (hi : i < hints.length) :
+    hintsTotal (hints.drop i) =
+      16 + (hints[i]'hi).1.length + (hints[i]'hi).2.length + hintsTotal (hints.drop (i + 1)) := by
+  unfold hintsTotal
+  rw [List.drop_eq_getElem_cons hi, List.map_cons, List.sum_cons]
+
+private theorem add_hint_sizes_spec {H : Type} (inst : OptionHints H) (h : H)
+    (hints : List (Bytes × Bytes)) (count : Std.Usize) (hcount : count.val = hints.length)
+    (hans : HintBytes inst h hints) (base : Std.Usize)
+    (hbase : base.val ≤ maxOptionsDescriptorBytes) :
+    add_hint_sizes inst base h count ⦃ r =>
+      resultVal (·.val) r = sizeOutcome (base.val + hintsTotal hints) ⦄ := by
+  unfold add_hint_sizes add_hint_sizes_loop
+  apply loop.spec_decr_nat (fun st : Std.Usize × Std.Usize => count.val - st.2.val)
+    (fun st => st.2.val ≤ count.val ∧ st.1.val ≤ maxOptionsDescriptorBytes ∧
+      sizeOutcome (st.1.val + hintsTotal (hints.drop st.2.val)) =
+        sizeOutcome (base.val + hintsTotal hints))
+  · rintro ⟨size, i⟩ ⟨hi, hs, heq⟩
+    dsimp only at *
+    unfold add_hint_sizes_loop.body
+    by_cases hlt : i < count
+    · have hl : i.val < hints.length := by scalar_tac
+      obtain ⟨⟨k, hk, hkb⟩, ⟨v, hv, hvb⟩⟩ := hans i hl
+      have hkl : k.val.length = (hints[i.val]'hl).1.length := by rw [← hkb, toBytes_length]
+      have hvl : v.val.length = (hints[i.val]'hl).2.length := by rw [← hvb, toBytes_length]
+      obtain ⟨r, hr, hrv⟩ := options_descriptor_add_hint_spec size k.len v.len
+      simp only [hlt, ↓reduceIte, hk, hv, bind_ok, hr]
+      rw [hintsTotal_drop hints i.val hl] at heq
+      simp only [Slice.len_val, Slice.length] at hrv
+      rw [hkl, hvl] at hrv
+      cases r with
+      | Ok next =>
+        split_ifs at hrv with hle
+        swap
+        · simp [resultVal] at hrv
+        simp only [resultVal, core.result.Result.Ok.injEq] at hrv
+        simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+        apply WP.spec_bind (add_one_val_spec i (by scalar_tac))
+        intro i1 hi1
+        apply (WP.spec_ok _).2
+        dsimp only
+        refine ⟨⟨by omega, by omega, ?_⟩, by omega⟩
+        rw [← heq, hrv, hi1]
+        congr 1; omega
+      | Err e =>
+        split_ifs at hrv with hgt
+        · simp [resultVal] at hrv
+        simp only [resultVal, core.result.Result.Err.injEq] at hrv
+        subst hrv
+        simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok,
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual,
+          core.convert.FromSame.from, WP.spec_ok, resultVal, bind_tc_ok]
+        rw [← heq]
+        unfold sizeOutcome; split_ifs <;> first | omega | rfl
+    · have hge : hints.length ≤ i.val := by scalar_tac
+      simp only [hlt, ↓reduceIte, WP.spec_ok, resultVal]
+      rw [← heq, List.drop_of_length_le hge]
+      simp [hintsTotal, sizeOutcome, hs]
+  · exact ⟨by simp, hbase, by simp⟩
+
+/-- The descriptor size kernel on any hints and extra count: `optionsDescriptorSize` of their
+lengths, or `DescriptorSizeLimit` above 64 KiB. -/
+theorem options_descriptor_size_spec {H : Type} (inst : OptionHints H) (h : H)
+    (hints : List (Bytes × Bytes)) (extra_len count : Std.Usize)
+    (hcount : count.val = hints.length) (hans : HintBytes inst h hints) :
+    ∃ r, options_descriptor_size inst extra_len h count = ok r ∧
+      resultVal (·.val) r = sizeOutcome
+        (optionsDescriptorSize extra_len.val (hints.map fun x => (x.1.length, x.2.length))) := by
+  have htot : optionsDescriptorSize extra_len.val (hints.map fun x => (x.1.length, x.2.length)) =
+      16 + 8 * extra_len.val + hintsTotal hints := by
+    simp only [optionsDescriptorSize, hintsTotal, List.map_map]; rfl
+  rw [htot]
+  obtain ⟨r, hr, hrv⟩ := options_descriptor_base_size_spec extra_len
+  unfold options_descriptor_size
+  simp only [hr, bind_ok]
+  cases r with
+  | Ok base =>
+    have hle : 16 + 8 * extra_len.val ≤ maxOptionsDescriptorBytes := by
+      by_contra hc; simp [hc, resultVal] at hrv
+    simp only [hle, ↓reduceIte, resultVal, core.result.Result.Ok.injEq] at hrv
+    obtain ⟨r', hr', hv⟩ := wp_spec_to_exists
+      (add_hint_sizes_spec inst h hints count hcount hans base (by omega))
+    exact ⟨r', hr', by rw [hv, hrv]⟩
+  | Err e =>
+    have hgt : ¬ 16 + 8 * extra_len.val ≤ maxOptionsDescriptorBytes := by
+      intro hc; simp [hc, resultVal] at hrv
+    simp only [hgt, ↓reduceIte, resultVal, core.result.Result.Err.injEq] at hrv
+    refine ⟨.Err e, rfl, ?_⟩
+    simp only [resultVal, hrv, sizeOutcome]
+    split_ifs <;> first | omega | rfl
+
+/-- **`IoControls.optionsDescriptorSize`**: `options_descriptor_size`, called by `agree_controls`
+with `extra.len()`, `hints.len()` and the `HintBytes` instance, returns `optionsDescriptorSize` of
+the extra count and the hint lengths up to 64 KiB and `DescriptorSizeLimit` above. -/
+theorem options_descriptor_size_final {H : Type} (inst : OptionHints H) (h : H)
+    (hints : List (Bytes × Bytes)) (extra_len count : Std.Usize)
+    (hcount : count.val = hints.length) (hans : HintBytes inst h hints) :
+    ∃ r, options_descriptor_size inst extra_len h count = ok r ∧
+      resultVal (·.val) r =
+        let size := optionsDescriptorSize extra_len.val (hints.map fun x => (x.1.length, x.2.length))
+        if size ≤ maxOptionsDescriptorBytes then .Ok size else .Err .DescriptorSizeLimit :=
+  options_descriptor_size_spec inst h hints extra_len count hcount hans
+
+/-- **`IoControls.optionsControlSize`**: `options_descriptor_size` returns the size bound of the
+pre-agreement model, `DescriptorSizeLimit` where it is `none`. -/
+theorem options_descriptor_size_controlSize_final {H : Type} (inst : OptionHints H) (h : H)
+    (hints : List (Bytes × Bytes)) (extra_len count : Std.Usize)
+    (hcount : count.val = hints.length) (hans : HintBytes inst h hints) :
+    ∃ r, options_descriptor_size inst extra_len h count = ok r ∧
+      resultVal (·.val) r =
+        match optionsControlSize extra_len.val (hints.map fun x => (x.1.length, x.2.length)) with
+        | some size => .Ok size
+        | none => .Err .DescriptorSizeLimit := by
+  obtain ⟨r, hr, hv⟩ := options_descriptor_size_spec inst h hints extra_len count hcount hans
+  refine ⟨r, hr, ?_⟩
+  rw [hv]
+  unfold optionsControlSize sizeOutcome
+  dsimp only
+  split_ifs <;> rfl
+
+/-- **`Agreement.Controls.size`**: on the controls `c` of one rank, `options_descriptor_size`
+returns `c.size`, `DescriptorSizeLimit` where it is `none`. -/
+theorem options_descriptor_size_controls_final {H : Type} (inst : OptionHints H) (h : H)
+    (c : Controls) (extra_len count : Std.Usize) (hextra : extra_len.val = c.extra.length)
+    (hcount : count.val = c.hints.length) (hans : HintBytes inst h c.hints) :
+    ∃ r, options_descriptor_size inst extra_len h count = ok r ∧
+      resultVal (·.val) r = match c.size with
+        | some size => .Ok size
+        | none => .Err .DescriptorSizeLimit := by
+  obtain ⟨r, hr, hv⟩ :=
+    options_descriptor_size_controlSize_final inst h c.hints extra_len count hcount hans
+  refine ⟨r, hr, ?_⟩
+  rw [hv, c.size_eq, hextra]
+  rfl
+
+private def prevKey (hints : List (Bytes × Bytes)) (i : ℕ) : Option Bytes :=
+  if i = 0 then none else (hints[i - 1]?).map Prod.fst
+
+/-! ### The descriptor bytes -/
+
+private theorem le64_of_bytes (l : List Std.U8) (hl : l.length = 8) :
+    l.map (fun b => UInt8.ofNat b.val) = le64 (leValue (l.map (·.val))) := by
+  rcases l with _|⟨a0,_|⟨a1,_|⟨a2,_|⟨a3,_|⟨a4,_|⟨a5,_|⟨a6,_|⟨a7,_|⟨a8,l⟩⟩⟩⟩⟩⟩⟩⟩⟩ <;>
+    simp at hl
+  have h0 : a0.val < 256 := by scalar_tac
+  have h1 : a1.val < 256 := by scalar_tac
+  have h2 : a2.val < 256 := by scalar_tac
+  have h3 : a3.val < 256 := by scalar_tac
+  have h4 : a4.val < 256 := by scalar_tac
+  have h5 : a5.val < 256 := by scalar_tac
+  have h6 : a6.val < 256 := by scalar_tac
+  have h7 : a7.val < 256 := by scalar_tac
+  simp only [le64, leValue, List.range_succ, List.range_zero, List.nil_append, List.map_cons,
+    List.map_nil, List.cons_append, List.cons.injEq, and_true]
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;> congr 1 <;> norm_num <;> omega
+
+theorem le64_to_le_bytes (v : Std.U64) :
+    (core.num.U64.to_le_bytes v).val.map (fun b => UInt8.ofNat b.val) = le64 v.val := by
+  rw [le64_of_bytes _ (by simp), to_le_bytes_leValue]
+
+private theorem toBytes_take (s : Slice Std.U8) (n : ℕ) :
+    (toBytes s).take n = (s.val.take n).map fun b => UInt8.ofNat b.val := by
+  simp [toBytes, List.map_take]
+
+private theorem fits_of_prefix (cur : Slice Std.U8) (o : ℕ) (P S T : Bytes)
+    (hT : T.length = cur.length) (ho : o ≤ cur.length)
+    (h : (toBytes cur).take o ++ (P ++ S) = T) : o + P.length ≤ cur.length := by
+  have := congrArg List.length h
+  simp only [List.length_append, List.length_take, toBytes_length] at this
+  omega
+
+private theorem take_setSlice {α : Type} (l s : List α) (i n : ℕ) (hn : s.length = n)
+    (h : i + n ≤ l.length) : (l.setSlice! i s).take (i + n) = l.take i ++ s := by
+  subst hn
+  have hm : min s.length (l.length - i) = s.length := min_eq_left (by omega)
+  have hl : (l.take i).length = i := by simp; omega
+  simp only [List.setSlice!, hm, List.append_assoc, List.take_append, hl,
+    Nat.add_sub_cancel_left, List.take_of_length_le (le_refl _)]
+  simp [List.take_of_length_le (show (l.take i).length ≤ i + s.length by omega)]
+
+/-- The checked subslice `out[o..e]` and its write-back. -/
+private theorem range_index_mut_ok (out : Slice Std.U8) (o e : Std.Usize) (h1 : o.val ≤ e.val)
+    (h2 : e.val ≤ out.length) :
+    ∃ sub back, core.slice.index.Slice.index_mut
+      (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) out { start := o, «end» := e } =
+        ok (sub, back) ∧ sub.val = out.val.slice o.val e.val ∧
+      ∀ d : Slice Std.U8, (back d).val = out.val.setSlice! o.val d.val := by
+  simp only [core.slice.index.Slice.index_mut, core.slice.index.SliceIndexRangeUsizeSlice.index_mut]
+  rw [ite_eq_left (by scalar_tac)]
+  exact ⟨_, _, rfl, by simp, fun _ => by simp⟩
+
+private theorem put_word_at_spec (out : Slice Std.U8) (o : Std.Usize) (v : Std.U64)
+    (h : o.val + 8 ≤ out.length) :
+    ∃ out', put_word_at out o v = ok out' ∧
+      out'.val = out.val.setSlice! o.val (core.num.U64.to_le_bytes v).val := by
+  obtain ⟨e, he, hev⟩ := wp_spec_to_exists
+    (Usize.add_spec (x := o) (y := 8#usize) (by have := slice_len_le_max out; scalar_tac))
+  obtain ⟨sub, back, hix, hsub, hback⟩ := range_index_mut_ok out o e (by scalar_tac) (by scalar_tac)
+  have hl : sub.val.length = 8 := by
+    simp only [hsub, List.slice, List.length_take, List.length_drop, Slice.length] at hev h ⊢
+    scalar_tac
+  unfold put_word_at
+  simp only [lift, bind_ok, he, hix, uncurry_apply_pair]
+  apply wp_spec_to_exists
+  step* <;> try (subst_vars; simp only [Slice.set_length, Slice.length] at *; scalar_tac)
+  rw [hback]
+  congr 1
+  subst_vars
+  apply List.ext_getElem
+  · simp [hl]
+  · intro j h1 h2
+    have hj : j < 8 := by simpa using h2
+    simp only [Slice.set_val_eq, List.getElem_set]
+    interval_cases j <;> simp
+
+private theorem put_word_prefix (cur : Slice Std.U8) (o : Std.Usize) (v : Std.U64) (S T : Bytes)
+    (hT : T.length = cur.length) (ho : o.val ≤ cur.length)
+    (h : (toBytes cur).take o.val ++ (le64 v.val ++ S) = T) :
+    ∃ cur', put_word_at cur o v = ok cur' ∧ cur'.length = cur.length ∧
+      (toBytes cur').take (o.val + 8) ++ S = T := by
+  have hfit := fits_of_prefix cur o.val _ S T hT ho h
+  rw [le64_length] at hfit
+  obtain ⟨b, hb, hv⟩ := put_word_at_spec cur o v hfit
+  have hw : (core.num.U64.to_le_bytes v).val.length = 8 := by simp
+  refine ⟨b, hb, by simp [Slice.length, hv], ?_⟩
+  rw [← h, ← List.append_assoc, toBytes_take, toBytes_take, hv,
+    take_setSlice _ _ _ 8 hw hfit, List.map_append, le64_to_le_bytes]
+
+private theorem take_set_succ {α : Type} (l : List α) (k : ℕ) (x : α) (hk : k < l.length) :
+    (l.set k x).take (k + 1) = l.take k ++ [x] := by
+  apply List.ext_getElem
+  · simp; omega
+  · intro j h1 h2
+    simp only [List.length_take, List.length_set] at h1
+    rw [List.getElem_take, List.getElem_append]
+    by_cases hj : j < k
+    · rw [dite_eq_left (by simp; omega), List.getElem_take, List.getElem_set_ne (by omega)]
+    · rw [dite_eq_right (by simp; omega)]
+      have : j = k := by omega
+      subst this; simp
+
+private theorem put_bytes_loop_spec (src dst : Slice Std.U8) (hl : dst.length = src.length) :
+    put_bytes_loop src dst 0#usize ⦃ d => d.val = src.val ⦄ := by
+  unfold put_bytes_loop
+  apply loop.spec_decr_nat (fun st : Slice Std.U8 × Std.Usize => src.length - st.2.val)
+    (fun st => st.2.val ≤ src.length ∧ st.1.length = src.length ∧
+      st.1.val.take st.2.val = src.val.take st.2.val)
+  · rintro ⟨d, i⟩ ⟨hi, hd, he⟩
+    dsimp only at *
+    unfold put_bytes_loop.body
+    by_cases hlt : i.val < src.length
+    · simp only [show i < src.len by scalar_tac, ↓reduceIte]
+      rw [slice_index_ok src i hlt, bind_ok, slice_update_ok d i _ (by scalar_tac), bind_ok]
+      apply WP.spec_bind (add_one_val_spec i (by scalar_tac))
+      intro i1 hi1
+      apply (WP.spec_ok _).2
+      dsimp only
+      refine ⟨⟨by omega, by simp [Slice.length, hd], ?_⟩, by omega⟩
+      rw [hi1, Slice.set_val_eq, take_set_succ _ _ _ (by scalar_tac), he,
+        List.take_succ_eq_append_getElem hlt]
+    · simp only [show ¬ i < src.len by scalar_tac, ↓reduceIte, WP.spec_ok]
+      rw [List.take_of_length_le (show d.val.length ≤ i.val by scalar_tac),
+        List.take_of_length_le (show src.val.length ≤ i.val by scalar_tac)] at he
+      exact he
+  · exact ⟨by simp, hl, by simp⟩
+
+private theorem put_bytes_prefix (cur : Slice Std.U8) (o : Std.Usize) (src : Slice Std.U8)
+    (S T : Bytes) (hT : T.length = cur.length) (ho : o.val ≤ cur.length)
+    (h : (toBytes cur).take o.val ++ (toBytes src ++ S) = T) :
+    ∃ o' cur', put_bytes cur o src = ok (o', cur') ∧ o'.val = o.val + src.length ∧
+      cur'.length = cur.length ∧ (toBytes cur').take o'.val ++ S = T := by
+  have hfit := fits_of_prefix cur o.val _ S T hT ho h
+  rw [toBytes_length] at hfit
+  obtain ⟨e, he, hev⟩ := wp_spec_to_exists
+    (Usize.add_spec (x := o) (y := src.len) (by have := slice_len_le_max cur; scalar_tac))
+  simp only [Slice.len_val] at hev
+  obtain ⟨sub, back, hix, hsub, hback⟩ := range_index_mut_ok cur o e (by omega) (by omega)
+  have hsl : sub.length = src.length := by
+    simp only [Slice.length, hsub, List.slice, List.length_take, List.length_drop] at hev hfit ⊢
+    omega
+  obtain ⟨d, hd, hdv⟩ := wp_spec_to_exists (put_bytes_loop_spec src sub hsl)
+  unfold put_bytes
+  dsimp only
+  rw [he, bind_ok, hix, bind_ok]
+  simp only [uncurry_apply_pair, hd, bind_ok]
+  refine ⟨e, back d, rfl, by rw [hev], by simp [Slice.length, hback], ?_⟩
+  rw [← h, hev, toBytes_take, toBytes_take, hback, hdv,
+    take_setSlice _ _ _ _ rfl (by simpa [Slice.length] using hfit), List.map_append]
+  simp [toBytes, List.append_assoc]
+
+private theorem put_extra_words_prefix (cur : Slice Std.U8) (o : Std.Usize) (extra : Slice Std.U64)
+    (S T : Bytes) (hT : T.length = cur.length) (ho : o.val ≤ cur.length)
+    (h : (toBytes cur).take o.val ++ ((extra.val.map fun x => le64 x.val).flatten ++ S) = T) :
+    put_extra_words cur o extra ⦃ r => r.2.length = cur.length ∧ r.1.val ≤ cur.length ∧
+      (toBytes r.2).take r.1.val ++ S = T ⦄ := by
+  unfold put_extra_words put_extra_words_loop
+  apply loop.spec_decr_nat
+    (fun st : Slice Std.U8 × Std.Usize × Std.Usize => extra.length - st.2.2.val)
+    (fun st => st.2.2.val ≤ extra.length ∧ st.1.length = cur.length ∧ st.2.1.val ≤ cur.length ∧
+      (toBytes st.1).take st.2.1.val ++
+        (((extra.val.drop st.2.2.val).map fun x => le64 x.val).flatten ++ S) = T)
+  · rintro ⟨c, a, i⟩ ⟨hi, hc, ha, he⟩
+    dsimp only at *
+    unfold put_extra_words_loop.body
+    by_cases hlt : i.val < extra.length
+    · simp only [show i < extra.len by scalar_tac, ↓reduceIte]
+      rw [slice_index_ok extra i hlt, bind_ok]
+      rw [List.drop_eq_getElem_cons hlt, List.map_cons, List.flatten_cons,
+        List.append_assoc] at he
+      obtain ⟨c', hc', hc'l, hc'e⟩ := put_word_prefix c a _ _ T (by rw [hT, hc]) (by omega) he
+      have hfit := fits_of_prefix c a.val _ _ T (by rw [hT, hc]) (by omega) he
+      rw [le64_length] at hfit
+      rw [hc', bind_ok]
+      apply WP.spec_bind (Usize.add_spec (x := a) (y := 8#usize) (by scalar_tac))
+      intro a1 ha1
+      apply WP.spec_bind (add_one_val_spec i (by scalar_tac))
+      intro i1 hi1
+      apply (WP.spec_ok _).2
+      dsimp only
+      simp at ha1
+      refine ⟨⟨by omega, by rw [hc'l, hc], by omega, ?_⟩, by omega⟩
+      rw [ha1, hi1]; exact hc'e
+    · simp only [show ¬ i < extra.len by scalar_tac, ↓reduceIte, WP.spec_ok]
+      refine ⟨hc, ha, ?_⟩
+      rw [← he, List.drop_of_length_le (by scalar_tac)]
+      simp
+  · exact ⟨by simp, rfl, ho, by simpa using h⟩
+
+/-- One hint in the descriptor: key length, key, value length, value. -/
+private def hintEnc (hint : Bytes × Bytes) : Bytes :=
+  le64 hint.1.length ++ hint.1 ++ le64 hint.2.length ++ hint.2
+
+private theorem put_hints_prefix {H : Type} (inst : OptionHints H) (h : H)
+    (hints : List (Bytes × Bytes)) (count max_key max_val : Std.Usize)
+    (hcount : count.val = hints.length) (hans : HintBytes inst h hints) (cur : Slice Std.U8)
+    (o : Std.Usize) (T : Bytes) (hT : T.length = cur.length) (ho : o.val ≤ cur.length)
+    (he : (toBytes cur).take o.val ++ (hints.map hintEnc).flatten = T) :
+    put_hints inst cur o h count max_key max_val ⦃ r =>
+      r.1 = Controls.hintsOk max_key.val max_val.val none hints ∧ (r.1 = true → toBytes r.2 = T) ⦄ := by
+  unfold put_hints put_hints_loop
+  apply loop.spec_decr_nat
+    (fun st : Slice Std.U8 × Std.Usize × Std.Usize => count.val - st.2.2.val)
+    (fun st => st.2.2.val ≤ count.val ∧ st.1.length = cur.length ∧ st.2.1.val ≤ cur.length ∧
+      (toBytes st.1).take st.2.1.val ++ ((hints.drop st.2.2.val).map hintEnc).flatten = T ∧
+      Controls.hintsOk max_key.val max_val.val none hints =
+        Controls.hintsOk max_key.val max_val.val (prevKey hints st.2.2.val) (hints.drop st.2.2.val))
+  · rintro ⟨c, a, i⟩ ⟨hi, hc, ha, he, hok⟩
+    dsimp only at *
+    unfold put_hints_loop.body
+    by_cases hlt : i < count
+    · have hl : i.val < hints.length := by scalar_tac
+      obtain ⟨⟨k, hk, hkb⟩, ⟨v, hv, hvb⟩⟩ := hans i hl
+      have hp : ∃ p : Std.Usize, (if i > 0#usize then i - 1#usize else ok 0#usize) = ok p ∧
+          p.val = i.val - 1 := by
+        by_cases hz : i.val = 0
+        · exact ⟨0#usize, by simp [show ¬ i > 0#usize by scalar_tac], by simp [hz]⟩
+        · have := Usize.sub_spec (x := i) (y := 1#usize) (by scalar_tac)
+          obtain ⟨p, hp, hpv⟩ := wp_spec_to_exists this
+          exact ⟨p, by simp [show i > 0#usize by scalar_tac, hp], by simp at hpv; omega⟩
+      obtain ⟨p, hpe, hpv⟩ := hp
+      obtain ⟨⟨q, hq, hqb⟩, -⟩ := hans p (by omega)
+      simp only [hlt, ↓reduceIte, hk, hv, hpe, hq, bind_ok, valid_mpi_hint_bytes_spec]
+      have hprev : prevBytes (decide (i > 0#usize)) q = prevKey hints i.val := by
+        unfold prevBytes prevKey
+        by_cases hz : i.val = 0
+        · simp [hz, show ¬ i > 0#usize by scalar_tac]
+        · simp only [show i > 0#usize by scalar_tac, decide_true, ↓reduceIte, hz]
+          rw [List.getElem?_eq_getElem (by omega), Option.map_some, hqb]
+          simp [hpv]
+      rw [List.drop_eq_getElem_cons hl, Controls.hintsOk] at hok
+      rw [hprev, hkb, hvb]
+      cases hb : mpiHintValid max_key.val max_val.val (prevKey hints i.val) (hints[i.val]'hl).1
+          (hints[i.val]'hl).2
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        rw [hok, hb, Bool.false_and]
+        simp
+      simp only [↓reduceIte, lift, bind_ok]
+      have hT' : T.length = c.length := by rw [hT, hc]
+      rw [List.drop_eq_getElem_cons hl, List.map_cons, List.flatten_cons] at he
+      have hkl : (UScalar.cast .U64 k.len).val = (hints[i.val]'hl).1.length := by
+        rw [cast_u64_val, Slice.len_val, ← hkb, toBytes_length]
+      have hvl : (UScalar.cast .U64 v.len).val = (hints[i.val]'hl).2.length := by
+        rw [cast_u64_val, Slice.len_val, ← hvb, toBytes_length]
+      have e1 : (toBytes c).take a.val ++ (le64 (UScalar.cast .U64 k.len).val ++
+          (toBytes k ++ (le64 (UScalar.cast .U64 v.len).val ++ (toBytes v ++
+            ((hints.drop (i.val + 1)).map hintEnc).flatten)))) = T := by
+        rw [← he, hkl, hvl, hkb, hvb]; simp [hintEnc]
+      have ha' : a.val ≤ c.length := by rw [hc]; exact ha
+      obtain ⟨c1, hc1, hc1l, hc1e⟩ := put_word_prefix c a _ _ T hT' ha' e1
+      have hf1 := fits_of_prefix c a.val _ _ T hT' ha' e1
+      simp only [le64_length] at hf1
+      rw [hc1, bind_ok]
+      apply WP.spec_bind (Usize.add_spec (x := a) (y := 8#usize) (by scalar_tac))
+      intro a8 ha8
+      simp at ha8
+      rw [← ha8] at hc1e
+      obtain ⟨a2, c2, hc2, ha2, hc2l, hc2e⟩ :=
+        put_bytes_prefix c1 a8 k _ T (by rw [hT', hc1l]) (by rw [hc1l]; omega) hc1e
+      have hf2 := fits_of_prefix c1 a8.val (toBytes k) _ T (by rw [hT', hc1l]) (by rw [hc1l]; omega)
+        hc1e
+      rw [toBytes_length] at hf2
+      rw [hc2, bind_ok, uncurry_apply_pair]
+      obtain ⟨c3, hc3, hc3l, hc3e⟩ :=
+        put_word_prefix c2 a2 _ _ T (by rw [hT', hc2l, hc1l]) (by rw [hc2l, hc1l]; omega) hc2e
+      have hf2' := fits_of_prefix c2 a2.val _ _ T (by rw [hT', hc2l, hc1l])
+        (by rw [hc2l, hc1l]; omega) hc2e
+      rw [le64_length] at hf2'
+      have hmax2 := slice_len_le_max c2
+      rw [hc3, bind_ok]
+      apply WP.spec_bind (Usize.add_spec (x := a2) (y := 8#usize) (by scalar_tac))
+      intro a9 ha9
+      simp at ha9
+      rw [← ha9] at hc3e
+      have hf3 := fits_of_prefix c3 a9.val (toBytes v) _ T (by rw [hT', hc3l, hc2l, hc1l])
+        (by rw [hc3l, hc2l, hc1l]; omega) hc3e
+      obtain ⟨a4, c4, hc4, ha4, hc4l, hc4e⟩ :=
+        put_bytes_prefix c3 a9 v _ T (by rw [hT', hc3l, hc2l, hc1l]) (by rw [hc3l, hc2l, hc1l]; omega)
+          hc3e
+      rw [hc4, bind_ok, uncurry_apply_pair]
+      apply WP.spec_bind (add_one_val_spec i (by scalar_tac))
+      intro i1 hi1
+      apply (WP.spec_ok _).2
+      dsimp only
+      rw [toBytes_length] at hf3
+      refine ⟨⟨by omega, by rw [hc4l, hc3l, hc2l, hc1l, hc], by rw [hc3l, hc2l, hc1l] at hf3; omega,
+        by rw [hi1]; exact hc4e, ?_⟩, by omega⟩
+      rw [hok, hb, Bool.true_and, hi1]
+      unfold prevKey
+      simp [List.getElem?_eq_getElem hl]
+    · have hge : hints.length ≤ i.val := by scalar_tac
+      simp only [hlt, ↓reduceIte, WP.spec_ok]
+      rw [List.drop_of_length_le hge, Controls.hintsOk] at hok
+      rw [List.drop_of_length_le hge] at he
+      refine ⟨hok.symm, fun _ => ?_⟩
+      have hlen := congrArg List.length he
+      simp only [List.map_nil, List.flatten_nil, List.append_nil, List.length_take,
+        toBytes_length] at he hlen
+      rw [← he, List.take_of_length_le (by rw [toBytes_length]; omega)]
+  · exact ⟨by simp, rfl, ho, by simpa using he, by simp [prevKey]⟩
+
+/-- The writer on the controls `c` of one rank: it returns `Controls.hintsOk` and, when the hints
+are valid, leaves `Controls.bytes` in a buffer of that length. -/
+private theorem write_options_descriptor_spec {H : Type} (inst : OptionHints H) (h : H)
+    (c : Controls) (out : Slice Std.U8) (mode : Std.U64) (extra : Slice Std.U64)
+    (count max_key max_val : Std.Usize) (hmode : c.mode = mode.val)
+    (hextra : c.extra = extra.val.map (·.val)) (hcount : count.val = c.hints.length)
+    (hans : HintBytes inst h c.hints) (hlen : out.length = c.bytes.length) :
+    write_options_descriptor inst out mode extra h count max_key max_val ⦃ r =>
+      r.1 = Controls.hintsOk max_key.val max_val.val none c.hints ∧
+        (r.1 = true → toBytes r.2 = c.bytes) ⦄ := by
+  have hT : c.bytes.length = out.length := hlen.symm
+  have hb : c.bytes = le64 mode.val ++ (le64 (UScalar.cast .U64 count).val ++
+      ((extra.val.map fun x => le64 x.val).flatten ++ (c.hints.map hintEnc).flatten)) := by
+    unfold Controls.bytes hintEnc
+    rw [hmode, hextra, cast_u64_val, hcount]
+    simp [List.append_assoc, Function.comp_def]
+  have e0 : (toBytes out).take (0#usize).val ++ (le64 mode.val ++
+      (le64 (UScalar.cast .U64 count).val ++
+        ((extra.val.map fun x => le64 x.val).flatten ++ (c.hints.map hintEnc).flatten))) =
+      c.bytes := by
+    rw [hb]; simp
+  have u0 : (0#usize).val = 0 := rfl
+  have u8 : (8#usize).val = 8 := rfl
+  have u16 : (16#usize).val = 16 := rfl
+  have hf0 := fits_of_prefix out (0#usize).val _ _ _ hT (by simp) e0
+  rw [le64_length] at hf0
+  obtain ⟨c1, hc1, hc1l, hc1e⟩ := put_word_prefix out 0#usize mode _ _ hT (by simp) e0
+  rw [show (0#usize).val + 8 = (8#usize).val by simp] at hc1e
+  have hf1 := fits_of_prefix c1 (8#usize).val _ _ _ (by rw [hT, hc1l])
+    (by rw [hc1l]; rw [u0] at hf0; rw [u8]; omega) hc1e
+  rw [le64_length] at hf1
+  obtain ⟨c2, hc2, hc2l, hc2e⟩ := put_word_prefix c1 8#usize _ _ _ (by rw [hT, hc1l])
+    (by rw [hc1l]; rw [u0] at hf0; rw [u8]; omega) hc1e
+  rw [show (8#usize).val + 8 = (16#usize).val by simp] at hc2e
+  obtain ⟨⟨a, c3⟩, hc3, hc3l, ha, hc3e⟩ := wp_spec_to_exists
+    (put_extra_words_prefix c2 16#usize extra _ _ (by rw [hT, hc2l, hc1l])
+      (by rw [hc2l, hc1l]; rw [u8] at hf1; rw [u16]; omega) hc2e)
+  dsimp only at hc3l ha hc3e
+  unfold write_options_descriptor
+  simp only [hc1, hc2, hc3, bind_ok, lift, uncurry_apply_pair]
+  exact put_hints_prefix inst h c.hints count max_key max_val hcount hans c3 a c.bytes
+    (by rw [hT, hc3l, hc2l, hc1l]) (by rw [hc3l]; exact ha) (by simpa using hc3e)
+
+/-- **`Agreement.Controls.hintsOk`**: `write_options_descriptor`, called by `agree_controls` on
+the zeroed buffer of the agreed size with the native limits (`c.maxKey`, `c.maxVal`),
+`hints.len()` and the `HintBytes` instance, returns `Controls.hintsOk`: each hint against the key
+before it. -/
+theorem write_options_descriptor_hintsOk_final {H : Type} (inst : OptionHints H) (h : H)
+    (c : Controls) (out : Slice Std.U8) (mode : Std.U64) (extra : Slice Std.U64)
+    (count max_key max_val : Std.Usize) (hmode : c.mode = mode.val)
+    (hextra : c.extra = extra.val.map (·.val)) (hcount : count.val = c.hints.length)
+    (hkey : c.maxKey = max_key.val) (hval : c.maxVal = max_val.val)
+    (hans : HintBytes inst h c.hints) (hlen : out.length = c.bytes.length) :
+    ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
+      ok (valid, out') ∧ valid = Controls.hintsOk c.maxKey c.maxVal none c.hints := by
+  obtain ⟨⟨valid, out'⟩, hw, hv, -⟩ := wp_spec_to_exists
+    (write_options_descriptor_spec inst h c out mode extra count max_key max_val hmode hextra
+      hcount hans hlen)
+  exact ⟨valid, out', hw, by rw [hkey, hval]; exact hv⟩
+
+/-- **`Agreement.Controls.bytes`**: on valid hints, `write_options_descriptor`, called by
+`agree_controls` on the zeroed buffer of the agreed size with `mode as u64`, `extra`,
+`hints.len()` and the `HintBytes` instance, leaves `Controls.bytes` in the buffer. -/
+theorem write_options_descriptor_bytes_final {H : Type} (inst : OptionHints H) (h : H)
+    (c : Controls) (out : Slice Std.U8) (mode : Std.U64) (extra : Slice Std.U64)
+    (count max_key max_val : Std.Usize) (hmode : c.mode = mode.val)
+    (hextra : c.extra = extra.val.map (·.val)) (hcount : count.val = c.hints.length)
+    (hans : HintBytes inst h c.hints) (hlen : out.length = c.bytes.length) :
+    ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
+      ok (valid, out') ∧ (valid = true → toBytes out' = c.bytes) := by
+  obtain ⟨⟨valid, out'⟩, hw, -, hb⟩ := wp_spec_to_exists
+    (write_options_descriptor_spec inst h c out mode extra count max_key max_val hmode hextra
+      hcount hans hlen)
+  exact ⟨valid, out', hw, hb⟩
+
+/-- **`Agreement.Controls.build`**: the local preparation of `agree_controls` on the controls `c`
+of one rank. The size kernel, the allocation (`allocation` glue: `c.builds` is whether
+`try_vec_zeroed(size)` succeeds) and the writer, in the wrapper's order, give `Controls.build`: a
+size error is `sizeLimit` (`SizeLimit`), a failed allocation `allocationFailed`, rejected hints
+`invalidInput`, and otherwise the zeroed buffer of the returned size holds the descriptor. -/
+theorem agree_controls_build_final {H : Type} (inst : OptionHints H) (h : H) (c : Controls)
+    (mode : Std.U64) (extra : Slice Std.U64) (count max_key max_val : Std.Usize)
+    (hmode : c.mode = mode.val) (hextra : c.extra = extra.val.map (·.val))
+    (hcount : count.val = c.hints.length) (hkey : c.maxKey = max_key.val)
+    (hval : c.maxVal = max_val.val) (hans : HintBytes inst h c.hints) :
+    ∃ r, options_descriptor_size inst extra.len h count = ok r ∧
+      match r with
+      | .Err _ => c.build = .error .sizeLimit
+      | .Ok size =>
+        (c.builds = false → c.build = .error .allocationFailed) ∧
+        (c.builds = true → ∀ out : Slice Std.U8, out.length = size.val →
+          ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
+            ok (valid, out') ∧
+            c.build = if valid then .ok (toBytes out') else .error .invalidInput) := by
+  obtain ⟨r, hr, hv⟩ := options_descriptor_size_controls_final inst h c extra.len count
+    (by rw [Slice.len_val, hextra, List.length_map]) hcount hans
+  refine ⟨r, hr, ?_⟩
+  cases r with
+  | Err e =>
+    have hs : c.size = none := by
+      cases hc : c.size <;> simp_all [resultVal]
+    unfold Controls.build; rw [hs]
+  | Ok size =>
+    have hs : c.size = some size.val := by
+      cases hc : c.size <;> simp_all [resultVal]
+    refine ⟨fun hb => by unfold Controls.build; simp [hs, hb], fun hb out hout => ?_⟩
+    obtain ⟨⟨valid, out'⟩, hw, hok, hbytes⟩ := wp_spec_to_exists
+      (write_options_descriptor_spec inst h c out mode extra count max_key max_val hmode hextra
+        hcount hans (by rw [hout, c.size_length size.val hs]))
+    refine ⟨valid, out', hw, ?_⟩
+    dsimp only at hok hbytes
+    unfold Controls.build
+    cases valid with
+    | false => simp [hs, hb, hkey, hval, ← hok]
+    | true => simp [hs, hb, hkey, hval, ← hok, hbytes rfl]
 
 end PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement

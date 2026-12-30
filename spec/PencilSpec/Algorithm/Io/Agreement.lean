@@ -350,9 +350,8 @@ def addHint (most size : ℕ) (hint : Bytes × Bytes) : Option ℕ :=
   if size + 16 + hint.1.length + hint.2.length ≤ most then
     some (size + 16 + hint.1.length + hint.2.length) else none
 
-/-- Hand-written model (F10) of the `options.rs::agree_controls` descriptor-size loop:
-`options_descriptor_base_size`, then `options_descriptor_add_hint` for each hint. A second model
-beside the kernel-level mirror `descriptorSize`; the ledger row stays pending for 8f. -/
+/-- The descriptor-size loop of `options.rs::agree_controls`: `options_descriptor_base_size`, then
+`options_descriptor_add_hint` for each hint (`options_descriptor_size` in `mpi_protocol_kernel`). -/
 def size (c : Controls) : Option ℕ :=
   (if 8 * c.extra.length + 16 ≤ maxOptionsDescriptorBytes then some (8 * c.extra.length + 16)
     else none).bind (c.hints.foldlM (addHint maxOptionsDescriptorBytes))

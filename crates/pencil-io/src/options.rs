@@ -116,48 +116,39 @@ pub(crate) fn agree_values<C: CommunicatorCollectives, const K: usize>(
     Ok(())
 }
 
+struct HintBytes<'a>(&'a [(String, String)]);
+impl mpi_protocol_kernel::OptionHints for HintBytes<'_> {
+    fn key(&self, index: usize) -> &[u8] {
+        self.0[index].0.as_bytes()
+    }
+    fn value(&self, index: usize) -> &[u8] {
+        self.0[index].1.as_bytes()
+    }
+}
+
 pub(crate) fn agree_controls<C: CommunicatorCollectives>(
     comm: &C,
     mode: MpiIoMode,
     hints: &[(String, String)],
     extra: &[u64],
 ) -> Result<(), IoError> {
+    let view = HintBytes(hints);
     let descriptor = (|| {
-        let limit = |_| IoError::SizeLimit {
-            what: "options descriptor",
-        };
-        let mut size =
-            mpi_protocol_kernel::options_descriptor_base_size(extra.len()).map_err(limit)?;
-        for (key, value) in hints {
-            size = mpi_protocol_kernel::options_descriptor_add_hint(size, key.len(), value.len())
-                .map_err(limit)?;
-        }
-        let mut bytes = crate::format::try_vec_cap(size)?;
-        bytes.extend_from_slice(&(mode as u64).to_le_bytes());
-        bytes.extend_from_slice(&(hints.len() as u64).to_le_bytes());
-        for &x in extra {
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        for (i, (key, value)) in hints.iter().enumerate() {
-            let prev = if i > 0 {
-                hints[i - 1].0.as_bytes()
-            } else {
-                b""
-            };
-            if !mpi_protocol_kernel::valid_mpi_hint_bytes(
-                key.as_bytes(),
-                value.as_bytes(),
-                mpi::ffi::MPI_MAX_INFO_KEY as usize,
-                mpi::ffi::MPI_MAX_INFO_VAL as usize,
-                i > 0,
-                prev,
-            ) {
-                return Err(IoError::InvalidInput("invalid or duplicate MPI hint"));
-            }
-            for s in [key, value] {
-                bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
-                bytes.extend_from_slice(s.as_bytes());
-            }
+        let size = mpi_protocol_kernel::options_descriptor_size(extra.len(), &view, hints.len())
+            .map_err(|_| IoError::SizeLimit {
+                what: "options descriptor",
+            })?;
+        let mut bytes = crate::format::try_vec_zeroed(size)?;
+        if !mpi_protocol_kernel::write_options_descriptor(
+            &mut bytes,
+            mode as u64,
+            extra,
+            &view,
+            hints.len(),
+            mpi::ffi::MPI_MAX_INFO_KEY as usize,
+            mpi::ffi::MPI_MAX_INFO_VAL as usize,
+        ) {
+            return Err(IoError::InvalidInput("invalid or duplicate MPI hint"));
         }
         Ok(bytes)
     })();
