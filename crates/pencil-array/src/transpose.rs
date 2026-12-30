@@ -8,10 +8,7 @@ use std::{
 };
 
 use mpi::{
-    Count,
-    collective::{CommunicatorCollectives, SystemOperation},
-    datatype::Equivalence,
-    topology::Communicator,
+    Count, collective::CommunicatorCollectives, datatype::Equivalence, topology::Communicator,
 };
 use thiserror::Error;
 
@@ -1823,10 +1820,10 @@ fn name_words(name: &'static str) -> impl Iterator<Item = u64> + Clone {
 
 /// Returns whether every rank reported `true` through one MIN all-reduce.
 pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid: bool) -> bool {
-    let value = i32::from(local_valid);
-    let mut result = 0i32;
-    comm.all_reduce_into(&value, &mut result, SystemOperation::min());
-    result != 0
+    matches!(
+        crate::preflight::gate(comm, local_valid),
+        crate::preflight_kernel::GateOutcome::Proceed
+    )
 }
 
 #[cfg(test)]

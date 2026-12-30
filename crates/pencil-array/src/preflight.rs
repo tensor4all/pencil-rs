@@ -4,9 +4,30 @@ use mpi::collective::{CommunicatorCollectives, SystemOperation};
 
 use crate::{
     MpiTopology,
-    preflight_kernel::{self, PreflightOutcome},
+    preflight_kernel::{self, GateOutcome, PreflightOutcome},
     transpose::collective_valid,
 };
+
+#[cfg(test)]
+thread_local! {
+    static WIRE_TRACE: std::cell::RefCell<Vec<(&'static str, &'static str, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Records the operator, element type and count of an `Allreduce` this module issues.
+#[cfg(test)]
+fn record_wire<T>(op: SystemOperation, words: &[T]) {
+    use mpi::raw::AsRaw;
+    let name = if op.as_raw() == SystemOperation::max().as_raw() {
+        "MAX"
+    } else if op.as_raw() == SystemOperation::min().as_raw() {
+        "MIN"
+    } else {
+        "other"
+    };
+    let entry = (name, std::any::type_name::<T>(), words.len());
+    WIRE_TRACE.with(|trace| trace.borrow_mut().push(entry));
+}
 
 /// Words in the fixed header agreed before any variable-length metadata.
 pub(crate) const HEADER_WORDS: usize = 5;
@@ -39,7 +60,10 @@ fn reduce_max_with_prefix<C: CommunicatorCollectives, const CAP: usize>(
     let mut wire = [0u64; CAP];
     wire[..prefix.len()].copy_from_slice(prefix);
     expand_for_max(values, &mut wire[prefix.len()..count]);
-    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
+    let op = SystemOperation::max();
+    #[cfg(test)]
+    record_wire(op, &wire[..count]);
+    comm.all_reduce_into(&wire[..count], &mut result[..count], op);
     let Ok(agrees) =
         preflight_kernel::paired_max_agrees(&result[prefix.len()..count], values.len())
     else {
@@ -88,11 +112,21 @@ pub(crate) fn agree_preflight<C: CommunicatorCollectives, T, E>(
     local: Result<T, E>,
     peer_error: E,
 ) -> Result<T, E> {
-    if collective_valid(comm, local.is_ok()) {
-        local
-    } else {
-        Err(local.err().unwrap_or(peer_error))
+    match gate(comm, local.is_ok()) {
+        GateOutcome::PeerFailed => Err(peer_error),
+        GateOutcome::Proceed | GateOutcome::LocalFailed => local,
     }
+}
+
+/// One MIN all-reduce over every rank's `gate_word(local_ok)`.
+pub(crate) fn gate<C: CommunicatorCollectives>(comm: &C, local_ok: bool) -> GateOutcome {
+    let word = preflight_kernel::gate_word(local_ok);
+    let mut reduced = 0i32;
+    let op = SystemOperation::min();
+    #[cfg(test)]
+    record_wire(op, std::slice::from_ref(&word));
+    comm.all_reduce_into(&word, &mut reduced, op);
+    preflight_kernel::gate_outcome(local_ok, reduced)
 }
 
 /// Agrees `words` via one MAX over `[chunk, !chunk]` per [`WORD_CHUNK`] words.
@@ -218,6 +252,37 @@ mod tests {
             assert_eq!(minimum[index], left[index].min(right[index]));
             assert_eq!(maximum[index], left[index].max(right[index]));
         }
+    }
+
+    /// `agree_preflight` keeps a local error, reports a peer's failure and passes when every rank
+    /// passes; the gate and header `Allreduce` calls match `CollectiveProtocol.Plan.gate` (`MIN`,
+    /// `i32`, 1 word) and `Plan.header` (`MAX`, `u64`, 10 words).
+    #[test]
+    #[ignore = "run in an isolated MPI test process"]
+    fn header_and_gate_wire_calls_match_the_plan() {
+        let universe = mpi::initialize().unwrap();
+        let world = universe.world();
+        let rank0 = mpi::topology::Communicator::rank(&world) == 0;
+        let size = usize::try_from(mpi::topology::Communicator::size(&world)).unwrap();
+        let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+        let cart = topology.cartesian();
+        WIRE_TRACE.with(|trace| trace.borrow_mut().clear());
+
+        assert_eq!(agree_preflight(cart, Ok::<u8, u8>(5), 9), Ok(5));
+        let local = if rank0 { Err(3) } else { Ok(5) };
+        let expected = if rank0 { Err(3) } else { Err(9) };
+        assert_eq!(agree_preflight(cart, local, 9), expected);
+        assert!(agree_header(cart, [4, 1, 2, 1, 9]));
+        assert_eq!(
+            agree_header(cart, [4, u64::from(rank0), 2, 1, 9]),
+            size == 1
+        );
+        assert!(collective_valid(cart, true));
+
+        let gate = ("MIN", "i32", 1);
+        let header = ("MAX", "u64", 2 * HEADER_WORDS);
+        let trace = WIRE_TRACE.with(|trace| trace.take());
+        assert_eq!(trace, [gate, gate, header, header, gate]);
     }
 
     #[test]
