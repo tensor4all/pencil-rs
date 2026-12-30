@@ -62,7 +62,7 @@ def payloadCoord (r : Region N) (s : ℕ) : Fin N → ℕ :=
 
 theorem mem_inter_iff (r₁ r₂ : Region N) (g : Fin N → ℕ) :
     g ∈ (r₁.inter r₂).toSet ↔ g ∈ r₁.toSet ∧ g ∈ r₂.toSet := by
-  simp only [toSet, inter, Set.mem_setOf_eq]
+  simp only [toSet, inter, Set.mem_ofPred_eq]
   constructor
   · intro h
     refine ⟨fun a => ?_, fun a => ?_⟩ <;> have := h a <;> split_ifs at this <;> omega

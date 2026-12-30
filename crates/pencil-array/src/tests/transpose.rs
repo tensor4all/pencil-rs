@@ -1335,6 +1335,18 @@ fn cached_key<const N: usize, const M: usize>(
     core.counts.lock().unwrap().validated
 }
 
+/// Each peer's send and receive counts for `extra` elements per point; Alltoallv zeroes the self
+/// counts.
+fn assert_counts(core: &TransposePlanCore<2, 1>, counts: &ExchangeCounts, extra: usize) {
+    let self_rank = core.segments[core.self_peer_index].rank;
+    for peer in &core.segments {
+        let zeroed = core.mode == CommunicationMode::AllToAllv && peer.rank == self_rank;
+        let scaled = |len: usize| if zeroed { 0 } else { (len * extra) as Count };
+        assert_eq!(counts.send_counts[peer.rank], scaled(peer.send_len));
+        assert_eq!(counts.receive_counts[peer.rank], scaled(peer.receive_len));
+    }
+}
+
 /// `prepare_common` on one plan: exact requirements and per-rank counts, the workspace check, a
 /// cache hit, and the cached key after hits, early errors and errors after the reset.
 #[test]
@@ -1362,13 +1374,9 @@ fn prepare_common_counts_checks_and_cache() {
                 ),
                 (src, dst)
             );
-            let self_rank = core.segments[core.self_peer_index].rank;
             let counts = &prepared.counts;
+            assert_counts(&core, counts, 3);
             for peer in &core.segments {
-                let zeroed = check && peer.rank == self_rank;
-                let scaled = |len: usize| if zeroed { 0 } else { (len * 3) as Count };
-                assert_eq!(counts.send_counts[peer.rank], scaled(peer.send_len));
-                assert_eq!(counts.receive_counts[peer.rank], scaled(peer.receive_len));
                 if check {
                     assert_eq!(
                         counts.send_displacements[peer.rank],
@@ -1421,6 +1429,25 @@ fn prepare_common_counts_checks_and_cache() {
         }
         assert_eq!(cached_key(&core), Some(key));
 
+        // A miss whose counts overflow fails before the reset and keeps the key and the counts.
+        let vectors = |core: &TransposePlanCore<2, 1>| {
+            let counts = core.counts.lock().unwrap();
+            [
+                counts.send_counts.clone(),
+                counts.receive_counts.clone(),
+                counts.send_displacements.clone(),
+                counts.receive_displacements.clone(),
+            ]
+        };
+        let before = vectors(&core);
+        let huge = ExtraShape::new([usize::MAX]).unwrap();
+        assert_eq!(
+            core.prepare_common(&huge, src, dst, &full).unwrap_err(),
+            TransposeError::CountOverflow
+        );
+        assert_eq!(cached_key(&core), Some(key));
+        assert_eq!(vectors(&core), before);
+
         // Storage lengths that are not the requirements fail after the reset, which clears the key.
         let wide = short(src + 3, dst);
         assert_eq!(
@@ -1441,9 +1468,9 @@ fn prepare_common_counts_checks_and_cache() {
             core.segments[1].rank = saved;
         }
         // A send region outside the local box fails the region check.
-        let saved = core.send_regions[0];
+        let saved = core.regions[0];
         let width = source.global_shape()[0];
-        core.send_regions[0] = saved.map(|range| AxisRange {
+        core.regions[0] = saved.map(|range| AxisRange {
             start: range.start + width,
             end: range.end + width,
         });
@@ -1454,7 +1481,7 @@ fn prepare_common_counts_checks_and_cache() {
             );
             assert_eq!(cached_key(&core), None);
         }
-        core.send_regions[0] = saved;
+        core.regions[0] = saved;
         assert!(core.prepare_common(&extra, src, dst, &full).is_ok());
         assert_eq!(cached_key(&core), Some(key));
     }
@@ -1515,6 +1542,17 @@ fn prepare_execution_checks_layouts_in_order() {
                 Err(TransposeError::WorkspaceTooSmall { .. })
             ));
         }
+        // Another extra shape misses the cached key and refills the counts.
+        let three = ExtraShape::new([3]).unwrap();
+        let req3 = core.workspace_requirements(&three).unwrap();
+        let ws3 =
+            TransposeWorkspace::from_vecs(vec![0u8; req3.send_len], vec![0u8; req3.receive_len]);
+        let (src3, mut dst3) = (array(&source, &three), array(&destination, &three));
+        let prepared = core
+            .prepare_execution(&src3.view(), &dst3.view_mut(), &ws3)
+            .unwrap();
+        assert_eq!(prepared.requirements, req3);
+        assert_counts(&core, &prepared.counts, 3);
     }
 }
 
@@ -1558,5 +1596,30 @@ fn prepare_in_place_checks_state_and_layouts() {
             run(&poisoned),
             Err(TransposeError::Array(ArrayError::Poisoned))
         );
+        // Another extra shape misses the cached key and refills the counts; the hit after it checks
+        // the workspace.
+        let three = ExtraShape::new([3]).unwrap();
+        let req3 = core.workspace_requirements(&three).unwrap();
+        let ws3 =
+            TransposeWorkspace::from_vecs(vec![0u8; req3.send_len], vec![0u8; req3.receive_len]);
+        let array3 = ManyPencilArray::from_elem(
+            vec![Arc::clone(&source), Arc::clone(&destination)],
+            0,
+            three,
+            0u8,
+        )
+        .unwrap();
+        {
+            let prepared = core.prepare_in_place(&array3, &ws3).unwrap();
+            assert_eq!(prepared.exchange.requirements, req3);
+            assert_counts(&core, &prepared.exchange.counts, 3);
+        }
+        let empty = TransposeWorkspace::<u8>::from_vecs(Vec::new(), Vec::new());
+        if req3.send_len + req3.receive_len > 0 {
+            assert!(matches!(
+                core.prepare_in_place(&array3, &empty).map(|_| ()),
+                Err(TransposeError::WorkspaceTooSmall { .. })
+            ));
+        }
     }
 }

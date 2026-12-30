@@ -422,7 +422,7 @@ theorem common_wellFormed (r : Fin k) (s : RankState α) (cache : T.CacheOk r s.
 /-- `pack_source`: the send buffer up to its required length. Out of place the self send segment
 is skipped and stays stale (`skip_self = true`); in place it is packed because the self copy reads
 the packed bytes (`AllToAllvTransposePlan::execute_in_place_impl`,
-`PointToPointTransposePlan::execute_in_place_with_callback`). -/
+`PointToPointTransposePlan::execute_in_place_impl`). -/
 noncomputable def pack (before : Fin k → RankState α) (r : Fin k) (d : Buffers α) : Buffers α :=
   { d with send := fun i =>
       if hi : i < sendLen T.source T.destination T.axis (T.coords r) T.extra then

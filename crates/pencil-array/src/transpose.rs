@@ -351,10 +351,9 @@ pub(crate) struct TransposePlanCore<const N: usize, const M: usize> {
     pub(crate) wire_perm: [usize; N],
     /// One entry per subcommunicator rank, in rank order.
     pub(crate) segments: Vec<PeerSegment>,
-    /// This rank's source box intersected with each peer's destination box.
-    pub(crate) send_regions: Vec<[AxisRange; N]>,
-    /// Each peer's source box intersected with this rank's destination box.
-    pub(crate) receive_regions: Vec<[AxisRange; N]>,
+    /// The send regions of the peers, then their receive regions (`send_regions`,
+    /// `receive_regions`).
+    pub(crate) regions: Vec<[AxisRange; N]>,
     pub(crate) self_peer_index: usize,
     // Sized for `peers` at construction. Each preflight moves the storage into
     // its `PreparedExchange`, which refills it and hands it back on drop, so
@@ -471,8 +470,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             changed_topology_axis,
             wire_perm,
             segments: peers.segments,
-            send_regions: peers.send_regions,
-            receive_regions: peers.receive_regions,
+            regions: peers.regions,
             self_peer_index,
             counts: Mutex::new(counts),
             descriptor,
@@ -535,7 +533,6 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             source_len,
             destination_len,
         };
-        let check_displacement = self.mode == CommunicationMode::AllToAllv;
         // An error return drops `prepared`, which hands the storage back.
         let mut prepared = PreparedExchange {
             requirements: TransposeWorkspaceRequirements {
@@ -545,55 +542,97 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
             counts: take(&mut *self.counts.lock().unwrap_or_else(PoisonError::into_inner)),
             home: &self.counts,
         };
-        let requirements = transpose_kernel::exchange_requirements(
-            prepared.counts.validated,
-            key,
-            &self.segments,
-            check_displacement,
-            COUNT_MAX,
+        if !transpose_kernel::cache_hit(prepared.counts.validated, key) {
+            prepared.requirements = self.prepare_full(
+                key,
+                workspace.send_buffer.len(),
+                workspace.receive_buffer.len(),
+                &mut prepared.counts,
+            )?;
+            return Ok(prepared);
+        }
+        // A key that passed before needs only the workspace check of its storage lengths.
+        transpose_kernel::ensure_workspace(
+            source_len,
             workspace.send_buffer.len(),
+            destination_len,
             workspace.receive_buffer.len(),
         )
         .map_err(kernel_error)?;
         prepared.requirements = TransposeWorkspaceRequirements {
+            send_len: source_len,
+            receive_len: destination_len,
+        };
+        Ok(prepared)
+    }
+
+    /// Every check of an exchange with `key`, ignoring the cached key: the requirements and their
+    /// workspace check, then `counts` reset and filled, and the peer regions checked. A full pass
+    /// stores `key` in `counts`.
+    fn prepare_full(
+        &self,
+        key: ExchangeKey,
+        workspace_send_len: usize,
+        workspace_receive_len: usize,
+        counts: &mut ExchangeCounts,
+    ) -> Result<TransposeWorkspaceRequirements, TransposeError> {
+        let requirements = transpose_kernel::exchange_requirements(
+            key,
+            &self.segments,
+            self.mode == CommunicationMode::AllToAllv,
+            COUNT_MAX,
+            workspace_send_len,
+            workspace_receive_len,
+        )
+        .map_err(kernel_error)?;
+        let requirements = TransposeWorkspaceRequirements {
             send_len: requirements.send_len,
             receive_len: requirements.receive_len,
         };
-        if requirements.cached {
-            return Ok(prepared);
-        }
-
         prepare_exchange_counts(
             &self.segments,
             key,
             self.source.topology().process_grid()[self.changed_topology_axis],
             self.mode,
             self.self_peer_index,
-            prepared.requirements,
-            &mut prepared.counts,
+            requirements,
+            counts,
         )?;
         let source = LocalLayout::new(&self.source);
         let destination = LocalLayout::new(&self.destination);
         transpose_kernel::check_peer_regions(
             &self.segments,
-            self.send_regions.as_flattened(),
-            self.receive_regions.as_flattened(),
+            self.send_regions().as_flattened(),
+            self.receive_regions().as_flattened(),
             &axis_ranges(source.local_ranges),
             &source.shape_memory,
             &source.permutation.axes().map(SpatialAxis::index),
             source.local_len,
-            source_len,
+            key.source_len,
             &axis_ranges(destination.local_ranges),
             &destination.shape_memory,
             &destination.permutation.axes().map(SpatialAxis::index),
             destination.local_len,
-            destination_len,
+            key.destination_len,
             key.extra_count,
         )
         .map_err(kernel_error)?;
-        prepared.counts.validated = Some(key);
-        Ok(prepared)
+        counts.validated = Some(key);
+        Ok(requirements)
     }
+
+    /// This rank's source box intersected with each peer's destination box.
+    #[inline]
+    pub(crate) fn send_regions(&self) -> &[[AxisRange; N]] {
+        &self.regions[..self.segments.len()]
+    }
+
+    /// Each peer's source box intersected with this rank's destination box.
+    #[inline]
+    pub(crate) fn receive_regions(&self) -> &[[AxisRange; N]] {
+        &self.regions[self.segments.len()..]
+    }
+
     pub(crate) fn prepare_in_place<T>(
         &self,
         array: &ManyPencilArray<T, N, M>,
@@ -642,7 +681,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         debug_assert_eq!(send_buffer.len(), send_len);
         transfer_region_regions::<T, N, true>(
             &self.segments,
-            &self.send_regions,
+            self.send_regions(),
             skip_self.then_some(self.segments[self.self_peer_index].coordinate),
             None,
             &LocalLayout::new(&self.source),
@@ -666,12 +705,12 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         copy_self_region_regions(
             (
                 &LocalLayout::new(&self.source),
-                &self.send_regions[self_index],
+                &self.send_regions()[self_index],
             ),
             source,
             (
                 &LocalLayout::new(&self.destination),
-                &self.receive_regions[self_index],
+                &self.receive_regions()[self_index],
             ),
             destination,
             extra_count,
@@ -679,7 +718,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         );
         transfer_region_regions::<T, N, false>(
             &self.segments,
-            &self.receive_regions,
+            self.receive_regions(),
             Some(self.segments[self_index].coordinate),
             None,
             &LocalLayout::new(&self.destination),
@@ -716,7 +755,7 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         let packed_self = Some((self.segments[self.self_peer_index].coordinate, send));
         transfer_region_regions::<T, N, false>(
             &self.segments,
-            &self.receive_regions,
+            self.receive_regions(),
             None,
             packed_self,
             &LocalLayout::new(&self.destination),
@@ -1063,11 +1102,11 @@ fn single_changed_axis<const N: usize, const M: usize>(
     changed
 }
 
-/// The peer table of a plan, one entry of each vector per subcommunicator rank.
+/// The peer table of a plan: one segment per subcommunicator rank, and the send regions of the
+/// peers followed by their receive regions.
 struct PlanPeers<const N: usize> {
     segments: Vec<PeerSegment>,
-    send_regions: Vec<[AxisRange; N]>,
-    receive_regions: Vec<[AxisRange; N]>,
+    regions: Vec<[AxisRange; N]>,
 }
 
 fn try_with_capacity<T>(len: usize) -> Result<Vec<T>, TransposeError> {
@@ -1086,11 +1125,15 @@ fn build_peer_metadata<const N: usize, const M: usize>(
     let subcommunicator = source.topology().subcommunicator(changed_topology_axis);
     let peer_count =
         usize::try_from(subcommunicator.size()).map_err(|_| TransposeError::PreparationFailed)?;
+    // `peer_count` is an `i32` communicator size, so doubling it fits `usize`.
+    let region_count = 2 * peer_count;
     let mut peers = PlanPeers {
         segments: try_with_capacity(peer_count)?,
-        send_regions: try_with_capacity(peer_count)?,
-        receive_regions: try_with_capacity(peer_count)?,
+        regions: try_with_capacity(region_count)?,
     };
+    peers
+        .regions
+        .resize(region_count, [AxisRange { start: 0, end: 0 }; N]);
     let mut send_displacement = 0usize;
     let mut receive_displacement = 0usize;
     let local_coords = *source.topology().local_coords();
@@ -1123,8 +1166,8 @@ fn build_peer_metadata<const N: usize, const M: usize>(
             send_displacement,
             receive_displacement,
         });
-        peers.send_regions.push(send_region);
-        peers.receive_regions.push(receive_region);
+        peers.regions[peer_index] = send_region;
+        peers.regions[peer_count + peer_index] = receive_region;
         send_displacement = send_displacement
             .checked_add(send_spatial_len)
             .ok_or(TransposeError::PreparationFailed)?;

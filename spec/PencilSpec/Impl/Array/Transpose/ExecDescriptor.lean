@@ -38,7 +38,7 @@ private lemma or_shift_eq_add (b w j : ℕ) (hw : w < 2 ^ (8 * j)) :
   rw [Nat.lor_comm, ← Nat.shiftLeft_add_eq_or_of_lt hw, Nat.shiftLeft_eq]; ring
 
 private lemma u8_lt (x : Std.U8) : x.val < 256 := by
-  have := x.hBounds; simp [UScalar.max] at this ⊢; scalar_tac
+  have := x.hBounds; simp at this ⊢; scalar_tac
 
 theorem name_word_loop_spec (nm : Slice Std.U8) (first rest : Std.Usize)
     (hrest : first.val + rest.val = nm.length) :
@@ -393,7 +393,7 @@ theorem execute_header_spec (op : Std.U64) (n m len : Std.Usize) (c : ExecCall)
       ∀ i : Fin 5, (h.val[i.val]!).val = c.header i := by
   refine ⟨Array.make 5#usize [DESCRIPTOR_SCHEMA, op, UScalar.cast .U64 n, UScalar.cast .U64 m,
     UScalar.cast .U64 len], by simp [execute_header, lift], fun i => ?_⟩
-  fin_cases i <;> simp [ExecCall.header, Array.make, DESCRIPTOR_SCHEMA, cast_u64_usize_val, hop,
+  fin_cases i <;> simp [ExecCall.header, Array.make, DESCRIPTOR_SCHEMA, hop,
     hdims, hlen]
 
 /-! ## Coverage finals (#445, 6b) -/

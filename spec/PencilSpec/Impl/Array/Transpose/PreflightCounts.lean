@@ -7,9 +7,9 @@ import PencilSpec.Impl.Array.Transpose.RegionBounds
 
 /-! Refinement of the workspace and count kernels of `transpose_kernel.rs` to
 `TransposePreflight`: `requirements_step` and `workspace_requirements` (`requirementsStep`,
-`requirements`), `ensure_workspace` (`ensureWorkspace`), the cache-aware `exchange_requirements`,
-`peer_counts` (`peerChecks`) and the count fill `fill_exchange_counts`. Every kernel returns an
-outer `ok` on all inputs (or on the stated lengths) and both `usize` widths. -/
+`requirements`), `ensure_workspace` (`ensureWorkspace`), `exchange_requirements` (the two composed),
+`cache_hit`, `peer_counts` (`peerChecks`) and the count fill `fill_exchange_counts`. Every kernel
+returns an outer `ok` on all inputs (or on the stated lengths) and both `usize` widths. -/
 namespace PencilSpec.Impl.Array.Transpose.PreflightCounts
 
 open Aeneas Aeneas.Std Result
@@ -217,15 +217,12 @@ theorem ensure_workspace_spec (sendReq sendLen recvReq recvLen : Std.Usize)
 def keyModel (k : ExchangeKey) : ℕ × ℕ × ℕ :=
   (k.extra_count.val, k.source_len.val, k.destination_len.val)
 
-/-- The requirements of `prepare_common` before the count vectors are reset: the cached key's
-lengths on a hit, the computed requirements otherwise, each after the workspace check. -/
+/-- The requirements of `prepare_full` before the count vectors are reset: the computed requirements
+after the workspace check. -/
 def requirementsModel (c : Common) : Except TransposePreflightError (ℕ × ℕ) :=
-  if c.cached = some (c.batch, c.sourceLen, c.destinationLen) then
-    (ensureWorkspace (c.sourceLen, c.destinationLen) c.workspace).map fun _ =>
-      (c.sourceLen, c.destinationLen)
-  else match requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
-    | none => .error .countOverflow
-    | some req => (ensureWorkspace req c.workspace).map fun _ => req
+  match requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+  | none => .error .countOverflow
+  | some req => (ensureWorkspace req c.workspace).map fun _ => req
 
 lemma cache_hit_eq (cached : Option ExchangeKey) (key : ExchangeKey) :
     cache_hit cached key = ok (decide (cached.map keyModel = some (keyModel key))) := by
@@ -239,75 +236,41 @@ lemma cache_hit_eq (cached : Option ExchangeKey) (key : ExchangeKey) :
     by_cases e3 : old.destination_len = key.destination_len <;>
     simp_all [usize_eq_iff]
 
-theorem exchange_requirements_spec (cached : Option ExchangeKey) (key : ExchangeKey)
-    (segs : Slice PeerSegment) (chk : Bool) (cmax wsSend wsRecv : Std.Usize) (c : Common)
+theorem exchange_requirements_spec (key : ExchangeKey) (segs : Slice PeerSegment) (chk : Bool)
+    (cmax wsSend wsRecv : Std.Usize) (c : Common)
     (hmax : c.usizeMax = Usize.max) (hcmax : c.countMax = cmax.val) (hmode : c.mode = modeOf chk)
-    (hpeers : c.peers.map (·.seg) = segs.val.map segModel)
-    (hkey : (c.batch, c.sourceLen, c.destinationLen) = keyModel key)
-    (hcached : c.cached = cached.map keyModel)
+    (hpeers : c.peers.map (·.seg) = segs.val.map segModel) (hb : c.batch = key.extra_count.val)
     (hs : c.workspace.sendLen = wsSend.val) (hr : c.workspace.recvLen = wsRecv.val) :
-    ∃ res, exchange_requirements cached key segs chk cmax wsSend wsRecv = ok res ∧
-      resModel (fun r => (r.send_len.val, r.receive_len.val)) res = some (requirementsModel c) ∧
-      ∀ r, res = .Ok r → (r.cached = true ↔
-        c.cached = some (c.batch, c.sourceLen, c.destinationLen)) := by
-  unfold requirementsModel
-  rw [hcached, hkey]
-  simp only [keyModel, Prod.mk.injEq] at hkey
-  obtain ⟨hb, hsl, hdl⟩ := hkey
-  unfold exchange_requirements
-  rw [cache_hit_eq]
-  simp only [bind_ok]
-  by_cases hit : cached.map keyModel = some (keyModel key)
-  · rw [ite_eq_left hit]
-    obtain ⟨res, hres, hm⟩ := ensure_workspace_spec key.source_len wsSend key.destination_len
-      wsRecv c.workspace hs hr
+    ∃ res, exchange_requirements key segs chk cmax wsSend wsRecv = ok res ∧
+      resModel (fun r => (r.send_len.val, r.receive_len.val)) res = some (requirementsModel c) := by
+  unfold requirementsModel exchange_requirements
+  obtain ⟨req, hreq, hmreq⟩ := workspace_requirements_spec segs key.extra_count cmax chk
+  rw [hmax, hcmax, hmode, hpeers, hb]
+  cases req with
+  | Err e =>
+    refine ⟨.Err e, by simp [hreq, core.result.Result.Insts.CoreOpsTry.branch,
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual], ?_⟩
+    simp only [resModel] at hmreq ⊢
+    cases h : requirements Usize.max cmax.val (modeOf chk) (segs.val.map segModel)
+      key.extra_count.val <;> simp_all [countOr]
+  | Ok v =>
+    obtain ⟨sl, rl⟩ := v
+    have hreqv : requirements Usize.max cmax.val (modeOf chk) (segs.val.map segModel)
+        key.extra_count.val = some (sl.val, rl.val) := by
+      cases h : requirements Usize.max cmax.val (modeOf chk) (segs.val.map segModel)
+        key.extra_count.val <;> simp_all [resModel, countOr]
+    obtain ⟨res, hres, hm⟩ := ensure_workspace_spec sl wsSend rl wsRecv c.workspace hs hr
+    rw [hreqv]
     cases res with
     | Ok u =>
-      refine ⟨.Ok ⟨key.source_len, key.destination_len, true⟩,
-        by simp [hit, hres, core.result.Result.Insts.CoreOpsTry.branch], ?_,
-        fun r h => by cases h; simpa [keyModel] using hit⟩
+      refine ⟨.Ok ⟨sl, rl⟩, by simp [hreq, hres, core.result.Result.Insts.CoreOpsTry.branch], ?_⟩
       simp only [resModel] at hm ⊢
-      cases h : ensureWorkspace (key.source_len.val, key.destination_len.val) c.workspace <;>
-        simp_all [Except.map]
+      cases h : ensureWorkspace (sl.val, rl.val) c.workspace <;> simp_all [Except.map]
     | Err e =>
-      refine ⟨.Err e, by simp [hit, hres, core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual], ?_,
-        fun r h => by cases h⟩
+      refine ⟨.Err e, by simp [hreq, hres, core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual], ?_⟩
       simp only [resModel] at hm ⊢
-      cases h : ensureWorkspace (key.source_len.val, key.destination_len.val) c.workspace <;>
-        simp_all [Except.map]
-  · rw [ite_eq_right hit]
-    obtain ⟨req, hreq, hmreq⟩ := workspace_requirements_spec segs key.extra_count cmax chk
-    rw [hmax, hcmax, hmode, hpeers, hb]
-    cases req with
-    | Err e =>
-      refine ⟨.Err e, by simp [hit, hreq, core.result.Result.Insts.CoreOpsTry.branch,
-        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual], ?_,
-        fun r h => by cases h⟩
-      simp only [resModel] at hmreq ⊢
-      cases h : requirements Usize.max cmax.val (modeOf chk) (segs.val.map segModel)
-        key.extra_count.val <;> simp_all [countOr]
-    | Ok v =>
-      obtain ⟨sl, rl⟩ := v
-      have hreqv : requirements Usize.max cmax.val (modeOf chk) (segs.val.map segModel)
-          key.extra_count.val = some (sl.val, rl.val) := by
-        cases h : requirements Usize.max cmax.val (modeOf chk) (segs.val.map segModel)
-          key.extra_count.val <;> simp_all [resModel, countOr]
-      obtain ⟨res, hres, hm⟩ := ensure_workspace_spec sl wsSend rl wsRecv c.workspace hs hr
-      rw [hreqv]
-      cases res with
-      | Ok u =>
-        refine ⟨.Ok ⟨sl, rl, false⟩, by simp [hit, hreq, hres,
-          core.result.Result.Insts.CoreOpsTry.branch], ?_, fun r h => by
-            cases h; simpa [keyModel] using hit⟩
-        simp only [resModel] at hm ⊢
-        cases h : ensureWorkspace (sl.val, rl.val) c.workspace <;> simp_all [Except.map]
-      | Err e =>
-        refine ⟨.Err e, by simp [hit, hreq, hres, core.result.Result.Insts.CoreOpsTry.branch,
-          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual], ?_,
-          fun r h => by cases h⟩
-        simp only [resModel] at hm ⊢
-        cases h : ensureWorkspace (sl.val, rl.val) c.workspace <;> simp_all [Except.map]
+      cases h : ensureWorkspace (sl.val, rl.val) c.workspace <;> simp_all [Except.map]
 
 /-! ## `peer_counts` -/
 
@@ -413,7 +376,7 @@ theorem peer_counts_spec (seg : PeerSegment) (batch peerCount extent cmax sreq r
       simp [resModel, errModel, t1]
     by_cases t2 : rreq.val < rc.val + rd.val
     · refine ⟨.Err .PreparationFailed, by
-        simp [h5, h6, hz1, hz2, hz1v, hz2v, t1, t2], ?_, fun q h => by cases h⟩
+        simp [h5, h6, hz1, hz2, hz2v, t2], ?_, fun q h => by cases h⟩
       simp [resModel, errModel, t1, t2]
     refine ⟨.Ok (sc, rc, sd, rd), by
       simp [h5, h6, hz1, hz2, hz1v, hz2v, t1, t2], ?_, fun q h => by cases h; exact scaled⟩
@@ -430,7 +393,7 @@ def firstFailure (segs : List PeerSegment)
 
 lemma firstFailure_drop (segs : List PeerSegment)
     (check : PeerSegment → Except TransposePreflightError Unit) (i : ℕ)
-    (hok : ∀ j (hj : j < i) (hjn : j < segs.length), check segs[j] = .ok ()) :
+    (hok : ∀ j (_hj : j < i) (hjn : j < segs.length), check segs[j] = .ok ()) :
     firstFailure segs check = firstFailure (segs.drop i) check := by
   induction i generalizing segs with
   | zero => rfl
@@ -449,7 +412,7 @@ lemma firstFailure_drop (segs : List PeerSegment)
 counts, and with `chk` the scaled displacements. -/
 def CountsAt (segs : Slice PeerSegment) (batch : ℕ) (chk : Bool) (i : ℕ)
     (sc sd rc rd : Slice Std.I32) : Prop :=
-  ∀ j (hj : j < i) (hjn : j < segs.length),
+  ∀ j (_hj : j < i) (hjn : j < segs.length),
     (ivals sc)[(segs.val[j]'hjn).rank.val]! = ((segs.val[j]'hjn).send_len.val * batch : ℕ) ∧
     (ivals rc)[(segs.val[j]'hjn).rank.val]! = ((segs.val[j]'hjn).receive_len.val * batch : ℕ) ∧
     (chk = true →
@@ -612,8 +575,7 @@ theorem write_peer_counts_spec (segs : Slice PeerSegment) (batch extent cmax sre
       fun j hj => hok j (by omega) hj
     have hnone : firstFailure segs.val check = none := by
       rw [firstFailure_drop segs.val check segs.length (fun j _ hjn => hall j hjn)]
-      simp [firstFailure, List.drop_of_length_le (show segs.val.length ≤ segs.length from
-        le_refl _)]
+      simp [firstFailure]
     refine ⟨hl1, hl2, hl3, hl4, by simp [resModel, hnone], fun _ => ?_⟩
     intro j hj hjn
     exact hcounts j (by omega) hjn
@@ -723,8 +685,8 @@ lemma slots_sum (segs : Slice PeerSegment) (counts : Slice Std.I32) (val : PeerS
   have hl : (ivals counts).length = segs.length := by simp [ivals, Slice.length] at hlen ⊢; omega
   have hinj : Function.Injective fun j : Fin segs.length => (segs.val[j.val]'j.isLt).rank.val := by
     intro x y h
-    exact Fin.ext ((List.Nodup.getElem_inj_iff hnodup (hi := by simpa using x.isLt)
-      (hj := by simpa using y.isLt)).mp (by simpa using h))
+    exact Fin.ext ((List.Nodup.getElem_inj_iff hnodup (hi := by simp)
+      (hj := by simp)).mp (by simpa using h))
   obtain ⟨hsurj, hsum⟩ := slots_sum_nat ((ivals counts).map Int.toNat) segs.length
     (by simp [hl]) (fun j => (segs.val[j.val]'j.isLt).rank.val)
     (fun j => val (segs.val[j.val]'j.isLt)) (fun j => hrank j.val j.isLt) hinj
@@ -787,7 +749,7 @@ theorem fill_exchange_counts_spec (segs : Slice PeerSegment) (key : ExchangeKey)
     cases chk <;> simp [Slice.length]
   unfold fill_exchange_counts
   simp only [slice_len_eq_false (show sc.length = segs.length from hsc),
-    slice_len_eq_false (show rc.length = segs.length from hrc), ite_false]
+    slice_len_eq_false (show rc.length = segs.length from hrc)]
   have e1 : (Slice.len sd != (if chk then Slice.len segs else 0#usize)) = false := by
     cases chk <;> simp_all [usize_bne_false, Slice.length]
   have e2 : (Slice.len rd != (if chk then Slice.len segs else 0#usize)) = false := by
@@ -812,8 +774,9 @@ theorem fill_exchange_counts_spec (segs : Slice PeerSegment) (key : ExchangeKey)
         extent.val key.extra_count.val segs.length (sreq.val, rreq.val) (peerModel false s)) =
         none := by
       cases h : firstFailure segs.val (fun s => peerChecks Usize.max cmax.val (modeOf chk)
-        extent.val key.extra_count.val segs.length (sreq.val, rreq.val) (peerModel false s)) <;>
-        rw [h] at hmodel <;> simp_all [resModel]
+        extent.val key.extra_count.val segs.length (sreq.val, rreq.val) (peerModel false s)) with
+      | none => rfl
+      | some _ => rw [h] at hmodel; simp_all [resModel]
     have hall : ∀ s ∈ segs.val, peerChecks Usize.max cmax.val (modeOf chk) extent.val
         key.extra_count.val segs.length (sreq.val, rreq.val) (peerModel false s) = .ok () := by
       intro s hs
@@ -845,7 +808,7 @@ theorem fill_exchange_counts_spec (segs : Slice PeerSegment) (key : ExchangeKey)
     clear hstm hrtm hmodel hcounts hall hc sendPos sendSum recvPos recvSum
     unfold countsModel
     rw [hnone]
-    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_ok, usize_bne_iff, ne_eq]
+    simp only [core.result.Result.Insts.CoreOpsTry.branch, usize_bne_iff, ne_eq]
     by_cases r1 : sreq.val = key.source_len.val
     swap
     · exact ⟨.Err .PreparationFailed, sc', sd', rc', rd', by simp [r1],
@@ -864,7 +827,7 @@ theorem fill_exchange_counts_spec (segs : Slice PeerSegment) (key : ExchangeKey)
     by_cases s2 : (segs.val.map fun s => s.receive_len.val * key.extra_count.val).sum =
       key.destination_len.val <;>
     rcases st with _ | t <;> rcases rt with _ | t' <;>
-      simp only [Option.elim_none, Option.elim_some, false_iff, usize_eq_iff] at hS hR <;>
+      simp only [Option.elim_none, Option.elim_some, false_iff] at hS hR <;>
       cases chk <;>
       simp [hst, hrt, hS, hR, s1, s2, usize_eq_iff, resModel, errModel,
         slice_index_ok segs selfIndex hself, slice_update_ok sc' _ _ hsr,

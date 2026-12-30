@@ -2,11 +2,12 @@ import Aeneas
 import PencilSpec.Impl.Array.Transpose.PreflightCounts
 import PencilSpec.Impl.Array.ManyStateRefinement
 
-/-! Refinement of `prepare_common`, `prepare_execution` and `prepare_in_place` of
+/-! Refinement of `prepare_full`, `prepare_common`, `prepare_execution` and `prepare_in_place` of
 `transpose.rs` to `TransposePreflight.{prepareFull, prepareCommon, cacheAfter, prepareViews,
-prepareInPlace}` through their kernels: `exchange_requirements`, `fill_exchange_counts`,
-`check_peer_regions` and the layout gates `views_gate` and `in_place_gate`, composed as the wrappers
-do with the reset's allocation; and `intersect_ranges` against the normalized `Region.inter`. -/
+prepareInPlace}` through their kernels: `cache_hit`, `ensure_workspace`, `exchange_requirements`,
+`fill_exchange_counts`, `check_peer_regions` and the layout gates `views_gate` and `in_place_gate`,
+composed as the wrappers do with the reset's allocation; and `intersect_ranges` against the
+normalized `Region.inter`. -/
 namespace PencilSpec.Impl.Array.Transpose.PreflightCommon
 
 open Aeneas Aeneas.Std Result
@@ -46,7 +47,7 @@ lemma region_spatial_len_total (region : Slice AxisRange) :
       exact hinv _ (List.getElem_mem ha))
     cases h : false || (region.val.drop 0).any (fun x => decide (x.«end».val = x.start.val))
     · exact ⟨r, by simp only [bind_ok]; simpa [h] using hr⟩
-    · exact ⟨.Ok 0#usize, by simp [h]⟩
+    · exact ⟨.Ok 0#usize, by simp⟩
 
 /-- What `peer_regions_ok` accepts: both regions have the segment's spatial lengths
 (`region_spatial_len`, refined to `Region.size` by `region_spatial_len_refines_spec`) and
@@ -68,8 +69,8 @@ lemma peer_regions_ok_spec (seg : PeerSegment) (send recv sr dr : Slice AxisRang
   obtain ⟨v1, hv1, -⟩ := validate_region_offsets_total sr ssm sp sll sl send ec
   obtain ⟨v2, hv2, -⟩ := validate_region_offsets_total dr dsm dp dll dl recv ec
   unfold peer_regions_ok RegionPairOk
-  cases r1 <;> cases r2 <;> cases v1 <;> cases v2 <;> simp [h1, h2, hv1, hv2] <;> split_ifs <;>
-    simp_all [UScalar.eq_equiv]
+  cases r1 <;> cases r2 <;> cases v1 <;> cases v2 <;> simp [h1, h2, hv1, hv2]
+  split_ifs <;> simp_all [UScalar.eq_equiv]
 
 lemma peer_regions_ok_total (seg : PeerSegment) (send recv sr dr : Slice AxisRange)
     (ssm sp dsm dp : Slice Std.Usize) (sll sl dll dl ec : Std.Usize) :
@@ -236,29 +237,58 @@ theorem in_place_gate_eq (sm reg : Bool) :
 
 /-! ## `prepare_common` -/
 
-/-- `prepare_common` over the results of its kernels and of the reset's allocation: its result
-and `ExchangeCounts::validated` afterwards. An error of `exchange_requirements` and a cache hit
-keep the key; the reset clears it; a full pass stores the new key. -/
-def prepareCommonRust (cached : Option ExchangeKey) (key : ExchangeKey) (allocates : Bool)
+/-- `prepare_full` after its `exchange_requirements` returned `r` and the reset allocated: the
+results of `fill_exchange_counts` and `check_peer_regions`, and `validated` of the counts
+afterwards (the reset cleared it; a full pass stores the key). -/
+def fullTail (key : ExchangeKey) (r : ExchangeRequirements)
+    (counts regions : core.result.Result Unit TransposeKernelError) :
+    core.result.Result ExchangeRequirements TransposeKernelError × Option ExchangeKey :=
+  match counts with
+  | .Err e => (.Err e, none)
+  | .Ok () => match regions with
+    | .Err e => (.Err e, none)
+    | .Ok () => (.Ok r, some key)
+
+/-- `prepare_full` over the results of its kernels and of the reset's allocation: its result and
+`validated` afterwards. An error of `exchange_requirements` keeps the key; the reset clears it. -/
+def fullRust (cached : Option ExchangeKey) (key : ExchangeKey) (allocates : Bool)
     (req : core.result.Result ExchangeRequirements TransposeKernelError)
     (counts regions : core.result.Result Unit TransposeKernelError) :
     core.result.Result ExchangeRequirements TransposeKernelError × Option ExchangeKey :=
   match req with
   | .Err e => (.Err e, cached)
-  | .Ok r =>
-    if r.cached then (.Ok r, cached)
-    else if !allocates then (.Err .PreparationFailed, none)
-    else match counts with
-      | .Err e => (.Err e, none)
-      | .Ok () => match regions with
-        | .Err e => (.Err e, none)
-        | .Ok () => (.Ok r, some key)
+  | .Ok r => if !allocates then (.Err .PreparationFailed, none) else fullTail key r counts regions
+
+/-- `validated` after `prepare_full` in the model: an error of the requirements or of their
+workspace check keeps the cached key, the other errors of `prepareFull` clear it, and a pass stores
+the key. On a miss it is `cacheAfter`. -/
+def fullKey (c : Common) : Option (ℕ × ℕ × ℕ) :=
+  match requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+  | none => c.cached
+  | some req =>
+    match ensureWorkspace req c.workspace with
+    | .error _ => c.cached
+    | .ok _ => match prepareFull c with
+      | .error _ => none
+      | .ok _ => some (c.batch, c.sourceLen, c.destinationLen)
+
+lemma cacheAfter_miss (c : Common) (h : c.cached ≠ some (c.batch, c.sourceLen, c.destinationLen)) :
+    cacheAfter c = fullKey c := by
+  unfold cacheAfter fullKey
+  rw [ite_eq_right h]
+  cases requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+  | none => rfl
+  | some req =>
+    dsimp only
+    cases ensureWorkspace req c.workspace with
+    | error _ => rfl
+    | ok _ => dsimp only; cases prepareFull c <;> rfl
 
 /-- The requirements `fill_exchange_counts` receives: those of a successful
 `exchange_requirements`. -/
 def reqOf : core.result.Result ExchangeRequirements TransposeKernelError → ExchangeRequirements
   | .Ok r => r
-  | .Err _ => ⟨0#usize, 0#usize, false⟩
+  | .Err _ => ⟨0#usize, 0#usize⟩
 
 /-- The model peers of a plan: each segment, with the verdict of its region checks. -/
 noncomputable def peersOf (segs : Slice PeerSegment) (ok' : ℕ → Bool) : List PlanPeerDescriptor :=
@@ -296,7 +326,7 @@ lemma peersOf_regions (segs : Slice PeerSegment) (ok' : ℕ → Bool) :
     (∃ p ∈ peersOf segs ok', p.regionBoundsOk = false) ↔ ¬ ∀ i < segs.length, ok' i = true := by
   simp only [peersOf, List.mem_ofFn, not_forall, Bool.not_eq_true]
   constructor
-  · rintro ⟨p, ⟨i, rfl⟩, hp⟩; exact ⟨i.val, by simpa [Slice.length] using i.isLt, hp⟩
+  · rintro ⟨p, ⟨i, rfl⟩, hp⟩; exact ⟨i.val, by simp [Slice.length], hp⟩
   · rintro ⟨i, hi, hp⟩; exact ⟨_, ⟨⟨i, by simpa [Slice.length] using hi⟩, rfl⟩, hp⟩
 
 lemma peersOf_sum (segs : Slice PeerSegment) (ok' : ℕ → Bool) (f : PeerSpatialSegment → ℕ) :
@@ -306,7 +336,9 @@ lemma peersOf_sum (segs : Slice PeerSegment) (ok' : ℕ → Bool) (f : PeerSpati
   simpa [Function.comp_def] using congrArg List.sum this
 
 /-- The arguments of one `prepare_common` call and of its kernels: the plan's peer table and
-layouts, the reset count vectors, the cached key and the call's key and workspace lengths. -/
+layouts, the cached key and the call's key and workspace lengths. `cached` is `validated` of the
+`ExchangeCounts` the call took from the plan's slot (the empty default in a call nested in another
+execution of the same plan), not necessarily the key the plan keeps afterwards. -/
 structure CommonCall where
   segs : Slice PeerSegment
   send : Slice AxisRange
@@ -328,10 +360,6 @@ structure CommonCall where
   wsSend : Std.Usize
   wsRecv : Std.Usize
   allocates : Bool
-  sc : Slice Std.I32
-  sd : Slice Std.I32
-  rc : Slice Std.I32
-  rd : Slice Std.I32
 
 namespace CommonCall
 
@@ -355,45 +383,57 @@ noncomputable def common (a : CommonCall) : Common where
   workspace := ⟨a.wsSend.val, 0, a.wsRecv.val, 0⟩
   allocates := a.allocates
 
-/-- What a constructed plan and the reset give every call: distinct ranks, a self peer, MPI count
-limits within `i32`, count vectors of the peers' length, and `n`-axis regions per peer. -/
+/-- What a constructed plan gives every call: distinct ranks, a self peer, MPI count limits within
+`i32`, and `n`-axis regions per peer. -/
 structure Valid (a : CommonCall) : Prop where
   cmax : a.cmax.val ≤ 2147483647
   ranks : (a.segs.val.map (·.rank.val)).Nodup
   self : a.selfIndex.val < a.segs.length
-  sc : a.sc.length = a.segs.length
-  rc : a.rc.length = a.segs.length
-  sd : a.sd.length = if a.chk then a.segs.length else 0
-  rd : a.rd.length = if a.chk then a.segs.length else 0
   layouts : a.destinationRanges.length = a.sourceRanges.length
   send : a.send.length = a.segs.length * a.sourceRanges.length
   recv : a.recv.length = a.segs.length * a.sourceRanges.length
 
+/-- The count vectors as `ExchangeCounts::reset` leaves them for `fill_exchange_counts`: one count
+per peer, and one displacement per peer for Alltoallv or none. Only a miss whose reset allocated
+reaches them. -/
+structure ResetCounts (a : CommonCall) (sc sd rc rd : Slice Std.I32) : Prop where
+  sc : sc.length = a.segs.length
+  rc : rc.length = a.segs.length
+  sd : sd.length = if a.chk then a.segs.length else 0
+  rd : rd.length = if a.chk then a.segs.length else 0
+
+/-- Zero vectors of the reset's lengths, for the stages a proof does not follow. -/
+lemma resetCounts_exist (a : CommonCall) : ∃ sc sd rc rd, a.ResetCounts sc sd rc rd := by
+  have hmax := slice_len_le_max a.segs
+  have hd : (if a.chk then a.segs.length else 0) ≤ Usize.max := by split <;> omega
+  let n := if a.chk then a.segs.length else 0
+  exact ⟨Slice.from (List.replicate a.segs.length 0#i32) (by simpa only [List.length_replicate]),
+    Slice.from (List.replicate n 0#i32) (by simpa only [List.length_replicate]),
+    Slice.from (List.replicate a.segs.length 0#i32) (by simpa only [List.length_replicate]),
+    Slice.from (List.replicate n 0#i32) (by simpa only [List.length_replicate]),
+    ⟨by simp [Slice.length], by simp [Slice.length], by simp [Slice.length, n],
+      by simp [Slice.length, n]⟩⟩
+
 end CommonCall
 
-theorem prepare_common_spec (a : CommonCall) (v : a.Valid) :
+private theorem full_run (a : CommonCall) (v : a.Valid) (sc sd rc rd : Slice Std.I32)
+    (hr : a.ResetCounts sc sd rc rd) :
     ∃ r1 r2 r3,
-      exchange_requirements a.cached a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+      exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
       fill_exchange_counts a.segs a.key a.extent a.chk a.cmax (reqOf r1).send_len
-        (reqOf r1).receive_len a.selfIndex a.sc a.sd a.rc a.rd = ok r2 ∧
+        (reqOf r1).receive_len a.selfIndex sc sd rc rd = ok r2 ∧
       check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
         a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
         a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
       resModel (fun r => (r.send_len.val, r.receive_len.val))
-          (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1 =
-        some (prepareCommon a.common) ∧
-      (a.common.cached ≠ some (a.common.batch, a.common.sourceLen, a.common.destinationLen) →
-        resModel (fun r => (r.send_len.val, r.receive_len.val))
-          (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1 =
-        some (prepareFull a.common)) ∧
-      (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).2.map keyModel =
-        cacheAfter a.common := by
+          (fullRust a.cached a.key a.allocates r1 r2.1 r3).1 = some (prepareFull a.common) ∧
+      (fullRust a.cached a.key a.allocates r1 r2.1 r3).2.map keyModel = fullKey a.common := by
   have hpeers : a.common.peers.map (·.seg) = a.segs.val.map segModel := peersOf_seg _ _
-  obtain ⟨r1, h1, m1, c1⟩ := exchange_requirements_spec a.cached a.key a.segs a.chk a.cmax a.wsSend
-    a.wsRecv a.common rfl rfl rfl hpeers rfl rfl rfl rfl
+  obtain ⟨r1, h1, m1⟩ := exchange_requirements_spec a.key a.segs a.chk a.cmax a.wsSend a.wsRecv
+    a.common rfl rfl rfl hpeers rfl rfl rfl
   obtain ⟨res, sc', sd', rc', rd', h2, m2⟩ := fill_exchange_counts_spec a.segs a.key a.extent a.cmax
-    (reqOf r1).send_len (reqOf r1).receive_len a.selfIndex a.chk a.sc a.sd a.rc a.rd v.sc v.rc v.sd
-    v.rd v.self v.cmax v.ranks
+    (reqOf r1).send_len (reqOf r1).receive_len a.selfIndex a.chk sc sd rc rd hr.sc hr.rc hr.sd
+    hr.rd v.self v.cmax v.ranks
   have h3 := check_peer_regions_spec a.segs a.send a.recv a.sourceRanges a.destinationRanges
     a.sourceShape a.sourcePerm a.destinationShape a.destinationPerm a.sourceLocalLen
     a.key.source_len a.destinationLocalLen a.key.destination_len a.key.extra_count v.layouts v.send
@@ -455,273 +495,410 @@ theorem prepare_common_spec (a : CommonCall) (v : a.Valid) :
       cases he : errModel e <;> rw [he] at m1 <;> simp at m1
       exact ⟨_, rfl, m1.symm⟩
     obtain ⟨E, he, hm⟩ := hE
-    have hout : ∀ x y, resModel (fun r => (r.send_len.val, r.receive_len.val))
-        (prepareCommonRust a.cached a.key a.allocates (.Err e) x y).1 = some (.error E) := by
-      intro x y; simp [prepareCommonRust, resModel, he]
     unfold requirementsModel at hm
-    unfold prepareCommon cacheAfter
-    by_cases hit : c.cached = some (c.batch, c.sourceLen, c.destinationLen)
-    · simp only [hit, ite_true] at hm ⊢
-      refine ⟨by rw [hout, hm], fun h => (h rfl).elim, by simp [prepareCommonRust, ← hit, ccache]⟩
-    · simp only [hit, ite_false] at hm ⊢
-      have hfull : prepareFull c = .error E := by
-        unfold prepareFull
-        cases hq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch <;>
-          rw [hq] at hm
-        · exact hm
-        · simp only [Except.map] at hm; split at hm <;> simp_all [Except.bind]
-      refine ⟨by rw [hout, hfull], fun _ => by rw [hout, hfull], ?_⟩
-      simp only [prepareCommonRust, ccache]
-      cases hq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
-      | none => rfl
-      | some req =>
+    have hfull : prepareFull c = .error E := by
+      unfold prepareFull
+      cases hq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch <;>
         rw [hq] at hm
-        cases hw : ensureWorkspace req c.workspace with
-        | error _ => simp only [hw]
-        | ok _ => simp [hw, Except.map] at hm
+      · exact hm
+      · simp only [Except.map] at hm; split at hm <;> simp_all [Except.bind]
+    refine ⟨by simp [fullRust, resModel, he, hfull], ?_⟩
+    simp only [fullRust]
+    rw [← ccache]
+    unfold fullKey
+    cases hq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+    | none => rfl
+    | some req =>
+      rw [hq] at hm
+      dsimp only
+      cases hw : ensureWorkspace req c.workspace with
+      | error _ => rfl
+      | ok _ => simp [hw, Except.map] at hm
   | Ok r =>
     have hok : requirementsModel c = .ok (r.send_len.val, r.receive_len.val) := by
       simpa [resModel] using m1.symm
     unfold requirementsModel at hok
-    unfold prepareCommon cacheAfter
-    by_cases hit : c.cached = some (c.batch, c.sourceLen, c.destinationLen)
-    · have hr : r.cached = true := (c1 r rfl).mpr hit
-      simp only [hit, ite_true] at hok ⊢
-      refine ⟨by simp [prepareCommonRust, hr, resModel, hok], fun h => (h rfl).elim, ?_⟩
-      simp [prepareCommonRust, hr, ← hit, ccache]
-    · have hr : r.cached = false := by
-        cases h : r.cached
-        · rfl
-        · exact absurd ((c1 r rfl).mp h) hit
-      simp only [hit, ite_false] at hok ⊢
-      cases hq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
-      | none => simp only [hq] at hok; cases hok
-      | some req =>
-        simp only [hq] at hok ⊢
-        cases hw : ensureWorkspace req c.workspace with
-        | error _ => simp [hw, Except.map] at hok
-        | ok u =>
-          simp only [hw, Except.map, Except.ok.injEq] at hok
-          have hf := full_eq req hq (by rw [hw])
-          simp only [hw]
-          rw [hf]
-          simp only [reqOf] at m2
-          unfold countsModel at m2
-          rw [← hok] at m2
-          have hreg : (if ∀ i < a.segs.length, regionsOkAt a.segs a.send a.recv a.sourceRanges
-              a.destinationRanges a.sourceShape a.sourcePerm a.destinationShape a.destinationPerm
-              a.sourceLocalLen a.key.source_len a.destinationLocalLen a.key.destination_len
-              a.key.extra_count a.sourceRanges.length i = true then
-              (core.result.Result.Ok () : core.result.Result Unit TransposeKernelError)
-            else .Err .PreparationFailed) =
-            if ∀ i < a.segs.length, a.regionOk i = true then .Ok () else .Err .PreparationFailed :=
-            rfl
-          rw [hreg]
-          rw [calloc]
-          cases halloc : a.allocates
-          · simp [prepareCommonRust, hr, halloc, resModel, errModel]
-          simp only [Bool.not_true, Bool.false_eq_true, ite_false]
-          cases hff : firstFailure a.segs.val (fun s => peerChecks Usize.max a.cmax.val
-              (modeOf a.chk) a.extent.val a.key.extra_count.val a.segs.length req
-              (peerModel false s)) with
-          | some e =>
-            rw [hff] at m2
+    cases hq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+    | none => simp only [hq] at hok; cases hok
+    | some req =>
+      simp only [hq] at hok
+      cases hw : ensureWorkspace req c.workspace with
+      | error _ => simp [hw, Except.map] at hok
+      | ok u =>
+        simp only [hw, Except.map, Except.ok.injEq] at hok
+        have hf := full_eq req hq (by rw [hw])
+        unfold fullKey
+        simp only [hq, hw]
+        rw [hf]
+        simp only [reqOf] at m2
+        unfold countsModel at m2
+        rw [← hok] at m2
+        have hreg : (if ∀ i < a.segs.length, regionsOkAt a.segs a.send a.recv a.sourceRanges
+            a.destinationRanges a.sourceShape a.sourcePerm a.destinationShape a.destinationPerm
+            a.sourceLocalLen a.key.source_len a.destinationLocalLen a.key.destination_len
+            a.key.extra_count a.sourceRanges.length i = true then
+            (core.result.Result.Ok () : core.result.Result Unit TransposeKernelError)
+          else .Err .PreparationFailed) =
+          if ∀ i < a.segs.length, a.regionOk i = true then .Ok () else .Err .PreparationFailed :=
+          rfl
+        rw [hreg]
+        rw [calloc]
+        cases halloc : a.allocates
+        · simp [fullRust, resModel, errModel]
+        simp only [Bool.not_true, Bool.false_eq_true, ite_false]
+        cases hff : firstFailure a.segs.val (fun s => peerChecks Usize.max a.cmax.val
+            (modeOf a.chk) a.extent.val a.key.extra_count.val a.segs.length req
+            (peerModel false s)) with
+        | some e =>
+          rw [hff] at m2
+          cases res with
+          | Ok _ => simp [resModel] at m2
+          | Err e' =>
+            have he' : errModel e' = some e := by simpa [resModel] using m2
+            simp [fullRust, fullTail, resModel, he']
+        | none =>
+          rw [hff] at m2
+          simp only at m2
+          by_cases q1 : req.1 ≠ c.sourceLen ∨ req.2 ≠ c.destinationLen
+          · rw [ite_eq_left (by rw [csrc, cdst] at q1; exact q1)] at m2
+            rw [ite_eq_left q1]
             cases res with
             | Ok _ => simp [resModel] at m2
             | Err e' =>
-              have he' : errModel e' = some e := by simpa [resModel] using m2
-              simp [prepareCommonRust, hr, halloc, resModel, he']
-          | none =>
-            rw [hff] at m2
-            simp only at m2
-            by_cases q1 : req.1 ≠ c.sourceLen ∨ req.2 ≠ c.destinationLen
-            · rw [ite_eq_left (by rw [csrc, cdst] at q1; exact q1)] at m2
-              rw [ite_eq_left q1]
-              cases res with
-              | Ok _ => simp [resModel] at m2
-              | Err e' =>
-                have he' : errModel e' = some .preparationFailed := by simpa [resModel] using m2
-                simp [prepareCommonRust, hr, halloc, resModel, he']
-            rw [ite_eq_right (by rw [csrc, cdst] at q1; exact q1)] at m2
-            rw [ite_eq_right q1]
-            by_cases q2 : (a.segs.val.map fun s => s.send_len.val * a.key.extra_count.val).sum ≠
-                c.sourceLen ∨ (a.segs.val.map fun s => s.receive_len.val * a.key.extra_count.val).sum ≠
-                c.destinationLen
-            · rw [ite_eq_left (by rw [csrc, cdst] at q2; exact q2)] at m2
-              rw [ite_eq_left q2]
-              cases res with
-              | Ok _ => simp [resModel] at m2
-              | Err e' =>
-                have he' : errModel e' = some .preparationFailed := by simpa [resModel] using m2
-                simp [prepareCommonRust, hr, halloc, resModel, he']
-            rw [ite_eq_right (by rw [csrc, cdst] at q2; exact q2)] at m2
-            rw [ite_eq_right q2]
+              have he' : errModel e' = some .preparationFailed := by simpa [resModel] using m2
+              simp [fullRust, fullTail, resModel, he']
+          rw [ite_eq_right (by rw [csrc, cdst] at q1; exact q1)] at m2
+          rw [ite_eq_right q1]
+          by_cases q2 : (a.segs.val.map fun s => s.send_len.val * a.key.extra_count.val).sum ≠
+              c.sourceLen ∨ (a.segs.val.map fun s => s.receive_len.val * a.key.extra_count.val).sum ≠
+              c.destinationLen
+          · rw [ite_eq_left (by rw [csrc, cdst] at q2; exact q2)] at m2
+            rw [ite_eq_left q2]
             cases res with
-            | Err e' => cases e' <;> simp [resModel, errModel] at m2
-            | Ok _ =>
-              by_cases q3 : ∀ i < a.segs.val.length, a.regionOk i = true
-              · have e1 : (∀ i < a.segs.val.length, a.regionOk i = true) = True :=
-                  propext ⟨fun _ => trivial, fun _ => q3⟩
-                have e2 : (∃ x < a.segs.val.length, a.regionOk x = false) = False := by
-                  refine propext ⟨fun h => ?_, False.elim⟩
-                  obtain ⟨x, hx, h⟩ := h
-                  rw [q3 x hx] at h; cases h
-                simp [Slice.length, prepareCommonRust, hr, halloc, resModel, e1, e2, hok, keyModel,
-                  cbatch, csrc, cdst]
-              · have e1 : (∀ i < a.segs.val.length, a.regionOk i = true) = False :=
-                  propext ⟨q3, False.elim⟩
-                have e2 : (∃ x < a.segs.val.length, a.regionOk x = false) = True :=
-                  propext ⟨fun _ => trivial, fun _ => by
-                    simp only [not_forall, Bool.not_eq_true] at q3; obtain ⟨x, hx, h⟩ := q3
-                    exact ⟨x, hx, h⟩⟩
-                simp [Slice.length, prepareCommonRust, hr, halloc, resModel, e1, e2, errModel]
+            | Ok _ => simp [resModel] at m2
+            | Err e' =>
+              have he' : errModel e' = some .preparationFailed := by simpa [resModel] using m2
+              simp [fullRust, fullTail, resModel, he']
+          rw [ite_eq_right (by rw [csrc, cdst] at q2; exact q2)] at m2
+          rw [ite_eq_right q2]
+          cases res with
+          | Err e' => cases e' <;> simp [resModel, errModel] at m2
+          | Ok _ =>
+            by_cases q3 : ∀ i < a.segs.val.length, a.regionOk i = true
+            · have e1 : (∀ i < a.segs.val.length, a.regionOk i = true) = True :=
+                propext ⟨fun _ => trivial, fun _ => q3⟩
+              simp [Slice.length, fullRust, fullTail, resModel, e1, hok, keyModel, cbatch, csrc,
+                cdst]
+            · have e1 : (∀ i < a.segs.val.length, a.regionOk i = true) = False :=
+                propext ⟨q3, False.elim⟩
+              simp [Slice.length, fullRust, fullTail, resModel, e1, errModel]
 
-/-! ## `prepare_execution` and `prepare_in_place` -/
+/-- `prepare_full`, which ignores the cached key: `exchange_requirements`, the reset's allocation,
+then `fill_exchange_counts` on the reset vectors and `check_peer_regions`. -/
+theorem prepare_full_spec (a : CommonCall) (v : a.Valid) :
+    ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+      (∀ e, r1 = .Err e →
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+          some (prepareFull a.common)) ∧
+      (∀ r, r1 = .Ok r → a.allocates = false →
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+          (.Err .PreparationFailed) = some (prepareFull a.common)) ∧
+      (∀ r, r1 = .Ok r → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd → ∃ r2 r3,
+        fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r.send_len r.receive_len a.selfIndex
+          sc sd rc rd = ok r2 ∧
+        check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+          a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+          a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+          (fullTail a.key r r2.1 r3).1 = some (prepareFull a.common)) := by
+  obtain ⟨sc0, sd0, rc0, rd0, h0⟩ := a.resetCounts_exist
+  obtain ⟨r1, r2, r3, h1, -, -, m, -⟩ := full_run a v sc0 sd0 rc0 rd0 h0
+  refine ⟨r1, h1, ?_, ?_, ?_⟩
+  · rintro e rfl
+    exact m
+  · rintro r rfl halloc
+    simpa [fullRust, halloc] using m
+  · rintro r rfl halloc sc sd rc rd hr
+    obtain ⟨r1', r2', r3', h1', h2', h3', m', -⟩ := full_run a v sc sd rc rd hr
+    rw [h1] at h1'
+    obtain rfl := Result.ok_injective h1'
+    simp only [fullRust, halloc, Bool.not_true, Bool.false_eq_true, ite_false] at m'
+    exact ⟨r2', r3', h2', h3', m'⟩
 
-/-- `prepare_execution`: the layout gate, then `prepare_common`. -/
-def viewsRust (gate : core.result.Result Unit TransposeKernelError)
-    (common : core.result.Result ExchangeRequirements TransposeKernelError) :
-    core.result.Result ExchangeRequirements TransposeKernelError :=
-  match gate with
-  | .Err e => .Err e
-  | .Ok () => common
+/-- The outcome of `prepare_common` stage by stage, for a model result `T` and key `K`: the
+continuation after each stage is required only where Rust reaches it. -/
+def CommonOutcome (a : CommonCall) (T : Except TransposePreflightError (ℕ × ℕ))
+    (K : Option (ℕ × ℕ × ℕ)) : Prop :=
+  ∃ hit, cache_hit a.cached a.key = ok hit ∧
+    (hit = true → ∃ w,
+      ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
+      resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w = some T ∧
+      a.cached.map keyModel = K) ∧
+    (hit = false →
+      ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+      (∀ e, r1 = .Err e →
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+          some T ∧ a.cached.map keyModel = K) ∧
+      (∀ r, r1 = .Ok r → a.allocates = false →
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+          (.Err .PreparationFailed) = some T ∧ K = none) ∧
+      (∀ r, r1 = .Ok r → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd → ∃ r2 r3,
+        fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r.send_len r.receive_len a.selfIndex
+          sc sd rc rd = ok r2 ∧
+        check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+          a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+          a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+          (fullTail a.key r r2.1 r3).1 = some T ∧ (fullTail a.key r r2.1 r3).2.map keyModel = K))
 
-theorem prepare_execution_spec (a : CommonCall) (v : a.Valid) (sourceMatches destinationMatches : Bool)
+theorem prepare_common_spec (a : CommonCall) (v : a.Valid) :
+    CommonOutcome a (prepareCommon a.common) (cacheAfter a.common) := by
+  refine ⟨_, cache_hit_eq a.cached a.key, fun hh => ?_, fun hh => ?_⟩
+  · have hit : a.common.cached = some (a.common.batch, a.common.sourceLen,
+        a.common.destinationLen) := of_decide_eq_true hh
+    obtain ⟨w, hw, hm⟩ := ensure_workspace_spec a.key.source_len a.wsSend a.key.destination_len
+      a.wsRecv a.common.workspace rfl rfl
+    refine ⟨w, hw, ?_, ?_⟩
+    · unfold prepareCommon
+      rw [ite_eq_left hit]
+      have hm' : resModel (fun _ : Unit => ()) w = some (ensureWorkspace
+          (a.common.sourceLen, a.common.destinationLen) a.common.workspace) := hm
+      cases w with
+      | Ok u =>
+        have he : ensureWorkspace (a.common.sourceLen, a.common.destinationLen)
+            a.common.workspace = .ok () := by simpa [resModel] using hm'.symm
+        rw [he]
+        rfl
+      | Err e =>
+        simp only [resModel] at hm' ⊢
+        cases he : errModel e with
+        | none => rw [he] at hm'; cases hm'
+        | some E =>
+          rw [he] at hm'
+          simp only [Option.map_some, Option.some.injEq] at hm'
+          rw [← hm']
+          rfl
+    · unfold cacheAfter
+      rw [ite_eq_left hit]
+      rfl
+  · have miss : a.common.cached ≠ some (a.common.batch, a.common.sourceLen,
+        a.common.destinationLen) := of_decide_eq_false hh
+    have hT : prepareCommon a.common = prepareFull a.common := by
+      unfold prepareCommon
+      rw [ite_eq_right miss]
+    rw [hT, cacheAfter_miss _ miss]
+    obtain ⟨sc0, sd0, rc0, rd0, h0⟩ := a.resetCounts_exist
+    obtain ⟨r1, r2, r3, h1, -, -, m, k⟩ := full_run a v sc0 sd0 rc0 rd0 h0
+    refine ⟨r1, h1, ?_, ?_, ?_⟩
+    · rintro e rfl
+      exact ⟨m, k⟩
+    · rintro r rfl halloc
+      simp only [fullRust, halloc, Bool.not_false, ite_true] at m k
+      exact ⟨m, k.symm⟩
+    · rintro r rfl halloc sc sd rc rd hr
+      obtain ⟨r1', r2', r3', h1', h2', h3', m', k'⟩ := full_run a v sc sd rc rd hr
+      rw [h1] at h1'
+      obtain rfl := Result.ok_injective h1'
+      simp only [fullRust, halloc, Bool.not_true, Bool.false_eq_true, ite_false] at m' k'
+      exact ⟨r2', r3', h2', h3', m', k'⟩
+
+private lemma outcome_congr {a : CommonCall} {T T' : Except TransposePreflightError (ℕ × ℕ)}
+    {K : Option (ℕ × ℕ × ℕ)} (h : T = T') (o : CommonOutcome a T K) : CommonOutcome a T' K :=
+  h ▸ o
+
+/-! ## Coverage finals (#445, 6b) -/
+
+/-- `prepare_full`: `exchange_requirements`, the reset's allocation, then `fill_exchange_counts` on
+the vectors the reset produced and `check_peer_regions`, give `TransposePreflight.prepareFull` of
+the call; each stage is required only where Rust reaches it. -/
+theorem prepare_full_final (a : CommonCall) (v : a.Valid) :
+    ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+      (∀ e, r1 = .Err e →
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+          some (prepareFull a.common)) ∧
+      (∀ r, r1 = .Ok r → a.allocates = false →
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+          (.Err .PreparationFailed) = some (prepareFull a.common)) ∧
+      (∀ r, r1 = .Ok r → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd → ∃ r2 r3,
+        fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r.send_len r.receive_len a.selfIndex
+          sc sd rc rd = ok r2 ∧
+        check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+          a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+          a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+          (fullTail a.key r r2.1 r3).1 = some (prepareFull a.common)) :=
+  prepare_full_spec a v
+
+/-- `prepare_common`: `cache_hit` of the cached key; a hit checks only the workspace against the
+key's storage lengths and keeps the key, and a miss runs `prepare_full`. The result is
+`TransposePreflight.prepareCommon` of the call, and the key left in the borrowed counts, which their
+drop puts back into the plan's slot, is `cacheAfter`. -/
+theorem prepare_common_final (a : CommonCall) (v : a.Valid) :
+    ∃ hit, cache_hit a.cached a.key = ok hit ∧
+      (hit = true → ∃ w,
+        ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
+        resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
+          some (prepareCommon a.common) ∧
+        a.cached.map keyModel = cacheAfter a.common) ∧
+      (hit = false →
+        ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+        (∀ e, r1 = .Err e →
+          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+            some (prepareCommon a.common) ∧ a.cached.map keyModel = cacheAfter a.common) ∧
+        (∀ r, r1 = .Ok r → a.allocates = false →
+          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+            (.Err .PreparationFailed) = some (prepareCommon a.common) ∧ cacheAfter a.common = none) ∧
+        (∀ r, r1 = .Ok r → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd → ∃ r2 r3,
+          fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r.send_len r.receive_len
+            a.selfIndex sc sd rc rd = ok r2 ∧
+          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+            (fullTail a.key r r2.1 r3).1 = some (prepareCommon a.common) ∧
+          (fullTail a.key r r2.1 r3).2.map keyModel = cacheAfter a.common)) :=
+  prepare_common_spec a v
+
+/-- `prepare_execution`: `views_gate`; its error is `TransposePreflight.prepareViews` of any call,
+and only when it passes do the stages of `prepare_common` give `prepareViews`. -/
+theorem prepare_execution_final (sourceMatches destinationMatches : Bool)
     (sourceExtra destinationExtra : Slice Std.Usize)
     (planSource planDestination source destination : ℕ)
     (hs : sourceMatches = decide (source = planSource))
     (hd : destinationMatches = decide (destination = planDestination)) :
-    ∃ g r1 r2 r3, views_gate sourceMatches destinationMatches sourceExtra destinationExtra = ok g ∧
-      exchange_requirements a.cached a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-      fill_exchange_counts a.segs a.key a.extent a.chk a.cmax (reqOf r1).send_len
-        (reqOf r1).receive_len a.selfIndex a.sc a.sd a.rc a.rd = ok r2 ∧
-      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-      resModel (fun r => (r.send_len.val, r.receive_len.val))
-          (viewsRust g (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1) =
-        some (prepareViews a.common planSource planDestination source destination
-          (vals sourceExtra) (vals destinationExtra)) := by
-  obtain ⟨r1, r2, r3, h1, h2, h3, hc, -⟩ := prepare_common_spec a v
-  refine ⟨_, r1, r2, r3, views_gate_eq _ _ _ _, h1, h2, h3, ?_⟩
-  unfold prepareViews
-  subst hs hd
-  by_cases e1 : source = planSource
-  · by_cases e2 : destination = planDestination
-    · by_cases e3 : vals sourceExtra = vals destinationExtra
-      · simpa [viewsRust, e1, e2, e3] using hc
-      · simp [viewsRust, e1, e2, e3, resModel, errModel]
-    · simp [viewsRust, e1, e2, resModel, errModel]
-  · simp [viewsRust, e1, resModel, errModel]
+    ∃ g, views_gate sourceMatches destinationMatches sourceExtra destinationExtra = ok g ∧
+      (∀ e, g = .Err e → ∀ c : Common,
+        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+          some (prepareViews c planSource planDestination source destination (vals sourceExtra)
+            (vals destinationExtra))) ∧
+      (g = .Ok () → ∀ a : CommonCall, a.Valid →
+        ∃ hit, cache_hit a.cached a.key = ok hit ∧
+          (hit = true → ∃ w,
+            ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
+            resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
+              some (prepareViews a.common planSource planDestination source destination (vals sourceExtra)
+                  (vals destinationExtra)) ∧
+            a.cached.map keyModel = cacheAfter a.common) ∧
+          (hit = false →
+            ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+            (∀ e, r1 = .Err e →
+              resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                some (prepareViews a.common planSource planDestination source destination (vals sourceExtra)
+                  (vals destinationExtra)) ∧ a.cached.map keyModel = cacheAfter a.common) ∧
+            (∀ r, r1 = .Ok r → a.allocates = false →
+              resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+                (.Err .PreparationFailed) = some (prepareViews a.common planSource planDestination source destination (vals sourceExtra)
+                  (vals destinationExtra)) ∧ cacheAfter a.common = none) ∧
+            (∀ r, r1 = .Ok r → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd → ∃ r2 r3,
+              fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r.send_len r.receive_len
+                a.selfIndex sc sd rc rd = ok r2 ∧
+              check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+              resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+                (fullTail a.key r r2.1 r3).1 = some (prepareViews a.common planSource planDestination source destination (vals sourceExtra)
+                  (vals destinationExtra)) ∧
+              (fullTail a.key r r2.1 r3).2.map keyModel = cacheAfter a.common))) := by
+  refine ⟨_, views_gate_eq _ _ _ _, ?_, ?_⟩
+  · intro e he c
+    unfold prepareViews
+    subst hs hd
+    by_cases e1 : source = planSource
+    · by_cases e2 : destination = planDestination
+      · by_cases e3 : vals sourceExtra = vals destinationExtra
+        · simp [e1, e2, e3] at he
+        · simp [e1, e2, e3] at he; subst he; simp [e1, e2, e3, resModel, errModel]
+      · simp [e1, e2] at he; subst he; simp [e1, e2, resModel, errModel]
+    · simp [e1] at he; subst he; simp [e1, resModel, errModel]
+  · intro hg a v
+    have heq : prepareCommon a.common = prepareViews a.common planSource planDestination source
+        destination (vals sourceExtra) (vals destinationExtra) := by
+      unfold prepareViews
+      subst hs hd
+      by_cases e1 : source = planSource
+      · by_cases e2 : destination = planDestination
+        · by_cases e3 : vals sourceExtra = vals destinationExtra
+          · simp [e1, e2, e3]
+          · simp [e1, e2, e3] at hg
+        · simp [e1, e2] at hg
+      · simp [e1] at hg
+    exact outcome_congr heq (prepare_common_spec a v)
 
-/-- `prepare_in_place`: the active layout (`active_index`), the layout gate, then
-`prepare_common` on the storage lengths of both layouts. -/
-def inPlaceRust (active : core.result.Result Std.Usize ArrayControlKernel.ManyKernelError)
-    (gate : core.result.Result Unit TransposeKernelError)
-    (common : core.result.Result ExchangeRequirements TransposeKernelError) :
-    Option (Except TransposePreflightError (ℕ × ℕ)) :=
-  match active with
-  | .Err .Poisoned => some (.error .poisoned)
-  | .Err _ => none
-  | .Ok _ => resModel (fun r => (r.send_len.val, r.receive_len.val)) (viewsRust gate common)
-
-theorem prepare_in_place_spec (a : CommonCall) (v : a.Valid)
-    (state : ArrayControlKernel.LayoutState) (count : Std.Usize) (sourceMatches registered : Bool)
-    (planSource : ℕ)
+/-- `prepare_in_place`: `active_layout` (`active_index`), then `in_place_gate` on the active layout
+and the registered destination; each error is `TransposePreflight.prepareInPlace` of any call, and
+only when both pass (the destination is registered) do the stages of `prepare_common` on the
+storage lengths of both layouts give `prepareInPlace`. -/
+theorem prepare_in_place_final (state : ArrayControlKernel.LayoutState) (count : Std.Usize)
+    (sourceMatches registered : Bool) (planSource : ℕ)
     (hstate : ∀ i, state = .Valid i → i.val < count.val)
     (hs : ∀ i, state = .Valid i → sourceMatches = decide (i.val = planSource)) :
-    ∃ act g r1 r2 r3, ArrayControlKernel.active_layout state count = ok act ∧
-      in_place_gate sourceMatches registered = ok g ∧
-      exchange_requirements a.cached a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-      fill_exchange_counts a.segs a.key a.extent a.chk a.cmax (reqOf r1).send_len
-        (reqOf r1).receive_len a.selfIndex a.sc a.sd a.rc a.rd = ok r2 ∧
-      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-      inPlaceRust act g (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1 =
-        some (prepareInPlace a.common planSource
-          (ManyStateRefinement.layoutActive state) registered) := by
-  obtain ⟨r1, r2, r3, h1, h2, h3, hc, -⟩ := prepare_common_spec a v
-  refine ⟨_, _, r1, r2, r3, ManyStateRefinement.active_layout_eq state count,
-    in_place_gate_eq _ _, h1, h2, h3, ?_⟩
-  unfold prepareInPlace
-  cases state with
-  | Poisoned => simp [inPlaceRust, ManyStateRefinement.layoutActive]
-  | Valid i =>
-    have hi := hstate i rfl
-    rw [hs i rfl]
-    simp only [ManyStateRefinement.layoutActive, hi, ite_true, inPlaceRust]
-    by_cases e1 : i.val = planSource
-    · by_cases e2 : registered = true
-      · simpa [viewsRust, e1, e2] using hc
-      · simp [viewsRust, e1, e2, resModel, errModel]
-    · simp [viewsRust, e1, resModel, errModel]
-
-/-! ## Coverage finals (#445, 6b) -/
-
-/-- `prepare_common`: its kernels `exchange_requirements`, `fill_exchange_counts` and
-`check_peer_regions`, composed as the wrapper does with the reset's allocation, give
-`TransposePreflight.prepareCommon` of the call, `prepareFull` on a cache miss, and the cached key
-`cacheAfter`. -/
-theorem prepare_common_final (a : CommonCall) (v : a.Valid) :
-    ∃ r1 r2 r3,
-      exchange_requirements a.cached a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-      fill_exchange_counts a.segs a.key a.extent a.chk a.cmax (reqOf r1).send_len
-        (reqOf r1).receive_len a.selfIndex a.sc a.sd a.rc a.rd = ok r2 ∧
-      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-      resModel (fun r => (r.send_len.val, r.receive_len.val))
-          (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1 =
-        some (prepareCommon a.common) ∧
-      (a.common.cached ≠ some (a.common.batch, a.common.sourceLen, a.common.destinationLen) →
-        resModel (fun r => (r.send_len.val, r.receive_len.val))
-          (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1 =
-        some (prepareFull a.common)) ∧
-      (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).2.map keyModel =
-        cacheAfter a.common :=
-  prepare_common_spec a v
-
-/-- `prepare_execution`: `views_gate`, then the kernels of `prepare_common`, give
-`TransposePreflight.prepareViews`. -/
-theorem prepare_execution_final (a : CommonCall) (v : a.Valid)
-    (sourceMatches destinationMatches : Bool) (sourceExtra destinationExtra : Slice Std.Usize)
-    (planSource planDestination source destination : ℕ)
-    (hs : sourceMatches = decide (source = planSource))
-    (hd : destinationMatches = decide (destination = planDestination)) :
-    ∃ g r1 r2 r3, views_gate sourceMatches destinationMatches sourceExtra destinationExtra = ok g ∧
-      exchange_requirements a.cached a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-      fill_exchange_counts a.segs a.key a.extent a.chk a.cmax (reqOf r1).send_len
-        (reqOf r1).receive_len a.selfIndex a.sc a.sd a.rc a.rd = ok r2 ∧
-      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-      resModel (fun r => (r.send_len.val, r.receive_len.val))
-          (viewsRust g (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1) =
-        some (prepareViews a.common planSource planDestination source destination
-          (vals sourceExtra) (vals destinationExtra)) :=
-  prepare_execution_spec a v sourceMatches destinationMatches sourceExtra destinationExtra
-    planSource planDestination source destination hs hd
-
-/-- `prepare_in_place`: `active_layout` (`active_index`), `in_place_gate`, then the kernels of
-`prepare_common`, give `TransposePreflight.prepareInPlace` of the active layout. -/
-theorem prepare_in_place_final (a : CommonCall) (v : a.Valid)
-    (state : ArrayControlKernel.LayoutState) (count : Std.Usize) (sourceMatches registered : Bool)
-    (planSource : ℕ)
-    (hstate : ∀ i, state = .Valid i → i.val < count.val)
-    (hs : ∀ i, state = .Valid i → sourceMatches = decide (i.val = planSource)) :
-    ∃ act g r1 r2 r3, ArrayControlKernel.active_layout state count = ok act ∧
-      in_place_gate sourceMatches registered = ok g ∧
-      exchange_requirements a.cached a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-      fill_exchange_counts a.segs a.key a.extent a.chk a.cmax (reqOf r1).send_len
-        (reqOf r1).receive_len a.selfIndex a.sc a.sd a.rc a.rd = ok r2 ∧
-      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-      inPlaceRust act g (prepareCommonRust a.cached a.key a.allocates r1 r2.1 r3).1 =
-        some (prepareInPlace a.common planSource
-          (ManyStateRefinement.layoutActive state) registered) :=
-  prepare_in_place_spec a v state count sourceMatches registered planSource hstate hs
+    ∃ act, ArrayControlKernel.active_layout state count = ok act ∧
+      (∀ e, act = .Err e → e = .Poisoned ∧ ∀ c : Common,
+        prepareInPlace c planSource (ManyStateRefinement.layoutActive state) registered =
+          .error .poisoned) ∧
+      (∀ i, act = .Ok i → ∃ g, in_place_gate sourceMatches registered = ok g ∧
+        (∀ e, g = .Err e → ∀ c : Common,
+          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+            some (prepareInPlace c planSource (ManyStateRefinement.layoutActive state) registered)) ∧
+        (g = .Ok () → registered = true ∧ ∀ a : CommonCall, a.Valid →
+          ∃ hit, cache_hit a.cached a.key = ok hit ∧
+            (hit = true → ∃ w,
+              ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
+              resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
+                some (prepareInPlace a.common planSource (ManyStateRefinement.layoutActive state)
+                    registered) ∧
+              a.cached.map keyModel = cacheAfter a.common) ∧
+            (hit = false →
+              ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+              (∀ e, r1 = .Err e →
+                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                  some (prepareInPlace a.common planSource (ManyStateRefinement.layoutActive state)
+                    registered) ∧ a.cached.map keyModel = cacheAfter a.common) ∧
+              (∀ r, r1 = .Ok r → a.allocates = false →
+                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+                  (.Err .PreparationFailed) = some (prepareInPlace a.common planSource (ManyStateRefinement.layoutActive state)
+                    registered) ∧ cacheAfter a.common = none) ∧
+              (∀ r, r1 = .Ok r → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd → ∃ r2 r3,
+                fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r.send_len r.receive_len
+                  a.selfIndex sc sd rc rd = ok r2 ∧
+                check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                  a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                  a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+                  (fullTail a.key r r2.1 r3).1 = some (prepareInPlace a.common planSource (ManyStateRefinement.layoutActive state)
+                    registered) ∧
+                (fullTail a.key r r2.1 r3).2.map keyModel = cacheAfter a.common)))) := by
+  refine ⟨_, ManyStateRefinement.active_layout_eq state count, ?_, ?_⟩
+  · intro e he
+    cases state with
+    | Poisoned =>
+      simp only [core.result.Result.Err.injEq] at he
+      exact ⟨he.symm, fun c => rfl⟩
+    | Valid i => simp [hstate i rfl] at he
+  · intro i hi
+    cases state with
+    | Poisoned => simp at hi
+    | Valid j =>
+      have hj := hstate j rfl
+      simp only [hj, ite_true, core.result.Result.Ok.injEq] at hi
+      subst hi
+      rw [hs j rfl]
+      refine ⟨_, in_place_gate_eq _ _, ?_, ?_⟩
+      · intro e he c
+        unfold prepareInPlace
+        simp only [ManyStateRefinement.layoutActive]
+        by_cases e1 : j.val = planSource
+        · cases registered
+          · simp [e1] at he; subst he; simp [e1, resModel, errModel]
+          · simp [e1] at he
+        · simp [e1] at he; subst he; simp [e1, resModel, errModel]
+      · intro hg
+        by_cases e1 : j.val = planSource
+        · cases registered
+          · simp [e1] at hg
+          refine ⟨rfl, fun a v => outcome_congr ?_ (prepare_common_spec a v)⟩
+          simp [prepareInPlace, ManyStateRefinement.layoutActive, e1]
+        · simp [e1] at hg
 
 /-- `intersect_ranges` writes exactly `TransposeDistributed.Region.inter`, endpoints included. -/
 theorem intersect_ranges_final {N : ℕ} (left right out : Slice AxisRange)

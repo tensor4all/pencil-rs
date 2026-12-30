@@ -66,11 +66,10 @@ pub struct ExchangeKey {
     pub destination_len: usize,
 }
 
-/// The workspace lengths of an exchange, and whether they are the cached key's storage lengths.
+/// The workspace lengths of an exchange.
 pub struct ExchangeRequirements {
     pub send_len: usize,
     pub receive_len: usize,
-    pub cached: bool,
 }
 
 /// The schema word of the transpose plan and execution descriptors and headers.
@@ -422,7 +421,7 @@ pub fn ensure_workspace(
 
 /// Whether `cached` holds `key`.
 #[inline]
-fn cache_hit(cached: Option<ExchangeKey>, key: ExchangeKey) -> bool {
+pub fn cache_hit(cached: Option<ExchangeKey>, key: ExchangeKey) -> bool {
     match cached {
         Some(old) => {
             old.extra_count == key.extra_count
@@ -433,12 +432,10 @@ fn cache_hit(cached: Option<ExchangeKey>, key: ExchangeKey) -> bool {
     }
 }
 
-/// The requirements of an exchange with `key` and their workspace check. A key equal to `cached`
-/// passed before: its storage lengths are the requirements and nothing else is checked. Otherwise
-/// the requirements of `segments` are computed for the key's extra count.
+/// The requirements of an exchange with `key`, computed for the key's extra count, and their
+/// workspace check.
 #[inline]
 pub fn exchange_requirements(
-    cached: Option<ExchangeKey>,
     key: ExchangeKey,
     segments: &[PeerSegment],
     check_displacement: bool,
@@ -446,19 +443,6 @@ pub fn exchange_requirements(
     workspace_send_len: usize,
     workspace_receive_len: usize,
 ) -> Result<ExchangeRequirements, TransposeKernelError> {
-    if cache_hit(cached, key) {
-        ensure_workspace(
-            key.source_len,
-            workspace_send_len,
-            key.destination_len,
-            workspace_receive_len,
-        )?;
-        return Ok(ExchangeRequirements {
-            send_len: key.source_len,
-            receive_len: key.destination_len,
-            cached: true,
-        });
-    }
     let (send_len, receive_len) =
         workspace_requirements(segments, key.extra_count, check_displacement, count_max)?;
     ensure_workspace(
@@ -470,7 +454,6 @@ pub fn exchange_requirements(
     Ok(ExchangeRequirements {
         send_len,
         receive_len,
-        cached: false,
     })
 }
 
