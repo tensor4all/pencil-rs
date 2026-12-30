@@ -111,6 +111,7 @@ import PencilSpec.Impl.Array.Layout.GatherAndGrid
 import PencilSpec.Impl.Array.Layout.GatherUnpack
 import PencilSpec.Impl.Array.Layout.Pointwise
 import PencilSpec.Impl.Array.Layout.MapReduce
+import PencilSpec.Impl.Array.Layout.Descriptor
 import PencilSpec.Impl.Array.Layout.LocalGrid
 import PencilSpec.Impl.FftRouteKernel
 import PencilSpec.Impl.Fft.FftRoute.Axis

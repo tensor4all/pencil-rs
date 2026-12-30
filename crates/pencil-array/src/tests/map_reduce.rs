@@ -124,6 +124,59 @@ fn map_reduce_many_plans_and_visits_broadcast_inputs() {
     assert_eq!(empty, Ok(0));
 }
 
+/// `prepare_map_reduce_many` agrees on the combined descriptor: each input's descriptor in input
+/// order, then the neutral value's bytes. Rank 0 differs in one of them only.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn map_reduce_many_descriptors_cover_inputs_and_neutral() {
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let (pencil, _, size) = pencils(&world);
+    let comm = pencil.topology().communicator();
+    let differs = world.rank() == 0 && size > 1;
+    let spatial = pencil.local_len();
+    let (e21, e13) = (extra(&[2, 1]), extra(&[1, 3]));
+    let (a, b) = (storage(1, 2 * spatial), storage(2, 3 * spatial));
+    let view = |e, s| PencilArrayView::new(&pencil, e, s).unwrap();
+    let map = |xs: &[&i64]| *xs[0] + *xs[1];
+    let run = |inputs: &[PencilArrayView<'_, i64, 1, 1>], neutral| {
+        map_reduce_many(comm, inputs, neutral, map, reduce)
+    };
+    let ordered = [view(&e21, &a), view(&e13, &b)];
+    let reversed = [view(&e13, &b), view(&e21, &a)];
+    let want = expected(
+        size,
+        (0..6 * spatial).map(|slot| {
+            value(1, broadcast_slot(&[2, 3], &[2, 1], spatial, slot))
+                + value(2, broadcast_slot(&[2, 3], &[1, 3], spatial, slot))
+        }),
+    );
+    let mismatch = || {
+        if size == 1 {
+            Ok(want)
+        } else {
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        }
+    };
+    let results = [
+        ("agreed", run(&ordered, 0), Ok(want)),
+        (
+            "neutral bytes",
+            run(&ordered, i64::from(differs)),
+            mismatch(),
+        ),
+        (
+            "input order",
+            run(if differs { &reversed } else { &ordered }, 0),
+            mismatch(),
+        ),
+        ("agreed again", run(&ordered, 0), Ok(want)),
+    ];
+    for (case, got, want) in results {
+        assert_eq!(got, want, "{case}");
+    }
+}
+
 #[test]
 #[ignore = "run in an isolated MPI test process"]
 fn map_reduce3_broadcasts_three_inputs() {

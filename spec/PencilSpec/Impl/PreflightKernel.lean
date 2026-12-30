@@ -19,14 +19,14 @@ set_option maxRecDepth 2048
 namespace PencilSpec.Impl.PreflightKernel
 
 /-- [preflight_kernel::PreflightKernelError]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 3:0-5:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 4:0-6:1
     Visibility: public -/
 @[discriminant isize]
 inductive PreflightKernelError where
 | LengthMismatch : PreflightKernelError
 
 /-- [preflight_kernel::PreflightOutcome]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 8:0-14:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 9:0-15:1
     Visibility: public -/
 @[discriminant isize]
 inductive PreflightOutcome where
@@ -37,7 +37,7 @@ inductive PreflightOutcome where
 | Proceed : PreflightOutcome
 
 /-- [preflight_kernel::preflight_outcome]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 20:0-39:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 21:0-40:1
     Visibility: public -/
 def preflight_outcome
   (descriptors_equal : Bool) (preflight_failed : Std.U64)
@@ -58,7 +58,7 @@ def preflight_outcome
   else ok PreflightOutcome.DescriptorMismatch
 
 /-- [preflight_kernel::expand_for_max]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 49:4-53:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 50:4-54:5
     Visibility: public -/
 @[rust_loop_body]
 def expand_for_max_loop.body
@@ -78,7 +78,7 @@ def expand_for_max_loop.body
   else ok (done paired)
 
 /-- [preflight_kernel::expand_for_max]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 49:4-53:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 50:4-54:5
     Visibility: public -/
 @[rust_loop]
 def expand_for_max_loop
@@ -91,7 +91,7 @@ def expand_for_max_loop
     (paired, i)
 
 /-- [preflight_kernel::expand_for_max]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 42:0-55:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 43:0-56:1
     Visibility: public -/
 def expand_for_max
   (values : Slice Std.U64) (paired : Slice Std.U64) :
@@ -112,7 +112,7 @@ def expand_for_max
       ok (core.result.Result.Ok (), paired1)
 
 /-- [preflight_kernel::split_min_max]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 70:4-74:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 71:4-75:5
     Visibility: public -/
 @[rust_loop_body]
 def split_min_max_loop.body
@@ -134,7 +134,7 @@ def split_min_max_loop.body
   else ok (done (minimum, maximum))
 
 /-- [preflight_kernel::split_min_max]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 70:4-74:5
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 71:4-75:5
     Visibility: public -/
 @[rust_loop]
 def split_min_max_loop
@@ -148,7 +148,7 @@ def split_min_max_loop
     (minimum, maximum, i)
 
 /-- [preflight_kernel::split_min_max]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 60:0-76:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 61:0-77:1
     Visibility: public -/
 def split_min_max
   (reduced : Slice Std.U64) (minimum : Slice Std.U64) (maximum : Slice Std.U64)
@@ -181,7 +181,7 @@ def split_min_max
         ok (core.result.Result.Ok (), minimum1, maximum1)
 
 /-- [preflight_kernel::paired_max_agrees]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 86:4-93:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 87:4-94:1
     Visibility: public -/
 @[rust_loop_body]
 def paired_max_agrees_loop.body
@@ -201,7 +201,7 @@ def paired_max_agrees_loop.body
   else ok (done true)
 
 /-- [preflight_kernel::paired_max_agrees]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 86:4-93:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 87:4-94:1
     Visibility: public -/
 @[rust_loop]
 def paired_max_agrees_loop
@@ -213,7 +213,7 @@ def paired_max_agrees_loop
     i
 
 /-- [preflight_kernel::paired_max_agrees]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 81:0-93:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 82:0-94:1
     Visibility: public -/
 def paired_max_agrees
   (reduced : Slice Std.U64) (pairs : Std.Usize) :
@@ -230,5 +230,346 @@ def paired_max_agrees
     else
       let b ← paired_max_agrees_loop reduced pairs 0#usize
       ok (core.result.Result.Ok b)
+
+/-- [preflight_kernel::COLLECTIVE_SCHEMA]
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 97:0-97:37
+    Visibility: public -/
+@[global_simps, irreducible] def COLLECTIVE_SCHEMA : Std.U64 := 4#u64
+
+/-- [preflight_kernel::LAYOUT_COLUMN_MAJOR]
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 98:0-98:45 -/
+@[global_simps, irreducible]
+def LAYOUT_COLUMN_MAJOR : Std.U64 := 1129119745#u64
+
+/-- [preflight_kernel::COUNT_MAX]
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 100:0-100:41
+    Visibility: public -/
+@[global_simps, irreducible] def COUNT_MAX : Std.Usize := 2147483647#usize
+
+/-- [preflight_kernel::word_halves]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 103:0-105:1
+    Visibility: public -/
+def word_halves (value : Std.U64) : Result (Array Std.U32 2#usize) := do
+  let i ← lift (UScalar.cast .U32 value)
+  let i1 ← value >>> 32#i32
+  let i2 ← lift (UScalar.cast .U32 i1)
+  ok (Array.make 2#usize [ i, i2 ])
+
+/-- [preflight_kernel::put_word]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 108:0-113:1 -/
+def put_word
+  (out : Slice Std.U32) («at» : Std.Usize) (value : Std.U64) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  let halves ← word_halves value
+  let i ← Array.index_usize halves 0#usize
+  let out1 ← Slice.update out «at» i
+  let i1 ← Array.index_usize halves 1#usize
+  let i2 ← «at» + 1#usize
+  let out2 ← Slice.update out1 i2 i1
+  let i3 ← «at» + 2#usize
+  ok (i3, out2)
+
+/-- [preflight_kernel::put_words]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 119:4-122:5 -/
+@[rust_loop_body]
+def put_words_loop.body
+  (values : Slice Std.U64) (out : Slice Std.U32) (next : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U32) × Std.Usize × Std.Usize) (Std.Usize ×
+    (Slice Std.U32)))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let (next1, out1) ← put_word out next i2
+    let i3 ← i + 1#usize
+    ok (cont (out1, next1, i3))
+  else ok (done (next, out))
+
+/-- [preflight_kernel::put_words]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 119:4-122:5 -/
+@[rust_loop]
+def put_words_loop
+  (values : Slice Std.U64) (out : Slice Std.U32) (next : Std.Usize)
+  (i : Std.Usize) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  loop
+    (fun (out1, next1, i1) => put_words_loop.body values out1 next1 i1)
+    (out, next, i)
+
+/-- [preflight_kernel::put_words]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 116:0-124:1 -/
+@[reducible]
+def put_words
+  (values : Slice Std.U64) (out : Slice Std.U32) («at» : Std.Usize) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  put_words_loop values out «at» 0#usize
+
+/-- [preflight_kernel::put_usizes]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 130:4-133:5 -/
+@[rust_loop_body]
+def put_usizes_loop.body
+  (values : Slice Std.Usize) (out : Slice Std.U32) (next : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U32) × Std.Usize × Std.Usize) (Std.Usize ×
+    (Slice Std.U32)))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let i3 ← lift (UScalar.cast .U64 i2)
+    let (next1, out1) ← put_word out next i3
+    let i4 ← i + 1#usize
+    ok (cont (out1, next1, i4))
+  else ok (done (next, out))
+
+/-- [preflight_kernel::put_usizes]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 130:4-133:5 -/
+@[rust_loop]
+def put_usizes_loop
+  (values : Slice Std.Usize) (out : Slice Std.U32) (next : Std.Usize)
+  (i : Std.Usize) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  loop
+    (fun (out1, next1, i1) => put_usizes_loop.body values out1 next1 i1)
+    (out, next, i)
+
+/-- [preflight_kernel::put_usizes]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 127:0-135:1 -/
+@[reducible]
+def put_usizes
+  (values : Slice Std.Usize) (out : Slice Std.U32) («at» : Std.Usize) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  put_usizes_loop values out «at» 0#usize
+
+/-- [preflight_kernel::put_name]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 141:4-144:5 -/
+@[rust_loop_body]
+def put_name_loop.body
+  («name» : Slice Std.U8) (out : Slice Std.U32) (next : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U32) × Std.Usize × Std.Usize) (Std.Usize ×
+    (Slice Std.U32)))
+  := do
+  let i1 := Slice.len «name»
+  if i < i1
+  then
+    let i2 ← Slice.index_usize «name» i
+    let i3 ← lift (UScalar.cast .U64 i2)
+    let (next1, out1) ← put_word out next i3
+    let i4 ← i + 1#usize
+    ok (cont (out1, next1, i4))
+  else ok (done (next, out))
+
+/-- [preflight_kernel::put_name]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 141:4-144:5 -/
+@[rust_loop]
+def put_name_loop
+  («name» : Slice Std.U8) (out : Slice Std.U32) (next : Std.Usize)
+  (i : Std.Usize) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  loop
+    (fun (out1, next1, i1) => put_name_loop.body «name» out1 next1 i1)
+    (out, next, i)
+
+/-- [preflight_kernel::put_name]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 138:0-146:1 -/
+def put_name
+  («name» : Slice Std.U8) (out : Slice Std.U32) («at» : Std.Usize) :
+  Result (Std.Usize × (Slice Std.U32))
+  := do
+  let i := Slice.len «name»
+  let i1 ← lift (UScalar.cast .U64 i)
+  let (next, out1) ← put_word out «at» i1
+  put_name_loop «name» out1 next 0#usize
+
+/-- [preflight_kernel::layout_descriptor_len]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 150:0-172:1
+    Visibility: public -/
+def layout_descriptor_len
+  (shape : Std.Usize) (decomposition : Std.Usize) (permutation : Std.Usize)
+  (extra : Std.Usize) (grid : Std.Usize) (names : Array Std.Usize 3#usize) :
+  Result (Option Std.Usize)
+  := do
+  let i ← lift (UScalar.cast .U128 shape)
+  let i1 ← 14#u128 + i
+  let i2 ← lift (UScalar.cast .U128 decomposition)
+  let i3 ← i1 + i2
+  let i4 ← lift (UScalar.cast .U128 permutation)
+  let i5 ← i3 + i4
+  let i6 ← lift (UScalar.cast .U128 extra)
+  let i7 ← i5 + i6
+  let i8 ← lift (UScalar.cast .U128 grid)
+  let i9 ← i7 + i8
+  let i10 ← Array.index_usize names 0#usize
+  let i11 ← lift (UScalar.cast .U128 i10)
+  let i12 ← i9 + i11
+  let i13 ← Array.index_usize names 1#usize
+  let i14 ← lift (UScalar.cast .U128 i13)
+  let i15 ← i12 + i14
+  let i16 ← Array.index_usize names 2#usize
+  let i17 ← lift (UScalar.cast .U128 i16)
+  let words ← i15 + i17
+  let i18 ← 2#u128 * words
+  let i19 ← lift (UScalar.cast .U128 core.num.Usize.MAX)
+  if i18 > i19
+  then ok none
+  else let i20 ← lift (UScalar.cast .Usize i18)
+       ok (some i20)
+
+/-- [preflight_kernel::fill_layout_descriptor]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 180:0-226:1
+    Visibility: public -/
+def fill_layout_descriptor
+  (shape : Slice Std.Usize) (decomposition : Slice Std.Usize)
+  (permutation : Slice Std.Usize) (extra : Slice Std.Usize)
+  (grid : Slice Std.Usize) (operation : Std.U64) (root : Std.U64)
+  (layouts : Array Std.Usize 4#usize) (element_name : Slice Std.U8)
+  (result_name : Slice Std.U8) (callback_name : Slice Std.U8)
+  (out : Slice Std.U32) :
+  Result ((core.result.Result Unit PreflightKernelError) × (Slice Std.U32))
+  := do
+  let i := Slice.len shape
+  let i1 ← lift (UScalar.cast .U128 i)
+  let i2 ← 14#u128 + i1
+  let i3 := Slice.len decomposition
+  let i4 ← lift (UScalar.cast .U128 i3)
+  let i5 ← i2 + i4
+  let i6 := Slice.len permutation
+  let i7 ← lift (UScalar.cast .U128 i6)
+  let i8 ← i5 + i7
+  let i9 := Slice.len extra
+  let i10 ← lift (UScalar.cast .U128 i9)
+  let i11 ← i8 + i10
+  let i12 := Slice.len grid
+  let i13 ← lift (UScalar.cast .U128 i12)
+  let i14 ← i11 + i13
+  let i15 := Slice.len element_name
+  let i16 ← lift (UScalar.cast .U128 i15)
+  let i17 ← i14 + i16
+  let i18 := Slice.len result_name
+  let i19 ← lift (UScalar.cast .U128 i18)
+  let i20 ← i17 + i19
+  let i21 := Slice.len callback_name
+  let i22 ← lift (UScalar.cast .U128 i21)
+  let words ← i20 + i22
+  let i23 := Slice.len out
+  let i24 ← lift (UScalar.cast .U128 i23)
+  let i25 ← 2#u128 * words
+  if i24 != i25
+  then ok (core.result.Result.Err PreflightKernelError.LengthMismatch, out)
+  else
+    let i26 := Slice.len shape
+    let i27 ← lift (UScalar.cast .U64 i26)
+    let i28 := Slice.len decomposition
+    let i29 ← lift (UScalar.cast .U64 i28)
+    let s ←
+      lift (Array.to_slice
+        (Array.make 5#usize [
+          COLLECTIVE_SCHEMA, LAYOUT_COLUMN_MAJOR, operation, i27, i29
+          ]))
+    let («at», out1) ← put_words s out 0#usize
+    let (at1, out2) ← put_usizes shape out1 «at»
+    let (at2, out3) ← put_usizes decomposition out2 at1
+    let (at3, out4) ← put_usizes permutation out3 at2
+    let i30 := Slice.len extra
+    let i31 ← lift (UScalar.cast .U64 i30)
+    let (at4, out5) ← put_word out4 at3 i31
+    let (at5, out6) ← put_usizes extra out5 at4
+    let (at6, out7) ← put_usizes grid out6 at5
+    let (at7, out8) ← put_word out7 at6 root
+    let s1 ← lift (Array.to_slice layouts)
+    let (at8, out9) ← put_usizes s1 out8 at7
+    let (at9, out10) ← put_name element_name out9 at8
+    let (at10, out11) ← put_name result_name out10 at9
+    let (_, out12) ← put_name callback_name out11 at10
+    ok (core.result.Result.Ok (), out12)
+
+/-- [preflight_kernel::descriptor_header]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 230:0-236:1
+    Visibility: public -/
+def descriptor_header
+  (operation : Std.U64) (n : Std.Usize) (m : Std.Usize)
+  (expected : Option Std.Usize) :
+  Result (Array Std.U64 5#usize)
+  := do
+  let length ←
+    match expected with
+    | none => ok core.num.U64.MAX
+    | some len => ok (UScalar.cast .U64 len)
+  let i ← lift (UScalar.cast .U64 n)
+  let i1 ← lift (UScalar.cast .U64 m)
+  ok (Array.make 5#usize [ COLLECTIVE_SCHEMA, operation, i, i1, length ])
+
+/-- [preflight_kernel::descriptor_ready]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 240:0-245:1
+    Visibility: public -/
+def descriptor_ready
+  (words : Std.Usize) (expected : Option Std.Usize) : Result Bool := do
+  match expected with
+  | none => ok false
+  | some len => if words = len
+                then ok (len <= COUNT_MAX)
+                else ok false
+
+/-- [preflight_kernel::descriptor_total]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 257:4-265:1
+    Visibility: public -/
+@[rust_loop_body]
+def descriptor_total_loop.body
+  (lengths : Slice Std.Usize) (total : Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) (Option Std.Usize))
+  := do
+  let i1 := Slice.len lengths
+  if i < i1
+  then
+    let i2 ← Slice.index_usize lengths i
+    let o ← lift (Usize.checked_add total i2)
+    match o with
+    | none => ok (done none)
+    | some total1 => let i3 ← i + 1#usize
+                     ok (cont (total1, i3))
+  else ok (done (some total))
+
+/-- [preflight_kernel::descriptor_total]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 257:4-265:1
+    Visibility: public -/
+@[rust_loop]
+def descriptor_total_loop
+  (lengths : Slice Std.Usize) (total : Std.Usize) (i : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  loop
+    (fun (total1, i1) => descriptor_total_loop.body lengths total1 i1)
+    (total, i)
+
+/-- [preflight_kernel::descriptor_total]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 251:0-265:1
+    Visibility: public -/
+def descriptor_total
+  (neutral_bytes : Std.Usize) (lengths : Slice Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  let o ← lift (Usize.checked_mul neutral_bytes 2#usize)
+  match o with
+  | none => ok none
+  | some total => descriptor_total_loop lengths total 0#usize
+
+/-- [preflight_kernel::global_count]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 268:0-270:1
+    Visibility: public -/
+def global_count
+  (extra_count : Std.Usize) (global_len : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  ok (Usize.checked_mul extra_count global_len)
 
 end PencilSpec.Impl.PreflightKernel

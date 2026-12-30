@@ -17,8 +17,8 @@ use mpi::topology::{CartesianCommunicator, Communicator};
 use mpi_check::check_all;
 use pencil_array::{
     AxisPermutation, CollectiveError, ExtraShape, MpiTopology, Pencil, PencilArray,
-    PencilArrayView, max_by, max_many_by, min_by, min_many_by, norm_by, norm_many_by, sum_by,
-    sum_many_by, zip_norm_by, zip_sum_by,
+    PencilArrayView, global_sum, max_by, max_many_by, min_by, min_many_by, norm_by, norm_many_by,
+    sum_by, sum_many_by, zip_norm_by, zip_sum_by,
 };
 
 #[global_allocator]
@@ -80,6 +80,75 @@ fn exercise_integer_partial_failure(
     let calls = Cell::new(0usize);
     let result = run(&calls);
     check_all(communicator, result == Ok(3) && calls.get() == local_output);
+}
+
+// A `global_sum` descriptor holds two `u32` halves for each of its 14 + 2N + 2M + extra-rank words
+// plus the bytes of two `i64` names and the callback name `()`.
+fn descriptor_bytes(n: usize, extra_rank: usize) -> usize {
+    let words = 14
+        + 2 * n
+        + 2
+        + extra_rank
+        + 2 * std::any::type_name::<i64>().len()
+        + std::any::type_name::<()>().len();
+    2 * words * size_of::<u32>()
+}
+
+// Rank 0 differs in one header word only: `N`, with the extra rank keeping the descriptor length,
+// or the descriptor length. The header mismatch returns before any rank reserves its descriptor,
+// which would fail here. An agreed control fails exactly that reservation, so a drift of
+// `descriptor_bytes` from the wire format cannot make the mismatch cases pass vacuously.
+fn header_mismatch_precedes_descriptor(
+    topology: &Arc<MpiTopology<1>>,
+    rank: usize,
+    size: usize,
+) -> Vec<String> {
+    let line = Pencil::<1, 1>::new(Arc::clone(topology), [3], [0]).unwrap();
+    let plane = Pencil::<2, 1>::new(Arc::clone(topology), [3, 2], [0]).unwrap();
+    let array = |p: &Arc<Pencil<1, 1>>, dims: &[usize]| {
+        PencilArray::from_elem(Arc::clone(p), ExtraShape::new(dims).unwrap(), 1_i64).unwrap()
+    };
+    let (scalar, square, row) = (array(&line, &[]), array(&line, &[1, 1]), array(&line, &[1]));
+    let plane_scalar =
+        PencilArray::from_elem(Arc::clone(&plane), ExtraShape::scalar(), 1_i64).unwrap();
+    let mut failures = Vec::new();
+    let (result, matched, failed) = with_injection(
+        InjectionMode::Fail,
+        descriptor_bytes(1, 0),
+        align_of::<u32>(),
+        || global_sum(&scalar.view()),
+    );
+    if result != Err(CollectiveError::PreparationFailed) || (matched, failed) != (1, 1) {
+        failures.push(format!(
+            "agreed control: {result:?}, {matched} matched, {failed} failed reservations"
+        ));
+    }
+    if size == 1 {
+        return failures;
+    }
+    let mut check = |case: &str, bytes: usize, run: &dyn Fn() -> Result<i64, CollectiveError>| {
+        let (result, _, failed) =
+            with_injection(InjectionMode::Fail, bytes, align_of::<u32>(), run);
+        if result != Err(CollectiveError::CollectiveDescriptorMismatch) || failed != 0 {
+            failures.push(format!("{case}: {result:?}, {failed} failed reservations"));
+        }
+    };
+    if rank == 0 {
+        check("N word", descriptor_bytes(2, 0), &|| {
+            global_sum(&plane_scalar.view())
+        });
+        check("length word", descriptor_bytes(1, 1), &|| {
+            global_sum(&row.view())
+        });
+    } else {
+        check("N word", descriptor_bytes(1, 2), &|| {
+            global_sum(&square.view())
+        });
+        check("length word", descriptor_bytes(1, 0), &|| {
+            global_sum(&scalar.view())
+        });
+    }
+    failures
 }
 
 fn grows_with_input(small: Stats, large: Stats) -> bool {
@@ -443,6 +512,10 @@ fn mapped_reduction_alloc() {
         })
     });
     eprintln!("STAGE ok: integer partial allocation injection rank={rank}");
+
+    let headers = header_mismatch_precedes_descriptor(&topology, rank, size);
+    agree_failures(communicator, &headers);
+    eprintln!("STAGE ok: header mismatch precedes descriptor reservation rank={rank}");
 
     let controls = positive_control_and_view_lookup_failures(&topology, size);
     agree_failures(communicator, &controls);

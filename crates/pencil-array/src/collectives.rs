@@ -34,12 +34,11 @@ use crate::{
     error::ArrayError,
     layout_kernel::{self, LayoutKernelError},
     preflight::{agree_header, agree_preflight, expand_for_max, split_min_max},
-    scalar_kernel,
+    preflight_kernel, scalar_kernel,
     transpose::collective_valid,
 };
 
-const DESCRIPTOR_SCHEMA: u64 = 4;
-const LAYOUT_COLUMN_MAJOR: u64 = 0x434d_0001;
+const DESCRIPTOR_SCHEMA: u64 = preflight_kernel::COLLECTIVE_SCHEMA;
 const OPERATION_NAMESPACE: u64 = 0x4152_0000;
 const OP_GLOBAL_SUM: u64 = OPERATION_NAMESPACE + 1;
 const OP_GLOBAL_MIN: u64 = OPERATION_NAMESPACE + 2;
@@ -64,6 +63,8 @@ const OP_MAPPED_MAX: u64 = OPERATION_NAMESPACE + 13;
 const OP_ZIP_SUM_BY: u64 = OPERATION_NAMESPACE + 14;
 const OP_ZIP_NORM_BY: u64 = OPERATION_NAMESPACE + 15;
 const INVALID_WORD: u64 = u64::MAX;
+// `descriptor_ready` bounds descriptor lengths by an MPI count.
+const _: () = assert!(Count::MAX as usize == preflight_kernel::COUNT_MAX);
 const GATHER_SEED_TAG: mpi::Tag = 0x4741;
 const GATHER_PAYLOAD_TAG: mpi::Tag = 0x4742;
 
@@ -1324,7 +1325,7 @@ fn combine_descriptors<U: SupportedScalar>(
         return Err(CollectiveError::PreparationFailed);
     }
     for byte in bytes {
-        append_word(&mut out, u64::from(byte));
+        out.extend(preflight_kernel::word_halves(u64::from(byte)));
     }
     (out.len() == expected)
         .then_some(out)
@@ -1387,14 +1388,12 @@ fn prepare_map_reduce_fixed<U: SupportedScalar, const K: usize, const N: usize, 
     build_parts: impl FnOnce() -> [Result<Vec<u32>, ()>; K],
     map_err_to_common: bool,
 ) -> Result<MapPlan<K>, CollectiveError> {
-    agree_descriptor::<_, _, N, M>(
-        c,
-        operation,
-        descriptor_total(lengths, size_of::<U>().checked_mul(2)),
-        |expected| {
-            combine_descriptors(expected?, neutral, build_parts().into_iter().zip(lengths)).ok()
-        },
-    )?;
+    let expected = lengths.iter().all(Result::is_ok).then(|| {
+        preflight_kernel::descriptor_total(size_of::<U>(), &lengths.map(|l| l.unwrap_or(0)))
+    });
+    agree_descriptor::<_, _, N, M>(c, operation, expected.flatten(), |expected| {
+        combine_descriptors(expected?, neutral, build_parts().into_iter().zip(lengths)).ok()
+    })?;
     let shape = dims[1..].iter().try_fold(None::<Vec<usize>>, |acc, &d| {
         let prev = acc.as_deref().unwrap_or(dims[0]);
         match broadcast_shape_dims(prev, d)? {
@@ -1587,17 +1586,14 @@ where
             return Err(CollectiveError::CollectivePreconditionFailed);
         }
         let mut lengths = reserved_vec(inputs.len())?;
-        let mut expected = size_of::<U>()
-            .checked_mul(2)
-            .ok_or(CollectiveError::CountOverflow)?;
         for input in inputs {
-            let len = descriptor_len::<T, U, N, M>(input, callback)
-                .map_err(|_| CollectiveError::CountOverflow)?;
-            expected = expected
-                .checked_add(len)
-                .ok_or(CollectiveError::CountOverflow)?;
-            lengths.push(len);
+            lengths.push(
+                descriptor_len::<T, U, N, M>(input, callback)
+                    .map_err(|_| CollectiveError::CountOverflow)?,
+            );
         }
+        let expected = preflight_kernel::descriptor_total(size_of::<U>(), &lengths)
+            .ok_or(CollectiveError::CountOverflow)?;
         let descriptor = combine_descriptors(
             expected,
             neutral,
@@ -2090,11 +2086,10 @@ fn prepare_layout<T, U, const N: usize, const M: usize>(
     callback_name: &str,
 ) -> Result<usize, CollectiveError> {
     let communicator = view.pencil().topology().communicator();
-    let lengths = [descriptor_len::<T, U, N, M>(view, callback_name)];
     agree_descriptor::<_, _, N, M>(
         communicator,
         operation,
-        descriptor_total(lengths, Some(0)),
+        descriptor_len::<T, U, N, M>(view, callback_name).ok(),
         |expected_len| {
             expected_len.and_then(|_| {
                 build_descriptor::<T, U, N, M>(view, operation, root_word, callback_name).ok()
@@ -2102,11 +2097,11 @@ fn prepare_layout<T, U, const N: usize, const M: usize>(
         },
     )?;
 
-    let global_count = view
-        .extra_shape()
-        .element_count()
-        .checked_mul(view.pencil().global_len())
-        .ok_or(CollectiveError::CountOverflow);
+    let global_count = preflight_kernel::global_count(
+        view.extra_shape().element_count(),
+        view.pencil().global_len(),
+    )
+    .ok_or(CollectiveError::CountOverflow);
     agree_preflight(
         communicator,
         global_count,
@@ -2114,57 +2109,23 @@ fn prepare_layout<T, U, const N: usize, const M: usize>(
     )
 }
 
-fn emit_descriptor<T, U, const N: usize, const M: usize>(
-    view: &PencilArrayView<'_, T, N, M>,
-    operation: u64,
-    root_word: u64,
-    callback_name: &str,
-    mut push: impl FnMut(u64) -> Result<(), ()>,
-) -> Result<(), ()> {
-    for w in [DESCRIPTOR_SCHEMA, LAYOUT_COLUMN_MAJOR, operation] {
-        push(w)?;
-    }
-    let pencil = view.pencil();
-    let extra = view.extra_shape().dimensions();
-    for v in [N, M]
-        .into_iter()
-        .chain(pencil.global_shape().iter().copied())
-        .chain(pencil.decomposition().iter().map(|a| a.index()))
-        .chain(pencil.permutation().axes().iter().map(|a| a.index()))
-        .chain(std::iter::once(extra.len()))
-        .chain(extra.iter().copied())
-        .chain(pencil.topology().process_grid().iter().copied())
-    {
-        push(u64::try_from(v).map_err(|_| ())?)?;
-    }
-    for w in [
-        root_word,
-        size_of::<T>() as u64,
-        align_of::<T>() as u64,
-        size_of::<U>() as u64,
-        align_of::<U>() as u64,
-    ] {
-        push(w)?;
-    }
-    for name in [type_name::<T>(), type_name::<U>(), callback_name] {
-        push(u64::try_from(name.len()).map_err(|_| ())?)?;
-        for b in name.bytes() {
-            push(u64::from(b))?;
-        }
-    }
-    Ok(())
-}
-
 fn descriptor_len<T, U, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     callback_name: &str,
 ) -> Result<usize, ()> {
-    let mut words = 0usize;
-    emit_descriptor::<T, U, N, M>(view, 0, 0, callback_name, |_| {
-        words = words.checked_add(2).ok_or(())?;
-        Ok(())
-    })?;
-    Ok(words)
+    preflight_kernel::layout_descriptor_len(
+        N,
+        M,
+        N,
+        view.extra_shape().dimensions().len(),
+        M,
+        [
+            type_name::<T>().len(),
+            type_name::<U>().len(),
+            callback_name.len(),
+        ],
+    )
+    .ok_or(())
 }
 
 fn build_descriptor<T, U, const N: usize, const M: usize>(
@@ -2175,16 +2136,29 @@ fn build_descriptor<T, U, const N: usize, const M: usize>(
 ) -> Result<Vec<u32>, ()> {
     let length = descriptor_len::<T, U, N, M>(view, callback_name)?;
     let mut out = try_reserve_vec(length, |_| ())?;
-    emit_descriptor::<T, U, N, M>(view, operation, root_word, callback_name, |w| {
-        append_word(&mut out, w);
-        Ok(())
-    })?;
-    (out.len() == length).then_some(out).ok_or(())
-}
-
-fn append_word(words: &mut Vec<u32>, value: u64) {
-    words.push(value as u32);
-    words.push((value >> 32) as u32);
+    out.resize(length, 0);
+    let pencil = view.pencil();
+    preflight_kernel::fill_layout_descriptor(
+        pencil.global_shape(),
+        &pencil.decomposition().map(|a| a.index()),
+        &pencil.permutation().axes().map(|a| a.index()),
+        view.extra_shape().dimensions(),
+        pencil.topology().process_grid(),
+        operation,
+        root_word,
+        [
+            size_of::<T>(),
+            align_of::<T>(),
+            size_of::<U>(),
+            align_of::<U>(),
+        ],
+        type_name::<T>().as_bytes(),
+        type_name::<U>().as_bytes(),
+        callback_name.as_bytes(),
+        &mut out,
+    )
+    .map_err(|_| ())?;
+    Ok(out)
 }
 
 fn collective_descriptor<C: CommunicatorCollectives>(
@@ -2198,9 +2172,11 @@ fn collective_descriptor<C: CommunicatorCollectives>(
         Some(v)
     };
     let buffers = descriptor
-        .zip(expected_len)
-        .filter(|(w, len)| w.len() == *len && Count::try_from(*len).is_ok())
-        .and_then(|(w, len)| Some((w, zero_buf(len)?, zero_buf(len)?)));
+        .filter(|w| preflight_kernel::descriptor_ready(w.len(), expected_len))
+        .and_then(|w| {
+            let len = w.len();
+            Some((w, zero_buf(len)?, zero_buf(len)?))
+        });
     let (words, mut minimum, mut maximum) = agree_preflight(
         communicator,
         buffers.ok_or(CollectiveError::PreparationFailed),
@@ -2227,31 +2203,14 @@ where
     C: CommunicatorCollectives,
     F: FnOnce(Option<usize>) -> Option<Vec<u32>>,
 {
-    let header = [
-        DESCRIPTOR_SCHEMA,
-        operation,
-        u64::try_from(N).unwrap_or(INVALID_WORD),
-        u64::try_from(M).unwrap_or(INVALID_WORD),
-        expected
-            .and_then(|length| u64::try_from(length).ok())
-            .unwrap_or(INVALID_WORD),
-    ];
-    if !agree_header(communicator, header) {
+    if !agree_header(
+        communicator,
+        preflight_kernel::descriptor_header(operation, N, M, expected),
+    ) {
         return Err(CollectiveError::CollectiveDescriptorMismatch);
     }
     collective_descriptor(communicator, prepare(expected), expected)?;
     Ok(())
-}
-
-fn descriptor_total(
-    lengths: impl IntoIterator<Item = Result<usize, ()>>,
-    neutral_words: Option<usize>,
-) -> Option<usize> {
-    neutral_words.and_then(|neutral| {
-        lengths
-            .into_iter()
-            .try_fold(neutral, |total, length| total.checked_add(length.ok()?))
-    })
 }
 
 fn collective_flags<C: CommunicatorCollectives>(communicator: &C, local: [u32; 6]) -> [u32; 6] {
@@ -2541,6 +2500,10 @@ mod map_reduce_tests;
 #[cfg(test)]
 #[path = "tests/gather_norm.rs"]
 mod gather_norm_tests;
+
+#[cfg(test)]
+#[path = "tests/layout_preflight.rs"]
+mod layout_preflight_tests;
 
 #[cfg(test)]
 mod tests {
