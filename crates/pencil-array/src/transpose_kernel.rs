@@ -768,8 +768,8 @@ const OBLIVIOUS_STACK_WORDS: usize = 240;
 /// Copies the `required / local_len` blocks of `src` into `dst` in the order of the fused plan
 /// `extents`, `src_strides`, `dst_strides` (`[..rank]`): one run for `rank <= 1`, otherwise
 /// `fused_copy_block` per block, without a division. `counter` (`rank` words) must be zero; each
-/// block leaves it zero for the next. With `fused_copy_block` and `copy_tiles` it inlines into the
-/// caller, so a small plan makes no call before its first leaf.
+/// block leaves it zero for the next. With `fused_copy_block`, `copy_tiles` and `copy_tile` it
+/// inlines into the caller, so a small plan makes no call before its first leaf.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn fused_copy<T: Clone>(
@@ -951,7 +951,7 @@ fn copy_tiles<T: Clone>(
     let mut src_off = base;
     let mut dst_off = base;
     loop {
-        copy_oblivious(
+        copy_tile(
             src,
             dst,
             src_off,
@@ -1019,12 +1019,13 @@ fn advance_fused(
 }
 
 /// Copies the `rows x cols` transpose `dst[dst_base + r * dst_row_stride + c] =
-/// src[src_base + r + c * src_col_stride]` leaf by leaf, in the order of the recursive halving
-/// that `next_oblivious_tile` replays on `stack`. With `cols <= OBLIVIOUS_LEAF` every halving
-/// splits rows, so the leaves are consecutive row ranges: one leaf of all rows, without a stack,
-/// visits the same elements in the same order.
+/// src[src_base + r + c * src_col_stride]` in the order of `copy_oblivious`. With `cols <=
+/// OBLIVIOUS_LEAF` every halving splits rows, so the leaves are consecutive row ranges: one leaf
+/// of all rows, without a stack, visits the same elements in the same order. Inlined, so a narrow
+/// tile makes one call, to `copy_leaf`.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn copy_oblivious<T: Clone>(
+fn copy_tile<T: Clone>(
     src: &[T],
     dst: &mut [T],
     src_base: usize,
@@ -1048,8 +1049,35 @@ fn copy_oblivious<T: Clone>(
             0,
             cols,
         );
-        return;
+    } else {
+        copy_oblivious(
+            src,
+            dst,
+            src_base,
+            dst_base,
+            src_col_stride,
+            dst_row_stride,
+            rows,
+            cols,
+            stack,
+        );
     }
+}
+
+/// Copies the `rows x cols` transpose of `copy_tile` leaf by leaf, in the order of the recursive
+/// halving that `next_oblivious_tile` replays on `stack` (`OBLIVIOUS_STACK_WORDS` words).
+#[allow(clippy::too_many_arguments)]
+fn copy_oblivious<T: Clone>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    dst_base: usize,
+    src_col_stride: usize,
+    dst_row_stride: usize,
+    rows: usize,
+    cols: usize,
+    stack: &mut [usize],
+) {
     stack[0] = 0;
     stack[1] = rows;
     stack[2] = 0;

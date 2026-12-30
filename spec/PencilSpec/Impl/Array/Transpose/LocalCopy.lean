@@ -877,15 +877,72 @@ lemma copy_oblivious_leaf_step {T : Type} {inst : core.clone.Clone T} (hclone : 
 lemma copy_oblivious_spec {T : Type} {inst : core.clone.Clone T} (hclone : CloneFromValid inst)
     (src dst : Slice T) (sb db scs drs rows cols : Std.Usize) (stack : Slice Std.Usize)
     (hrows : 1 ≤ rows.val) (hcols : 1 ≤ cols.val) (hprod : rows.val * cols.val ≤ Usize.max)
-    (hstack : cols.val ≤ 16 ∨ 240 ≤ stack.length)
+    (hlen : 240 ≤ stack.length)
     (hin : ∀ r < rows.val, ∀ c < cols.val,
       sb.val + r + c * scs.val < src.length ∧ db.val + r * drs.val + c < dst.length) :
     copy_oblivious inst src dst sb db scs drs rows cols stack ⦃ res =>
       res.1.val = writeAll src.val dst.val
         (tileWrites sb.val db.val scs.val drs.val (obliviousVisit 0 rows.val 0 cols.val)) ∧
       res.2.length = stack.length ⦄ := by
-  have hleafv := oblivious_leaf_val
   unfold copy_oblivious
+  have hlen' : 240 ≤ stack.val.length := hlen
+  obtain ⟨hroot, hcells⟩ := oblivious_root rows.val cols.val (vals stack) hrows hcols hprod
+    (by rw [vals_length]; omega)
+  wp_bind (Slice.update_spec stack 0#usize 0#usize (by simp only [Slice.length]; simp; omega)) as s1 rfl
+  wp_bind (Slice.update_spec (stack.set 0#usize 0#usize) 1#usize rows (by
+    simp only [Slice.length, Slice.set_val_eq, List.length_set]; simp; omega)) as s2 rfl
+  wp_bind (Slice.update_spec ((stack.set 0#usize 0#usize).set 1#usize rows) 2#usize 0#usize (by
+    simp only [Slice.length, Slice.set_val_eq, List.length_set]; simp; omega)) as s3 rfl
+  wp_bind (Slice.update_spec (((stack.set 0#usize 0#usize).set 1#usize rows).set 2#usize 0#usize)
+    3#usize cols (by simp only [Slice.length, Slice.set_val_eq, List.length_set]; simp; omega))
+    as s4 rfl
+  have hv4 : vals ((((stack.set 0#usize 0#usize).set 1#usize rows).set 2#usize 0#usize).set
+      3#usize cols) = push4 (vals stack) 0 0 rows.val 0 cols.val := by
+    simp [vals_set, push4]
+  generalize hs4 : (((stack.set 0#usize 0#usize).set 1#usize rows).set 2#usize 0#usize).set
+    3#usize cols = s4 at hv4
+  have hs4l : s4.length = stack.length := by rw [← hs4]; simp [Slice.length]
+  wp_loop copy_oblivious_loop
+    measure (fun st : Slice T × Slice Std.Usize × Std.Usize =>
+      (pendingCells (pending (vals st.2.1) st.2.2.val)).length)
+    inv (fun st : Slice T × Slice Std.Usize × Std.Usize =>
+      st.2.1.length = stack.length ∧ st.1.length = dst.length ∧
+      StackOk rows.val cols.val (pending (vals st.2.1) st.2.2.val) ∧
+      ∃ done, obliviousVisit 0 rows.val 0 cols.val =
+          done ++ pendingCells (pending (vals st.2.1) st.2.2.val) ∧
+        st.1.val = writeAll src.val dst.val (tileWrites sb.val db.val scs.val drs.val done))
+  · rintro ⟨d, st, t⟩ ⟨hl, hdl, hok, done, hV, hw⟩
+    dsimp only at hl hdl hok hV hw ⊢
+    apply WP.spec_mono (copy_oblivious_leaf_step hclone src dst d sb db scs drs rows cols st t done
+      (by rw [hl]; exact hlen) hin hdl hok hV hw)
+    rintro (⟨d', st', t'⟩ | ⟨d', st'⟩) h <;> dsimp only at h ⊢
+    · obtain ⟨done', hV', hlt, hl', hdl', hok', hw'⟩ := h
+      refine ⟨⟨by rw [hl', hl], hdl', hok', done', hV', hw'⟩, ?_⟩
+      have h1 := congrArg List.length hV
+      have h2 := congrArg List.length hV'
+      simp only [List.length_append] at h1 h2
+      omega
+    · obtain ⟨ht, rfl, rfl⟩ := h
+      refine ⟨?_, hl⟩
+      rw [hw, hV, show t.val = 0 from ht]
+      simp [pending, pendingCells]
+  · refine ⟨hs4l, rfl, by rw [hv4]; exact hroot, [], ?_, rfl⟩
+    rw [hv4, show (1#usize : Std.Usize).val = 1 from rfl, hcells]; rfl
+
+/-- `copy_tile` copies `rows x cols` cells in the order of `copy_2d_oblivious_with`: a tile of at
+most 16 columns as one leaf, without the stack, and a wider one with `copy_oblivious`. -/
+lemma copy_tile_spec {T : Type} {inst : core.clone.Clone T} (hclone : CloneFromValid inst)
+    (src dst : Slice T) (sb db scs drs rows cols : Std.Usize) (stack : Slice Std.Usize)
+    (hrows : 1 ≤ rows.val) (hcols : 1 ≤ cols.val) (hprod : rows.val * cols.val ≤ Usize.max)
+    (hstack : cols.val ≤ 16 ∨ 240 ≤ stack.length)
+    (hin : ∀ r < rows.val, ∀ c < cols.val,
+      sb.val + r + c * scs.val < src.length ∧ db.val + r * drs.val + c < dst.length) :
+    copy_tile inst src dst sb db scs drs rows cols stack ⦃ res =>
+      res.1.val = writeAll src.val dst.val
+        (tileWrites sb.val db.val scs.val drs.val (obliviousVisit 0 rows.val 0 cols.val)) ∧
+      res.2.length = stack.length ⦄ := by
+  have hleafv := oblivious_leaf_val
+  unfold copy_tile
   by_cases hleaf : cols.val ≤ 16
   · rw [if_pos (by simp [hleafv]; omega)]
     wp_bind (copy_leaf_spec hclone src dst sb db scs drs 0#usize rows 0#usize cols hcols
@@ -895,50 +952,8 @@ lemma copy_oblivious_spec {T : Type} {inst : core.clone.Clone T} (hclone : Clone
     rw [hd, obliviousVisit_narrow 0 rows.val 0 cols.val hleaf]
     rfl
   · rw [if_neg (by simp [hleafv]; omega)]
-    have hlen : 240 ≤ stack.length := by omega
-    have hlen' : 240 ≤ stack.val.length := hlen
-    obtain ⟨hroot, hcells⟩ := oblivious_root rows.val cols.val (vals stack) hrows hcols hprod
-      (by rw [vals_length]; omega)
-    wp_bind (Slice.update_spec stack 0#usize 0#usize (by simp only [Slice.length]; simp; omega)) as s1 rfl
-    wp_bind (Slice.update_spec (stack.set 0#usize 0#usize) 1#usize rows (by
-      simp only [Slice.length, Slice.set_val_eq, List.length_set]; simp; omega)) as s2 rfl
-    wp_bind (Slice.update_spec ((stack.set 0#usize 0#usize).set 1#usize rows) 2#usize 0#usize (by
-      simp only [Slice.length, Slice.set_val_eq, List.length_set]; simp; omega)) as s3 rfl
-    wp_bind (Slice.update_spec (((stack.set 0#usize 0#usize).set 1#usize rows).set 2#usize 0#usize)
-      3#usize cols (by simp only [Slice.length, Slice.set_val_eq, List.length_set]; simp; omega))
-      as s4 rfl
-    have hv4 : vals ((((stack.set 0#usize 0#usize).set 1#usize rows).set 2#usize 0#usize).set
-        3#usize cols) = push4 (vals stack) 0 0 rows.val 0 cols.val := by
-      simp [vals_set, push4]
-    generalize hs4 : (((stack.set 0#usize 0#usize).set 1#usize rows).set 2#usize 0#usize).set
-      3#usize cols = s4 at hv4
-    have hs4l : s4.length = stack.length := by rw [← hs4]; simp [Slice.length]
-    wp_loop copy_oblivious_loop
-      measure (fun st : Slice T × Slice Std.Usize × Std.Usize =>
-        (pendingCells (pending (vals st.2.1) st.2.2.val)).length)
-      inv (fun st : Slice T × Slice Std.Usize × Std.Usize =>
-        st.2.1.length = stack.length ∧ st.1.length = dst.length ∧
-        StackOk rows.val cols.val (pending (vals st.2.1) st.2.2.val) ∧
-        ∃ done, obliviousVisit 0 rows.val 0 cols.val =
-            done ++ pendingCells (pending (vals st.2.1) st.2.2.val) ∧
-          st.1.val = writeAll src.val dst.val (tileWrites sb.val db.val scs.val drs.val done))
-    · rintro ⟨d, st, t⟩ ⟨hl, hdl, hok, done, hV, hw⟩
-      dsimp only at hl hdl hok hV hw ⊢
-      apply WP.spec_mono (copy_oblivious_leaf_step hclone src dst d sb db scs drs rows cols st t done
-        (by rw [hl]; exact hlen) hin hdl hok hV hw)
-      rintro (⟨d', st', t'⟩ | ⟨d', st'⟩) h <;> dsimp only at h ⊢
-      · obtain ⟨done', hV', hlt, hl', hdl', hok', hw'⟩ := h
-        refine ⟨⟨by rw [hl', hl], hdl', hok', done', hV', hw'⟩, ?_⟩
-        have h1 := congrArg List.length hV
-        have h2 := congrArg List.length hV'
-        simp only [List.length_append] at h1 h2
-        omega
-      · obtain ⟨ht, rfl, rfl⟩ := h
-        refine ⟨?_, hl⟩
-        rw [hw, hV, show t.val = 0 from ht]
-        simp [pending, pendingCells]
-    · refine ⟨hs4l, rfl, by rw [hv4]; exact hroot, [], ?_, rfl⟩
-      rw [hv4, show (1#usize : Std.Usize).val = 1 from rfl, hcells]; rfl
+    exact copy_oblivious_spec hclone src dst sb db scs drs rows cols stack hrows hcols hprod
+      (by omega) hin
 
 end Stack
 

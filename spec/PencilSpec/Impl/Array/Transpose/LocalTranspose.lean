@@ -751,11 +751,12 @@ theorem fused_copy_fusedOffsetPairs_final (hclone : CloneFromValid inst) (Ls Ld 
 the odometer, runs of the leading axis when it is contiguous in the source, and otherwise the cells
 of the `rows x cols` tile of the leading axis and the source's unit-stride axis in
 `obliviousVisit` order, each at its `strided2dOffsets` offsets. The tile order is the order of the
-extracted copy's own steps: `copy_oblivious` copies a tile of at most 16 columns as one row-major
-leaf, which is `obliviousVisit` order there; a wider tile starts its loop with the one rectangle
-`(0, rows, 0, cols)`, whose cells are `obliviousVisit 0 rows 0 cols`; `next_oblivious_tile` pops the
-leaf that comes next in that order; and after every step of the loop the destination holds the
-writes of a prefix of `obliviousVisit 0 rows 0 cols`. -/
+extracted copy's own steps: `copy_tile` copies a tile of at most 16 columns as one row-major leaf,
+which is `obliviousVisit` order there, and a wider tile with `copy_oblivious`; `copy_oblivious`
+starts its loop with the one rectangle `(0, rows, 0, cols)`, whose cells are
+`obliviousVisit 0 rows 0 cols`; `next_oblivious_tile` pops the leaf that comes next in that order;
+and after every step of the loop the destination holds the writes of a prefix of
+`obliviousVisit 0 rows 0 cols`. -/
 theorem fused_copy_obliviousVisit_final (hclone : CloneFromValid inst) (Ls Ld : Layout N)
     (hbox : SameBox Ls Ld) (hmax : Ls.localLen ≤ Usize.max) (local_len : Std.Usize)
     (hlen : local_len.val = Ls.localLen)
@@ -785,12 +786,14 @@ theorem fused_copy_obliviousVisit_final (hclone : CloneFromValid inst) (Ls Ld : 
                     (vals ds')[(summary.src_unit_axis.getD 0#usize).val]! rc.1 rc.2)) ∧
     (∀ (src dst : Slice T) (sb db scs drs rows cols : Std.Usize) (stack : Slice Std.Usize),
       cols.val ≤ 16 →
-      copy_oblivious inst src dst sb db scs drs rows cols stack = (do
+      copy_tile inst src dst sb db scs drs rows cols stack = (do
         let d ← copy_leaf inst src dst sb db scs drs 0#usize rows 0#usize cols
         ok (d, stack)) ∧
       obliviousVisit 0 rows.val 0 cols.val = rectCoords 0 rows.val 0 cols.val) ∧
     (∀ (src dst : Slice T) (sb db scs drs rows cols : Std.Usize) (stack : Slice Std.Usize),
       16 < cols.val →
+      copy_tile inst src dst sb db scs drs rows cols stack =
+        copy_oblivious inst src dst sb db scs drs rows cols stack ∧
       copy_oblivious inst src dst sb db scs drs rows cols stack = (do
         let stack1 ← Slice.update stack 0#usize 0#usize
         let stack2 ← Slice.update stack1 1#usize rows
@@ -832,11 +835,11 @@ theorem fused_copy_obliviousVisit_final (hclone : CloneFromValid inst) (Ls Ld : 
     fun src dst d sb db scs drs rows cols st t done hlen' hin hl hok hV hv =>
       copy_oblivious_leaf_step hclone src dst d sb db scs drs rows cols st t done hlen' hin hl hok hV hv⟩
   · refine ⟨?_, obliviousVisit_narrow 0 rows.val 0 cols.val hleaf⟩
-    unfold copy_oblivious
+    unfold copy_tile
     rw [if_pos (by simp [hleafv]; omega)]
-  · refine ⟨?_, fun hrows hprod hst => (oblivious_root rows.val cols.val (vals stack) hrows
+  · refine ⟨?_, rfl, fun hrows hprod hst => (oblivious_root rows.val cols.val (vals stack) hrows
       (by omega) hprod (by rw [vals_length]; exact hst)).2⟩
-    unfold copy_oblivious
+    unfold copy_tile
     rw [if_neg (by simp [hleafv]; omega)]
   · apply WP.spec_mono (next_oblivious_tile_spec rows cols hr hc stack top hlen' ht hok)
     rintro ⟨⟨nt, r0, dr, c0, dc⟩, st1⟩ ⟨hl1, hdr, hdc, hok1, -, hcells⟩

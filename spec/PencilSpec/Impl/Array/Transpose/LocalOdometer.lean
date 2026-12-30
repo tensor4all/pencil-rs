@@ -619,7 +619,7 @@ lemma tiles_loop_spec (hclone : CloneFromValid inst) (rank unit : Std.Usize) (sr
     dsimp only at hstl hCl hdl hvc hsc hdc hw ⊢
     unfold copy_tiles_loop.body
     have hmem := offs_mem A _ hvc
-    wp_bind (copy_oblivious_spec hclone src dc sc dcc scs drs rows cols stc hrows hcols hprod
+    wp_bind (copy_tile_spec hclone src dc sc dcc scs drs rows cols stc hrows hcols hprod
       (by rw [hstl]; exact hstack) (fun r hr c hc => by
         have := hb _ hmem r hr c hc
         rw [hsc, hdc, hdl]; exact this)) as ⟨d1, st1⟩ ⟨hd1, hst1⟩
