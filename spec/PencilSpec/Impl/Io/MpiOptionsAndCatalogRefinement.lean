@@ -893,37 +893,95 @@ private theorem write_options_descriptor_spec {H : Type} (inst : OptionHints H) 
   exact put_hints_prefix inst h c.hints count max_key max_val hcount hans c3 a c.bytes
     (by rw [hT, hc3l, hc2l, hc1l]) (by rw [hc3l]; exact ha) (by simpa using hc3e)
 
-/-- **`Agreement.Controls.hintsOk`**: `write_options_descriptor`, called by `agree_controls` on
-the zeroed buffer of the agreed size with the native limits (`c.maxKey`, `c.maxVal`),
-`hints.len()` and the `HintBytes` instance, returns `Controls.hintsOk`: each hint against the key
-before it. -/
-theorem write_options_descriptor_hintsOk_final {H : Type} (inst : OptionHints H) (h : H)
-    (c : Controls) (out : Slice Std.U8) (mode : Std.U64) (extra : Slice Std.U64)
-    (count max_key max_val : Std.Usize) (hmode : c.mode = mode.val)
-    (hextra : c.extra = extra.val.map (·.val)) (hcount : count.val = c.hints.length)
-    (hkey : c.maxKey = max_key.val) (hval : c.maxVal = max_val.val)
-    (hans : HintBytes inst h c.hints) (hlen : out.length = c.bytes.length) :
-    ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
-      ok (valid, out') ∧ valid = Controls.hintsOk c.maxKey c.maxVal none c.hints := by
-  obtain ⟨⟨valid, out'⟩, hw, hv, -⟩ := wp_spec_to_exists
-    (write_options_descriptor_spec inst h c out mode extra count max_key max_val hmode hextra
-      hcount hans hlen)
-  exact ⟨valid, out', hw, by rw [hkey, hval]; exact hv⟩
+/-- The writer as `agree_controls` reaches it: after `options_descriptor_size` returned
+`Ok(size)` (`c.size = some size`) and `try_vec_zeroed(size)` succeeded (`c.builds`), any buffer of
+length `size` gets `Controls.hintsOk` and, on valid hints, `Controls.bytes`. A size error or a
+failed allocation returns before any buffer exists. -/
+private theorem agree_controls_writer_spec {H : Type} (inst : OptionHints H) (h : H)
+    (c : Controls) (mode : Std.U64) (extra : Slice Std.U64) (count max_key max_val : Std.Usize)
+    (hmode : c.mode = mode.val) (hextra : c.extra = extra.val.map (·.val))
+    (hcount : count.val = c.hints.length) (hans : HintBytes inst h c.hints) :
+    ∃ r, options_descriptor_size inst extra.len h count = ok r ∧
+      match r with
+      | .Err _ => c.size = none
+      | .Ok size => c.size = some size.val ∧
+        (c.builds = false → c.build = .error .allocationFailed) ∧
+        (c.builds = true → ∀ out : Slice Std.U8, out.length = size.val →
+          ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
+            ok (valid, out') ∧ valid = Controls.hintsOk max_key.val max_val.val none c.hints ∧
+            (valid = true → toBytes out' = c.bytes)) := by
+  obtain ⟨r, hr, hv⟩ := options_descriptor_size_controls_final inst h c extra.len count
+    (by rw [Slice.len_val, hextra, List.length_map]) hcount hans
+  refine ⟨r, hr, ?_⟩
+  cases r with
+  | Err e => cases hc : c.size <;> simp_all [resultVal]
+  | Ok size =>
+    have hs : c.size = some size.val := by
+      cases hc : c.size <;> simp_all [resultVal]
+    refine ⟨hs, fun hb => by unfold Controls.build; simp [hs, hb], fun _ out hout => ?_⟩
+    obtain ⟨⟨valid, out'⟩, hw, hok, hbytes⟩ := wp_spec_to_exists
+      (write_options_descriptor_spec inst h c out mode extra count max_key max_val hmode hextra
+        hcount hans (by rw [hout, c.size_length size.val hs]))
+    exact ⟨valid, out', hw, hok, hbytes⟩
 
-/-- **`Agreement.Controls.bytes`**: on valid hints, `write_options_descriptor`, called by
-`agree_controls` on the zeroed buffer of the agreed size with `mode as u64`, `extra`,
-`hints.len()` and the `HintBytes` instance, leaves `Controls.bytes` in the buffer. -/
+/-- **`Agreement.Controls.hintsOk`**: in `agree_controls` on the controls `c` of one rank,
+`options_descriptor_size` returns `Err` exactly where `c.size = none` (`SizeLimit`, no buffer),
+a failed `try_vec_zeroed(size)` (`c.builds = false`) is `allocationFailed`, and otherwise
+`write_options_descriptor`, called on the zeroed buffer of length `size` with the native limits
+(`c.maxKey`, `c.maxVal`), `hints.len()` and the `HintBytes` instance, returns
+`Controls.hintsOk`: each hint against the key before it. -/
+theorem write_options_descriptor_hintsOk_final {H : Type} (inst : OptionHints H) (h : H)
+    (c : Controls) (mode : Std.U64) (extra : Slice Std.U64) (count max_key max_val : Std.Usize)
+    (hmode : c.mode = mode.val) (hextra : c.extra = extra.val.map (·.val))
+    (hcount : count.val = c.hints.length) (hkey : c.maxKey = max_key.val)
+    (hval : c.maxVal = max_val.val) (hans : HintBytes inst h c.hints) :
+    ∃ r, options_descriptor_size inst extra.len h count = ok r ∧
+      match r with
+      | .Err _ => c.size = none
+      | .Ok size => c.size = some size.val ∧
+        (c.builds = false → c.build = .error .allocationFailed) ∧
+        (c.builds = true → ∀ out : Slice Std.U8, out.length = size.val →
+          ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
+            ok (valid, out') ∧ valid = Controls.hintsOk c.maxKey c.maxVal none c.hints) := by
+  obtain ⟨r, hr, hm⟩ := agree_controls_writer_spec inst h c mode extra count max_key max_val
+    hmode hextra hcount hans
+  refine ⟨r, hr, ?_⟩
+  cases r with
+  | Err _ => exact hm
+  | Ok size =>
+    obtain ⟨hs, hf, ht⟩ := hm
+    refine ⟨hs, hf, fun hb out hout => ?_⟩
+    obtain ⟨valid, out', hw, hok, -⟩ := ht hb out hout
+    exact ⟨valid, out', hw, by rw [hkey, hval]; exact hok⟩
+
+/-- **`Agreement.Controls.bytes`**: in `agree_controls` on the controls `c` of one rank,
+`options_descriptor_size` returns `Err` exactly where `c.size = none` (`SizeLimit`, no buffer),
+a failed `try_vec_zeroed(size)` (`c.builds = false`) is `allocationFailed`, and otherwise
+`write_options_descriptor`, called on the zeroed buffer of length `size` with `mode as u64`,
+`extra`, `hints.len()` and the `HintBytes` instance, leaves `Controls.bytes` in the buffer on
+valid hints. -/
 theorem write_options_descriptor_bytes_final {H : Type} (inst : OptionHints H) (h : H)
-    (c : Controls) (out : Slice Std.U8) (mode : Std.U64) (extra : Slice Std.U64)
-    (count max_key max_val : Std.Usize) (hmode : c.mode = mode.val)
-    (hextra : c.extra = extra.val.map (·.val)) (hcount : count.val = c.hints.length)
-    (hans : HintBytes inst h c.hints) (hlen : out.length = c.bytes.length) :
-    ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
-      ok (valid, out') ∧ (valid = true → toBytes out' = c.bytes) := by
-  obtain ⟨⟨valid, out'⟩, hw, -, hb⟩ := wp_spec_to_exists
-    (write_options_descriptor_spec inst h c out mode extra count max_key max_val hmode hextra
-      hcount hans hlen)
-  exact ⟨valid, out', hw, hb⟩
+    (c : Controls) (mode : Std.U64) (extra : Slice Std.U64) (count max_key max_val : Std.Usize)
+    (hmode : c.mode = mode.val) (hextra : c.extra = extra.val.map (·.val))
+    (hcount : count.val = c.hints.length) (hans : HintBytes inst h c.hints) :
+    ∃ r, options_descriptor_size inst extra.len h count = ok r ∧
+      match r with
+      | .Err _ => c.size = none
+      | .Ok size => c.size = some size.val ∧
+        (c.builds = false → c.build = .error .allocationFailed) ∧
+        (c.builds = true → ∀ out : Slice Std.U8, out.length = size.val →
+          ∃ valid out', write_options_descriptor inst out mode extra h count max_key max_val =
+            ok (valid, out') ∧ (valid = true → toBytes out' = c.bytes)) := by
+  obtain ⟨r, hr, hm⟩ := agree_controls_writer_spec inst h c mode extra count max_key max_val
+    hmode hextra hcount hans
+  refine ⟨r, hr, ?_⟩
+  cases r with
+  | Err _ => exact hm
+  | Ok size =>
+    obtain ⟨hs, hf, ht⟩ := hm
+    refine ⟨hs, hf, fun hb out hout => ?_⟩
+    obtain ⟨valid, out', hw, -, hbytes⟩ := ht hb out hout
+    exact ⟨valid, out', hw, hbytes⟩
 
 /-- **`Agreement.Controls.build`**: the local preparation of `agree_controls` on the controls `c`
 of one rank. The size kernel, the allocation (`allocation` glue: `c.builds` is whether
