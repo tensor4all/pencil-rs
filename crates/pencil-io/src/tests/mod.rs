@@ -1605,17 +1605,21 @@ fn check_record_decides_names_layout_scalars_and_declared_payload() {
     assert_eq!(check(record_fields(b"x", 2, 4, Some(160))), None);
     assert_eq!(check(record_fields(b"x", code, width + 1, None)), None);
     assert_eq!(check(record_fields(b"x", u64::MAX, width, None)), None);
-    // A declared payload equal to a product that overflows a prefix is still rejected.
-    let overflowing = RecordFields {
+    // The products are `u64` on every target: a prefix above `u32::MAX` followed by a zero extent
+    // is accepted, but a declared payload equal to a product whose prefix overflows `u64` is still
+    // rejected. The factors fit a 32-bit `usize`.
+    const BIG: usize = 1 << 31;
+    let zero_after = |global: &'static [usize]| RecordFields {
         name: b"x",
         typ: code,
         width,
-        metadata_len: 16 + 3 * 8,
+        metadata_len: 16 + (global.len() + 1) * 8,
         payload: Some(0),
-        global: &[usize::MAX, 2],
+        global,
         extra: &[0],
     };
-    assert_eq!(check(overflowing), None);
+    assert_eq!(check(zero_after(&[BIG, 4])), Some((0, true)));
+    assert_eq!(check(zero_after(&[BIG, BIG, 4])), None);
 }
 
 /// `accept_record`, the rule `decode_catalog` applies to each broadcast catalog entry: the
@@ -1660,10 +1664,14 @@ fn accept_record_decides_names_products_and_supported_scalars() {
             extra,
         })
     };
-    assert_eq!(product(&[usize::MAX, 2], &[0]), None);
+    // The factors fit a 32-bit `usize`; the products are `u64` on every target.
+    const BIG: usize = 1 << 31;
+    assert_eq!(product(&[BIG, BIG, 4], &[0]), None);
+    assert_eq!(product(&[BIG, 4], &[0]), Some(0));
     assert_eq!(product(&[0, usize::MAX], &[2]), Some(0));
     assert_eq!(product(&[usize::MAX / 4], &[]), Some(usize::MAX as u64 - 3));
-    assert_eq!(product(&[usize::MAX / 2], &[]), None);
+    assert_eq!(product(&[BIG, 4], &[]), Some(1 << 35));
+    assert_eq!(product(&[BIG, BIG], &[]), None);
 }
 
 /// Every site of `valid_name_bytes` on a `str` key: the multibyte and boundary names pass and the
