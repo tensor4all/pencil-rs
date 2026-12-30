@@ -6,14 +6,19 @@ import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.Io.FormatKernelRefinement
 import PencilSpec.Impl.Io.IoDecisionsRefinement
+import PencilSpec.Impl.Io.IntegerCodecRefinement
 
 /-!
 # Logical-order pack and collection staging: `index_decode_kernel::{pack_logical, concat_members}`
-Connects `format::pack_view` (the rank and count kernels, then `pack_logical`) to
+Connects `format::pack_view` (the rank, count and byte-size kernels, then `pack_logical`) to
 `Algorithm.Io.IoFormat.packView`, and `collections::prepare`'s staging (`concat_members`) to
 `Algorithm.Io.IoFormat.collectionPack` (32/64-bit `usize`, panic/overflow-free `ok`). The wrapper's
-`LeEncode` instance (`IoElement::encode_le`) enters as the `codec` hypothesis `EncodeValid`, its
-`MemberSlices` instance as the `callback` hypothesis of `collectionPack_final`.
+`LeEncode` instance (`IoElement::encode_le`) is the extracted `encode_i32_le` / `encode_i64_le` for
+the integer scalars and enters as the `codec` hypothesis `EncodeValid` only for the floating-point
+ones; its `MemberSlices` instance is the `callback` hypothesis of `collectionPack_final`. Each `∀`
+over a buffer is the reservation-success scope of the `try_vec_*` / `try_reserve_exact` call that
+creates it: an `AllocationFailed` exit returns before that buffer exists and is not an outcome of
+the model (`allocation`).
 -/
 
 namespace PencilSpec.Impl.Io.IndexPackRefinement
@@ -21,18 +26,9 @@ namespace PencilSpec.Impl.Io.IndexPackRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Io.IoFormat
 open PencilSpec.Impl.IndexDecodeKernel PencilSpec.Impl.RefinementCommon
+open PencilSpec.Impl.ScalarCodeKernel PencilSpec.Impl.Io.IntegerCodecRefinement
 
 variable {N : ℕ}
-
-/-- The bytes of a `u8` vector. -/
-def vecBytes (v : alloc.vec.Vec Std.U8) : Bytes := v.val.map fun b => UInt8.ofNat b.val
-
-/-- `codec`: the wrapper's `LeEncode` instance (`IoElement::encode_le`) appends `encode x`, of
-`width` bytes, to a vector with room for it. -/
-def EncodeValid {T : Type} (inst : LeEncode T) (encode : T → Bytes) (width : ℕ) : Prop :=
-  (∀ x, (encode x).length = width) ∧
-  ∀ (x : T) (v : alloc.vec.Vec Std.U8), v.length + width ≤ Usize.max →
-    ∃ v', inst.encode_le x v = ok v' ∧ vecBytes v' = vecBytes v ++ encode x
 
 private theorem offset_snoc {ds xs : List ℕ} (h : ds.length = xs.length) (d x : ℕ) :
     colMajorOffset (ds ++ [d]) (xs ++ [x]) = colMajorOffset ds xs + ds.prod * x := by
@@ -202,6 +198,7 @@ private theorem pack_loop_spec {T : Type} (inst : LeEncode T) (encode : T → By
     (indices : Slice Std.Usize) (out : alloc.vec.Vec Std.U8)
     (hind : indices.length = L.length) (hout : out.length = 0) :
     pack_logical_loop inst L M indices src out 0#usize ⦃ r => r.1 = .Ok () ∧
+      r.2.2.length = src.length * width ∧
       vecBytes r.2.2 = (List.range src.length).flatMap fun n => encode (f (colMajorOffset
         p.physical (reorder p.perm (colMajorDecode p.logical n)))) ⦄ := by
   have hLl : L.length = p.logical.length := by rw [← vals_length, hL]
@@ -254,7 +251,8 @@ private theorem pack_loop_spec {T : Type} (inst : LeEncode T) (encode : T → By
       · rw [← vecBytes_length, hvb, List.length_append, vecBytes_length, hol, hw, hk1, Nat.succ_mul]
       · rw [hvb, hob, hk1, List.range_succ, List.flatMap_append, ht, hf _ hofflt, hoffv]
         simp
-    · wp_ok ⟨rfl, by rw [hob, show k.val = src.length by omega]⟩
+    · wp_ok ⟨rfl, by rw [hol, show k.val = src.length by omega],
+        by rw [hob, show k.val = src.length by omega]⟩
   · exact ⟨by simp, hind, by simp [hout], by simp [vecBytes, List.length_eq_zero_iff.mp hout]⟩
 
 private theorem logical_rank_ok {a b rank : Std.Usize}
@@ -290,36 +288,62 @@ private theorem elementCountImpl_some {dims : List ℕ} {n : ℕ}
     split_ifs at h
     cases h; exact Nat.one_mul _
 
+private theorem checked_pack_bytes_spec (elements len width : Std.Usize) :
+    ∃ r, checked_pack_bytes elements len width = ok r ∧
+      match r with
+      | .Ok bytes => elements.val = len.val ∧ bytes.val = elements.val * width.val ∧
+          elements.val * width.val ≤ Usize.max
+      | .Err _ => elements.val ≠ len.val ∨ Usize.max < elements.val * width.val := by
+  unfold checked_pack_bytes
+  by_cases he : elements = len
+  · subst he
+    have hm := Usize.checked_mul_bv_spec elements width
+    simp only [bne_self_eq_false, Bool.false_eq_true, ite_false, lift, bind_ok]
+    cases hc : elements.checked_mul width with
+    | none => rw [hc] at hm; exact ⟨_, rfl, Or.inr hm⟩
+    | some b => rw [hc] at hm; exact ⟨_, rfl, trivial, hm.2.1, hm.1⟩
+  · have hne : (elements != len) = true := by simpa using he
+    simp only [hne, ite_true]
+    exact ⟨_, rfl, Or.inl fun h => he (UScalar.eq_of_val_eq h)⟩
+
 /-- `format::pack_view` on its whole domain: `logical_dims_with` (`logical_rank`, then
-`concat_dims` into the `rank` words the wrapper allocates), `element_count`, the comparison with
-`view.len()` (`src.length`) and the payload product, then `pack_logical` into the empty reserved
-vector. Each failing check is a `none` of `IoFormat.packView`, and the packed bytes are its
-`some`. -/
+`concat_dims` into the `rank` words the wrapper reserves), `element_count`, `checked_pack_bytes`
+of the count, `view.len()` (`src.length`) and `T::WIDTH`, then `pack_logical` into the empty
+reserved vector with the index scratch and the `memory_to_logical` words that Rust builds only
+after those checks and reservations. Each failing check is a `none` of `IoFormat.packView`, and
+the packed bytes, of the checked byte count, are its `some`. -/
 theorem packView_final {T : Type} (inst : LeEncode T) (copyInst : core.marker.Copy T)
-    (encode : T → Bytes) (width : ℕ) (hcodec : EncodeValid inst encode width)
-    (p : PhysicalDecodePlan N) (spatial extra memory_to_logical : Slice Std.Usize)
+    (encode : T → Bytes) (width : Std.Usize)
+    (hcodec : EncodeValid inst encode width.val ∨
+      (∃ _ : T = Std.I32, HEq inst (LeEncode.mk encode_i32_le) ∧ HEq encode encodeI32 ∧
+        width.val = 4) ∨
+      (∃ _ : T = Std.I64, HEq inst (LeEncode.mk encode_i64_le) ∧ HEq encode encodeI64 ∧
+        width.val = 8))
+    (p : PhysicalDecodePlan N) (spatial extra : Slice Std.Usize)
     (hspatial : vals spatial = List.ofFn p.spatial) (hextra : vals extra = p.extra)
-    (haxes_length : memory_to_logical.length = N)
-    (haxes : ∀ a : Fin N, (vals memory_to_logical)[a.val]? = some (p.perm a).val)
     (src : Slice T) (f : ℕ → T) (hf : ∀ k (hk : k < src.length), src.val[k] = f k) :
     ∃ r, logical_rank (Slice.len spatial) (Slice.len extra) = ok r ∧
       match r with
-      | .Err _ => packView p encode f src.length width Usize.max = none
+      | .Err _ => packView p encode f src.length width.val Usize.max = none
       | .Ok rank => ∀ dims0 : Slice Std.Usize, dims0.length = rank.val →
         ∃ dims, concat_dims spatial extra dims0 = ok (.Ok (), dims) ∧
         ∃ c, PencilSpec.Impl.FormatKernel.element_count dims = ok c ∧
         match c with
-        | .Err _ => packView p encode f src.length width Usize.max = none
+        | .Err _ => packView p encode f src.length width.val Usize.max = none
         | .Ok elements =>
-          (elements.val ≠ src.length ∨ Usize.max < elements.val * width →
-            packView p encode f src.length width Usize.max = none) ∧
-          (elements.val = src.length → elements.val * width ≤ Usize.max →
-            ∀ (indices : Slice Std.Usize) (out : alloc.vec.Vec Std.U8),
-              indices.length = rank.val → out.length = 0 →
+          ∃ b, checked_pack_bytes elements (Slice.len src) width = ok b ∧
+          match b with
+          | .Err _ => packView p encode f src.length width.val Usize.max = none
+          | .Ok bytes => ∀ out : alloc.vec.Vec Std.U8, out.length = 0 →
+            ∀ indices : Slice Std.Usize, indices.length = rank.val →
+            ∀ memory_to_logical : Slice Std.Usize, memory_to_logical.length = N →
+              (∀ a : Fin N, (vals memory_to_logical)[a.val]? = some (p.perm a).val) →
               ∃ (indices' : Slice Std.Usize) (out' : alloc.vec.Vec Std.U8),
                 pack_logical inst copyInst dims memory_to_logical indices src out =
                   ok (.Ok (), indices', out') ∧
-                packView p encode f src.length width Usize.max = some (vecBytes out')) := by
+                out'.length = bytes.val ∧
+                packView p encode f src.length width.val Usize.max = some (vecBytes out') := by
+  have hcodec := encodeValid_of hcodec
   obtain ⟨r, hr, hm⟩ := IoDecisionsRefinement.logicalDims_final extra spatial
   refine ⟨r, hr, ?_⟩
   rw [hextra, hspatial] at hm
@@ -350,11 +374,11 @@ theorem packView_final {T : Type} (inst : LeEncode T) (copyInst : core.marker.Co
     have hcv : FormatKernelRefinement.okVal c = elementCountImpl Usize.max p.logical := by
       rw [hcv, ← hdims]; rfl
     refine ⟨c, hc', ?_⟩
-    have hpv : packView p encode f src.length width Usize.max =
+    have hpv : packView p encode f src.length width.val Usize.max =
         match FormatKernelRefinement.okVal c with
         | none => none
         | some elements =>
-          if elements ≠ src.length ∨ elements * width > Usize.max then none else
+          if elements ≠ src.length ∨ elements * width.val > Usize.max then none else
             some ((List.range elements).flatMap fun n => encode (f (colMajorOffset p.physical
               (reorder p.perm (colMajorDecode p.logical n))))) := by
       rw [packView, hcanon, hcv, ← hcount]
@@ -364,20 +388,27 @@ theorem packView_final {T : Type} (inst : LeEncode T) (copyInst : core.marker.Co
     | Ok elements =>
       rw [hpv]
       simp only [FormatKernelRefinement.okVal]
-      refine ⟨fun h => by rw [ite_eq_left h], fun heq hle indices out hind hout => ?_⟩
-      have hsrc : src.length = p.logical.prod := by
-        rw [← heq]; exact elementCountImpl_some (hcv ▸ rfl : elementCountImpl Usize.max p.logical = some elements.val)
-      have hrank := logical_rank_ok hr
-      have hind' : indices.length = dims.length := by
-        rw [hind, hrank, ← vals_length dims, hdims]
-        simp [PhysicalDecodePlan.logical, ← hspatial, ← hextra]
-      obtain ⟨⟨r1, ind', out'⟩, hv, h1, h2⟩ := wp_spec_to_exists
-        (pack_loop_spec inst encode width hcodec p dims memory_to_logical hdims haxes_length haxes
-          src f hf hsrc (heq ▸ hle) indices out hind' hout)
-      dsimp only at h1 h2
-      subst h1
-      refine ⟨ind', out', hv, ?_⟩
-      rw [ite_eq_right (by omega), h2, heq]
+      obtain ⟨b, hb, hbv⟩ := checked_pack_bytes_spec elements (Slice.len src) width
+      refine ⟨b, hb, ?_⟩
+      rw [Slice.len_val] at hbv
+      cases b with
+      | Err e => exact ite_eq_left (by omega)
+      | Ok bytes =>
+        obtain ⟨heq, hbytes, hle⟩ := hbv
+        intro out hout indices hind memory_to_logical haxes_length haxes
+        have hsrc : src.length = p.logical.prod := by
+          rw [← heq]; exact elementCountImpl_some (hcv ▸ rfl : elementCountImpl Usize.max p.logical = some elements.val)
+        have hrank := logical_rank_ok hr
+        have hind' : indices.length = dims.length := by
+          rw [hind, hrank, ← vals_length dims, hdims]
+          simp [PhysicalDecodePlan.logical, ← hspatial, ← hextra]
+        obtain ⟨⟨r1, ind', out'⟩, hv, h1, hl, h2⟩ := wp_spec_to_exists
+          (pack_loop_spec inst encode width.val hcodec p dims memory_to_logical hdims haxes_length
+            haxes src f hf hsrc (heq ▸ hle) indices out hind' hout)
+        dsimp only at h1 hl h2
+        subst h1
+        refine ⟨ind', out', hv, by rw [hl, hbytes, heq], ?_⟩
+        rw [ite_eq_right (by omega), h2, heq]
 
 private theorem extend_spec {T : Type} (cloneInst : core.clone.Clone T)
     (hclone : ∀ x : T, cloneInst.clone x = ok x) (v : alloc.vec.Vec T) (s : Slice T)
@@ -404,9 +435,10 @@ private theorem collection_index {T : Type} {m : ℕ → ℕ → T} {perMember i
       Nat.add_mul_mod_self_right, Nat.div_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
     simp
 
-/-- `collections::prepare`'s staging: `concat_members` appends the `count` members (each of
-`perMember` values, as the wrapper's `MemberSlices` instance returns them) to the empty reserved
-storage, which then holds `IoFormat.collectionPack` at every flat index. `Clone` is the identity on
+/-- `collections::prepare`'s staging: once `stage_collection`'s checked `count * perMember` fits and
+its `try_reserve_exact` returned the empty storage (the `∀ storage`), `concat_members` appends the
+`count` members (each of `perMember` values, as the wrapper's `MemberSlices` instance returns them),
+and the storage then holds `IoFormat.collectionPack` at every flat index. `Clone` is the identity on
 the copied values. -/
 theorem collectionPack_final {T S : Type} (cloneInst : core.clone.Clone T)
     (hclone : ∀ x : T, cloneInst.clone x = ok x)
@@ -415,12 +447,13 @@ theorem collectionPack_final {T S : Type} (cloneInst : core.clone.Clone T)
     (hmember : ∀ i : Std.Usize, i.val < count.val → ∃ s : Slice T,
       inst.member members i = ok s ∧ s.length = perMember ∧
         ∀ j (hj : j < s.length), s.val[j] = m i.val j)
-    (storage : alloc.vec.Vec T) (hstorage : storage.length = 0)
     (hfit : count.val * perMember ≤ Usize.max) :
+    ∀ storage : alloc.vec.Vec T, storage.length = 0 →
     ∃ storage' : alloc.vec.Vec T,
       concat_members cloneInst inst members count storage = ok storage' ∧
       storage'.length = count.val * perMember ∧
       ∀ flat (h : flat < storage'.length), storage'.val[flat] = collectionPack m perMember flat := by
+  intro storage hstorage
   have hspec : concat_members cloneInst inst members count storage ⦃ v =>
       v.length = count.val * perMember ∧
       ∀ flat (h : flat < v.length), v.val[flat] = collectionPack m perMember flat ⦄ := by

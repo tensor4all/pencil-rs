@@ -5,13 +5,16 @@ import PencilSpec.Impl.IndexDecodeKernel
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.Io.FormatKernelRefinement
+import PencilSpec.Impl.Io.IntegerCodecRefinement
 
 /-!
-# Physical-order decode: `index_decode_kernel::{decode_at, decode_run}`
+# Physical-order decode: `index_decode_kernel::{decode_at, decode_run, decode_members}`
 Connects the extracted decode kernels (32/64-bit `usize`, panic/overflow-free `ok`) to
 `Algorithm.Io.IoFormat.PhysicalDecodePlan.{decodeAt, decodeInto, decodeIntoMembers}` and
 `Algorithm.Io.Collections.commitMembers`. The wrapper's `LeDecode` instance
-(`IoElement::decode_le`) enters as the `codec` hypothesis `DecodeValid`.
+(`IoElement::decode_le`) is the extracted `decode_i32_le` / `decode_i64_le` for the integer scalars
+and enters as the `codec` hypothesis `DecodeValid` only for the floating-point ones; its
+`MemberSlicesMut` instance is the `callback` hypothesis `MembersMut` of the member loop.
 -/
 
 namespace PencilSpec.Impl.Io.IndexDecodeRefinement
@@ -19,6 +22,7 @@ namespace PencilSpec.Impl.Io.IndexDecodeRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Algorithm.Array.ArrayLayout PencilSpec.Algorithm.Io.IoFormat
 open PencilSpec.Impl.IndexDecodeKernel PencilSpec.Impl.RefinementCommon
+open PencilSpec.Impl.ScalarCodeKernel PencilSpec.Impl.Io.IntegerCodecRefinement
 open PencilSpec.Impl.Io.IoCommon (toBytes toBytes_length)
 open PencilSpec.Impl.Io.FormatKernelRefinement (set_indices_column_major_refines_colMajorDecode)
 
@@ -153,11 +157,6 @@ structure PlanSlices (p : PhysicalDecodePlan N)
   axes_length : memory_to_logical.length = N
   axes : ∀ a : Fin N, (vals memory_to_logical)[a.val]? = some (p.perm a).val
 
-/-- `codec`: the wrapper's `LeDecode` instance (`IoElement::decode_le`) decodes every
-`width`-byte slice as `decode`. -/
-def DecodeValid {T : Type} (inst : LeDecode T) (decode : Bytes → T) (width : ℕ) : Prop :=
-  ∀ s : Slice Std.U8, s.length = width → inst.decode_le s = ok (decode (toBytes s))
-
 variable {T : Type} (inst : LeDecode T) (decode : Bytes → T) (width : Std.Usize)
   (physical_dims logical_dims memory_to_logical physical_indices logical_spatial : Slice Std.Usize)
   (packed : Slice Std.U8)
@@ -276,7 +275,12 @@ private lemma decodeRun_spec (hcodec : DecodeValid inst decode width.val) (p : P
 
 /-- `decode_at` on its whole domain: below the physical extent product it decodes exactly
 `PhysicalDecodePlan.decodeAt`. -/
-theorem decodeAt_final (hcodec : DecodeValid inst decode width.val) (p : PhysicalDecodePlan N)
+theorem decodeAt_final
+    (hcodec : DecodeValid inst decode width.val ∨
+      (∃ _ : T = Std.I32, HEq inst (LeDecode.mk decode_i32_le) ∧ HEq decode decodeI32 ∧
+        width.val = 4) ∨
+      (∃ _ : T = Std.I64, HEq inst (LeDecode.mk decode_i64_le) ∧ HEq decode decodeI64 ∧
+        width.val = 8)) (p : PhysicalDecodePlan N)
     (hplan : PlanSlices p physical_dims logical_dims memory_to_logical)
     (hprod : p.logical.prod ≤ Usize.max)
     (hpi : physical_indices.length = physical_dims.length) (hls : logical_spatial.length = N)
@@ -287,6 +291,7 @@ theorem decodeAt_final (hcodec : DecodeValid inst decode width.val) (p : Physica
           width packed flat =
         ok (.Ok (p.decodeAt decode (toBytes packed) width.val flat.val), pi', ls') ∧
       pi'.length = physical_indices.length ∧ ls'.length = logical_spatial.length := by
+  have hcodec := decodeValid_of hcodec
   obtain ⟨⟨r, pi', ls'⟩, h, hr, hpi', hls'⟩ := wp_spec_to_exists (decodeAt_spec inst decode width
     physical_dims logical_dims memory_to_logical physical_indices logical_spatial packed hcodec p
     hplan hprod hpi hls hpacked flat hflat)
@@ -315,7 +320,12 @@ theorem decode_run_spec (hcodec : DecodeValid inst decode width.val) (p : Physic
 
 /-- `PhysicalDecodePlan::decode_into` (`decode_run` from physical index 0 over the whole
 destination) writes exactly `PhysicalDecodePlan.decodeInto`. -/
-theorem decodeInto_final (hcodec : DecodeValid inst decode width.val) (p : PhysicalDecodePlan N)
+theorem decodeInto_final
+    (hcodec : DecodeValid inst decode width.val ∨
+      (∃ _ : T = Std.I32, HEq inst (LeDecode.mk decode_i32_le) ∧ HEq decode decodeI32 ∧
+        width.val = 4) ∨
+      (∃ _ : T = Std.I64, HEq inst (LeDecode.mk decode_i64_le) ∧ HEq decode decodeI64 ∧
+        width.val = 8)) (p : PhysicalDecodePlan N)
     (hplan : PlanSlices p physical_dims logical_dims memory_to_logical)
     (hprod : p.logical.prod ≤ Usize.max)
     (hpi : physical_indices.length = physical_dims.length) (hls : logical_spatial.length = N)
@@ -325,6 +335,7 @@ theorem decodeInto_final (hcodec : DecodeValid inst decode width.val) (p : Physi
       decode_run inst physical_dims logical_dims memory_to_logical physical_indices logical_spatial
           width packed 0#usize destination = ok (.Ok (), pi', ls', dst') ∧
       dst'.val = p.decodeInto decode (toBytes packed) width.val := by
+  have hcodec := decodeValid_of hcodec
   obtain ⟨pi', ls', dst', h, hdst', -⟩ := decode_run_spec inst decode width physical_dims
     logical_dims memory_to_logical physical_indices logical_spatial packed hcodec p hplan hprod hpi
     hls hpacked 0#usize destination (by simp [hdst])
@@ -332,59 +343,154 @@ theorem decodeInto_final (hcodec : DecodeValid inst decode width.val) (p : Physi
   rw [hdst', hdst, PhysicalDecodePlan.decodeInto, List.range_eq_range']
   rfl
 
-/-- `PhysicalDecodePlan::decode_into_members`: member `i` of a plan prepared for the combined
-`[extra..., count]` shape is `decode_run` from physical index `i * perMember` over the member's
-`perMember` slots, which writes `PhysicalDecodePlan.decodeIntoMembers` of the member plan `p`. -/
-theorem decodeIntoMembers_final (hcodec : DecodeValid inst decode width.val)
-    (p : PhysicalDecodePlan N) (count perMember : ℕ)
-    (hplan : PlanSlices (p.combined count) physical_dims logical_dims memory_to_logical)
-    (hprod : (p.combined count).logical.prod ≤ Usize.max)
+/-- `callback`: the wrapper's `MemberSlicesMut` instance (`self[index].as_mut_slice()` on
+`&mut [PencilArrayViewMut]`) hands out the storage `view s i` of member `i < count` and writes a
+slice of the same length back into member `i` alone. -/
+def MembersMut {S : Type} (minst : MemberSlicesMut S T) (view : S → ℕ → List T) (count : ℕ) :
+    Prop :=
+  ∀ (s : S) (i : Std.Usize), i.val < count → ∃ sl back, minst.member_mut s i = ok (sl, back) ∧
+    sl.val = view s i.val ∧
+    ∀ d : Slice T, d.length = sl.length → view (back d) = Function.update (view s) i.val d.val
+
+private lemma decodeMembers_spec (hcodec : DecodeValid inst decode width.val)
+    (p : PhysicalDecodePlan N) (count perMember : Std.Usize)
+    (hplan : PlanSlices (p.combined count.val) physical_dims logical_dims memory_to_logical)
+    (hprod : (p.combined count.val).logical.prod ≤ Usize.max)
     (hpi : physical_indices.length = physical_dims.length) (hls : logical_spatial.length = N)
-    (hpacked : packed.length = (p.combined count).logical.prod * width.val)
-    (htotal : perMember * count = (p.combined count).physical.prod)
-    (i : Fin count) (first : Std.Usize) (hfirst : first.val = i.val * perMember)
-    (destination : Slice T) (hdst : destination.length = perMember) :
-    ∃ (pi' ls' : Slice Std.Usize) (dst' : Slice T),
-      decode_run inst physical_dims logical_dims memory_to_logical physical_indices logical_spatial
-          width packed first destination = ok (.Ok (), pi', ls', dst') ∧
-      dst'.val = (List.range perMember).map
-        (p.decodeIntoMembers decode (toBytes packed) width.val perMember i) ∧
-      pi'.length = physical_indices.length ∧ ls'.length = logical_spatial.length := by
-  have hi : (i.val + 1) * perMember ≤ count * perMember := Nat.mul_le_mul_right _ i.isLt
-  obtain ⟨pi', ls', dst', h, hdst', hl⟩ := decode_run_spec inst decode width physical_dims
-    logical_dims memory_to_logical physical_indices logical_spatial packed hcodec (p.combined count)
-    hplan hprod hpi hls hpacked first destination
-    (by rw [hfirst, hdst, ← htotal, Nat.mul_comm perMember]; rw [Nat.add_one_mul] at hi; exact hi)
-  refine ⟨pi', ls', dst', h, ?_, hl⟩
-  rw [hdst', hdst, hfirst, List.range'_eq_map_range, List.map_map]
+    (hpacked : packed.length = (p.combined count.val).logical.prod * width.val)
+    (htotal : perMember.val * count.val = (p.combined count.val).physical.prod)
+    {S : Type} (minst : MemberSlicesMut S T) (view : S → ℕ → List T)
+    (hview : MembersMut minst view count.val) (members : S)
+    (hlen : ∀ i, i < count.val → (view members i).length = perMember.val) :
+    decode_members inst minst physical_dims logical_dims memory_to_logical physical_indices
+        logical_spatial width packed members count perMember ⦃ r => r.1 = .Ok () ∧
+      ∀ i, i < count.val → view r.2.2.2 i = (List.range' (i * perMember.val) perMember.val).map
+        ((p.combined count.val).decodeAt decode (toBytes packed) width.val) ⦄ := by
+  have hsame := (p.combined count.val).same_count
+  set dec := (p.combined count.val).decodeAt decode (toBytes packed) width.val
+  unfold decode_members
+  refine loop.spec_decr_nat
+    (fun st : Slice Std.Usize × Slice Std.Usize × S × Std.Usize => count.val - st.2.2.2.val)
+    (fun st => st.2.2.2.val ≤ count.val ∧ st.1.length = physical_indices.length ∧
+      st.2.1.length = logical_spatial.length ∧
+      ∀ j, view st.2.2.1 j = if j < st.2.2.2.val then
+        (List.range' (j * perMember.val) perMember.val).map dec else view members j) _ _ _ ?_ ?_
+  · rintro ⟨pi, ls, m, k⟩ ⟨hk, hpil, hlsl, hm⟩
+    dsimp only at *
+    unfold decode_members_loop.body
+    by_cases hlt : k < count
+    · have hlt' : k.val < count.val := by scalar_tac
+      simp only [hlt, ↓reduceIte]
+      obtain ⟨sl, back, hmm, hsl, hback⟩ := hview m k hlt'
+      rw [hmm, bind_ok]
+      have hslv : sl.val = view members k.val := by rw [hsl, hm, ite_eq_right (by omega)]
+      have hsll : sl.length = perMember.val := by
+        rw [Slice.length, hslv, hlen _ hlt']
+      have hne : (Slice.len sl != perMember) = false := by
+        simp [usize_eq_iff, hsll]
+      show (if (sl.len != perMember) = true then _ else _) ⦃ _ ⦄
+      simp only [hne, Bool.false_eq_true, ↓reduceIte]
+      have hk1 : (k.val + 1) * perMember.val ≤ count.val * perMember.val :=
+        Nat.mul_le_mul_right _ hlt'
+      have hmax : count.val * perMember.val ≤ Usize.max := by
+        rw [Nat.mul_comm, htotal, hsame]; exact hprod
+      wp_bind (Usize.mul_spec (x := k) (y := perMember) (by rw [Nat.add_one_mul] at hk1; omega))
+        => first hfirst
+      wp_bind (decodeRun_spec inst decode width physical_dims logical_dims memory_to_logical pi ls
+        packed hcodec (p.combined count.val) hplan hprod (by omega) (by omega) hpacked first sl
+        (by rw [hfirst, hsll, ← htotal, Nat.mul_comm perMember.val]; rw [Nat.add_one_mul] at hk1;
+            exact hk1))
+        as ⟨r, pi1, ls1, sl1⟩ ⟨hr, hsl1, hpi1, hls1⟩
+      dsimp only at hr hsl1 hpi1 hls1 ⊢
+      subst hr
+      wp_try_ok ()
+      wp_bind (add_one_val_spec k (by scalar_tac)) => k1 hk1v
+      wp_ok
+      have hl1 : sl1.length = sl.length := by
+        rw [Slice.length, hsl1]; simp [hsll, Slice.length]
+      refine ⟨⟨by omega, by omega, by omega, fun j => ?_⟩, by omega⟩
+      rw [hback sl1 hl1, hk1v]
+      by_cases hjk : j = k.val
+      · subst hjk
+        rw [Function.update_self, ite_eq_left (by omega), hsl1, hfirst, hsll]
+      · rw [Function.update_of_ne hjk, hm j]
+        by_cases hj : j < k.val
+        · rw [ite_eq_left hj, ite_eq_left (by omega)]
+        · rw [ite_eq_right hj, ite_eq_right (by omega)]
+    · have hge : count.val ≤ k.val := by scalar_tac
+      simp only [hlt, ↓reduceIte]
+      wp_ok
+      refine ⟨rfl, fun i hi => ?_⟩
+      rw [hm i, ite_eq_left (by omega)]
+  · exact ⟨by simp, rfl, rfl, fun j => by simp⟩
+
+/-- `PhysicalDecodePlan::decode_into_members` (`decode_members` over the `count` members, each of
+`perMember` values, of a plan prepared for the combined `[extra..., count]` shape): every member
+`i < count` ends holding `PhysicalDecodePlan.decodeIntoMembers` of the member plan `p`. -/
+theorem decodeIntoMembers_final
+    (hcodec : DecodeValid inst decode width.val ∨
+      (∃ _ : T = Std.I32, HEq inst (LeDecode.mk decode_i32_le) ∧ HEq decode decodeI32 ∧
+        width.val = 4) ∨
+      (∃ _ : T = Std.I64, HEq inst (LeDecode.mk decode_i64_le) ∧ HEq decode decodeI64 ∧
+        width.val = 8))
+    (p : PhysicalDecodePlan N) (count perMember : Std.Usize)
+    (hplan : PlanSlices (p.combined count.val) physical_dims logical_dims memory_to_logical)
+    (hprod : (p.combined count.val).logical.prod ≤ Usize.max)
+    (hpi : physical_indices.length = physical_dims.length) (hls : logical_spatial.length = N)
+    (hpacked : packed.length = (p.combined count.val).logical.prod * width.val)
+    (htotal : perMember.val * count.val = (p.combined count.val).physical.prod)
+    {S : Type} (minst : MemberSlicesMut S T) (view : S → ℕ → List T)
+    (hview : MembersMut minst view count.val) (members : S)
+    (hlen : ∀ i : Fin count.val, (view members i.val).length = perMember.val) :
+    ∃ (pi' ls' : Slice Std.Usize) (members' : S),
+      decode_members inst minst physical_dims logical_dims memory_to_logical physical_indices
+          logical_spatial width packed members count perMember = ok (.Ok (), pi', ls', members') ∧
+      ∀ i : Fin count.val, view members' i.val = (List.range perMember.val).map
+        (p.decodeIntoMembers decode (toBytes packed) width.val perMember.val i) := by
+  have hcodec := decodeValid_of hcodec
+  obtain ⟨⟨r, pi', ls', m'⟩, h, hr, hm⟩ := wp_spec_to_exists (decodeMembers_spec inst decode width
+    physical_dims logical_dims memory_to_logical physical_indices logical_spatial packed hcodec p
+    count perMember hplan hprod hpi hls hpacked htotal minst view hview members
+    (fun i hi => hlen ⟨i, hi⟩))
+  dsimp only at hr hm
+  refine ⟨pi', ls', m', by rw [h, hr], fun i => ?_⟩
+  rw [hm i.val i.isLt, List.range'_eq_map_range, List.map_map]
   rfl
 
-/-- `ReadTarget::commit` for a collection: after the length assertions, member `i`'s storage
-(`before i`) becomes what `Collections.commitMembers` leaves in member `i`. -/
-theorem commitMembers_final (hcodec : DecodeValid inst decode width.val)
-    (p : PhysicalDecodePlan N) (count perMember : ℕ)
-    (hplan : PlanSlices (p.combined count) physical_dims logical_dims memory_to_logical)
-    (hprod : (p.combined count).logical.prod ≤ Usize.max)
+/-- `ReadTarget::commit`, `Collection` branch (the only one that runs the member loop; the `Single`
+branch is `decode_into`, the `decodeInto` row): after the length assertions, `decode_members` leaves
+every member `i` holding what `Collections.commitMembers` leaves in member `i` of the state
+`before` it read. -/
+theorem commitMembers_final
+    (hcodec : DecodeValid inst decode width.val ∨
+      (∃ _ : T = Std.I32, HEq inst (LeDecode.mk decode_i32_le) ∧ HEq decode decodeI32 ∧
+        width.val = 4) ∨
+      (∃ _ : T = Std.I64, HEq inst (LeDecode.mk decode_i64_le) ∧ HEq decode decodeI64 ∧
+        width.val = 8))
+    (p : PhysicalDecodePlan N) (count perMember : Std.Usize)
+    (hplan : PlanSlices (p.combined count.val) physical_dims logical_dims memory_to_logical)
+    (hprod : (p.combined count.val).logical.prod ≤ Usize.max)
     (hpi : physical_indices.length = physical_dims.length) (hls : logical_spatial.length = N)
-    (hpacked : packed.length = (p.combined count).logical.prod * width.val)
-    (htotal : perMember * count = (p.combined count).physical.prod)
-    (before : Fin count → List T) (i : Fin count) (hmember : (before i).length = perMember)
-    (first : Std.Usize) (hfirst : first.val = i.val * perMember)
-    (destination : Slice T) (hdst : destination.val = before i) :
-    ∃ (pi' ls' : Slice Std.Usize) (dst' : Slice T),
-      decode_run inst physical_dims logical_dims memory_to_logical physical_indices logical_spatial
-          width packed first destination = ok (.Ok (), pi', ls', dst') ∧
-      dst'.val = ((PencilSpec.Algorithm.Io.Collections.commitMembers p decode (toBytes packed)
-        width.val perMember).run before).2 i ∧
-      pi'.length = physical_indices.length ∧ ls'.length = logical_spatial.length := by
-  obtain ⟨pi', ls', dst', h, hdst', hl⟩ := decodeIntoMembers_final inst decode width
+    (hpacked : packed.length = (p.combined count.val).logical.prod * width.val)
+    (htotal : perMember.val * count.val = (p.combined count.val).physical.prod)
+    {S : Type} (minst : MemberSlicesMut S T) (view : S → ℕ → List T)
+    (hview : MembersMut minst view count.val) (members : S) (before : Fin count.val → List T)
+    (hbefore : ∀ i : Fin count.val, view members i.val = before i)
+    (hlen : ∀ i : Fin count.val, (before i).length = perMember.val) :
+    ∃ (pi' ls' : Slice Std.Usize) (members' : S),
+      decode_members inst minst physical_dims logical_dims memory_to_logical physical_indices
+          logical_spatial width packed members count perMember = ok (.Ok (), pi', ls', members') ∧
+      ∀ i : Fin count.val, view members' i.val =
+        ((PencilSpec.Algorithm.Io.Collections.commitMembers p decode (toBytes packed)
+          width.val perMember.val).run before).2 i := by
+  obtain ⟨pi', ls', m', h, hm⟩ := decodeIntoMembers_final inst decode width
     physical_dims logical_dims memory_to_logical physical_indices logical_spatial packed hcodec p
-    count perMember hplan hprod hpi hls hpacked htotal i first hfirst destination
-    (by rw [Slice.length, hdst, hmember])
-  refine ⟨pi', ls', dst', h, ?_, hl⟩
-  rw [hdst', PencilSpec.Algorithm.Io.Collections.commitMembers_run,
+    count perMember hplan hprod hpi hls hpacked htotal minst view hview members
+    (fun i => by rw [hbefore, hlen])
+  refine ⟨pi', ls', m', h, fun i => ?_⟩
+  rw [hm, PencilSpec.Algorithm.Io.Collections.commitMembers_run,
     PencilSpec.Algorithm.Io.Collections.decodedMember]
-  apply List.ext_getElem (by simp [hmember])
+  apply List.ext_getElem (by simp [hlen])
   intro n h1 h2
   simp
 

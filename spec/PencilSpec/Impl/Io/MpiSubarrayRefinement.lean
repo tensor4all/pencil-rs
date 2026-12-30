@@ -32,15 +32,15 @@ def subarrayCheck (dims locals starts : List ℕ) (width : ℕ) :
       else if PublicMpiByteLimit < l then .LocalDimension else .Start)
   | none => if PublicMpiByteLimit < width then .Err .ElementWidth else .Ok ()
 
-/-- The natural-number contents of an `i32` slice. -/
-def natVals (s : Slice Std.I32) : List ℕ := s.val.map (·.val.toNat)
+/-- The `c_int` words of an `i32` slice as integers, so a negative word is visible. -/
+private abbrev ints (l : List ℕ) : List ℤ := l.map (↑)
 
 private lemma cint_ok {v : Std.Usize} (h : v.val ≤ PublicMpiByteLimit) :
-    ∃ w : Std.I32, checked_mpi_c_int v = ok (.Ok w) ∧ w.val.toNat = v.val := by
+    ∃ w : Std.I32, checked_mpi_c_int v = ok (.Ok w) ∧ w.val = (v.val : ℤ) := by
   obtain ⟨r, hr, hv⟩ := checked_mpi_c_int_spec v
   simp only [show v.val ≤ 2 ^ 31 - 1 from h, ↓reduceIte] at hv
   cases r with
-  | Ok w => exact ⟨w, hr, by simp [resultVal] at hv; omega⟩
+  | Ok w => exact ⟨w, hr, by simpa [resultVal] using hv⟩
   | Err e => simp [resultVal] at hv
 
 private lemma cint_err {v : Std.Usize} (h : PublicMpiByteLimit < v.val) :
@@ -81,15 +81,13 @@ private lemma rev_drop_right (A B : List ℕ) (pos j : ℕ) (hj : j < B.length)
   simp only [List.length_append, h, List.getElem_append_right (Nat.le_add_right _ _),
     Nat.add_sub_cancel_left]
 
-private lemma natVals_set (s : Slice Std.I32) (j : Std.Usize) (x : Std.I32) :
-    natVals (s.set j x) = (natVals s).set j.val x.val.toNat := slice_map_set s _ j x
+private lemma take_set {α : Type} (l : List α) (k : ℕ) (x : α) (hk : k < l.length) :
+    (l.set k x).take (k + 1) = l.take k ++ [x] := by
+  simp [List.take_add_one, hk, List.take_set, List.set_eq_of_length_le]
 
-private lemma natVals_length (s : Slice Std.I32) : (natVals s).length = s.length := by
-  simp [natVals, Slice.length]
-
-private lemma set_last (l : List ℕ) (k x : ℕ) (h : l.length = k + 1) :
+private lemma set_last {α : Type} (l : List α) (k : ℕ) (x : α) (h : l.length = k + 1) :
     l.set k x = l.take k ++ [x] := by
-  rw [← list_take_set l k x (by omega), List.take_of_length_le (by simp; omega)]
+  rw [← take_set l k x (by omega), List.take_of_length_le (by simp; omega)]
 
 private theorem words_loop (global extra «local» starts : Slice Std.Usize)
     (width spatial total : Std.Usize)
@@ -103,12 +101,12 @@ private theorem words_loop (global extra «local» starts : Slice Std.Usize)
           ((vals «local» ++ vals extra).reverse.drop pos.val)
           ((vals starts ++ List.replicate extra.length 0).reverse.drop pos.val) width.val ∧
         (x.1 = .Ok () →
-          natVals x.2.1 = (natVals go).take pos.val ++
-            (vals global ++ vals extra).reverse.drop pos.val ++ [width.val] ∧
-          natVals x.2.2.1 = (natVals lo).take pos.val ++
-            (vals «local» ++ vals extra).reverse.drop pos.val ++ [width.val] ∧
-          natVals x.2.2.2 = (natVals so).take pos.val ++
-            (vals starts ++ List.replicate extra.length 0).reverse.drop pos.val ++ [0]) ⦄ := by
+          ivals x.2.1 = (ivals go).take pos.val ++
+            ints ((vals global ++ vals extra).reverse.drop pos.val ++ [width.val]) ∧
+          ivals x.2.2.1 = (ivals lo).take pos.val ++
+            ints ((vals «local» ++ vals extra).reverse.drop pos.val ++ [width.val]) ∧
+          ivals x.2.2.2 = (ivals so).take pos.val ++
+            ints ((vals starts ++ List.replicate extra.length 0).reverse.drop pos.val ++ [0])) ⦄ := by
   intro k
   induction k with
   | zero =>
@@ -127,8 +125,9 @@ private theorem words_loop (global extra «local» starts : Slice Std.Usize)
       simp only [slice_update_ok _ total _ (show total.val < go.length by omega),
         slice_update_ok _ total _ (show total.val < lo.length by omega),
         slice_update_ok _ total _ (show total.val < so.length by omega), bind_ok, WP.spec_ok,
-        natVals_set, Nat.not_lt.2 hw, ↓reduceIte, true_and, forall_const, List.append_nil, hwv, hpos]
-      refine ⟨set_last _ _ _ ?_, set_last _ _ _ ?_, set_last _ _ _ ?_⟩ <;> simp [natVals_length] <;> omega
+        ivals_set, Nat.not_lt.2 hw, ↓reduceIte, true_and, forall_const, hwv, hpos,
+        ints, List.map_cons, List.map_nil, List.nil_append]
+      refine ⟨set_last _ _ _ ?_, set_last _ _ _ ?_, set_last _ _ _ ?_⟩ <;> simp <;> omega
     · obtain ⟨e, he⟩ := cint_err (Nat.lt_of_not_le hw)
       rw [he, bind_ok]
       simp [WP.spec_ok, Nat.lt_of_not_le hw]
@@ -197,10 +196,10 @@ private theorem words_loop (global extra «local» starts : Slice Std.Usize)
             rintro ⟨r, g', l', s'⟩ ⟨hr, hout⟩
             refine ⟨by simpa [hpos1] using hr, fun hok => ?_⟩
             obtain ⟨o1, o2, o3⟩ := hout hok
-            simp only [hpos1, natVals_set] at o1 o2 o3
-            rw [list_take_set (natVals go) pos.val _ (by rw [natVals_length]; omega)] at o1
-            rw [list_take_set (natVals lo) pos.val _ (by rw [natVals_length]; omega)] at o2
-            rw [list_take_set (natVals so) pos.val _ (by rw [natVals_length]; omega)] at o3
+            simp only [hpos1, ivals_set] at o1 o2 o3
+            rw [take_set (ivals go) pos.val _ (by rw [ivals_length]; omega)] at o1
+            rw [take_set (ivals lo) pos.val _ (by rw [ivals_length]; omega)] at o2
+            rw [take_set (ivals so) pos.val _ (by rw [ivals_length]; omega)] at o3
             refine ⟨?_, ?_, ?_⟩ <;> simp_all
           · obtain ⟨e, e3⟩ := cint_err (Nat.lt_of_not_le h3)
             simp [e3, WP.spec_ok, h1, h2, h3, Nat.not_lt.2 h1, Nat.not_lt.2 h2]
@@ -210,31 +209,36 @@ private theorem words_loop (global extra «local» starts : Slice Std.Usize)
         simp [e1, WP.spec_ok, h1, Nat.lt_of_not_le h1]
 
 /-- `format::native_subarray` (`mpi_subarray_words` into the three `rank`-word buffers the wrapper
-allocates): the result is `subarrayCheck` of the native-order words, and on success the buffers
-hold `mpiSubarrayDims`, `mpiSubarrayLocal` and `mpiSubarrayStarts`. -/
-theorem mpiSubarray_final (global extra «local» starts : Slice Std.Usize) (width : Std.Usize)
-    (hlocal : «local».length = global.length) (hstarts : starts.length = global.length)
-    (global_out local_out starts_out : Slice Std.I32)
-    (hg : global_out.length = global.length + extra.length + 1)
-    (hl : local_out.length = global.length + extra.length + 1)
-    (hs : starts_out.length = global.length + extra.length + 1) :
+reserves, then the starts it copies from the ranges): the result is `subarrayCheck` of the
+native-order words, and on success the buffers hold exactly `mpiSubarrayDims`, `mpiSubarrayLocal`
+and `mpiSubarrayStarts` as `c_int` words. The `∀` over the buffers is the reservation-success scope
+of the three `try_vec_zeroed(rank)` calls; an `AllocationFailed` exit returns before the starts are
+copied (`allocation`). -/
+theorem mpiSubarray_final (global extra «local» : Slice Std.Usize) (width : Std.Usize)
+    (hlocal : «local».length = global.length) :
+    ∀ global_out local_out starts_out : Slice Std.I32,
+      global_out.length = global.length + extra.length + 1 →
+      local_out.length = global.length + extra.length + 1 →
+      starts_out.length = global.length + extra.length + 1 →
+    ∀ starts : Slice Std.Usize, starts.length = global.length →
     ∃ (r : core.result.Result Unit SubarrayWordError) (g' l' s' : Slice Std.I32),
       mpi_subarray_words global extra «local» starts width global_out local_out starts_out =
         ok (r, g', l', s') ∧
       r = subarrayCheck (vals global ++ vals extra).reverse (vals «local» ++ vals extra).reverse
         (vals starts ++ List.replicate extra.length 0).reverse width.val ∧
       (r = .Ok () →
-        natVals g' = mpiSubarrayDims (vals global) (vals extra) width.val ∧
-        natVals l' = mpiSubarrayLocal (vals «local») (vals extra) width.val ∧
-        natVals s' = mpiSubarrayStarts (vals starts) extra.length) := by
+        ivals g' = (mpiSubarrayDims (vals global) (vals extra) width.val).map (↑) ∧
+        ivals l' = (mpiSubarrayLocal (vals «local») (vals extra) width.val).map (↑) ∧
+        ivals s' = (mpiSubarrayStarts (vals starts) extra.length).map (↑)) := by
+  intro global_out local_out starts_out hg hl hs starts hstarts
   have hmax := slice_len_le_max global_out
   have h : mpi_subarray_words global extra «local» starts width global_out local_out starts_out ⦃ x =>
       x.1 = subarrayCheck (vals global ++ vals extra).reverse (vals «local» ++ vals extra).reverse
         (vals starts ++ List.replicate extra.length 0).reverse width.val ∧
       (x.1 = .Ok () →
-        natVals x.2.1 = mpiSubarrayDims (vals global) (vals extra) width.val ∧
-        natVals x.2.2.1 = mpiSubarrayLocal (vals «local») (vals extra) width.val ∧
-        natVals x.2.2.2 = mpiSubarrayStarts (vals starts) extra.length) ⦄ := by
+        ivals x.2.1 = (mpiSubarrayDims (vals global) (vals extra) width.val).map (↑) ∧
+        ivals x.2.2.1 = (mpiSubarrayLocal (vals «local») (vals extra) width.val).map (↑) ∧
+        ivals x.2.2.2 = (mpiSubarrayStarts (vals starts) extra.length).map (↑)) ⦄ := by
     unfold mpi_subarray_words
     step as ⟨total, htot⟩
     refine WP.spec_mono (words_loop global extra «local» starts width _ total hlocal hstarts
@@ -296,13 +300,14 @@ private lemma subarray_empty_spec (bytes : Std.Usize) (extra : Slice Std.Usize) 
     simp_all
 
 /-- `mpi_io::build_layout` on its whole domain (production limit `c_int::MAX`): the local byte
-count, the subarray rank, `native_subarray`'s words into the three `rank`-word buffers, and the
-empty flag. Every failing check is a `none` of `IoFormat.buildMpiLayout`, and the layout is its
-`some`. -/
+count, the subarray rank, `native_subarray`'s words into the three `rank`-word buffers it reserves
+(with the range starts it copies only after those reservations), and the empty flag. Every failing
+check is a `none` of `IoFormat.buildMpiLayout`; on success the buffers hold exactly the layout's
+words as `c_int`s and the flag is its `empty`. -/
 theorem buildMpiLayout_final {N : ℕ} (global spatial starts : Fin N → ℕ) (extra : List ℕ)
-    (globalS extraS localS startsS : Slice Std.Usize) (n : Std.Usize) (hn : n.val = N)
+    (globalS extraS localS : Slice Std.Usize) (n : Std.Usize) (hn : n.val = N)
     (hglobal : vals globalS = List.ofFn global) (hlocal : vals localS = List.ofFn spatial)
-    (hstarts : vals startsS = List.ofFn starts) (hextra : vals extraS = extra)
+    (hextra : vals extraS = extra)
     (elements width limit : Std.Usize) (hlimit : limit.val = PublicMpiByteLimit) :
     ∃ b, checked_local_byte_count elements width limit = ok b ∧
       match b with
@@ -312,16 +317,18 @@ theorem buildMpiLayout_final {N : ℕ} (global spatial starts : Fin N → ℕ) (
         | .Err _ => buildMpiLayout global spatial starts extra elements.val width.val = none
         | .Ok rank => ∀ g0 l0 s0 : Slice Std.I32,
             g0.length = rank.val → l0.length = rank.val → s0.length = rank.val →
+            ∀ startsS : Slice Std.Usize, vals startsS = List.ofFn starts →
             ∃ (r : core.result.Result Unit SubarrayWordError) (g' l' s' : Slice Std.I32),
               mpi_subarray_words globalS extraS localS startsS width g0 l0 s0 = ok (r, g', l', s') ∧
               match r with
               | .Err _ => buildMpiLayout global spatial starts extra elements.val width.val = none
               | .Ok () => ∃ empty, subarray_empty bytes extraS = ok empty ∧
-                  buildMpiLayout global spatial starts extra elements.val width.val =
-                    some ⟨natVals g', natVals l', natVals s', empty⟩ := by
+                  ∃ layout, buildMpiLayout global spatial starts extra elements.val width.val =
+                    some layout ∧ ivals g' = layout.global.map (↑) ∧
+                    ivals l' = layout.spatial.map (↑) ∧ ivals s' = layout.starts.map (↑) ∧
+                    layout.empty = empty := by
   have hN : globalS.length = N := by rw [← vals_length, hglobal, List.length_ofFn]
   have hL : localS.length = N := by rw [← vals_length, hlocal, List.length_ofFn]
-  have hS : startsS.length = N := by rw [← vals_length, hstarts, List.length_ofFn]
   have hE : extraS.length = extra.length := by rw [← vals_length, hextra]
   obtain ⟨b, hb, hbv⟩ := checked_local_byte_count_spec elements width limit
   refine ⟨b, hb, ?_⟩
@@ -347,9 +354,10 @@ theorem buildMpiLayout_final {N : ℕ} (global spatial starts : Fin N → ℕ) (
       split_ifs at hrkv with hrank
       swap; · simp [resultVal] at hrkv
       simp only [resultVal, core.result.Result.Ok.injEq] at hrkv
-      intro g0 l0 s0 hg0 hl0 hs0
-      obtain ⟨r, g', l', s', hw, hr, hok⟩ := mpiSubarray_final globalS extraS localS startsS width
-        (by omega) (by omega) g0 l0 s0 (by omega) (by omega) (by omega)
+      intro g0 l0 s0 hg0 hl0 hs0 startsS hstarts
+      have hS : startsS.length = N := by rw [← vals_length, hstarts, List.length_ofFn]
+      obtain ⟨r, g', l', s', hw, hr, hok⟩ := mpiSubarray_final globalS extraS localS width
+        (by omega) g0 l0 s0 (by omega) (by omega) (by omega) startsS (by omega)
       refine ⟨r, g', l', s', hw, ?_⟩
       rw [hglobal, hlocal, hstarts, hextra, hE] at hr hok
       have hall := check_ok_iff width.val (List.ofFn global ++ extra).reverse
@@ -369,7 +377,7 @@ theorem buildMpiLayout_final {N : ℕ} (global spatial starts : Fin N → ℕ) (
         unfold buildMpiLayout
         dsimp only
         split_ifs with hc
-        · rw [h1, h2, h3]
+        · refine ⟨_, rfl, h1, h2, h3, ?_⟩
           simp only [hbv, hextra]
           cases h : (elements.val * width.val == 0) <;> simp_all
         · exact absurd ⟨hle, hrank, hall.1 hr.symm⟩ hc

@@ -510,6 +510,26 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
             .flat_map(i32::to_le_bytes)
             .collect();
         assert_eq!(crate::format::pack_view(&array.view()).unwrap(), expected);
+
+        // The same layout with `i64` values whose eight bytes all differ.
+        let wide = |x: usize, y: usize, e: usize| -((tag(x, y, e) as i64) << 40 | 0x0102_0304);
+        let mut array = PencilArray::from_elem(
+            std::sync::Arc::clone(array.pencil()),
+            ExtraShape::new([2]).unwrap(),
+            0i64,
+        )
+        .unwrap();
+        let mut view = array.view_mut();
+        for (e, x, y) in
+            (0..2).flat_map(|e| (0..2).flat_map(move |x| (0..3).map(move |y| (e, x, y))))
+        {
+            *view.get_local_mut(&[e], [x, y]).unwrap() = wide(x, y, e);
+        }
+        let expected: Vec<u8> = (0..2)
+            .flat_map(|e| (0..3).flat_map(move |y| (0..2).map(move |x| wide(x, y, e))))
+            .flat_map(i64::to_le_bytes)
+            .collect();
+        assert_eq!(crate::format::pack_view(&array.view()).unwrap(), expected);
     }
 
     // #193: a zero extent anywhere makes the element count zero first, so

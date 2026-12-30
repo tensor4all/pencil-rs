@@ -7,6 +7,28 @@ pub enum IndexDecodeKernelError {
     LengthMismatch,
     ZeroExtent,
     RankLimit,
+    MemberLength,
+}
+
+pub enum PackBytesError {
+    StorageMismatch,
+    SizeLimit,
+}
+
+/// The payload bytes of `elements` values of `width` bytes, rejecting storage of another length
+/// first and then a product above `usize::MAX`.
+pub fn checked_pack_bytes(
+    elements: usize,
+    storage_len: usize,
+    width: usize,
+) -> Result<usize, PackBytesError> {
+    if elements != storage_len {
+        return Err(PackBytesError::StorageMismatch);
+    }
+    match elements.checked_mul(width) {
+        Some(bytes) => Ok(bytes),
+        None => Err(PackBytesError::SizeLimit),
+    }
 }
 
 /// The rank of `[first..., second...]`, rejecting an overflowing, zero or above-1024 rank.
@@ -190,6 +212,49 @@ pub fn decode_run<T: LeDecode>(
             first + slot,
         )?;
         slot += 1;
+    }
+    Ok(())
+}
+
+/// The mutable local storage of a collection's members, in collection order.
+pub trait MemberSlicesMut<T> {
+    fn member_mut(&mut self, index: usize) -> &mut [T];
+}
+
+/// Decodes member `index < count` from physical flat index `index * per_member` into its
+/// storage ([`decode_run`]), in collection order. A member whose length is not `per_member`
+/// stops with `MemberLength` before its first write.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_members<T: LeDecode, S: MemberSlicesMut<T>>(
+    physical_dims: &[usize],
+    logical_dims: &[usize],
+    memory_to_logical: &[usize],
+    physical_indices: &mut [usize],
+    logical_spatial: &mut [usize],
+    width: usize,
+    packed: &[u8],
+    members: &mut S,
+    count: usize,
+    per_member: usize,
+) -> Result<(), IndexDecodeKernelError> {
+    let mut index = 0;
+    while index < count {
+        let member = members.member_mut(index);
+        if member.len() != per_member {
+            return Err(IndexDecodeKernelError::MemberLength);
+        }
+        decode_run(
+            physical_dims,
+            logical_dims,
+            memory_to_logical,
+            physical_indices,
+            logical_spatial,
+            width,
+            packed,
+            index * per_member,
+            member,
+        )?;
+        index += 1;
     }
     Ok(())
 }

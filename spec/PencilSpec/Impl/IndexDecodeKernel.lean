@@ -24,16 +24,40 @@ namespace PencilSpec.Impl.IndexDecodeKernel
 @[global_simps, irreducible] def MAX_LOGICAL_RANK : Std.Usize := 1024#usize
 
 /-- [index_decode_kernel::IndexDecodeKernelError]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 6:0-10:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 6:0-11:1
     Visibility: public -/
 @[discriminant isize]
 inductive IndexDecodeKernelError where
 | LengthMismatch : IndexDecodeKernelError
 | ZeroExtent : IndexDecodeKernelError
 | RankLimit : IndexDecodeKernelError
+| MemberLength : IndexDecodeKernelError
+
+/-- [index_decode_kernel::PackBytesError]
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 13:0-16:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PackBytesError where
+| StorageMismatch : PackBytesError
+| SizeLimit : PackBytesError
+
+/-- [index_decode_kernel::checked_pack_bytes]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 20:0-32:1
+    Visibility: public -/
+def checked_pack_bytes
+  (elements : Std.Usize) (storage_len : Std.Usize) (width : Std.Usize) :
+  Result (core.result.Result Std.Usize PackBytesError)
+  := do
+  if elements != storage_len
+  then ok (core.result.Result.Err PackBytesError.StorageMismatch)
+  else
+    let o ← lift (Usize.checked_mul elements width)
+    match o with
+    | none => ok (core.result.Result.Err PackBytesError.SizeLimit)
+    | some bytes => ok (core.result.Result.Ok bytes)
 
 /-- [index_decode_kernel::logical_rank]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 13:0-24:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 35:0-46:1
     Visibility: public -/
 def logical_rank
   (first_len : Std.Usize) (second_len : Std.Usize) :
@@ -51,7 +75,7 @@ def logical_rank
       else ok (core.result.Result.Ok rank)
 
 /-- [index_decode_kernel::concat_dims]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 37:4-40:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 59:4-62:5
     Visibility: public -/
 @[rust_loop_body]
 def concat_dims_loop0.body
@@ -68,7 +92,7 @@ def concat_dims_loop0.body
   else ok (done out)
 
 /-- [index_decode_kernel::concat_dims]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 37:4-40:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 59:4-62:5
     Visibility: public -/
 @[rust_loop]
 def concat_dims_loop0
@@ -80,7 +104,7 @@ def concat_dims_loop0
     (out, i)
 
 /-- [index_decode_kernel::concat_dims]: loop body 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 42:4-45:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 64:4-67:5
     Visibility: public -/
 @[rust_loop_body]
 def concat_dims_loop1.body
@@ -100,7 +124,7 @@ def concat_dims_loop1.body
   else ok (done out)
 
 /-- [index_decode_kernel::concat_dims]: loop 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 42:4-45:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 64:4-67:5
     Visibility: public -/
 @[rust_loop]
 def concat_dims_loop1
@@ -113,7 +137,7 @@ def concat_dims_loop1
     (out, j)
 
 /-- [index_decode_kernel::concat_dims]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 28:0-47:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 50:0-69:1
     Visibility: public -/
 def concat_dims
   (first : Slice Std.Usize) (second : Slice Std.Usize) (out : Slice Std.Usize)
@@ -138,7 +162,7 @@ def concat_dims
       ok (core.result.Result.Ok (), out2)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop body 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 68:4-72:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 90:4-94:5
     Visibility: public -/
 @[rust_loop_body]
 def set_indices_column_major_loop0_loop0.body
@@ -159,7 +183,7 @@ def set_indices_column_major_loop0_loop0.body
   else ok (done indices)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 68:4-72:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 90:4-94:5
     Visibility: public -/
 @[rust_loop]
 def set_indices_column_major_loop0_loop0
@@ -173,7 +197,7 @@ def set_indices_column_major_loop0_loop0
     (indices, remaining, axis)
 
 /-- [index_decode_kernel::set_indices_column_major]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 60:4-74:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 82:4-96:1
     Visibility: public -/
 @[rust_loop_body]
 def set_indices_column_major_loop0.body
@@ -198,7 +222,7 @@ def set_indices_column_major_loop0.body
     ok (done (core.result.Result.Ok (), indices1))
 
 /-- [index_decode_kernel::set_indices_column_major]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 60:4-74:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 82:4-96:1
     Visibility: public -/
 @[rust_loop]
 def set_indices_column_major_loop0
@@ -212,7 +236,7 @@ def set_indices_column_major_loop0
     axis
 
 /-- [index_decode_kernel::set_indices_column_major]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 51:0-74:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 73:0-96:1
     Visibility: public -/
 def set_indices_column_major
   (flat : Std.Usize) (dims : Slice Std.Usize) (indices : Slice Std.Usize) :
@@ -227,19 +251,19 @@ def set_indices_column_major
   else set_indices_column_major_loop0 flat dims indices 0#usize
 
 /-- Trait declaration: [index_decode_kernel::LeDecode]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 78:0-80:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 100:0-102:1
     Visibility: public -/
 structure LeDecode (Self : Type _) where
   decode_le : Slice Std.U8 → Result Self
 
 /-- Trait declaration: [index_decode_kernel::LeEncode]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 84:0-86:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 106:0-108:1
     Visibility: public -/
 structure LeEncode (Self : Type _) where
   encode_le : Self → alloc.vec.Vec Std.U8 → Result (alloc.vec.Vec Std.U8)
 
 /-- [index_decode_kernel::memory_offset]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 95:4-104:5 -/
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 117:4-126:5 -/
 @[rust_loop_body]
 def memory_offset_loop.body
   (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
@@ -265,7 +289,7 @@ def memory_offset_loop.body
   else ok (done offset)
 
 /-- [index_decode_kernel::memory_offset]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 95:4-104:5 -/
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 117:4-126:5 -/
 @[rust_loop]
 def memory_offset_loop
   (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
@@ -279,7 +303,7 @@ def memory_offset_loop
     (offset, stride, axis)
 
 /-- [index_decode_kernel::memory_offset]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 91:0-106:1 -/
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 113:0-128:1 -/
 @[reducible]
 def memory_offset
   (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
@@ -290,7 +314,7 @@ def memory_offset
     0#usize
 
 /-- [index_decode_kernel::pack_logical]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 119:4-125:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 141:4-147:1
     Visibility: public -/
 @[rust_loop_body]
 def pack_logical_loop.body
@@ -321,7 +345,7 @@ def pack_logical_loop.body
   else ok (done (core.result.Result.Ok (), indices, out))
 
 /-- [index_decode_kernel::pack_logical]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 119:4-125:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 141:4-147:1
     Visibility: public -/
 @[rust_loop]
 def pack_logical_loop
@@ -337,7 +361,7 @@ def pack_logical_loop
     (indices, out, flat)
 
 /-- [index_decode_kernel::pack_logical]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 111:0-125:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 133:0-147:1
     Visibility: public -/
 @[reducible]
 def pack_logical
@@ -352,7 +376,7 @@ def pack_logical
     0#usize
 
 /-- [index_decode_kernel::decode_at]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 145:4-148:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 167:4-170:5
     Visibility: public -/
 @[rust_loop_body]
 def decode_at_loop0.body
@@ -371,7 +395,7 @@ def decode_at_loop0.body
   else ok (done logical_spatial)
 
 /-- [index_decode_kernel::decode_at]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 145:4-148:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 167:4-170:5
     Visibility: public -/
 @[rust_loop]
 def decode_at_loop0
@@ -385,7 +409,7 @@ def decode_at_loop0
     (logical_spatial, memory_axis)
 
 /-- [index_decode_kernel::decode_at]: loop body 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 152:4-161:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 174:4-183:5
     Visibility: public -/
 @[rust_loop_body]
 def decode_at_loop1.body
@@ -411,7 +435,7 @@ def decode_at_loop1.body
   else ok (done logical_flat)
 
 /-- [index_decode_kernel::decode_at]: loop 1:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 152:4-161:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 174:4-183:5
     Visibility: public -/
 @[rust_loop]
 def decode_at_loop1
@@ -427,7 +451,7 @@ def decode_at_loop1
     (logical_flat, stride, axis)
 
 /-- [index_decode_kernel::decode_at]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 133:0-164:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 155:0-186:1
     Visibility: public -/
 def decode_at
   {T : Type _} (LeDecodeInst : LeDecode T) (physical_dims : Slice Std.Usize)
@@ -462,7 +486,7 @@ def decode_at
     ok (r1, physical_indices1, logical_spatial)
 
 /-- [index_decode_kernel::decode_run]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 181:4-195:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 203:4-217:1
     Visibility: public -/
 @[rust_loop_body]
 def decode_run_loop.body
@@ -500,7 +524,7 @@ def decode_run_loop.body
       destination))
 
 /-- [index_decode_kernel::decode_run]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 181:4-195:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 203:4-217:1
     Visibility: public -/
 @[rust_loop]
 def decode_run_loop
@@ -520,7 +544,7 @@ def decode_run_loop
     (physical_indices, logical_spatial, destination, slot)
 
 /-- [index_decode_kernel::decode_run]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 169:0-195:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 191:0-217:1
     Visibility: public -/
 @[reducible]
 def decode_run
@@ -535,14 +559,105 @@ def decode_run
   decode_run_loop LeDecodeInst physical_dims logical_dims memory_to_logical
     physical_indices logical_spatial width packed first destination 0#usize
 
+/-- Trait declaration: [index_decode_kernel::MemberSlicesMut]
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 220:0-222:1
+    Visibility: public -/
+structure MemberSlicesMut (Self : Type _) (T : Type _) where
+  member_mut : Self → Std.Usize → Result ((Slice T) × (Slice T → Self))
+
+/-- [index_decode_kernel::decode_members]: loop body 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 1:0-260:1
+    Visibility: public -/
+@[rust_loop_body]
+def decode_members_loop.body
+  {T : Type _} {S : Type _} (LeDecodeInst : LeDecode T) (MemberSlicesMutInst :
+  MemberSlicesMut S T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (count : Std.Usize)
+  (per_member : Std.Usize) (physical_indices : Slice Std.Usize)
+  (logical_spatial : Slice Std.Usize) (members : S) (index : Std.Usize) :
+  Result (ControlFlow ((Slice Std.Usize) × (Slice Std.Usize) × S ×
+    Std.Usize) ((core.result.Result Unit IndexDecodeKernelError) × (Slice
+    Std.Usize) × (Slice Std.Usize) × S))
+  := do
+  if index < count
+  then
+    let (member, member_mut_back) ←
+      MemberSlicesMutInst.member_mut members index
+    let i := Slice.len member
+    if i != per_member
+    then
+      let members1 := member_mut_back member
+      ok (done (core.result.Result.Err IndexDecodeKernelError.MemberLength,
+        physical_indices, logical_spatial, members1))
+    else
+      let i1 ← index * per_member
+      let (r, physical_indices1, logical_spatial1, member1) ←
+        decode_run LeDecodeInst physical_dims logical_dims memory_to_logical
+          physical_indices logical_spatial width packed i1 member
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue _ =>
+        let index1 ← index + 1#usize
+        let members1 := member_mut_back member1
+        ok (cont (physical_indices1, logical_spatial1, members1, index1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Unit (core.convert.FromSame IndexDecodeKernelError) residual
+        let members1 := member_mut_back member1
+        ok (done (r1, physical_indices1, logical_spatial1, members1))
+  else
+    ok (done (core.result.Result.Ok (), physical_indices, logical_spatial,
+      members))
+
+/-- [index_decode_kernel::decode_members]: loop 0:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 1:0-260:1
+    Visibility: public -/
+@[rust_loop]
+def decode_members_loop
+  {T : Type _} {S : Type _} (LeDecodeInst : LeDecode T) (MemberSlicesMutInst :
+  MemberSlicesMut S T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (members : S) (count : Std.Usize)
+  (per_member : Std.Usize) (index : Std.Usize) :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × S)
+  := do
+  loop
+    (fun (physical_indices1, logical_spatial1, members1, index1) =>
+      decode_members_loop.body LeDecodeInst MemberSlicesMutInst physical_dims
+      logical_dims memory_to_logical width packed count per_member
+      physical_indices1 logical_spatial1 members1 index1)
+    (physical_indices, logical_spatial, members, index)
+
+/-- [index_decode_kernel::decode_members]:
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 228:0-260:1
+    Visibility: public -/
+@[reducible]
+def decode_members
+  {T : Type _} {S : Type _} (LeDecodeInst : LeDecode T) (MemberSlicesMutInst :
+  MemberSlicesMut S T) (physical_dims : Slice Std.Usize)
+  (logical_dims : Slice Std.Usize) (memory_to_logical : Slice Std.Usize)
+  (physical_indices : Slice Std.Usize) (logical_spatial : Slice Std.Usize)
+  (width : Std.Usize) (packed : Slice Std.U8) (members : S) (count : Std.Usize)
+  (per_member : Std.Usize) :
+  Result ((core.result.Result Unit IndexDecodeKernelError) × (Slice Std.Usize)
+    × (Slice Std.Usize) × S)
+  := do
+  decode_members_loop LeDecodeInst MemberSlicesMutInst physical_dims
+    logical_dims memory_to_logical physical_indices logical_spatial width
+    packed members count per_member 0#usize
+
 /-- Trait declaration: [index_decode_kernel::MemberSlices]
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 198:0-200:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 263:0-265:1
     Visibility: public -/
 structure MemberSlices (Self : Type _) (T : Type _) where
   member : Self → Std.Usize → Result (Slice T)
 
 /-- [index_decode_kernel::concat_members]: loop body 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 209:4-212:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 274:4-277:5
     Visibility: public -/
 @[rust_loop_body]
 def concat_members_loop.body
@@ -561,7 +676,7 @@ def concat_members_loop.body
   else ok (done storage)
 
 /-- [index_decode_kernel::concat_members]: loop 0:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 209:4-212:5
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 274:4-277:5
     Visibility: public -/
 @[rust_loop]
 def concat_members_loop
@@ -576,7 +691,7 @@ def concat_members_loop
     (storage, index)
 
 /-- [index_decode_kernel::concat_members]:
-    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 203:0-213:1
+    Source: 'crates/pencil-io/src/index_decode_kernel.rs', lines 268:0-278:1
     Visibility: public -/
 @[reducible]
 def concat_members

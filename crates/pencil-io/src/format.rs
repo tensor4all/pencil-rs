@@ -148,8 +148,34 @@ macro_rules! impl_primitive {
     };
 }
 
-impl_primitive!(i32, code::I32);
-impl_primitive!(i64, code::I64);
+impl sealed::Sealed for i32 {}
+impl IoElement for i32 {
+    const CODE: u64 = code::I32;
+    const WIDTH: usize = table_width(code::I32);
+
+    fn encode_le(self, out: &mut Vec<u8>) {
+        crate::scalar_code_kernel::encode_i32_le(self, out)
+    }
+
+    fn decode_le(bytes: &[u8]) -> Self {
+        crate::scalar_code_kernel::decode_i32_le(bytes)
+    }
+}
+
+impl sealed::Sealed for i64 {}
+impl IoElement for i64 {
+    const CODE: u64 = code::I64;
+    const WIDTH: usize = table_width(code::I64);
+
+    fn encode_le(self, out: &mut Vec<u8>) {
+        crate::scalar_code_kernel::encode_i64_le(self, out)
+    }
+
+    fn decode_le(bytes: &[u8]) -> Self {
+        crate::scalar_code_kernel::decode_i64_le(bytes)
+    }
+}
+
 impl_primitive!(f32, code::F32);
 impl_primitive!(f64, code::F64);
 
@@ -356,14 +382,16 @@ pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
     )?;
     // The zero-first count does not depend on the axis order.
     let elements = element_count(&dims)?;
-    if elements != view.len() {
-        return Err(IoError::InvalidInput(
-            "view storage does not match logical shape",
-        ));
-    }
-    let bytes = elements.checked_mul(T::WIDTH).ok_or(IoError::SizeLimit {
-        what: "local payload bytes",
-    })?;
+    use crate::index_decode_kernel::PackBytesError;
+    let bytes = crate::index_decode_kernel::checked_pack_bytes(elements, view.len(), T::WIDTH)
+        .map_err(|err| match err {
+            PackBytesError::StorageMismatch => {
+                IoError::InvalidInput("view storage does not match logical shape")
+            }
+            PackBytesError::SizeLimit => IoError::SizeLimit {
+                what: "local payload bytes",
+            },
+        })?;
     let mut packed = try_vec_cap(bytes)?;
     let mut indices = try_vec_zeroed(dims.len())?;
     let memory_to_logical: [usize; N] =
@@ -375,7 +403,7 @@ pub(crate) fn pack_view<T: IoElement, const N: usize, const M: usize>(
         view.as_slice(),
         &mut packed,
     ) else {
-        unreachable!("validated non-zero logical dimensions")
+        unreachable!("validated pack dimensions and lengths")
     };
     debug_assert_eq!(packed.len(), bytes);
     Ok(packed)
@@ -479,32 +507,50 @@ impl<T: IoElement, const N: usize> PhysicalDecodePlan<T, N> {
         self.decode_physical(packed, 0, destination);
     }
 
-    /// Consumes this plan and decodes into the concatenation of member slices
-    /// of equal length, in collection order.
+    /// Consumes this plan and decodes into the `count` member slices of
+    /// `members`, each of `per_member` values, in collection order.
     ///
     /// The combined logical shape must end with the member axis, so member `i`
-    /// occupies combined physical indices `i * per_member ..`.
+    /// occupies combined physical indices `i * per_member ..`
+    /// (`index_decode_kernel::decode_members`).
     ///
     /// # Panics
     ///
-    /// Panics before any destination write if the payload length differs from
-    /// the length validated during preparation. The caller must validate every
-    /// member length beforehand; a mismatch in a later member panics only after
-    /// earlier members have been written.
-    pub(crate) fn decode_into_members<'b>(
+    /// Panics before any destination write if the payload length or
+    /// `count * per_member` differs from what preparation validated. The caller
+    /// must validate every member length beforehand; a mismatch in a later
+    /// member panics only after earlier members have been written.
+    pub(crate) fn decode_into_members<S: crate::index_decode_kernel::MemberSlicesMut<T>>(
         mut self,
         packed: &[u8],
-        members: impl IntoIterator<Item = &'b mut [T]>,
+        members: &mut S,
+        count: usize,
         per_member: usize,
     ) {
         assert_eq!(packed.len(), self.bytes, "validated staging length changed");
-        let mut seen = 0usize;
-        for member in members {
-            assert_eq!(member.len(), per_member, "validated member length changed");
-            self.decode_physical(packed, seen, member);
-            seen += per_member;
+        assert_eq!(
+            per_member.checked_mul(count),
+            Some(self.elements),
+            "validated collection length changed"
+        );
+        match crate::index_decode_kernel::decode_members(
+            &self.physical_dims,
+            &self.logical_dims,
+            &self.memory_to_logical,
+            &mut self.physical_indices,
+            &mut self.logical_spatial,
+            T::WIDTH,
+            packed,
+            members,
+            count,
+            per_member,
+        ) {
+            Ok(()) => {}
+            Err(crate::index_decode_kernel::IndexDecodeKernelError::MemberLength) => {
+                panic!("validated member length changed")
+            }
+            Err(_) => unreachable!("validated decode dimensions and lengths"),
         }
-        assert_eq!(seen, self.elements, "validated collection length changed");
     }
 
     /// Decodes physical flat indices `first..first + destination.len()`.
@@ -521,7 +567,7 @@ impl<T: IoElement, const N: usize> PhysicalDecodePlan<T, N> {
             first,
             destination,
         ) else {
-            unreachable!("validated non-zero decode dimensions")
+            unreachable!("validated decode dimensions and lengths")
         };
     }
 }
@@ -631,7 +677,7 @@ impl<'a, 'b, T: IoElement, const N: usize, const M: usize> ReadTarget<'a, 'b, T,
     pub(crate) fn commit(self, plan: PhysicalDecodePlan<T, N>, packed: &[u8]) {
         match self {
             Self::Single(mut view) => plan.decode_into(packed, view.as_mut_slice()),
-            Self::Collection(collection) => {
+            Self::Collection(mut collection) => {
                 let per_member = collection.members.first().map_or(0, |view| view.len());
                 // Check every member before touching the first one.
                 assert!(
@@ -642,16 +688,19 @@ impl<'a, 'b, T: IoElement, const N: usize, const M: usize> ReadTarget<'a, 'b, T,
                         && per_member.checked_mul(collection.members.len()) == Some(collection.len),
                     "validated collection lengths changed"
                 );
-                plan.decode_into_members(
-                    packed,
-                    collection
-                        .members
-                        .iter_mut()
-                        .map(|view| view.as_mut_slice()),
-                    per_member,
-                );
+                let count = collection.members.len();
+                plan.decode_into_members(packed, &mut collection.members, count, per_member);
             }
         }
+    }
+}
+
+#[cfg(feature = "mpi")]
+impl<T, const N: usize, const M: usize> crate::index_decode_kernel::MemberSlicesMut<T>
+    for &mut [PencilArrayViewMut<'_, T, N, M>]
+{
+    fn member_mut(&mut self, index: usize) -> &mut [T] {
+        self[index].as_mut_slice()
     }
 }
 
