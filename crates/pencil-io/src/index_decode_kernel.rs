@@ -70,6 +70,10 @@ pub fn concat_dims(
 
 /// Writes column-major coordinates of `flat` in `dims` to `indices`, checking length and
 /// nonzero extents before the first write so `Err` preserves `indices`.
+// This and the decode kernels below are inlined so the per-element loops of `pack_logical` and
+// the decode kernels see the caller's constant width and rank (measured: outlined, integer
+// decode was 5% slower).
+#[inline(always)]
 pub fn set_indices_column_major(
     flat: usize,
     dims: &[usize],
@@ -152,6 +156,7 @@ pub fn pack_logical<T: LeEncode + Copy>(
 /// column-major offset in `packed` are decoded. `physical_indices` and `logical_spatial` are
 /// scratch of lengths `physical_dims.len()` and `memory_to_logical.len()`.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn decode_at<T: LeDecode>(
     physical_dims: &[usize],
     logical_dims: &[usize],
@@ -188,6 +193,7 @@ pub fn decode_at<T: LeDecode>(
 /// Decodes physical flat indices `first..first + destination.len()` into `destination` in order
 /// ([`decode_at`]); an `Err` stops before its slot.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn decode_run<T: LeDecode>(
     physical_dims: &[usize],
     logical_dims: &[usize],
@@ -225,6 +231,7 @@ pub trait MemberSlicesMut<T> {
 /// storage ([`decode_run`]), in collection order. A member whose length is not `per_member`
 /// stops with `MemberLength` before its first write.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub fn decode_members<T: LeDecode, S: MemberSlicesMut<T>>(
     physical_dims: &[usize],
     logical_dims: &[usize],
