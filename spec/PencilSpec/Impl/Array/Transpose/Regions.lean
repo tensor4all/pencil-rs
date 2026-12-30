@@ -8,7 +8,7 @@ import PencilSpec.Impl.Array.Transpose.Shared
 
 /-! Refinement of `intersect_ranges` and `region_spatial_len` to `Region.inter`, `Region.size` and
 `Spec.Io.IoPersistence.ZeroFirstCheckedProductSpec`, and the exact checked arithmetic of
-`peer_scaled`, `checked_mpi_count`, `checked_partition_count` and `plan_descriptor_len`. -/
+`peer_scaled`, `checked_mpi_count` and `plan_descriptor_len`. -/
 namespace PencilSpec.Impl.Array.Transpose.Regions
 
 open Aeneas Aeneas.Std Result
@@ -19,7 +19,7 @@ open PencilSpec.Impl.TransposeKernel
 open Transpose.Shared
 
 /-! ## Regions and counts: `intersect_ranges`, `region_spatial_len`, `peer_scaled`,
-`checked_mpi_count`, `checked_partition_count`, `plan_descriptor_len` -/
+`checked_mpi_count`, `plan_descriptor_len` -/
 
 private lemma pb_starts_set (o : Slice AxisRange) (j : Std.Usize) (x : AxisRange) (a : ℕ) :
     (starts (o.set j x))[a]! =
@@ -141,13 +141,11 @@ theorem intersect_ranges_refines_region {N : ℕ} (left right out : Slice AxisRa
   · obtain ⟨h1, h2⟩ := hax a
     simp only [Region.ext, Region.inter]
     rw [h1, h2]
-    split_ifs <;> omega
   · ext g
     simp only [Region.toSet, Region.inter, Set.mem_ofPred_eq]
     refine forall_congr' fun a => ?_
     obtain ⟨h1, h2⟩ := hax a
     rw [h1, h2]
-    split_ifs <;> omega
 
 /-- What `region_has_zero_loop` returns from axis `j` with accumulator `h`. -/
 def pb_hz (region : Slice AxisRange) (h : Bool) (j : ℕ) :
@@ -358,25 +356,6 @@ theorem checked_mpi_count_spec (count disp : Std.Usize) (chk : Bool) (cmax : Std
   unfold checked_mpi_count
   cases h : Usize.checked_add count disp <;> rw [h] at hadd <;> cases chk <;>
     simp [lift, hadd] <;> split_ifs <;> simp_all <;> omega
-
-theorem checked_partition_count_spec (count disp total : Std.Usize) (chk : Bool)
-    (cmax : Std.Usize) :
-    checked_partition_count count disp total chk cmax =
-      ok (if cmax.val < count.val ∨ (chk = true ∧ cmax.val < disp.val) ∨
-            Usize.max < count.val + disp.val
-          then .Err .CountOverflow
-          else if total.val < count.val + disp.val then .Err .PreparationFailed
-          else .Ok count) := by
-  have hadd := Usize.checked_add_bv_spec count disp
-  unfold checked_partition_count
-  rw [checked_mpi_count_spec]
-  split_ifs with h1 h2
-  · simp [core.result.Result.Insts.CoreOpsTry.branch,
-      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual]
-  · cases h : Usize.checked_add count disp <;> rw [h] at hadd <;>
-      simp [core.result.Result.Insts.CoreOpsTry.branch, lift] <;> omega
-  · cases h : Usize.checked_add count disp <;> rw [h] at hadd <;>
-      simp [core.result.Result.Insts.CoreOpsTry.branch, lift] <;> omega
 
 theorem plan_descriptor_len_spec (n m : Std.Usize) :
     ∃ res, plan_descriptor_len n m = ok res ∧

@@ -323,8 +323,8 @@ where
     A: FnOnce(&[T], &[T]) -> R,
     E: From<TransposeError>,
 {
-    let local = &plan.peers[plan.self_peer_index];
-    let self_coordinate = local.peer_coordinate;
+    let local = &plan.segments[plan.self_peer_index];
+    let self_coordinate = local.coordinate;
     scope(|send_scope| {
         let mut send_requests = Vec::new();
         let mut receive_requests = Vec::new();
@@ -363,9 +363,9 @@ where
                     .topology()
                     .subcommunicator(plan.changed_topology_axis);
                 let mut receive_tail = &mut workspace.receive_buffer[..receive_len];
-                for peer in &plan.peers {
+                for peer in &plan.segments {
                     let count = peer
-                        .receive_spatial_len
+                        .receive_len
                         .checked_mul(extra_count)
                         .expect("point-to-point preflight validated receive count");
                     if count == 0 {
@@ -373,14 +373,15 @@ where
                     }
                     let (segment, rest) = receive_tail.split_at_mut(count);
                     receive_tail = rest;
-                    if peer.peer_coordinate == self_coordinate {
+                    if peer.coordinate == self_coordinate {
                         continue;
                     }
+                    let rank = peer.rank as mpi::Count;
                     #[cfg(test)]
-                    POST_TRACE.with_borrow_mut(|v| v.push((false, peer.peer_rank)));
+                    POST_TRACE.with_borrow_mut(|v| v.push((false, rank)));
                     receive_requests.push(
                         subcommunicator
-                            .process_at_rank(peer.peer_rank)
+                            .process_at_rank(rank)
                             .immediate_receive_into_with_tag(
                                 receive_scope,
                                 segment,
@@ -392,22 +393,23 @@ where
             });
             let send_buffer = &workspace.send_buffer[..send_len];
             // Peer metadata stays in subcommunicator rank order. Rotate only the posts.
-            let (before, from_self) = plan.peers.split_at(local.peer_rank as usize);
+            let (before, from_self) = plan.segments.split_at(local.rank);
             for peer in from_self.iter().chain(before) {
-                let count = peer.send_spatial_len * extra_count;
-                if count == 0 || peer.peer_coordinate == self_coordinate {
+                let count = peer.send_len * extra_count;
+                if count == 0 || peer.coordinate == self_coordinate {
                     continue;
                 }
-                // INVARIANT: prepare_exchange_counts checked both scaled bounds in usize.
-                let start = peer.send_spatial_displacement * extra_count;
+                // INVARIANT: fill_exchange_counts checked both scaled bounds in usize.
+                let start = peer.send_displacement * extra_count;
                 let segment = &send_buffer[start..start + count];
+                let rank = peer.rank as mpi::Count;
                 #[cfg(test)]
-                SEND_TRACE.with_borrow_mut(|v| v.push((peer.peer_rank, segment.as_ptr() as usize)));
+                SEND_TRACE.with_borrow_mut(|v| v.push((rank, segment.as_ptr() as usize)));
                 #[cfg(test)]
-                POST_TRACE.with_borrow_mut(|v| v.push((true, peer.peer_rank)));
+                POST_TRACE.with_borrow_mut(|v| v.push((true, rank)));
                 send_requests.push(
                     subcommunicator
-                        .process_at_rank(peer.peer_rank)
+                        .process_at_rank(rank)
                         .immediate_send_with_tag(send_scope, segment, POINT_TO_POINT_RESERVED_TAG),
                 );
             }

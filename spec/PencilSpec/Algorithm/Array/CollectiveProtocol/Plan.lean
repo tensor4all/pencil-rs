@@ -53,7 +53,7 @@ def gate (phase : String) := reduce phase "MIN" "i32" 1
 def compareWords (phase dtype : String) (count : ℕ) :=
   [reduce phase "MIN" dtype count, reduce phase "MAX" dtype count]
 
-/-- `agree_words` (`preflight.rs:60-74`) over `len` words of `dtype`: one MIN and one MAX per
+/-- `preflight::agree_words` over `len` words of `dtype`: one MIN and one MAX per
 `chunk` words. Every chunk but the last has `chunk` words; the final `tail` chunk has the remaining
 `1..=chunk` words, including exactly `chunk` when `len` is a positive multiple of `chunk`. -/
 def chunked (chunk : ℕ) (dtype headPhase tailPhase : String) (len : ℕ) : List Call :=
@@ -66,7 +66,7 @@ def chunked (chunk : ℕ) (dtype headPhase tailPhase : String) (len : ℕ) : Lis
 def header := reduce "header" "MAX" "u64" 10
 
 /-- `collective_descriptor` over the `u32` halves of a layout descriptor: one MIN and one MAX over
-all `halves` lanes (`collectives.rs:2100-2121`). -/
+all `halves` lanes (`collectives::collective_descriptor`). -/
 def layout (halves : ℕ) : List Call :=
   [gate "descriptorReady"] ++ compareWords "layout" "u32" halves ++ [gate "globalCount"]
 
