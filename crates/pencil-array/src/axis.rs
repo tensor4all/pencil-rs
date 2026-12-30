@@ -1,5 +1,7 @@
 use crate::{
     AxisError,
+    array_control_kernel::{self, ArrayControlKernelError},
+    layout_kernel,
     transpose_kernel::{self, TransposeKernelError},
 };
 
@@ -10,13 +12,12 @@ pub struct SpatialAxis(usize);
 impl SpatialAxis {
     /// Validates `index` against the half-open range `0..N`.
     pub fn new<const N: usize>(index: usize) -> Result<Self, AxisError> {
-        if index < N {
-            Ok(Self(index))
-        } else {
-            Err(AxisError::OutOfBounds {
-                axis: index,
-                dimensions: N,
-            })
+        match array_control_kernel::validate_subcomm_axis(index, N) {
+            Ok(()) => Ok(Self(index)),
+            Err(ArrayControlKernelError::AxisOutOfBounds { axis, dimensions }) => {
+                Err(AxisError::OutOfBounds { axis, dimensions })
+            }
+            Err(_) => unreachable!("the axis check reports only an out-of-bounds axis"),
         }
     }
 
@@ -101,9 +102,13 @@ impl<const N: usize> AxisPermutation<N> {
 
     /// Reorders logical-axis values into memory-axis order.
     pub fn permute<T: Copy>(&self, logical: [T; N]) -> [T; N] {
-        std::array::from_fn(|memory_position| {
-            logical[self.axes_in_memory_order[memory_position].index()]
-        })
+        let mut memory = logical;
+        layout_kernel::permute_values(
+            &self.axes_in_memory_order.map(SpatialAxis::index),
+            &logical,
+            &mut memory,
+        );
+        memory
     }
 
     /// Reorders memory-axis values back into logical-axis order.

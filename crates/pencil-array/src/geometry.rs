@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use crate::{
-    GeometryError, SpatialAxis,
+    GeometryError,
     layout_kernel::{self, LayoutKernelError},
     scalar_kernel::{PartitionKernelError, partition_range_bounds},
 };
@@ -23,39 +23,6 @@ pub fn partition_range(
             })
         }
     }
-}
-
-/// Computes ranges for an already validated ordered spatial decomposition.
-pub(crate) fn local_ranges_for<const N: usize, const M: usize>(
-    global_shape: [usize; N],
-    process_grid: [usize; M],
-    process_coords: [usize; M],
-    decomposition: [SpatialAxis; M],
-) -> Result<[Range<usize>; N], GeometryError> {
-    let mut ranges = std::array::from_fn(|axis| 0..global_shape[axis]);
-    for topology_axis in 0..M {
-        let extent = process_grid[topology_axis];
-        let coordinate = process_coords[topology_axis];
-        if extent == 0 {
-            return Err(GeometryError::ZeroProcessExtent {
-                axis: topology_axis,
-            });
-        }
-        if coordinate >= extent {
-            return Err(GeometryError::ProcessCoordinateOutOfBounds {
-                axis: topology_axis,
-                coordinate,
-                extent,
-            });
-        }
-        let spatial_axis = decomposition[topology_axis].index();
-        ranges[spatial_axis] = partition_range(global_shape[spatial_axis], extent, coordinate)?;
-    }
-    Ok(ranges)
-}
-
-pub(crate) fn shape_from_ranges<const N: usize>(ranges: &[Range<usize>; N]) -> [usize; N] {
-    std::array::from_fn(|axis| ranges[axis].len())
 }
 
 pub(crate) fn column_major_offset(

@@ -49,16 +49,19 @@ impl<const M: usize> MpiTopology<M> {
         comm: &C,
         process_grid: [usize; M],
     ) -> Result<[i32; M], TopologyError> {
-        array_control_kernel::validate_grid_nonzero(&process_grid).map_err(control_error)?;
+        if let Err(error) = array_control_kernel::validate_grid_nonzero(&process_grid) {
+            return Err(control_error(error));
+        }
         let grid_size = checked_product(&process_grid)?;
         let mut dims = [0i32; M];
-        array_control_kernel::validate_grid_dims_against_comm(
+        if let Err(error) = array_control_kernel::validate_grid_dims_against_comm(
             &process_grid,
             grid_size,
             comm.size(),
             &mut dims,
-        )
-        .map_err(control_error)?;
+        ) {
+            return Err(control_error(error));
+        }
         Ok(dims)
     }
 
