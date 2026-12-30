@@ -3,8 +3,9 @@ use std::{ops::Range, sync::Arc};
 use crate::{
     AxisPermutation, Decomposition, GeometryError, LocalGrid, LocalGridError, MpiTopology,
     PencilError, SpatialAxis,
+    array_control_kernel::{self, ArrayControlKernelError},
     checked::checked_product,
-    geometry::{local_ranges_for, shape_from_ranges},
+    scalar_kernel, transpose_kernel,
 };
 
 /// Configuration values used to derive a new [`Pencil`] from an existing one.
@@ -62,12 +63,9 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         topology: Arc<MpiTopology<M>>,
         global_shape: [usize; N],
     ) -> Result<Arc<Self>, PencilError> {
-        let first_decomposed_axis = N.saturating_sub(M);
-        Self::new(
-            topology,
-            global_shape,
-            std::array::from_fn(|axis| first_decomposed_axis + axis),
-        )
+        let mut decomposition = [0; M];
+        scalar_kernel::default_axes(N, &mut decomposition);
+        Self::new(topology, global_shape, decomposition)
     }
 
     /// Creates a pencil with explicit distribution and memory-axis permutation.
@@ -77,28 +75,30 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
         decomposition: [usize; M],
         permutation: AxisPermutation<N>,
     ) -> Result<Arc<Self>, PencilError> {
-        if M == 0 || M > N {
+        if transpose_kernel::validate_decomposition_rank(N, M).is_err() {
             return Err(PencilError::InvalidDimensionRelation {
                 spatial: N,
                 topology: M,
             });
         }
-        for (axis, extent) in global_shape.iter().copied().enumerate() {
-            if extent == 0 {
+        match array_control_kernel::validate_grid_nonzero(&global_shape) {
+            Ok(()) => {}
+            Err(ArrayControlKernelError::ZeroExtent { axis }) => {
                 return Err(PencilError::ZeroGlobalExtent { axis });
             }
+            Err(_) => unreachable!("the zero-extent check reports only a zero extent"),
         }
 
         let global_len = checked_product(&global_shape).map_err(map_geometry_error)?;
         let decomposition =
             Decomposition::<N, M>::new(decomposition).map_err(PencilError::InvalidDecomposition)?;
-        let local_ranges = ranges_at_stored(
+        let (local_ranges, local_shape_logical) = ranges_at_stored(
             &topology,
             global_shape,
             *decomposition.axes(),
             *topology.local_coords(),
         )?;
-        let local_shape_logical = shape_from_ranges(&local_ranges);
+
         let local_shape_memory = permutation.permute(local_shape_logical);
         let local_len = checked_product(&local_shape_logical).map_err(map_geometry_error)?;
 
@@ -190,12 +190,13 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
 
     /// Computes logical ranges for arbitrary valid Cartesian process coordinates.
     pub fn ranges_at(&self, process_coords: [usize; M]) -> Result<[Range<usize>; N], PencilError> {
-        ranges_at_stored(
+        let (ranges, _) = ranges_at_stored(
             &self.topology,
             self.global_shape,
             self.decomposition,
             process_coords,
-        )
+        )?;
+        Ok(ranges)
     }
 
     fn map_config(
@@ -261,21 +262,27 @@ impl<const N: usize, const M: usize> Pencil<N, M> {
     }
 }
 
-/// Computes ranges for an already validated ordered spatial decomposition.
+/// Computes ranges and their lengths for an already validated ordered spatial decomposition.
 fn ranges_at_stored<const N: usize, const M: usize>(
     topology: &MpiTopology<M>,
     global_shape: [usize; N],
     decomposition: [SpatialAxis; M],
     process_coords: [usize; M],
-) -> Result<[Range<usize>; N], PencilError> {
+) -> Result<([Range<usize>; N], [usize; N]), PencilError> {
     topology.rank_at(process_coords)?;
-    local_ranges_for(
-        global_shape,
-        *topology.process_grid(),
-        process_coords,
-        decomposition,
-    )
-    .map_err(map_geometry_error)
+    let mut ranges = [const { 0..0 }; N];
+    let mut shape = [0; N];
+    let Ok(()) = scalar_kernel::local_ranges(
+        &global_shape,
+        topology.process_grid(),
+        &process_coords,
+        &decomposition.map(SpatialAxis::index),
+        &mut ranges,
+        &mut shape,
+    ) else {
+        unreachable!("rank_at accepted every coordinate below its positive extent")
+    };
+    Ok((ranges, shape))
 }
 
 fn map_geometry_error(error: GeometryError) -> PencilError {
@@ -284,3 +291,7 @@ fn map_geometry_error(error: GeometryError) -> PencilError {
         other => unreachable!("validated pencil geometry produced {other}"),
     }
 }
+
+#[cfg(test)]
+#[path = "tests/pencil.rs"]
+mod tests;

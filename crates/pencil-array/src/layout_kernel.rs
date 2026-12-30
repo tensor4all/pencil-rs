@@ -1,4 +1,7 @@
-//! Standalone layout, stride, broadcast, and odometer kernels (`PencilSpec.Impl.LayoutKernel`).
+//! Standalone layout, stride, broadcast, odometer and view access kernels
+//! (`PencilSpec.Impl.LayoutKernel`).
+
+use std::ops::Range;
 
 pub enum LayoutKernelError {
     RankMismatch {
@@ -101,6 +104,55 @@ pub fn column_major_offset(shape: &[usize], indices: &[usize]) -> Result<usize, 
         axis += 1;
     }
     Ok(offset)
+}
+
+/// `AxisPermutation::permute`: `memory[position] = logical[axes[position]]`.
+#[inline]
+pub fn permute_values<T: Copy>(axes: &[usize], logical: &[T], memory: &mut [T]) {
+    let mut position = 0usize;
+    while position < memory.len() {
+        memory[position] = logical[axes[position]];
+        position += 1;
+    }
+}
+
+/// A view's `local_offset`: the column-major offset of the extra indices scales the local length,
+/// then the spatial offset of the memory-order indices is added.
+#[inline]
+pub fn local_offset(
+    extra_shape: &[usize],
+    extra_indices: &[usize],
+    memory_shape: &[usize],
+    memory_indices: &[usize],
+    local_len: usize,
+) -> Result<usize, LayoutKernelError> {
+    let extra_offset = column_major_offset(extra_shape, extra_indices)?;
+    let spatial_offset = column_major_offset(memory_shape, memory_indices)?;
+    let base = match extra_offset.checked_mul(local_len) {
+        Some(value) => value,
+        None => return Err(LayoutKernelError::SizeOverflow),
+    };
+    match base.checked_add(spatial_offset) {
+        Some(value) => Ok(value),
+        None => Err(LayoutKernelError::SizeOverflow),
+    }
+}
+
+/// A view's `global_offset` box check: `false` at the first global index outside its range;
+/// otherwise `local[axis] = global[axis] - ranges[axis].start` for every axis.
+#[inline]
+pub fn local_indices(ranges: &[Range<usize>], global: &[usize], local: &mut [usize]) -> bool {
+    let mut axis = 0usize;
+    while axis < local.len() {
+        let index = global[axis];
+        let range = &ranges[axis];
+        if index < range.start || index >= range.end {
+            return false;
+        }
+        local[axis] = index - range.start;
+        axis += 1;
+    }
+    true
 }
 
 /// Writes the column-major strides of `dims` into `out`. The final product is checked too, so

@@ -85,7 +85,7 @@ fn immutable_pencils_define_and_derive_row_major_layouts() {
     assert!(!default.same_layout(&permuted));
     assert_eq!(
         permuted.local_shape_memory(),
-        permutation.permute(logical_shape)
+        [logical_shape[2], logical_shape[0], logical_shape[1]]
     );
 
     let reshaped = default.with_global_shape([12, 16, 8]).unwrap();

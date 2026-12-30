@@ -12,8 +12,8 @@ import PencilSpec.Impl.Array.Layout.GatherAndGrid
   bad axis that the error reports); on `some`, the `i`-th iterator state (`stateAt i`: its indices
   and `local_len - i` items left) yields `grid`'s entry `i` and, through `grid_step` and
   `advance_memory_indices`, the state `i + 1`; at `i = local_len` `grid_step` stops. Support for
-  the `LocalAccess.grid` row, which stays pending: the theorem takes the pencil's local box
-  (`Construction.rangesAt`/`pencilNew`, 7e) as given, and the iteration kernels run in
+  `ViewAccess.grid_final` (the `LocalAccess.grid` row): the theorem takes the pencil's local box
+  as given (`Construction.PencilNew.pencilNew_final` produces it), and the iteration kernels run in
   `LocalGridIter::next`, outside the `local_grid` entry.
 -/
 namespace PencilSpec.Impl.Array.Layout.LocalGrid

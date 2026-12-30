@@ -1,7 +1,7 @@
 use crate::{
-    ArrayError, ExtraShape, GeometryError, LocalGrid, LocalGridError, Pencil,
+    ArrayError, ExtraShape, LocalGrid, LocalGridError, Pencil,
     checked::{check_storage_len, pencil_storage_len},
-    geometry::column_major_offset,
+    layout_kernel,
 };
 
 pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
@@ -33,27 +33,17 @@ pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
         .concat()
     }
 
-    fn local_offset(
-        &self,
-        extra_indices: &[usize],
-        spatial_indices: [usize; N],
-    ) -> Result<usize, ArrayError> {
-        let extra_rank = self.extra_shape().dimensions().len();
-        if extra_indices.len() != extra_rank {
-            return Err(ArrayError::ExtraIndexRankMismatch {
-                required: extra_rank,
-                actual: extra_indices.len(),
-            });
-        }
-
-        let extra_offset = column_major_offset(self.extra_shape().dimensions(), extra_indices)?;
-        let memory_shape = self.pencil().local_shape_memory();
-        let memory_indices = self.pencil().permutation().permute(spatial_indices);
-        let spatial_offset = column_major_offset(&memory_shape, &memory_indices)?;
-        extra_offset
-            .checked_mul(self.pencil().local_len())
-            .and_then(|base| base.checked_add(spatial_offset))
-            .ok_or_else(|| GeometryError::SizeOverflow.into())
+    fn local_offset(&self, extra_indices: &[usize], spatial_indices: [usize; N]) -> Option<usize> {
+        let pencil = self.pencil();
+        let memory_indices = pencil.permutation().permute(spatial_indices);
+        layout_kernel::local_offset(
+            self.extra_shape().dimensions(),
+            extra_indices,
+            &pencil.local_shape_memory(),
+            &memory_indices,
+            pencil.local_len(),
+        )
+        .ok()
     }
 
     fn global_offset(
@@ -62,18 +52,18 @@ pub(crate) trait LocalArrayLayout<T, const N: usize, const M: usize> {
         global_spatial_indices: [usize; N],
     ) -> Option<usize> {
         let mut local_spatial_indices = [0; N];
-        for axis in 0..N {
-            let range = &self.pencil().local_ranges()[axis];
-            if !range.contains(&global_spatial_indices[axis]) {
-                return None;
-            }
-            local_spatial_indices[axis] = global_spatial_indices[axis] - range.start;
+        if !layout_kernel::local_indices(
+            self.pencil().local_ranges(),
+            &global_spatial_indices,
+            &mut local_spatial_indices,
+        ) {
+            return None;
         }
-        self.local_offset(extra_indices, local_spatial_indices).ok()
+        self.local_offset(extra_indices, local_spatial_indices)
     }
 
     fn get_local(&self, extra_indices: &[usize], spatial_indices: [usize; N]) -> Option<&T> {
-        let offset = self.local_offset(extra_indices, spatial_indices).ok()?;
+        let offset = self.local_offset(extra_indices, spatial_indices)?;
         self.as_slice().get(offset)
     }
 
@@ -167,8 +157,7 @@ macro_rules! impl_layout_mut_shared {
             spatial_indices: [usize; N],
         ) -> Option<&mut T> {
             let offset =
-                $crate::view::LocalArrayLayout::local_offset(self, extra_indices, spatial_indices)
-                    .ok()?;
+                $crate::view::LocalArrayLayout::local_offset(self, extra_indices, spatial_indices)?;
             self.storage.get_mut(offset)
         }
 

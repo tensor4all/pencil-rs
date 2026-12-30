@@ -87,6 +87,36 @@ mod tests {
     }
 
     #[test]
+    fn decomposition_checks_rank_then_axes() {
+        assert_eq!(
+            Decomposition::<2, 3>::new([0, 1, 0]),
+            Err(AxisError::InvalidDecompositionRank {
+                spatial_dimensions: 2,
+                topology_dimensions: 3,
+            }),
+        );
+        assert_eq!(
+            Decomposition::<2, 2>::new([1, 0]).unwrap().axes()[0].index(),
+            1
+        );
+        assert_eq!(
+            Decomposition::<3, 2>::new([2, 0]).unwrap().axes()[0].index(),
+            2
+        );
+        assert_eq!(
+            Decomposition::<3, 2>::new([0, 3]),
+            Err(AxisError::OutOfBounds {
+                axis: 3,
+                dimensions: 3,
+            }),
+        );
+        assert_eq!(
+            Decomposition::<3, 2>::new([2, 2]),
+            Err(AxisError::Duplicate { axis: 2 }),
+        );
+    }
+
+    #[test]
     fn decomposition_completes_grid_and_coordinates() {
         let decomposition = Decomposition::<3, 2>::new([0, 2]).unwrap();
         assert_eq!(decomposition.axes().map(SpatialAxis::index), [0, 2]);

@@ -1,14 +1,171 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use mpi::traits::*;
 
 use super::{PencilArrayView, PencilArrayViewMut};
 use crate::{
-    ArrayError, AxisPermutation, ExtraShape, LocalGridError, LocalTransposeError,
+    ArrayError, AxisPermutation, ExtraShape, GeometryError, LocalGridError, LocalTransposeError,
     LocalTransposePlan, ManyPencilArray, MpiTopology, Pencil, PointToPointTransposePlan,
     TransposeError, TransposeWorkspace,
     point_to_point_transpose::{test_trace_event, test_trace_finish, test_trace_start},
 };
+
+/// A `[2 * size + 1, 3]` pencil split along axis 0 and stored with axis 1 fastest, and the global
+/// range of axis 0 this rank owns. Local `(x, y)` of extra index `e` is at
+/// `e * 3 * nx + y + 3 * x`.
+fn permuted_pencil(world: &impl Communicator) -> (Arc<Pencil<2, 1>>, Range<usize>) {
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+    let topology = MpiTopology::<1>::new(world, [size]).unwrap();
+    let length = 2 * size + 1;
+    let pencil = Pencil::<2, 1>::new_permuted(
+        topology,
+        [length, 3],
+        [0],
+        AxisPermutation::new([1, 0]).unwrap(),
+    )
+    .unwrap();
+    (pencil, length * rank / size..length * (rank + 1) / size)
+}
+
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn view_from_slice_checks_the_storage_length() {
+    let universe = mpi::initialize().unwrap();
+    let (pencil, owned) = permuted_pencil(&universe.world());
+    let extra = ExtraShape::new([2]).unwrap();
+    let required = 6 * owned.len();
+    let storage = vec![0_u8; required + 1];
+    assert!(PencilArrayView::from_slice(&pencil, &extra, &storage[..required]).is_ok());
+    for actual in [required - 1, required + 1] {
+        assert_eq!(
+            PencilArrayView::from_slice(&pencil, &extra, &storage[..actual]).unwrap_err(),
+            ArrayError::StorageLengthMismatch { required, actual },
+        );
+    }
+    let huge = ExtraShape::new([usize::MAX]).unwrap();
+    assert_eq!(
+        PencilArrayView::from_slice(&pencil, &huge, &storage).unwrap_err(),
+        ArrayError::Geometry(GeometryError::SizeOverflow),
+    );
+}
+
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn view_get_local_reads_permuted_offsets() {
+    let universe = mpi::initialize().unwrap();
+    let (pencil, owned) = permuted_pencil(&universe.world());
+    let extra = ExtraShape::new([2]).unwrap();
+    let nx = owned.len();
+    let storage: Vec<usize> = (0..6 * nx).collect();
+    let view = PencilArrayView::from_slice(&pencil, &extra, &storage).unwrap();
+    for e in 0..2 {
+        for x in 0..nx {
+            for y in 0..3 {
+                assert_eq!(
+                    view.get_local(&[e], [x, y]),
+                    Some(&(e * 3 * nx + y + 3 * x))
+                );
+            }
+        }
+    }
+    for (extra_indices, spatial) in [
+        (&[][..], [0, 0]),
+        (&[2], [0, 0]),
+        (&[0], [nx, 0]),
+        (&[0], [0, 3]),
+    ] {
+        assert_eq!(view.get_local(extra_indices, spatial), None);
+    }
+}
+
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn view_get_global_reads_owned_slots() {
+    let universe = mpi::initialize().unwrap();
+    let (pencil, owned) = permuted_pencil(&universe.world());
+    let extra = ExtraShape::new([2]).unwrap();
+    let nx = owned.len();
+    let storage: Vec<usize> = (0..6 * nx).collect();
+    let view = PencilArrayView::from_slice(&pencil, &extra, &storage).unwrap();
+    for e in 0..2 {
+        for gx in 0..pencil.global_shape()[0] {
+            for y in 0..3 {
+                let expected = owned
+                    .contains(&gx)
+                    .then(|| e * 3 * nx + y + 3 * (gx - owned.start));
+                assert_eq!(view.get_global(&[e], [gx, y]).copied(), expected);
+            }
+        }
+    }
+    assert_eq!(view.get_global(&[0], [owned.start, 3]), None);
+    assert_eq!(view.get_global(&[], [owned.start, 0]), None);
+}
+
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn view_get_global_mut_writes_owned_slots() {
+    let universe = mpi::initialize().unwrap();
+    let (pencil, owned) = permuted_pencil(&universe.world());
+    let extra = ExtraShape::new([2]).unwrap();
+    let nx = owned.len();
+    let mut storage = vec![usize::MAX; 6 * nx];
+    {
+        let mut view = PencilArrayViewMut::from_slice_mut(&pencil, &extra, &mut storage).unwrap();
+        for e in 0..2 {
+            for gx in 0..pencil.global_shape()[0] {
+                for y in 0..3 {
+                    match view.get_global_mut(&[e], [gx, y]) {
+                        Some(slot) => *slot = 1000 * e + 10 * gx + y,
+                        None => assert!(!owned.contains(&gx)),
+                    }
+                }
+            }
+        }
+        assert!(view.get_global_mut(&[0], [owned.start, 3]).is_none());
+    }
+    for e in 0..2 {
+        for x in 0..nx {
+            for y in 0..3 {
+                let value = 1000 * e + 10 * (owned.start + x) + y;
+                assert_eq!(storage[e * 3 * nx + y + 3 * x], value);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn view_local_grid_iterates_the_owned_points() {
+    let universe = mpi::initialize().unwrap();
+    let (pencil, owned) = permuted_pencil(&universe.world());
+    let extra = ExtraShape::scalar();
+    let storage = vec![0_u8; pencil.local_len()];
+    let view = PencilArrayView::from_slice(&pencil, &extra, &storage).unwrap();
+    let length = pencil.global_shape()[0];
+    let xs: Vec<usize> = (0..length).collect();
+    let ys = [0, 1, 2];
+    assert_eq!(
+        view.local_grid([&xs[..length - 1], &ys[..]]).unwrap_err(),
+        LocalGridError::AxisLengthMismatch {
+            axis: 0,
+            expected: length,
+            actual: length - 1,
+        },
+    );
+    assert_eq!(
+        view.local_grid([&xs[..], &ys[..2]]).unwrap_err(),
+        LocalGridError::AxisLengthMismatch {
+            axis: 1,
+            expected: 3,
+            actual: 2,
+        },
+    );
+    let grid = view.local_grid([&xs[..], &ys[..]]).unwrap();
+    let points: Vec<[usize; 2]> = grid.iter().map(|point| point.map(|c| *c)).collect();
+    let expected: Vec<[usize; 2]> = owned.flat_map(|x| ys.map(|y| [x, y])).collect();
+    assert_eq!(points, expected);
+}
 
 #[test]
 fn views_validate_storage_and_expose_permuted_local_layout() {

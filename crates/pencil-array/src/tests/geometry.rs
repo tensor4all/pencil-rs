@@ -1,7 +1,12 @@
 use proptest::prelude::*;
 
-use super::{column_major_offset, local_ranges_for, partition_range, shape_from_ranges};
-use crate::{GeometryError, SpatialAxis};
+use std::ops::Range;
+
+use super::{column_major_offset, partition_range};
+use crate::{
+    GeometryError,
+    scalar_kernel::{PartitionKernelError, local_ranges},
+};
 
 #[test]
 fn partition_matches_floor_rule_without_multiplication_overflow() {
@@ -40,39 +45,34 @@ fn partition_handles_maximum_partition_counts_and_empty_domains() {
     }
 }
 
-fn axes_2_0() -> [SpatialAxis; 2] {
-    [2, 0].map(|a| SpatialAxis::new::<3>(a).unwrap())
+fn local_box(
+    grid: [usize; 2],
+    coords: [usize; 2],
+) -> Result<([Range<usize>; 3], [usize; 3]), PartitionKernelError> {
+    let mut ranges = [const { 0..0 }; 3];
+    let mut shape = [0; 3];
+    local_ranges(&[9, 5, 8], &grid, &coords, &[2, 0], &mut ranges, &mut shape)?;
+    Ok((ranges, shape))
 }
 
 #[test]
 fn local_ranges_respect_unsorted_decomposition() {
-    assert_eq!(
-        local_ranges_for([9, 5, 8], [2, 3], [1, 2], axes_2_0()),
-        Ok([6..9, 0..5, 4..8])
-    );
+    assert!(matches!(
+        local_box([2, 3], [1, 2]),
+        Ok((ranges, [3, 5, 4])) if ranges == [6..9, 0..5, 4..8]
+    ));
 }
 
 #[test]
-fn shape_from_ranges_preserves_axis_order() {
-    assert_eq!(shape_from_ranges(&[2..5, 0..7, 9..11]), [3, 7, 2]);
-}
-
-#[test]
-fn local_ranges_report_the_failing_topology_axis() {
-    let oob = GeometryError::ProcessCoordinateOutOfBounds {
-        axis: 1,
-        coordinate: 3,
-        extent: 3,
-    };
-    assert_eq!(
-        local_ranges_for([9, 5, 8], [2, 3], [0, 3], axes_2_0()),
-        Err(oob)
-    );
-    let zero = GeometryError::ZeroProcessExtent { axis: 1 };
-    assert_eq!(
-        local_ranges_for([9, 5, 8], [2, 0], [0, 0], axes_2_0()),
-        Err(zero)
-    );
+fn local_ranges_reject_an_invalid_coordinate_or_extent() {
+    assert!(matches!(
+        local_box([2, 3], [0, 3]),
+        Err(PartitionKernelError::CoordinateOutOfBounds)
+    ));
+    assert!(matches!(
+        local_box([2, 0], [0, 0]),
+        Err(PartitionKernelError::ZeroPartitions)
+    ));
 }
 
 #[test]
