@@ -35,11 +35,13 @@ const R2R_KINDS: [R2rKind; 8] = [
 ];
 
 impl R2rOp {
+    // Inlined into the stage loop, this dispatch made dhtn on finite 32^3 input about 6%
+    // slower than before the kernel existed; kept out of line it runs at base speed.
+    #[inline(never)]
     fn for_direction(self, direction: RunDirection) -> Self {
         match self {
             // The kernel maps a discriminant below 8 to one below 8, so the mask changes no
-            // index; it only drops the bounds-check panic, whose code made the inlined stage
-            // run measurably slower (dhtn on 32^3 took 6% longer with a checked index).
+            // index; it only drops the bounds-check panic.
             Self::R2r(kind) => Self::R2r(
                 R2R_KINDS[route_kernel::effective_kind(
                     direction == RunDirection::Inverse,

@@ -1409,6 +1409,39 @@ fn collective_agreement_rank_asymmetry_and_in_place_poison() {
         }
 
         assert_eq!(engine.buffer_pool_limit_bytes(), limit);
+
+        // R2R kinds bind to the listed axes in order (`assign_r2r_kind_indices`; axis word
+        // 2 + kind, DCT-II is 1 and DST-I is 4), and a kind count that is neither one nor the
+        // axis count is rejected on every rank.
+        let r2rn = |options: &R2rnOptions, engine: &mut CpuEngine| {
+            MpiFftPlan::<f64, f64, 3, 1>::r2rn(
+                Pencil::new_default(Arc::clone(&topology), [4, 5, 6]).expect("pencil"),
+                ExtraShape::scalar(),
+                options,
+                DistributedLayout::default(),
+                Ok(engine),
+            )
+            .map(|plan| plan.core.descriptor[6..9].to_vec())
+        };
+        assert_eq!(
+            r2rn(
+                &R2rnOptions::default()
+                    .axes(vec![-1, 1])
+                    .kinds(vec![R2rKind::DstI, R2rKind::DctII]),
+                &mut engine
+            )
+            .expect("per-axis kinds"),
+            vec![0, 3, 6]
+        );
+        assert!(matches!(
+            r2rn(
+                &R2rnOptions::default()
+                    .axes(vec![0, 2])
+                    .kinds(vec![R2rKind::DctII; 3]),
+                &mut engine
+            ),
+            Err(MpiFftError::InvalidKinds { axes: 2, actual: 3 })
+        ));
         real_local_failures_are_agreed(&topology, rank);
         real_same_failures_are_agreed(&topology, rank);
         collections_are_indexed(&topology, rank, ranks);

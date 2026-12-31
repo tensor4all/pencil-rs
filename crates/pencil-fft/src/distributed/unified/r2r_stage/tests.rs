@@ -90,7 +90,9 @@ fn stage_kinds_follow_tenferro_inverse_kinds() {
 }
 
 /// `R2rStages::run`: each direction runs its kind (tenferro's inverse kind for the inverse; the
-/// Hartley transform for both) on every strided line of a `[2, 4, 3]` fold.
+/// Hartley transform for both) on every strided line of a `[2, 4, 3]` fold, from a separate
+/// source and in place; `R2rNorm::Inverse` divides by the kind's normalization factor
+/// (`2(n - 1)` for DCT-I, `2(n + 1)` for DST-I, `2n` for the other kinds, `n` for Hartley).
 #[test]
 fn stages_run_each_kind_and_its_inverse_along_the_fold() {
     let mut engine = CpuEngine::serial();
@@ -101,37 +103,58 @@ fn stages_run_each_kind_and_its_inverse_along_the_fold() {
         .map(|i| f64::from((i * 7 % 11) as u8) - 3.0)
         .collect();
     for op in R2R_KINDS.map(R2rOp::R2r).into_iter().chain([R2rOp::Dht]) {
-        let stages = prepare(&mut exec, &[(fold, op)], R2rNorm::None).unwrap();
-        for (direction, applied) in [
-            (RunDirection::Forward, op),
-            (
-                RunDirection::Inverse,
-                match op {
-                    R2rOp::R2r(kind) => R2rOp::R2r(kind.inverse_kind()),
-                    R2rOp::Dht => R2rOp::Dht,
-                },
-            ),
-        ] {
-            let mut out = vec![f64::NAN; input.len()];
-            stages
-                .run(
-                    &mut exec,
-                    0,
-                    fold,
-                    direction,
-                    StageBuffers::Split(&input, &mut out),
-                )
-                .unwrap();
-            for lead in 0..2 {
-                for trail in 0..3 {
-                    let at = |j: usize| lead + 2 * j + 8 * trail;
-                    let line: Vec<f64> = (0..4).map(|j| input[at(j)]).collect();
-                    for (k, exact) in reference(applied, &line).into_iter().enumerate() {
-                        let actual = out[at(k)];
-                        assert!(
-                            (actual - exact).abs() < 1e-9,
-                            "{op:?} {direction:?} line ({lead}, {trail})[{k}]: {actual} vs {exact}"
-                        );
+        let factor = match op {
+            R2rOp::R2r(R2rKind::DctI) => 6.0,
+            R2rOp::R2r(R2rKind::DstI) => 10.0,
+            R2rOp::R2r(_) => 8.0,
+            R2rOp::Dht => 4.0,
+        };
+        for (norm, scale) in [(R2rNorm::None, 1.0), (R2rNorm::Inverse, factor)] {
+            let stages = prepare(&mut exec, &[(fold, op)], norm).unwrap();
+            for (direction, applied) in [
+                (RunDirection::Forward, op),
+                (
+                    RunDirection::Inverse,
+                    match op {
+                        R2rOp::R2r(kind) => R2rOp::R2r(kind.inverse_kind()),
+                        R2rOp::Dht => R2rOp::Dht,
+                    },
+                ),
+            ] {
+                let mut split = vec![f64::NAN; input.len()];
+                stages
+                    .run(
+                        &mut exec,
+                        0,
+                        fold,
+                        direction,
+                        StageBuffers::Split(&input, &mut split),
+                    )
+                    .unwrap();
+                let mut in_place = input.clone();
+                stages
+                    .run(
+                        &mut exec,
+                        0,
+                        fold,
+                        direction,
+                        StageBuffers::InPlace(&mut in_place),
+                    )
+                    .unwrap();
+                for lead in 0..2 {
+                    for trail in 0..3 {
+                        let at = |j: usize| lead + 2 * j + 8 * trail;
+                        let line: Vec<f64> = (0..4).map(|j| input[at(j)]).collect();
+                        for (k, exact) in reference(applied, &line).into_iter().enumerate() {
+                            let exact = exact / scale;
+                            for (buffers, out) in [("split", &split), ("in place", &in_place)] {
+                                let actual = out[at(k)];
+                                assert!(
+                                    (actual - exact).abs() < 1e-9,
+                                    "{op:?} {norm:?} {direction:?} {buffers} line ({lead}, {trail})[{k}]: {actual} vs {exact}"
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -175,6 +198,7 @@ fn stage_lengths_fail_at_the_first_rejected_stage() {
         Err(MpiFftError::InvalidShape)
     ));
     run(&[hartley_one]).unwrap();
+    run(&[(Fold { dims: [1, 1, 1] }, R2rOp::R2r(R2rKind::DctII))]).unwrap();
     let wide = (Fold { dims: [3, 4, 1] }, R2rOp::R2r(R2rKind::DctII));
     let narrow = (Fold { dims: [1, 6, 1] }, R2rOp::R2r(R2rKind::DstIII));
     run(&[wide, narrow, hartley_one]).unwrap();

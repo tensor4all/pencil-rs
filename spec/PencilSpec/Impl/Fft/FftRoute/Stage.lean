@@ -233,7 +233,7 @@ noncomputable def prepareList (c : Call N M) (q : Request N) (parts : RouteParts
       stageKind q.transform s.axis)
 
 /-- **`Call.prepare`** (`build_core`'s local preparation): a fault of `prepare_stages` or
-`real::prepare_boundary` (`setup`) is returned before any fold exists; after them the length loop
+`real::prepare_boundary` (`setup`) is returned before the length loop runs; after them the loop
 `stage_lengths` (`check_stage_lengths`) runs over the stage folds and R2R logical lengths, and its
 first failure is the result (`InvalidShape` is `MpiFftError::InvalidShape`, `PreparationFailed` is
 `FftError::PreparationFailed`); only when it passes does the family's warm-up (`warm`) run, with a

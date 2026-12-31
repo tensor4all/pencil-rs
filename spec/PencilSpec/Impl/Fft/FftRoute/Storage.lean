@@ -53,42 +53,33 @@ private lemma fold_cover (lead m trail i : ℕ) (hi : i < lead * m * trail) :
 
 /-- **`foldStage`** (`Fold::strides`, `fold_strides`): a stage reads a source fold `[lead, n,
 trail]` and writes a destination fold `[lead, m, trail]` (`n = m` except at a real boundary)
-through tensor views with the kernel's strides `[1, lead, lead * n]` and `[1, lead, lead * m]`
-(a fold whose `lead` or `lead * line` exceeds `isize::MAX` is `PreparationFailed` instead). The
-destination slots `p + k * lead + q * (lead * m)` (`p < lead`, `k < m`, `q < trail`) cover the
-destination fold, and the line transform along view axis 1 that writes slot `(p, k, q)` from the
-source line `(p, ·, q)` writes `foldStage` there. -/
+through tensor views with the kernel's strides: each fold's call returns `Ok [1, lead, lead * n]`
+(`[1, lead, lead * m]`) exactly when `lead`, the line and `lead * line` fit `isize`, and
+`PreparationFailed` otherwise. The destination slots `p + k * lead + q * (lead * m)` (`p < lead`,
+`k < m`, `q < trail`) cover the destination fold, and the line transform along view axis 1 that
+writes slot `(p, k, q)` from the source line `(p, ·, q)` writes `foldStage` there. -/
 theorem fold_strides_foldStage_final (src dst : Array Std.Usize 3#usize) (lead n m trail : ℕ)
     (hs : avals src = [lead, n, trail]) (hd : avals dst = [lead, m, trail]) :
     ∃ rs rd, fold_strides src = ok rs ∧ fold_strides dst = ok rd ∧
-      ((Isize.max < (lead : ℤ) ∨ Isize.max < (n : ℤ) ∨ Isize.max < (lead * n : ℤ)) →
-        rs = .Err .PreparationFailed) ∧
-      ((Isize.max < (lead : ℤ) ∨ Isize.max < (m : ℤ) ∨ Isize.max < (lead * m : ℤ)) →
-        rd = .Err .PreparationFailed) ∧
-      ∀ s t, rs = .Ok s → rd = .Ok t →
-        s.val.map (fun x : Std.Isize => x.val) = [1, (lead : ℤ), (lead * n : ℤ)] ∧
-        t.val.map (fun x : Std.Isize => x.val) = [1, (lead : ℤ), (lead * m : ℤ)] ∧
-        (∀ i < lead * m * trail,
-          ∃ p k q, p < lead ∧ k < m ∧ q < trail ∧ i = p + k * lead + q * (lead * m)) ∧
-        ∀ (line : (ℕ → ℂ) → ℕ → ℂ) (b : ℕ → ℂ) (p k q : ℕ), p < lead → k < m → q < trail →
-          foldStage lead n m line b (p + k * lead + q * (lead * m)) =
-            line (fun j => b (p + j * lead + q * (lead * n))) k := by
+      (if Isize.max < (lead : ℤ) ∨ Isize.max < (n : ℤ) ∨ Isize.max < (lead * n : ℤ)
+        then rs = .Err .PreparationFailed
+        else ∃ s, rs = .Ok s ∧
+          s.val.map (fun x : Std.Isize => x.val) = [1, (lead : ℤ), (lead * n : ℤ)]) ∧
+      (if Isize.max < (lead : ℤ) ∨ Isize.max < (m : ℤ) ∨ Isize.max < (lead * m : ℤ)
+        then rd = .Err .PreparationFailed
+        else ∃ t, rd = .Ok t ∧
+          t.val.map (fun x : Std.Isize => x.val) = [1, (lead : ℤ), (lead * m : ℤ)]) ∧
+      (∀ i < lead * m * trail,
+        ∃ p k q, p < lead ∧ k < m ∧ q < trail ∧ i = p + k * lead + q * (lead * m)) ∧
+      ∀ (line : (ℕ → ℂ) → ℕ → ℂ) (b : ℕ → ℂ) (p k q : ℕ), p < lead → k < m → q < trail →
+        foldStage lead n m line b (p + k * lead + q * (lead * m)) =
+          line (fun j => b (p + j * lead + q * (lead * n))) k := by
   obtain ⟨rs, hrs, ps⟩ := fold_strides_spec src
   obtain ⟨rd, hrd, pd⟩ := fold_strides_spec dst
   rw [hs] at ps
   rw [hd] at pd
   simp only [List.getElem!_cons_zero, List.getElem!_cons_succ] at ps pd
-  refine ⟨rs, rd, hrs, hrd, fun h => by rw [ite_eq_left h] at ps; exact ps,
-    fun h => by rw [ite_eq_left h] at pd; exact pd, fun s t hs' ht' => ?_⟩
-  split_ifs at ps with h1
-  · rw [ps] at hs'; cases hs'
-  split_ifs at pd with h2
-  · rw [pd] at ht'; cases ht'
-  obtain ⟨s', rfl, hsv⟩ := ps
-  obtain ⟨t', rfl, htv⟩ := pd
-  cases hs'
-  cases ht'
-  refine ⟨hsv, htv, fold_cover lead m trail, fun line b p k q hp hk hq => ?_⟩
+  refine ⟨rs, rd, hrs, hrd, ps, pd, fold_cover lead m trail, fun line b p k q hp hk hq => ?_⟩
   obtain ⟨h1, h2, h3⟩ := fold_index lead m p k q hp hk
   unfold foldStage
   rw [h1, h2, h3]
