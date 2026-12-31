@@ -1,9 +1,11 @@
 import Aeneas
 import PencilSpec.Algorithm.Io.NamedCollections
 import PencilSpec.Impl.Hdf5ControlKernel
+import PencilSpec.Impl.MpiProtocolKernel
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.Io.IntegerCodecRefinement
+import PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement
 
 /-!
 # Parallel HDF5 named datasets (`hdf5_io.rs`) against `Algorithm.Io.NamedCollections`
@@ -113,31 +115,95 @@ theorem hexLink_ne_zero (key : String) : 0 ∉ hexLink key := by
   · exact hexDigit_ne_zero _ (by have := b.toNat_lt; omega) h.symm
   · exact hexDigit_ne_zero _ (Nat.mod_lt _ (by decide)) h.symm
 
-/-- `hex_digit` on every nibble is `NamedCollections.hexDigit`, and `push_hex_link` (the only
-caller, on `byte >> 4` and `byte & 15`) appends `hexDigit (b / 16), hexDigit (b % 16)` for each
-byte `b` of the name. -/
-theorem hexDigit_final (nibble : Std.U8) (h : nibble.val < 16) (nm : Slice Std.U8)
-    (out : alloc.vec.Vec Std.U8) (hroom : out.length + 2 * nm.length ≤ Usize.max) :
-    (∃ d : Std.U8, hex_digit nibble = ok d ∧ UInt8.ofNat d.val = hexDigit nibble.val) ∧
-    ∃ out', push_hex_link nm out = ok out' ∧
-      vecBytes out' = vecBytes out ++ (toBytes nm).flatMap fun b =>
-        [hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)] := by
-  refine ⟨hex_digit_spec nibble h, ?_⟩
-  obtain ⟨out', h', -, hb⟩ := wp_spec_to_exists (push_hex_link_wp nm out hroom)
-  exact ⟨out', h', hb⟩
+/-- `named_link_component`'s allocation gate after a valid name: a failed `reserve_cap_agreed`
+returns `AllocationFailed` before `push_hex_link`; only on success does `push` run. -/
+def linkAllocStage (allocOk : Bool) (push : Result (alloc.vec.Vec Std.U8)) :
+    Result (Option (alloc.vec.Vec Std.U8)) :=
+  if allocOk then do
+    let out' ← push
+    ok (some out')
+  else ok none
 
-/-- `named_link_component` after a valid name and a successful `reserve_cap_agreed(hex_len)`: into
-the empty reserved vector, `push_hex_link` writes `NamedCollections.hexLink` of the `&str` whose
-bytes the wrapper passes, `2 * len` bytes and none of them NUL. -/
+private theorem valid_name_bounds (key : String) (nm : Slice Std.U8)
+    (hname : toBytes nm = key.toUTF8.data.toList) :
+    ∃ okName, MpiProtocolKernel.valid_named_key_structure nm = ok okName ∧
+      (okName = false → checkName key = .error .invalidName) ∧
+      (okName = true → checkName key = .ok () ∧ nm.length ≤ 1024 ∧ nm.length * 2 + 1 ≤ Usize.max) := by
+  obtain ⟨okName, hk, hchk⟩ :=
+    MpiOptionsAndCatalogRefinement.valid_named_key_structure_checkName_final key nm hname
+  refine ⟨okName, hk, fun hf => ?_, fun ht => ?_⟩
+  · have hne : checkName key ≠ .ok () := fun h => by rw [hchk.mpr h] at hf; cases hf
+    unfold checkName at hne ⊢
+    split_ifs at hne ⊢ with h
+    · exact absurd rfl hne
+    · rfl
+  · have hck : checkName key = .ok () := hchk.mp ht
+    have hv : PencilSpec.Algorithm.Io.IoSession.NamedScan.validName key.toUTF8.data.toList = true := by
+      unfold checkName at hck
+      split_ifs at hck with h
+      exact h
+    unfold PencilSpec.Algorithm.Io.IoSession.NamedScan.validName at hv
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hv
+    have hle : nm.length ≤ 1024 := by
+      rw [← toBytes_length nm, hname]; exact hv.1.1.2
+    have hmax := usize_max_ge
+    exact ⟨hck, hle, by omega⟩
+
+/-- `hex_digit` on every nibble is `NamedCollections.hexDigit`, and `named_link_component`'s call
+to `push_hex_link` (the only caller, on `byte >> 4` and `byte & 15`) is staged behind
+`valid_named_key_structure` (`InvalidName` on `false`, `nm.length ≤ 1024` discharging `2 * len + 1 ≤ Usize.max`
+on `true`) and `reserve_cap_agreed` (`allocOk`): only on success does `push_hex_link` run on the
+empty reserved vector and append `hexDigit (b / 16), hexDigit (b % 16)` for every byte. -/
+theorem hexDigit_final (nibble : Std.U8) (h : nibble.val < 16) (key : String) (nm : Slice Std.U8)
+    (hname : toBytes nm = key.toUTF8.data.toList) (allocOk : Bool) :
+    (∃ d : Std.U8, hex_digit nibble = ok d ∧ UInt8.ofNat d.val = hexDigit nibble.val) ∧
+    ∃ okName, MpiProtocolKernel.valid_named_key_structure nm = ok okName ∧
+      (okName = false → checkName key = .error .invalidName) ∧
+      (okName = true →
+        checkName key = .ok () ∧ nm.length ≤ 1024 ∧ nm.length * 2 + 1 ≤ Usize.max ∧
+        (allocOk = false → ∀ push, linkAllocStage false push = ok none) ∧
+        (allocOk = true → ∀ out : alloc.vec.Vec Std.U8, out.length = 0 →
+          ∃ out', push_hex_link nm out = ok out' ∧
+            linkAllocStage true (push_hex_link nm out) = ok (some out') ∧
+            out'.length = 2 * nm.length ∧
+            vecBytes out' = (toBytes nm).flatMap fun b =>
+              [hexDigit (b.toNat / 16), hexDigit (b.toNat % 16)])) := by
+  refine ⟨hex_digit_spec nibble h, ?_⟩
+  obtain ⟨okName, hk, hf, ht⟩ := valid_name_bounds key nm hname
+  refine ⟨okName, hk, hf, fun hok => ?_⟩
+  obtain ⟨hck, hle, hfit⟩ := ht hok
+  refine ⟨hck, hle, hfit, fun _ _ => rfl, fun _ out hout => ?_⟩
+  obtain ⟨out', h', hl, hb⟩ := wp_spec_to_exists (push_hex_link_wp nm out (by omega))
+  have he : vecBytes out = [] := by simp [vecBytes, List.length_eq_zero_iff.mp hout]
+  refine ⟨out', h', by simp [linkAllocStage, h'], by omega, ?_⟩
+  rw [hb, he, List.nil_append]; rfl
+
+/-- `named_link_component` staged on every `&str` key: `valid_named_key_structure` runs first
+(`false` returns `InvalidName` matching `checkName key = .error .invalidName`; `true` establishes
+`checkName key = .ok ()` and `nm.length ≤ 1024`, discharging `2 * nm.length + 1 ≤ Usize.max` on
+32- and 64-bit `usize`), then `reserve_cap_agreed` (`allocOk = false` returns `AllocationFailed`
+before `push_hex_link`); only on success does `push_hex_link` write `NamedCollections.hexLink key`
+(`2 * nm.length` non-NUL bytes) into the empty reserved vector. -/
 theorem hexLink_final (key : String) (nm : Slice Std.U8)
-    (hname : toBytes nm = key.toUTF8.data.toList) (out : alloc.vec.Vec Std.U8)
-    (hout : out.length = 0) (hlen : nm.length * 2 + 1 ≤ Usize.max) :
-    ∃ out', push_hex_link nm out = ok out' ∧ out'.length = 2 * nm.length ∧
-      vecBytes out' = hexLink key ∧ 0 ∉ vecBytes out' := by
+    (hname : toBytes nm = key.toUTF8.data.toList) (allocOk : Bool) :
+    ∃ okName, MpiProtocolKernel.valid_named_key_structure nm = ok okName ∧
+      (okName = false → checkName key = .error .invalidName) ∧
+      (okName = true →
+        checkName key = .ok () ∧ nm.length ≤ 1024 ∧ nm.length * 2 + 1 ≤ Usize.max ∧
+        (allocOk = false → ∀ push, linkAllocStage false push = ok none) ∧
+        (allocOk = true → ∀ out : alloc.vec.Vec Std.U8, out.length = 0 →
+          ∃ out', push_hex_link nm out = ok out' ∧
+            linkAllocStage true (push_hex_link nm out) = ok (some out') ∧
+            out'.length = 2 * nm.length ∧ vecBytes out' = hexLink key ∧ 0 ∉ vecBytes out')) := by
+  obtain ⟨okName, hk, hf, ht⟩ := valid_name_bounds key nm hname
+  refine ⟨okName, hk, hf, fun hok => ?_⟩
+  obtain ⟨hck, hle, hfit⟩ := ht hok
+  refine ⟨hck, hle, hfit, fun _ _ => rfl, fun _ out hout => ?_⟩
   obtain ⟨out', h', hl, hb⟩ := wp_spec_to_exists (push_hex_link_wp nm out (by omega))
   have he : vecBytes out = [] := by simp [vecBytes, List.length_eq_zero_iff.mp hout]
   have hx : vecBytes out' = hexLink key := by
     rw [hb, he, List.nil_append, hname]; rfl
-  exact ⟨out', h', by rw [hl, hout, zero_add], hx, hx ▸ hexLink_ne_zero key⟩
+  exact ⟨out', h', by simp [linkAllocStage, h'], by rw [hl, hout, zero_add], hx,
+    hx ▸ hexLink_ne_zero key⟩
 
 end PencilSpec.Impl.Io.Hdf5NamedRefinement

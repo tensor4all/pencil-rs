@@ -1889,11 +1889,7 @@ fn read_schema_metadata(
             spatial_rank,
             width: elem_width,
         } => {
-            let metadata_ok = expected.matches(Attribute::Version, &version)
-                && expected.matches(Attribute::Rank, &nvals)
-                && expected.matches(Attribute::TypeCode, &type_code)
-                && expected.matches(Attribute::Width, &width)
-                && expected.matches(Attribute::ExtraRank, &erank)
+            let metadata_ok = expected.matches_view(&version, &nvals, &type_code, &width, &erank)
                 && rank_in_range(erank[0]);
             let commit_result = accept_commit(commit[0]);
             metadata_gate(

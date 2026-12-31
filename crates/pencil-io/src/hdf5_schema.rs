@@ -174,6 +174,24 @@ impl<'a> Metadata<'a> {
         self.matches(attribute, &[value])
     }
 
+    /// Composed 5-attribute scalar view check (`Attributes.matchesView`), short-circuiting in
+    /// attribute order.
+    #[cfg(feature = "parallel-hdf5")]
+    pub(crate) fn matches_view(
+        &self,
+        version: &[u64],
+        rank: &[u64],
+        type_code: &[u64],
+        width: &[u64],
+        extra_rank: &[u64],
+    ) -> bool {
+        self.matches(Attribute::Version, version)
+            && self.matches(Attribute::Rank, rank)
+            && self.matches(Attribute::TypeCode, type_code)
+            && self.matches(Attribute::Width, width)
+            && self.matches(Attribute::ExtraRank, extra_rank)
+    }
+
     /// Every expectation holds the current `FORMAT_VERSION`, so the version check needs no `self`.
     pub(crate) fn check_retired_scalar(version: &[u64], type_code: u64) -> Result<bool, IoError> {
         crate::serial_layout_kernel::check_retired_scalar(

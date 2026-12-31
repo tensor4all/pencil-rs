@@ -27,7 +27,7 @@ open PencilSpec.Algorithm.Io.IoControls
 open PencilSpec.Impl.SerialLayoutKernel
 open PencilSpec.Impl.Io.Hdf5ControlsRefinement PencilSpec.Impl.RefinementCommon
 open PencilSpec.Impl.Io.SchemaKernelRefinement (logicalIndex slotExtent)
-open PencilSpec.Algorithm.Io.IoFormat (Bytes)
+open PencilSpec.Algorithm.Io.IoFormat (Bytes checkAxes)
 open PencilSpec.Algorithm.Io.SerialPersistence
 open PencilSpec.Impl.ScalarCodeKernel PencilSpec.Impl.Io.IntegerCodecRefinement
 open PencilSpec.Impl.Io.IoCommon (toBytes toBytes_length)
@@ -213,58 +213,227 @@ theorem serial_unpack_spec {T : Type} (inst : LeDecode T) (decode : Bytes → T)
         (serialRead decode (toBytes packed) width.val) :=
   wp_spec_to_exists (serial_unpack_wp inst decode width hcodec packed destination hpacked)
 
-/-- `write_hdf5_serial`'s payload on every slice: into the empty `try_vec_cap(bytes)` vector,
-`serial_pack` writes `serialPack encode` of the values, `len * WIDTH` bytes. `IoElement::encode_le`
-is the extracted `encode_i32_le` / `encode_i64_le` for `i32` / `i64` and the `codec` hypothesis
-`EncodeValid` for the floating-point scalars. -/
-theorem serialPack_final {T : Type} (inst : LeEncode T) (copy : core.marker.Copy T)
-    (encode : T → Bytes) (width : ℕ)
-    (hcodec : EncodeValid (encodeOf inst) encode width ∨
-      (∃ _ : T = Std.I32, HEq inst (LeEncode.mk encode_i32_le) ∧ HEq encode encodeI32 ∧
-        width = 4) ∨
-      (∃ _ : T = Std.I64, HEq inst (LeEncode.mk encode_i64_le) ∧ HEq encode encodeI64 ∧
-        width = 8))
-    (values : Slice T) (out : alloc.vec.Vec Std.U8) (hout : out.length = 0)
-    (hfit : values.length * width ≤ Usize.max) (f : ℕ → T)
-    (hf : ∀ k (hk : k < values.length), values.val[k] = f k) :
-    ∃ out', serial_pack inst copy values out = ok out' ∧
-      out'.length = values.length * width ∧
-      vecBytes out' = serialPack encode f values.length := by
-  have hc : EncodeValid (encodeOf inst) encode width := by
-    rcases hcodec with h | ⟨rfl, h1, h2, rfl⟩ | ⟨rfl, h1, h2, rfl⟩
-    · exact h
-    · cases h1; cases h2; exact encode_i32_le_valid
-    · cases h1; cases h2; exact encode_i64_le_valid
-  obtain ⟨out', h, hl, hb⟩ := serial_pack_spec inst copy encode width hc values out
-    (by rw [hout]; omega) f hf
-  have he : vecBytes out = [] := by simp [vecBytes, List.length_eq_zero_iff.mp hout]
-  exact ⟨out', h, by rw [hl, hout, zero_add], by rw [hb, he, List.nil_append]⟩
+/-- The staged errors of `write_hdf5_serial` before HDF5 writes: layout validation or vector
+reservation. -/
+inductive SerialPackError where
+  | layout (err : SerialLayoutError)
+  | allocationFailed
+  deriving DecidableEq
 
-/-- `read_hdf5_serial`'s publication on every destination: from the `len * WIDTH`-byte staging
-buffer, `serial_unpack` writes `serialRead decode packed WIDTH k` into slot `k` of the destination.
-`IoElement::decode_le` is the extracted `decode_i32_le` / `decode_i64_le` for `i32` / `i64` and the
-`codec` hypothesis `DecodeValid` for the floating-point scalars. -/
+/-- `write_hdf5_serial`'s staging around `serial_pack`: a layout error or failed `try_vec_cap`
+returns its error without creating or packing a buffer; only when both succeed does `pack` run. -/
+def packSerialStage (r : Except SerialLayoutError Std.Usize) (allocOk : Bool)
+    (pack : Std.Usize → Result (alloc.vec.Vec Std.U8)) :
+    Result (Except SerialPackError (alloc.vec.Vec Std.U8)) :=
+  match r with
+  | .error err => ok (.error (.layout err))
+  | .ok bytes =>
+    if allocOk then do
+      let out' ← pack bytes
+      ok (.ok out')
+    else ok (.error .allocationFailed)
+
+/-- The staged errors of `read_hdf5_serial` before `serial_unpack`: layout validation, staging
+reservation, or the HDF5 open/metadata/read/close closure. -/
+inductive SerialReadError where
+  | layout (err : SerialLayoutError)
+  | allocationFailed
+  | hdf5
+  deriving DecidableEq
+
+/-- `read_hdf5_serial`'s staging around `serial_unpack`: any failing gate (layout, `try_vec_cap`,
+or the HDF5 closure) returns its error with `destination` unchanged without reading or unpacking
+`packed`; only when all three succeed does `unpack` run. -/
+def readSerialStage {T : Type} (r : Except SerialLayoutError Std.Usize) (allocOk hdf5Ok : Bool)
+    (destination : Slice T) (unpack : Std.Usize → Result (Slice T)) :
+    Result (Except SerialReadError Unit × Slice T) :=
+  match r with
+  | .error err => ok (.error (.layout err), destination)
+  | .ok bytes =>
+    if allocOk then
+      if hdf5Ok then do
+        let dst' ← unpack bytes
+        ok (.ok (), dst')
+      else ok (.error .hdf5, destination)
+    else ok (.error .allocationFailed, destination)
+
+private theorem serialHdf5Layout_ok_bounds (global extra : Slice Std.Usize) (len width bytes : Std.Usize)
+    (hm : Except.ok bytes.val = serialHdf5Layout Usize.max Isize.max.toNat
+      (global.val.map (·.val)) (extra.val.map (·.val)) len.val width.val) :
+    bytes.val = len.val * width.val ∧ bytes.val ≤ Isize.max.toNat := by
+  obtain ⟨⟨-, -, -, -, -, -, hle⟩, hbe⟩ := (serialHdf5Layout_ok_iff Usize.max Isize.max.toNat
+    (global.val.map (·.val)) (extra.val.map (·.val)) len.val width.val bytes.val).mp hm.symm
+  exact ⟨hbe, hbe ▸ hle⟩
+
+/-- `write_hdf5_serial`'s staged payload preparation on every input (`usize` of either width):
+`layout::<T>(global, extra, values.len())` runs first (matching `serialHdf5Layout`), returning its
+error before any buffer exists; on `Ok bytes` (`bytes = values.len() * width ≤ isize::MAX ≤ usize::MAX`),
+a failed `try_vec_cap(bytes)` (`allocOk = false`) returns `AllocationFailed` before packing; and
+only when both succeed does `serial_pack` run on the empty reserved vector `out`, appending
+`serialPack encode f values.len()` (`bytes` bytes). `IoElement::encode_le` is the extracted
+`encode_i32_le` / `encode_i64_le` for `i32` / `i64` and `EncodeValid` (`codec`) for the
+floating-point scalars. -/
+theorem serialPack_final {T : Type} (inst : LeEncode T) (copy : core.marker.Copy T)
+    (encode : T → Bytes) (width : Std.Usize)
+    (hcodec : EncodeValid (encodeOf inst) encode width.val ∨
+      (∃ _ : T = Std.I32, HEq inst (LeEncode.mk encode_i32_le) ∧ HEq encode encodeI32 ∧
+        width.val = 4) ∨
+      (∃ _ : T = Std.I64, HEq inst (LeEncode.mk encode_i64_le) ∧ HEq encode encodeI64 ∧
+        width.val = 8))
+    (global extra : Slice Std.Usize) (values : Slice T) (allocOk : Bool)
+    (f : ℕ → T) (hf : ∀ k (hk : k < values.length), values.val[k] = f k) :
+    ∃ r, (do
+      let rank ← validate_serial_rank global.len extra.len
+      match rank with
+      | .Err _ => ok (.error .invalidRank)
+      | .Ok () =>
+        let g ← FormatKernel.element_count global
+        match g with
+        | .Err _ => ok (.error .elementCount)
+        | .Ok g =>
+          let elements : Except SerialLayoutError Std.Usize ←
+            if g.val = 0 ∨ 0 ∈ extra.val.map (·.val) then ok (.ok 0#usize) else do
+            let e ← FormatKernel.element_count extra
+            match e with
+            | .Err _ => ok (.error .elementCount)
+            | .Ok e =>
+              let n ← checked_combined_elements g e
+              match n with
+              | .Err _ => ok (.error .globalElementLimit)
+              | .Ok n => ok (.ok n)
+          match elements with
+          | .error err => ok (.error err)
+          | .ok elements =>
+            let bytes ← validate_serial_payload_bytes elements values.len width
+            match bytes with
+            | .Ok bytes => ok (.ok bytes)
+            | .Err .SliceLengthMismatch => ok (.error .sliceLengthMismatch)
+            | .Err _ => ok (.error .serialPayloadBytes) :
+          Result (Except SerialLayoutError Std.Usize)) = ok r ∧
+      r.map (·.val) = serialHdf5Layout Usize.max Isize.max.toNat (global.val.map (·.val))
+        (extra.val.map (·.val)) values.length width.val ∧
+      (match r with
+      | .error err => ∀ pack, packSerialStage (.error err) allocOk pack = ok (.error (.layout err))
+      | .ok bytes =>
+        bytes.val = values.length * width.val ∧ bytes.val ≤ Isize.max.toNat ∧
+        (allocOk = false → ∀ pack,
+          packSerialStage (.ok bytes) false pack = ok (.error .allocationFailed)) ∧
+        (allocOk = true → ∀ out : alloc.vec.Vec Std.U8, out.length = 0 →
+          ∃ out', serial_pack inst copy values out = ok out' ∧
+            packSerialStage (.ok bytes) true (fun _ => serial_pack inst copy values out) =
+              ok (.ok out') ∧
+            out'.length = bytes.val ∧
+            vecBytes out' = serialPack encode f values.length)) := by
+  have hc : EncodeValid (encodeOf inst) encode width.val := by
+    rcases hcodec with h | ⟨rfl, h1, h2, hw⟩ | ⟨rfl, h1, h2, hw⟩
+    · exact h
+    · cases h1; cases h2; rw [hw]; exact encode_i32_le_valid
+    · cases h1; cases h2; rw [hw]; exact encode_i64_le_valid
+  obtain ⟨r, hr, hm⟩ := serial_layout_mirror_matches global extra values.len width
+  have hlen : values.len.val = values.length := by simp
+  rw [hlen] at hm
+  refine ⟨r, hr, hm, ?_⟩
+  cases r with
+  | error err => intro pack; rfl
+  | ok bytes =>
+    have hm' : Except.ok bytes.val = serialHdf5Layout Usize.max Isize.max.toNat
+        (global.val.map (·.val)) (extra.val.map (·.val)) values.len.val width.val := by
+      rw [hlen]; exact hm
+    obtain ⟨hbe, hle⟩ := serialHdf5Layout_ok_bounds global extra values.len width bytes hm'
+    rw [hlen] at hbe
+    refine ⟨hbe, hle, fun _ _ => rfl, fun _ out hout => ?_⟩
+    have his := isize_max_toNat_le_usize_max
+    obtain ⟨out', h, hl, hb⟩ := serial_pack_spec inst copy encode width.val hc values out
+      (by rw [hout]; omega) f hf
+    have he : vecBytes out = [] := by simp [vecBytes, List.length_eq_zero_iff.mp hout]
+    exact ⟨out', h, by simp [packSerialStage, h], by omega, by rw [hb, he, List.nil_append]⟩
+
+/-- `read_hdf5_serial`'s staged publication on every input (`usize` of either width):
+`layout::<T>(global, extra, destination.len())` runs first (matching `serialHdf5Layout`), then
+`try_vec_cap(bytes)` (`allocOk`), then the HDF5 open/validate/read/close closure (`hdf5Ok`); every
+failing gate returns its error with `destination` unchanged without reading or unpacking `packed`.
+Only when all three succeed does `serial_unpack` decode the `bytes`-byte `packed` buffer, writing
+`serialRead decode packed WIDTH k` into slot `k` of `destination`. `IoElement::decode_le` is the
+extracted `decode_i32_le` / `decode_i64_le` for `i32` / `i64` and `DecodeValid` (`codec`) for the
+floating-point scalars. -/
 theorem serialRead_final {T : Type} (inst : LeDecode T) (decode : Bytes → T) (width : Std.Usize)
     (hcodec : DecodeValid (decodeOf inst) decode width.val ∨
       (∃ _ : T = Std.I32, HEq inst (LeDecode.mk decode_i32_le) ∧ HEq decode decodeI32 ∧
         width.val = 4) ∨
       (∃ _ : T = Std.I64, HEq inst (LeDecode.mk decode_i64_le) ∧ HEq decode decodeI64 ∧
         width.val = 8))
-    (packed : Slice Std.U8) (destination : Slice T)
-    (hpacked : packed.length = destination.length * width.val) :
-    ∃ dst', serial_unpack inst packed width destination = ok dst' ∧
-      dst'.length = destination.length ∧
-      ∀ k, k < destination.length →
-        dst'.val[k]? = some (serialRead decode (toBytes packed) width.val k) := by
+    (global extra : Slice Std.Usize) (destination : Slice T) (allocOk hdf5Ok : Bool) :
+    ∃ r, (do
+      let rank ← validate_serial_rank global.len extra.len
+      match rank with
+      | .Err _ => ok (.error .invalidRank)
+      | .Ok () =>
+        let g ← FormatKernel.element_count global
+        match g with
+        | .Err _ => ok (.error .elementCount)
+        | .Ok g =>
+          let elements : Except SerialLayoutError Std.Usize ←
+            if g.val = 0 ∨ 0 ∈ extra.val.map (·.val) then ok (.ok 0#usize) else do
+            let e ← FormatKernel.element_count extra
+            match e with
+            | .Err _ => ok (.error .elementCount)
+            | .Ok e =>
+              let n ← checked_combined_elements g e
+              match n with
+              | .Err _ => ok (.error .globalElementLimit)
+              | .Ok n => ok (.ok n)
+          match elements with
+          | .error err => ok (.error err)
+          | .ok elements =>
+            let bytes ← validate_serial_payload_bytes elements destination.len width
+            match bytes with
+            | .Ok bytes => ok (.ok bytes)
+            | .Err .SliceLengthMismatch => ok (.error .sliceLengthMismatch)
+            | .Err _ => ok (.error .serialPayloadBytes) :
+          Result (Except SerialLayoutError Std.Usize)) = ok r ∧
+      r.map (·.val) = serialHdf5Layout Usize.max Isize.max.toNat (global.val.map (·.val))
+        (extra.val.map (·.val)) destination.length width.val ∧
+      (match r with
+      | .error err => ∀ unpack,
+          readSerialStage (.error err) allocOk hdf5Ok destination unpack =
+            ok (.error (.layout err), destination)
+      | .ok bytes =>
+        bytes.val = destination.length * width.val ∧ bytes.val ≤ Isize.max.toNat ∧
+        (allocOk = false → ∀ unpack,
+          readSerialStage (.ok bytes) false hdf5Ok destination unpack =
+            ok (.error .allocationFailed, destination)) ∧
+        (allocOk = true → hdf5Ok = false → ∀ unpack,
+          readSerialStage (.ok bytes) true false destination unpack =
+            ok (.error .hdf5, destination)) ∧
+        (allocOk = true → hdf5Ok = true → ∀ packed : Slice Std.U8, packed.length = bytes.val →
+          ∃ dst', serial_unpack inst packed width destination = ok dst' ∧
+            readSerialStage (.ok bytes) true true destination
+              (fun _ => serial_unpack inst packed width destination) = ok (.ok (), dst') ∧
+            dst'.length = destination.length ∧
+            ∀ k, k < destination.length →
+              dst'.val[k]? = some (serialRead decode (toBytes packed) width.val k))) := by
   have hc : DecodeValid (decodeOf inst) decode width.val := by
     rcases hcodec with h | ⟨rfl, h1, h2, hw⟩ | ⟨rfl, h1, h2, hw⟩
     · exact h
     · cases h1; cases h2; rw [hw]; exact decode_i32_le_valid
     · cases h1; cases h2; rw [hw]; exact decode_i64_le_valid
-  obtain ⟨dst', h, hv⟩ := serial_unpack_spec inst decode width hc packed destination hpacked
-  refine ⟨dst', h, by simp [Slice.length, hv], fun k hk => ?_⟩
-  rw [hv, List.getElem?_map, List.getElem?_range hk]
-  rfl
+  obtain ⟨r, hr, hm⟩ := serial_layout_mirror_matches global extra destination.len width
+  have hlen : destination.len.val = destination.length := by simp
+  rw [hlen] at hm
+  refine ⟨r, hr, hm, ?_⟩
+  cases r with
+  | error err => intro unpack; rfl
+  | ok bytes =>
+    have hm' : Except.ok bytes.val = serialHdf5Layout Usize.max Isize.max.toNat
+        (global.val.map (·.val)) (extra.val.map (·.val)) destination.len.val width.val := by
+      rw [hlen]; exact hm
+    obtain ⟨hbe, hle⟩ := serialHdf5Layout_ok_bounds global extra destination.len width bytes hm'
+    rw [hlen] at hbe
+    refine ⟨hbe, hle, fun _ _ => rfl, fun _ _ _ => rfl, fun _ _ packed hpacked => ?_⟩
+    obtain ⟨dst', h, hv⟩ := serial_unpack_spec inst decode width hc packed destination (by omega)
+    refine ⟨dst', h, by simp [readSerialStage, h], by simp [Slice.length, hv], fun k hk => ?_⟩
+    rw [hv, List.getElem?_map, List.getElem?_range hk]
+    rfl
 
 /-! ## Scalar attributes and `validate_metadata` -/
 
@@ -307,33 +476,72 @@ private theorem one_matches (x e : Std.U64) :
 def requestedOf (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) :
     Requested := ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩
 
-/-- `Attributes.matchesView` on every stored attribute: each attribute compared with the
-expectation of `Metadata::expected` (`global.len() as u64`, `T::CODE`, `T::WIDTH as u64`,
-`extra.len() as u64`, version 4) by `scalar_matches`, which `Metadata::matches_scalar` (through
-`Metadata::matches` on the one-element slice) and the parallel reader's `Metadata::matches` call. -/
-theorem matchesView_final (version : Slice Std.U64) (ver : Std.U64) (hv : version.val = [ver])
-    (rank code width extraRank : Std.U64)
-    (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) (a : Attributes)
-    (ha : a.version = ver.val ∧ a.rank = rank.val ∧ a.code = code.val ∧ a.width = width.val ∧
-      a.extraRank = extraRank.val) :
-    ∃ v r c w e,
-      scalar_matches version 4#u64 = ok v ∧
-      scalar_matches (one rank) (UScalar.cast .U64 vglobal.len) = ok r ∧
-      scalar_matches (one code) vcode = ok c ∧
-      scalar_matches (one width) (UScalar.cast .U64 vwidth) = ok w ∧
-      scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len) = ok e ∧
-      (v && r && c && w && e) = a.matchesView (requestedOf vglobal vextra vcode vwidth) := by
-  refine ⟨_, _, _, _, _, scalar_matches_spec version 4#u64, one_matches _ _, one_matches _ _,
-    one_matches _ _, one_matches _ _, ?_⟩
-  obtain ⟨h1, h2, h3, h4, h5⟩ := ha
-  have hv4 : decide ([ver] = [4#u64]) = (ver.val == 4) := by
-    by_cases h : ver.val = 4
-    · simp [(u64_eq_iff ver 4#u64).2 (by simp [h])]
-    · simp [h, show ver ≠ 4#u64 from fun he => h (by rw [he]; rfl)]
-  simp only [hv, hv4, Attributes.matchesView, requestedOf, h1, h2, h3, h4, h5, cast_u64_val,
-    Slice.len_val, List.length_map]
+private theorem slice_one_matches (s : Slice Std.U64) (x e : Std.U64) (hs : s.val = [x]) :
+    scalar_matches s e = ok (x.val == e.val) := by
+  rw [scalar_matches_spec, hs]
+  congr 1
+  by_cases h : x.val = e.val
+  · simp [(u64_eq_iff x e).2 h]
+  · simp [h, show x ≠ e from fun he => h (by rw [he])]
 
-private abbrev mismatch : Result Check := ok (.error (.failed .metadataMismatch))
+/-- `hdf5_schema::Metadata::matches_view` (called by `hdf5_io::read_schema_metadata` on
+`Metadata::expected` with the five 1-element scalar slices) staged in Rust's short-circuit `&&`
+order: `Version`, `Rank`, `TypeCode`, `Width`, `ExtraRank`. Each later `scalar_matches` runs only
+after every earlier attribute matched; every `false` branch equals `Attributes.matchesView = false`
+independently of later attributes, and the final branch equals `Attributes.matchesView`. -/
+theorem matchesView_final (version : Slice Std.U64) (ver : Std.U64) (hv : version.val = [ver])
+    (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) :
+    ∃ v, scalar_matches version 4#u64 = ok v ∧
+      (v = false → ∀ commit rank code width extraRank shapesOk,
+        Attributes.matchesView ⟨ver.val, commit, rank, code, width, extraRank, shapesOk⟩
+          (requestedOf vglobal vextra vcode vwidth) = false) ∧
+      (v = true → ∀ (rank : Slice Std.U64) (rv : Std.U64), rank.val = [rv] →
+        ∃ r, scalar_matches rank (UScalar.cast .U64 vglobal.len) = ok r ∧
+          (r = false → ∀ commit code width extraRank shapesOk,
+            Attributes.matchesView ⟨ver.val, commit, rv.val, code, width, extraRank, shapesOk⟩
+              (requestedOf vglobal vextra vcode vwidth) = false) ∧
+          (r = true → ∀ (code : Slice Std.U64) (cv : Std.U64), code.val = [cv] →
+            ∃ c, scalar_matches code vcode = ok c ∧
+              (c = false → ∀ commit width extraRank shapesOk,
+                Attributes.matchesView ⟨ver.val, commit, rv.val, cv.val, width, extraRank, shapesOk⟩
+                  (requestedOf vglobal vextra vcode vwidth) = false) ∧
+              (c = true → ∀ (width : Slice Std.U64) (wv : Std.U64), width.val = [wv] →
+                ∃ w, scalar_matches width (UScalar.cast .U64 vwidth) = ok w ∧
+                  (w = false → ∀ commit extraRank shapesOk,
+                    Attributes.matchesView ⟨ver.val, commit, rv.val, cv.val, wv.val, extraRank, shapesOk⟩
+                      (requestedOf vglobal vextra vcode vwidth) = false) ∧
+                  (w = true → ∀ (extraRank : Slice Std.U64) (ev : Std.U64), extraRank.val = [ev] →
+                    ∃ e, scalar_matches extraRank (UScalar.cast .U64 vextra.len) = ok e ∧
+                      ∀ commit shapesOk,
+                        e = Attributes.matchesView
+                          ⟨ver.val, commit, rv.val, cv.val, wv.val, ev.val, shapesOk⟩
+                          (requestedOf vglobal vextra vcode vwidth))))) := by
+  refine ⟨ver.val == 4, slice_one_matches version ver 4#u64 hv, ?_, ?_⟩
+  · intro hf commit rank code width extraRank shapesOk
+    simp [Attributes.matchesView, requestedOf, hf]
+  · intro hv4 rank rv hr
+    have hrm : scalar_matches rank (UScalar.cast .U64 vglobal.len) = ok (rv.val == vglobal.length) := by
+      simpa [cast_u64_val, Slice.len_val] using slice_one_matches rank rv (UScalar.cast .U64 vglobal.len) hr
+    refine ⟨rv.val == vglobal.length, hrm, ?_, ?_⟩
+    · intro hf commit code width extraRank shapesOk
+      simp [Attributes.matchesView, requestedOf, hf]
+    · intro hr' code cv hc
+      refine ⟨cv.val == vcode.val, slice_one_matches code cv vcode hc, ?_, ?_⟩
+      · intro hf commit width extraRank shapesOk
+        simp [Attributes.matchesView, requestedOf, hf]
+      · intro hc' width wv hw
+        have hwm : scalar_matches width (UScalar.cast .U64 vwidth) = ok (wv.val == vwidth.val) := by
+          simpa [cast_u64_val] using slice_one_matches width wv (UScalar.cast .U64 vwidth) hw
+        refine ⟨wv.val == vwidth.val, hwm, ?_, ?_⟩
+        · intro hf commit extraRank shapesOk
+          simp [Attributes.matchesView, requestedOf, hf]
+        · intro hw' extraRank ev he
+          have hem : scalar_matches extraRank (UScalar.cast .U64 vextra.len) = ok (ev.val == vextra.length) := by
+            simpa [cast_u64_val, Slice.len_val] using
+              slice_one_matches extraRank ev (UScalar.cast .U64 vextra.len) he
+          refine ⟨ev.val == vextra.length, hem, ?_⟩
+          intro commit shapesOk
+          simp [Attributes.matchesView, requestedOf, Slice.length, hv4, hr', hc', hw']
 
 /-- `shape_bytes_fit` on every input. -/
 theorem shape_bytes_fit_spec (elements : Option Std.U64) (bytes_rule : Bool) (width : Std.U64) :
@@ -356,126 +564,238 @@ theorem shape_bytes_fit_spec (elements : Option Std.U64) (bytes_rule : Bool) (wi
       | none => rw [hc] at hm; simp [core.option.Option.is_some]; omega
       | some z => rw [hc] at hm; simp [core.option.Option.is_some]; omega
 
-/-- `serial_hdf5::validate_metadata<T>(dataset, global, extra)` on every file whose attribute reads
-succeed, staged as Rust runs it: the version and type attributes, `check_retired_scalar`
-(`UnsupportedScalar`), the rank, type, width and extra-rank comparisons (each attribute read only
-after the previous one matched), `accept_commit`, the extra shape (read and compared when `extra`
-is nonempty, otherwise required absent), then `metadata_acceptance` of the element-count rule. The
-result is `Attributes.readSerial` with `shapesOk` the conjunction of the shape-stage kernels
-(`shape_bytes_fit` of the zero-first element count under the element rule, then the shape,
-extent and provenance kernels). Every
-`MetadataMismatch` field and the `InvalidFile` reason are `metadataMismatch` and `invalidFile`. -/
+/-- `serial_hdf5::validate_metadata<T>(dataset, global, extra)` staged branch-by-branch in Rust's
+exact read/check order: only `version` and `code` are bound before `check_retired_scalar`; every
+later attribute (`rank`, `width`, `extraRank`, `commit`, `extraAttr`/`extraExists`,
+`global`/`grid`/`perm`) and every downstream kernel is bound only on the branch that reaches it.
+`extraReadOk = false` and `shapeReadOk = false` cover shape-attribute `read_attribute`
+`MetadataMismatch` (missing, wrong type, or wrong length) as `shapesOk = false` without requiring
+the unreadable shape slices. Every rejected branch and the success branch equal
+`Attributes.readSerial`. -/
 theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version.val = [ver])
-    (code rank width extraRank commit : Std.U64) (extraAttr : Slice Std.U64) (extraExists : Bool)
-    (global grid perm : Slice Std.U64)
-    (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) :
-    ∃ x ec bf vs gs xs g p,
-      (if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
-        else ok (!extraExists)) = ok x ∧
-      FormatKernel.element_count_u64_two global
-        (if 0 < vextra.length then extraAttr else noExtra) = ok ec ∧
-      shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf ∧
-      FormatKernel.valid_shape global = ok vs ∧
-      SchemaKernel.same_extents global vglobal = ok gs ∧
-      SchemaKernel.same_extents (if 0 < vextra.length then extraAttr else noExtra) vextra = ok xs ∧
-      SchemaKernel.check_writer_grid grid vglobal.len = ok g ∧
-      FormatKernel.is_permutation perm vglobal.len = ok p ∧
-      (do
-        let rw ← FormatKernel.retired_scalar_width code
-        let k ← check_retired_scalar version rw.isSome
-        match k with
-        | .Err _ => ok (.error (.unsupportedScalar code.val))
-        | .Ok vok =>
-          if !vok then mismatch else do
-          let r ← scalar_matches (one rank) (UScalar.cast .U64 vglobal.len)
-          if !r then mismatch else do
-          let c ← scalar_matches (one code) vcode
-          if !c then mismatch else do
-          let w ← scalar_matches (one width) (UScalar.cast .U64 vwidth)
-          if !w then mismatch else do
-          let e ← scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len)
-          if !e then mismatch else do
-          let s ← SchemaKernel.commit_state commit
-          match s with
-          | .Incomplete => ok (.error (.failed .incompleteFile))
-          | .Invalid => ok (.error (.failed .invalidFile))
-          | .Complete => do
-            let x ← if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
-              else ok (!extraExists)
-            if !x then mismatch else do
-            let stored := if 0 < vextra.length then extraAttr else noExtra
-            let ec ← FormatKernel.element_count_u64_two global stored
-            let bf ← shape_bytes_fit ec false (UScalar.cast .U64 vwidth)
-            if !bf then mismatch else do
-            let vs ← FormatKernel.valid_shape global
-            if !vs then mismatch else do
-            let gs ← SchemaKernel.same_extents global vglobal
-            if !gs then mismatch else do
-            let xs ← SchemaKernel.same_extents stored vextra
-            if !xs then mismatch else do
-            let g ← SchemaKernel.check_writer_grid grid vglobal.len
-            match g with
-            | .Err _ => mismatch
-            | .Ok () => do
-              let p ← FormatKernel.is_permutation perm vglobal.len
-              if !p then mismatch else ok (.ok ()) : Result Check) =
-        ok (Attributes.readSerial
-          ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val,
-            x && bf && vs && gs && xs && g matches .Ok () && p⟩
-          (requestedOf vglobal vextra vcode vwidth)) := by
-  obtain ⟨x, hx⟩ : ∃ x, (if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
-      else ok (!extraExists)) = ok x := by
-    split
-    · exact ⟨_, (SchemaKernelRefinement.same_extents_iff _ _).1⟩
-    · exact ⟨_, rfl⟩
-  obtain ⟨-, ec, hec, -⟩ := FormatKernelRefinement.element_count_u64_two_refines_spec global
-    (if 0 < vextra.length then extraAttr else noExtra)
-  obtain ⟨vs, hvs, -⟩ := wp_spec_to_exists (FormatKernelRefinement.valid_shape_spec global)
-  have hgs := (SchemaKernelRefinement.same_extents_iff global vglobal).1
-  have hxs := (SchemaKernelRefinement.same_extents_iff
-    (if 0 < vextra.length then extraAttr else noExtra) vextra).1
-  obtain ⟨g, hg, -⟩ := SchemaKernelRefinement.check_writer_grid_refines_both_backends grid vglobal.len
-  have hp := FormatKernelRefinement.is_permutation_refines_spec perm vglobal.len
-  obtain ⟨bf, hbf⟩ : ∃ bf, shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf :=
-    ⟨_, shape_bytes_fit_spec _ _ _⟩
-  refine ⟨x, ec, bf, vs, _, _, g, _, hx, hec, hbf, hvs, hgs, hxs, hg, hp, ?_⟩
+    (code : Std.U64) (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) :
+    ∃ rw k,
+      FormatKernel.retired_scalar_width code = ok rw ∧
+      check_retired_scalar version rw.isSome = ok k ∧
+      (∀ e, k = .Err e → ∀ rank width extraRank commit shapesOk,
+        Attributes.readSerial ⟨ver.val, commit, rank, code.val, width, extraRank, shapesOk⟩
+          (requestedOf vglobal vextra vcode vwidth) = .error (.unsupportedScalar code.val)) ∧
+      (k = .Ok false → ∀ rank width extraRank commit shapesOk,
+        Attributes.readSerial ⟨ver.val, commit, rank, code.val, width, extraRank, shapesOk⟩
+          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+      (k = .Ok true → ∀ rank : Std.U64,
+        ∃ r, scalar_matches (one rank) (UScalar.cast .U64 vglobal.len) = ok r ∧
+          (r = false → ∀ width extraRank commit shapesOk,
+            Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width, extraRank, shapesOk⟩
+              (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+          (r = true →
+            ∃ c, scalar_matches (one code) vcode = ok c ∧
+              (c = false → ∀ width extraRank commit shapesOk,
+                Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width, extraRank, shapesOk⟩
+                  (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+              (c = true → ∀ width : Std.U64,
+                ∃ w, scalar_matches (one width) (UScalar.cast .U64 vwidth) = ok w ∧
+                  (w = false → ∀ extraRank commit shapesOk,
+                    Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width.val, extraRank, shapesOk⟩
+                      (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                  (w = true → ∀ extraRank : Std.U64,
+                    ∃ e, scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len) = ok e ∧
+                      (e = false → ∀ commit shapesOk,
+                        Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
+                          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                      (e = true → ∀ commit : Std.U64,
+                        ∃ s, SchemaKernel.commit_state commit = ok s ∧
+                          (s ≠ .Complete → ∀ shapesOk,
+                            Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
+                              (requestedOf vglobal vextra vcode vwidth) =
+                              match s with
+                              | .Incomplete => .error (.failed .incompleteFile)
+                              | .Invalid => .error (.failed .invalidFile)
+                              | .Complete => .ok ()) ∧
+                          (s = .Complete → ∀ extraReadOk : Bool,
+                            (extraReadOk = false →
+                              Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                            (extraReadOk = true → ∀ (extraAttr : Slice Std.U64) (extraExists : Bool),
+                              ∃ x, (if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
+                                    else ok (!extraExists)) = ok x ∧
+                                (x = false →
+                                  Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                    (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                (x = true → ∀ shapeReadOk : Bool,
+                                  (shapeReadOk = false →
+                                    Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                      (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                  (shapeReadOk = true → ∀ (global grid perm : Slice Std.U64),
+                                    let stored := if 0 < vextra.length then extraAttr else noExtra
+                                    ∃ ec bf,
+                                      FormatKernel.element_count_u64_two global stored = ok ec ∧
+                                      shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf ∧
+                                      (bf = false →
+                                        Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                      (bf = true →
+                                        ∃ vs, FormatKernel.valid_shape global = ok vs ∧
+                                          (vs = false →
+                                            Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                              (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                          (vs = true →
+                                            ∃ gs, SchemaKernel.same_extents global vglobal = ok gs ∧
+                                              (gs = false →
+                                                Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                  (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                              (gs = true →
+                                                ∃ xs, SchemaKernel.same_extents stored vextra = ok xs ∧
+                                                  (xs = false →
+                                                    Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                      (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                  (xs = true →
+                                                    ∃ g, SchemaKernel.check_writer_grid grid vglobal.len = ok g ∧
+                                                      (g ≠ .Ok () →
+                                                        Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                      (g = .Ok () →
+                                                        ∃ p, FormatKernel.is_permutation perm vglobal.len = ok p ∧
+                                                          Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, p⟩
+                                                            (requestedOf vglobal vextra vcode vwidth) =
+                                                            if p then .ok () else .error (.failed .metadataMismatch))))))))))))))) := by
   obtain ⟨rw, k, hrw, hk, hkv⟩ := IoDecisionsRefinement.hdf5Retired_final version code
-  obtain ⟨st, hst, hacc⟩ := IoDecisionsRefinement.acceptCommit_hdf5_final commit
-  simp only [hrw, hk, bind_ok, one_matches, hst, hx, hec, hbf, hvs, hgs, hxs, hg, hp]
   rw [hv] at hkv
-  simp only at hkv
-  subst hkv
-  unfold Attributes.readSerial Attributes.matchesView requestedOf
-  simp only [cast_u64_val, Slice.len_val, List.length_map]
-  unfold PencilSpec.Algorithm.Io.IoFormat.hdf5Retired
-  rw [hacc]
-  clear hx hec hbf hvs hgs hxs hg hp hrw hk hst
-  unfold require IoDecisionsRefinement.acceptOf
-  simp only [Slice.length] at *
-  generalize (ver.val == 4 : Bool) = b4
-  generalize (List.lookup code.val PencilSpec.Algorithm.Io.IoFormat.retired).isSome = bret
-  generalize (rank.val == vglobal.val.length : Bool) = br
-  generalize (code.val == vcode.val : Bool) = bc
-  generalize (width.val == vwidth.val : Bool) = bw
-  generalize (extraRank.val == vextra.val.length : Bool) = be
-  generalize decide (List.map (fun x => x.val) global.val = List.map (fun x => x.val) vglobal.val) = bg
-  generalize decide (List.map (fun x => x.val) (if 0 < vextra.val.length then extraAttr else noExtra).val =
-    List.map (fun x => x.val) vextra.val) = bx
-  generalize PencilSpec.Algorithm.Io.IoFormat.isPermutationImpl vglobal.val.length
-    (List.map (fun x => x.val) perm.val) = bp
-  cases b4 <;> cases bret <;> try rfl
-  cases br <;> try rfl
-  cases bc <;> try rfl
-  cases bw <;> try rfl
-  cases be <;> try rfl
-  cases st <;> try rfl
-  cases x <;> try rfl
-  cases bf <;> try rfl
-  cases vs <;> try rfl
-  cases bg <;> try rfl
-  cases bx <;> try rfl
-  cases g <;> try rfl
-  cases bp <;> rfl
+  simp only [PencilSpec.Algorithm.Io.IoFormat.hdf5Retired] at hkv
+  refine ⟨rw, k, hrw, hk, ?_, ?_, ?_⟩
+  · intro e he rank width extraRank commit shapesOk
+    rw [he] at hkv
+    have hb : (ver.val == 4 && (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome) = true := by
+      cases h1 : (ver.val == 4) <;> cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome <;>
+        simp only [h1, h2, Bool.false_and, Bool.true_and, ↓reduceIte] at hkv ⊢ <;>
+        first | rfl | cases hkv
+    unfold Attributes.readSerial require
+    rw [hb]; rfl
+  · intro hf rank width extraRank commit shapesOk
+    rw [hf] at hkv
+    have h4 : (ver.val == 4) = false := by
+      cases h1 : (ver.val == 4) <;> cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome <;>
+        simp only [h1, h2, Bool.false_and, Bool.true_and, ↓reduceIte] at hkv ⊢ <;>
+        first | rfl | cases hkv
+    unfold Attributes.readSerial Attributes.matchesView requestedOf require
+    simp only [h4, Bool.false_and, Bool.not_false, ↓reduceIte]; rfl
+  · intro ht rank
+    rw [ht] at hkv
+    have h4 : (ver.val == 4) = true := by
+      cases h1 : (ver.val == 4) <;> cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome <;>
+        simp only [h1, h2, Bool.false_and, Bool.true_and, ↓reduceIte] at hkv ⊢ <;>
+        first | rfl | cases hkv
+    have hnr : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome = false := by
+      cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome
+      · rfl
+      · simp only [h4, h2, Bool.true_and, ↓reduceIte] at hkv
+        cases hkv
+    have hrm : scalar_matches (one rank) (UScalar.cast .U64 vglobal.len) = ok (rank.val == vglobal.length) := by
+      simpa [cast_u64_val, Slice.len_val] using one_matches rank (UScalar.cast .U64 vglobal.len)
+    refine ⟨rank.val == vglobal.length, hrm, ?_, ?_⟩
+    · intro hf width extraRank commit shapesOk
+      unfold Attributes.readSerial Attributes.matchesView requestedOf require
+      simp only [List.length_map, Slice.length] at hf ⊢
+      rw [h4, hnr, hf]; rfl
+    · intro hr
+      refine ⟨code.val == vcode.val, one_matches code vcode, ?_, ?_⟩
+      · intro hf width extraRank commit shapesOk
+        unfold Attributes.readSerial Attributes.matchesView requestedOf require
+        simp only [List.length_map, Slice.length] at hr ⊢
+        rw [h4, hnr, hr, hf]; rfl
+      · intro hc width
+        have hwm : scalar_matches (one width) (UScalar.cast .U64 vwidth) = ok (width.val == vwidth.val) := by
+          simpa [cast_u64_val] using one_matches width (UScalar.cast .U64 vwidth)
+        refine ⟨width.val == vwidth.val, hwm, ?_, ?_⟩
+        · intro hf extraRank commit shapesOk
+          unfold Attributes.readSerial Attributes.matchesView requestedOf require
+          simp only [List.length_map, Slice.length] at hr ⊢
+          rw [h4, hnr, hr, hc, hf]; rfl
+        · intro hw extraRank
+          have hem : scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len) = ok (extraRank.val == vextra.length) := by
+            simpa [cast_u64_val, Slice.len_val] using one_matches extraRank (UScalar.cast .U64 vextra.len)
+          refine ⟨extraRank.val == vextra.length, hem, ?_, ?_⟩
+          · intro hf commit shapesOk
+            unfold Attributes.readSerial Attributes.matchesView requestedOf require
+            simp only [List.length_map, Slice.length] at hr hf ⊢
+            rw [h4, hnr, hr, hc, hw, hf]; rfl
+          · intro he commit
+            obtain ⟨s, hs, hacc⟩ := IoDecisionsRefinement.acceptCommit_hdf5_final commit
+            have hhead : ∀ shapesOk,
+                Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
+                  (requestedOf vglobal vextra vcode vwidth) =
+                (do acceptCommit commit.val; require shapesOk (.failed .metadataMismatch)) := by
+              intro shapesOk
+              unfold Attributes.readSerial Attributes.matchesView requestedOf require
+              simp only [List.length_map, Slice.length] at hr he ⊢
+              rw [h4, hnr, hr, hc, hw, he]; rfl
+            refine ⟨s, hs, ?_, ?_⟩
+            · intro hne shapesOk
+              rw [hhead shapesOk, hacc]
+              cases s with
+              | Complete => exact absurd rfl hne
+              | Incomplete => rfl
+              | Invalid => rfl
+            · intro hcomp extraReadOk
+              have hshapes : ∀ shapesOk,
+                  Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
+                    (requestedOf vglobal vextra vcode vwidth) =
+                  if shapesOk then .ok () else .error (.failed .metadataMismatch) := by
+                intro shapesOk
+                rw [hhead shapesOk, hacc, hcomp]
+                cases shapesOk <;> rfl
+              refine ⟨fun _ => hshapes false, fun _ extraAttr extraExists => ?_⟩
+              obtain ⟨x, hx⟩ : ∃ x, (if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
+                  else ok (!extraExists)) = ok x := by
+                split
+                · exact ⟨_, (SchemaKernelRefinement.same_extents_iff _ _).1⟩
+                · exact ⟨_, rfl⟩
+              refine ⟨x, hx, fun _ => hshapes false, fun _ shapeReadOk =>
+                ⟨fun _ => hshapes false, fun _ global grid perm => ?_⟩⟩
+              let stored := if 0 < vextra.length then extraAttr else noExtra
+              obtain ⟨-, ec, hec, -⟩ := FormatKernelRefinement.element_count_u64_two_refines_spec global stored
+              refine ⟨ec, _, hec, shape_bytes_fit_spec ec false (UScalar.cast .U64 vwidth),
+                fun _ => hshapes false, fun _ => ?_⟩
+              obtain ⟨vs, hvs, -⟩ := wp_spec_to_exists (FormatKernelRefinement.valid_shape_spec global)
+              refine ⟨vs, hvs, fun _ => hshapes false, fun _ =>
+                ⟨_, (SchemaKernelRefinement.same_extents_iff global vglobal).1,
+                  fun _ => hshapes false, fun _ =>
+                ⟨_, (SchemaKernelRefinement.same_extents_iff stored vextra).1,
+                  fun _ => hshapes false, fun _ => ?_⟩⟩⟩
+              obtain ⟨g, hg, -⟩ :=
+                SchemaKernelRefinement.check_writer_grid_refines_both_backends grid vglobal.len
+              refine ⟨g, hg, fun _ => hshapes false, fun _ =>
+                ⟨_, FormatKernelRefinement.is_permutation_refines_spec perm vglobal.len, hshapes _⟩⟩
+
+/-! ## Writer provenance (`valid_writer_provenance`) -/
+
+/-- `hdf5_schema::valid_writer_provenance(grid, permutation, n)` on the inputs its callers pass
+(`permutation.len() = n` from `Attribute::read_len` / `attribute_length`, and `n ≤ 1024`):
+`check_writer_grid(grid, n)` runs first; when it returns `Err`, `valid_writer_provenance`
+short-circuits to `false` without calling `is_permutation`; when it returns `Ok ()`,
+`is_permutation(permutation, n)` returns `checkAxes n [] permutation` (#445 final). -/
+theorem checkAxes_final (grid values : Slice Std.U64) (n : Std.Usize)
+    (len : values.length = n.val) (bound : n.val ≤ 1024) :
+    ∃ g res,
+      SchemaKernel.check_writer_grid grid n = ok g ∧
+      (match g with
+      | .Err _ => res = false
+      | .Ok () => FormatKernel.is_permutation values n = ok res ∧
+          res = checkAxes n.val [] (values.val.map (·.val))) ∧
+      res = ((g matches .Ok ()) && checkAxes n.val [] (values.val.map (·.val))) := by
+  obtain ⟨g, hg, -⟩ := SchemaKernelRefinement.check_writer_grid_refines_both_backends grid n
+  cases g with
+  | Err e => exact ⟨.Err e, false, hg, rfl, rfl⟩
+  | Ok u =>
+    cases u
+    have hp := FormatKernelRefinement.is_permutation_refines_spec values n
+    have hl : (values.val.map (·.val)).length = n.val := by simpa [Slice.length] using len
+    have hchk : PencilSpec.Algorithm.Io.IoFormat.isPermutationImpl n.val (values.val.map (·.val)) =
+        checkAxes n.val [] (values.val.map (·.val)) := by
+      unfold PencilSpec.Algorithm.Io.IoFormat.isPermutationImpl
+      simp [hl, bound]
+    rw [hchk] at hp
+    exact ⟨.Ok (), checkAxes n.val [] (values.val.map (·.val)), hg, ⟨hp, rfl⟩, rfl⟩
 
 /-! ## Leaf metadata acceptance -/
 
@@ -522,17 +842,20 @@ private theorem bytes_fit_iff (ec : Option Std.U64) (L : List ℕ) (w : ℕ)
 
 /-- `metadata_acceptance` under the catalog's byte rule (`ShapeRule::Bytes`, version-only
 expectations, so the shape comparisons hold): `shape_bytes_fit` of the zero-first element count and
-the scalar width, `valid_shape`, `check_writer_grid` and `is_permutation` on the spatial rank.
-`ValidLeafMetadata` holds exactly when they all accept and the version, marker, scalar, rank,
-extra-attribute, native-shape and datatype conditions of the other leaf stages hold. -/
+the scalar width, `combined_rank_in_range` of the global and extra ranks, `valid_shape`,
+`check_writer_grid` and `is_permutation` on the spatial rank. `ValidLeafMetadata` holds exactly
+when they all accept and the version, marker, scalar, extra-attribute (validated before
+`metadata_acceptance` in `finish_schema_shapes`), native-shape and datatype conditions hold. -/
 theorem ValidLeafMetadata_final (m : Metadata) (global extra grid perm : Slice Std.U64)
     (width : Std.U64)
     (hg : m.global = global.val.map (·.val)) (he : m.extra = extra.val.map (·.val))
     (hgr : m.grid = grid.val.map (·.val)) (hp : m.permutation = perm.val.map (·.val))
     (hw : m.width = width.val) :
-    ∃ ec bf vs g p,
+    ∃ ec bf rk vs g p,
       FormatKernel.element_count_u64_two global extra = ok ec ∧
       shape_bytes_fit ec true width = ok bf ∧
+      SchemaKernel.combined_rank_in_range (UScalar.cast .U64 global.len)
+        (UScalar.cast .U64 extra.len) = ok rk ∧
       FormatKernel.valid_shape global = ok vs ∧
       SchemaKernel.check_writer_grid grid global.len = ok g ∧
       FormatKernel.is_permutation perm global.len = ok p ∧
@@ -540,21 +863,25 @@ theorem ValidLeafMetadata_final (m : Metadata) (global extra grid perm : Slice S
         (m.version = 4 ∧ m.committed = true ∧
           PencilSpec.Algorithm.Io.IoFormat.scalarStatusImpl .parallelHdf5 m.typ m.width =
             .supported ∧
-          m.global.length + m.extra.length ≤ 1024 ∧
           m.extraAttribute = !m.extra.isEmpty ∧ m.nativeShape = (m.global ++ m.extra).reverse ∧
           m.typeMatches = true) ∧
-        (bf && vs && (g matches .Ok ()) && p) = true) := by
+        (bf && rk && vs && (g matches .Ok ()) && p) = true) := by
   have hmax : U64.max = 2 ^ 64 - 1 := u64_max_eq
   obtain ⟨-, ec, hec, -, hzf⟩ := FormatKernelRefinement.element_count_u64_two_refines_spec global extra
+  obtain ⟨-, hrk, -⟩ := SchemaKernelRefinement.combined_rank_in_range_iff
+    (UScalar.cast .U64 global.len) (UScalar.cast .U64 extra.len)
   obtain ⟨vs, hvs, hvsP⟩ := wp_spec_to_exists (FormatKernelRefinement.valid_shape_spec global)
   obtain ⟨g, hgk, -, -, hgOk⟩ :=
     SchemaKernelRefinement.check_writer_grid_refines_both_backends grid global.len
-  refine ⟨ec, _, vs, g, _, hec, shape_bytes_fit_spec _ _ _, hvs, hgk,
+  refine ⟨ec, _, _, vs, g, _, hec, shape_bytes_fit_spec _ _ _, hrk, hvs, hgk,
     FormatKernelRefinement.is_permutation_refines_spec perm global.len, ?_⟩
   unfold ZeroFirstCheckedProductSpec at hzf
   have hbf := bytes_fit_iff ec ((global.val ++ extra.val).map (fun x : Std.U64 => x.val)) width.val
     hzf
   rw [List.map_append, ← hg, ← he] at hbf
+  have hrk' : decide ((UScalar.cast .U64 global.len).val + (UScalar.cast .U64 extra.len).val ≤ 1024) =
+      decide (m.global.length + m.extra.length ≤ 1024) := by
+    simp [hg, he]
   have hvs' : vs = decide (m.global ≠ [] ∧ m.global.prod < 2 ^ 64) := by
     rw [hg]
     cases vs
@@ -593,7 +920,7 @@ theorem ValidLeafMetadata_final (m : Metadata) (global extra grid perm : Slice S
         using h2, hpos.mpr h3, (hz h3).mpr h4⟩
       cases this
   have hn : (Slice.len global).val = m.global.length := by simp [hg]
-  rw [hbf, hvs', hg', hn, ← hp]
+  rw [hbf, hrk', hvs', hg', hn, ← hp]
   unfold ValidLeafMetadata
   rw [hw]
   simp only [Bool.and_eq_true, decide_eq_true_eq]
