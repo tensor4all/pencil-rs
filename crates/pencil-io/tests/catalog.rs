@@ -598,6 +598,13 @@ fn catalog_integration() {
             let v = u64_at(b, 64) + 8;
             b[64..72].copy_from_slice(&v.to_le_bytes());
         }),
+        // A declared length beyond the exact one, with a matching offset and file size.
+        ("long-header.pio", "header bounds", &|b| {
+            let v = u64_at(b, 16) + 8;
+            b[16..24].copy_from_slice(&v.to_le_bytes());
+            b[64..72].copy_from_slice(&v.to_le_bytes());
+            b.extend_from_slice(&[0; 8]);
+        }),
         ("truncated-header-bad-type.pio", "header bounds", &|b| {
             b.truncate(V1_PREFIX_BYTES);
             b[40..48].copy_from_slice(&999u64.to_le_bytes());
