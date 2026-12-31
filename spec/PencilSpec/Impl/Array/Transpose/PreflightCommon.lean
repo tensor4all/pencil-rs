@@ -24,7 +24,7 @@ open Transpose.PreflightCounts
 def sub (s : Slice AxisRange) (a b : ℕ) : Slice AxisRange :=
   Slice.from (s.val.slice a b) (le_trans (s.val.slice_length_le a b) (slice_len_le_max s))
 
-private lemma range_index_eq (s : Slice AxisRange) (a b : Std.Usize) (hab : a.val ≤ b.val)
+lemma range_index_eq (s : Slice AxisRange) (a b : Std.Usize) (hab : a.val ≤ b.val)
     (hb : b.val ≤ s.length) :
     core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice AxisRange) s
       { start := a, «end» := b } = ok (sub s a.val b.val) := by
