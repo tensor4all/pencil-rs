@@ -481,4 +481,17 @@ def valid_hdf5_path_bytes (path : Slice Std.U8) : Result Bool := do
       else valid_hdf5_components path
     else ok false
 
+/-- [hdf5_control_kernel::MAX_SESSION_DESCRIPTOR_BYTES]
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 164:0-164:58
+    Visibility: public -/
+@[global_simps, irreducible]
+def MAX_SESSION_DESCRIPTOR_BYTES : Result Std.Usize := 64#usize * 1024#usize
+
+/-- [hdf5_control_kernel::session_descriptor_within_bound]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 167:0-169:1
+    Visibility: public -/
+def session_descriptor_within_bound (len : Std.Usize) : Result Bool := do
+  let i ← MAX_SESSION_DESCRIPTOR_BYTES
+  ok (len <= i)
+
 end PencilSpec.Impl.Hdf5ControlKernel

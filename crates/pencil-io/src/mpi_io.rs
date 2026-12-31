@@ -11,8 +11,8 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
 use crate::mpi_protocol_kernel::{
-    self, AllgatherLimitError, MpiProtocolKernelError, PrimaryDescriptorError, V1HeaderCheckError,
-    V1PrefixFields, write_u64_le,
+    self, AllgatherLimitError, MpiProtocolKernelError, PreparationLocal, PreparationOutcome,
+    PrimaryDescriptorError, V1HeaderCheckError, V1PrefixFields, write_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
@@ -306,7 +306,7 @@ where
 }
 
 /// Agrees optional controls, decomposition, and constructs the MPI_Info guard.
-fn prepare_mpi_options<const N: usize, const M: usize>(
+pub(crate) fn prepare_mpi_options<const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
     pencil: &Pencil<N, M>,
     options: Option<&MpiIoOptions>,
@@ -1242,19 +1242,27 @@ pub(crate) fn agree_mpi_preparation_with<C: CommunicatorCollectives>(
     priority_what: &'static str,
     phase: &'static str,
 ) -> Result<(), IoError> {
-    let state = match local_error {
-        None => 0,
-        Some(IoError::SizeLimit { what }) if *what == priority_what => 2,
-        Some(_) => 1,
+    let local = match local_error {
+        None => PreparationLocal::Ok,
+        Some(IoError::SizeLimit { what }) if *what == priority_what => {
+            PreparationLocal::PriorityLimit
+        }
+        Some(_) => PreparationLocal::OtherError,
     };
+    let state = mpi_protocol_kernel::preparation_state_word(local);
     let mut global = 0;
-    comm.all_reduce_into(&state, &mut global, SystemOperation::max());
-    match global {
-        0 => Ok(()),
-        2 => Err(IoError::SizeLimit {
+    agreement_all_reduce(
+        comm,
+        std::slice::from_ref(&state),
+        std::slice::from_mut(&mut global),
+        SystemOperation::max(),
+    );
+    match mpi_protocol_kernel::preparation_outcome(global) {
+        PreparationOutcome::Ok => Ok(()),
+        PreparationOutcome::PriorityLimit => Err(IoError::SizeLimit {
             what: priority_what,
         }),
-        _ => Err(IoError::CollectivePrecondition { phase }),
+        PreparationOutcome::Precondition => Err(IoError::CollectivePrecondition { phase }),
     }
 }
 
