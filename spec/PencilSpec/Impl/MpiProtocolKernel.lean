@@ -2586,4 +2586,318 @@ def first_incompatible
   := do
   first_incompatible_loop MemberCompatibilityInst members count 0#usize
 
+/-- [mpi_protocol_kernel::put_usize_words]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1477:4-1480:5 -/
+@[rust_loop_body]
+def put_usize_words_loop.body
+  (pos : Std.Usize) (values : Slice Std.Usize) (start : Std.Usize)
+  (len : Std.Usize) (bytes : Slice Std.U8) (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × Std.Usize) (Slice Std.U8))
+  := do
+  if i < len
+  then
+    let i1 ← 8#usize * i
+    let i2 ← pos + i1
+    let i3 ← start + i
+    let i4 ← Slice.index_usize values i3
+    let i5 ← lift (UScalar.cast .U64 i4)
+    let bytes1 ← put_word_at bytes i2 i5
+    let i6 ← i + 1#usize
+    ok (cont (bytes1, i6))
+  else ok (done bytes)
+
+/-- [mpi_protocol_kernel::put_usize_words]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1477:4-1480:5 -/
+@[rust_loop]
+def put_usize_words_loop
+  (bytes : Slice Std.U8) (pos : Std.Usize) (values : Slice Std.Usize)
+  (start : Std.Usize) (len : Std.Usize) (i : Std.Usize) :
+  Result (Slice Std.U8)
+  := do
+  loop
+    (fun (bytes1, i1) => put_usize_words_loop.body pos values start len bytes1
+      i1)
+    (bytes, i)
+
+/-- [mpi_protocol_kernel::put_usize_words]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1475:0-1481:1 -/
+@[reducible]
+def put_usize_words
+  (bytes : Slice Std.U8) (pos : Std.Usize) (values : Slice Std.Usize)
+  (start : Std.Usize) (len : Std.Usize) :
+  Result (Slice Std.U8)
+  := do
+  put_usize_words_loop bytes pos values start len 0#usize
+
+/-- [mpi_protocol_kernel::chunked_axis_range]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1494:4-1501:1 -/
+@[rust_loop_body]
+def chunked_axis_range_loop.body
+  (global : Slice Std.Usize) (decomp : Slice Std.Usize)
+  (parts : Slice Std.Usize) (base : Std.Usize) (axis : Std.Usize)
+  (j : Std.Usize) :
+  Result (ControlFlow Std.Usize (Std.Usize × Std.Usize))
+  := do
+  let i := Slice.len decomp
+  if j < i
+  then
+    let i1 ← Slice.index_usize decomp j
+    if i1 = axis
+    then
+      let i2 ← 2#usize * j
+      let i3 ← base + i2
+      let i4 ← Slice.index_usize parts i3
+      let i5 ← base + i2
+      let i6 ← i5 + 1#usize
+      let i7 ← Slice.index_usize parts i6
+      ok (done (i4, i7))
+    else let j1 ← j + 1#usize
+         ok (cont j1)
+  else let i1 ← Slice.index_usize global axis
+       ok (done (0#usize, i1))
+
+/-- [mpi_protocol_kernel::chunked_axis_range]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1494:4-1501:1 -/
+@[rust_loop]
+def chunked_axis_range_loop
+  (global : Slice Std.Usize) (decomp : Slice Std.Usize)
+  (parts : Slice Std.Usize) (base : Std.Usize) (axis : Std.Usize)
+  (j : Std.Usize) :
+  Result (Std.Usize × Std.Usize)
+  := do
+  loop
+    (fun j1 => chunked_axis_range_loop.body global decomp parts base axis j1)
+    j
+
+/-- [mpi_protocol_kernel::chunked_axis_range]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1486:0-1501:1 -/
+@[reducible]
+def chunked_axis_range
+  (global : Slice Std.Usize) (decomp : Slice Std.Usize)
+  (parts : Slice Std.Usize) (base : Std.Usize) (axis : Std.Usize) :
+  Result (Std.Usize × Std.Usize)
+  := do
+  chunked_axis_range_loop global decomp parts base axis 0#usize
+
+/-- [mpi_protocol_kernel::chunked_rank_ranges]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1519:4-1531:1 -/
+@[rust_loop_body]
+def chunked_rank_ranges_loop.body
+  (pos : Std.Usize) (global : Slice Std.Usize) (decomp : Slice Std.Usize)
+  (parts : Slice Std.Usize) (base : Std.Usize) (bytes : Slice Std.U8)
+  (count : Std.Usize) (axis : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × Std.Usize × Std.Usize) ((Option
+    Std.Usize) × (Slice Std.U8)))
+  := do
+  let i := Slice.len global
+  if axis < i
+  then
+    let (start, «end») ← chunked_axis_range global decomp parts base axis
+    let i1 ← 16#usize * axis
+    let i2 ← pos + i1
+    let i3 ← lift (UScalar.cast .U64 start)
+    let bytes1 ← put_word_at bytes i2 i3
+    let i4 ← pos + i1
+    let i5 ← i4 + 8#usize
+    let i6 ← lift (UScalar.cast .U64 «end»)
+    let bytes2 ← put_word_at bytes1 i5 i6
+    let len ← lift (core.num.Usize.saturating_sub «end» start)
+    let o ← lift (Usize.checked_mul count len)
+    match o with
+    | none => ok (done (none, bytes2))
+    | some count1 =>
+      let axis1 ← axis + 1#usize
+      ok (cont (bytes2, count1, axis1))
+  else ok (done (some count, bytes))
+
+/-- [mpi_protocol_kernel::chunked_rank_ranges]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1519:4-1531:1 -/
+@[rust_loop]
+def chunked_rank_ranges_loop
+  (bytes : Slice Std.U8) (pos : Std.Usize) (global : Slice Std.Usize)
+  (decomp : Slice Std.Usize) (parts : Slice Std.Usize) (base : Std.Usize)
+  (count : Std.Usize) (axis : Std.Usize) :
+  Result ((Option Std.Usize) × (Slice Std.U8))
+  := do
+  loop
+    (fun (bytes1, count1, axis1) => chunked_rank_ranges_loop.body pos global
+      decomp parts base bytes1 count1 axis1)
+    (bytes, count, axis)
+
+/-- [mpi_protocol_kernel::chunked_rank_ranges]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1508:0-1531:1 -/
+@[reducible]
+def chunked_rank_ranges
+  (bytes : Slice Std.U8) (pos : Std.Usize) (global : Slice Std.Usize)
+  (decomp : Slice Std.Usize) (parts : Slice Std.Usize) (base : Std.Usize)
+  (extra_elements : Std.Usize) :
+  Result ((Option Std.Usize) × (Slice Std.U8))
+  := do
+  chunked_rank_ranges_loop bytes pos global decomp parts base extra_elements
+    0#usize
+
+/-- [mpi_protocol_kernel::chunked_rank_records]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-1586:1 -/
+@[rust_loop_body]
+def chunked_rank_records_loop.body
+  (global : Slice Std.Usize) (decomp : Slice Std.Usize)
+  (coords : Slice Std.Usize) (parts : Slice Std.Usize)
+  (extra_elements : Std.Usize) (width : Std.Usize) (m : Std.Usize)
+  (bytes : Slice Std.U8) (counts : Slice Std.Usize) (offsets : Slice Std.Usize)
+  (pos : Std.Usize) (offset : Std.Usize) (rank : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × (Slice Std.Usize) × (Slice Std.Usize)
+    × Std.Usize × Std.Usize × Std.Usize) ((Option Std.Usize) × (Slice
+    Std.U8) × (Slice Std.Usize) × (Slice Std.Usize)))
+  := do
+  let i := Slice.len counts
+  if rank < i
+  then
+    let i1 ← rank * m
+    let bytes1 ← put_usize_words bytes pos coords i1 m
+    let i2 ← 8#usize * m
+    let pos1 ← pos + i2
+    let i3 ← 2#usize * rank
+    let i4 ← i3 * m
+    let (o, bytes2) ←
+      chunked_rank_ranges bytes1 pos1 global decomp parts i4 extra_elements
+    match o with
+    | none => ok (done (none, bytes2, counts, offsets))
+    | some count =>
+      let i5 := Slice.len global
+      let i6 ← 16#usize * i5
+      let pos2 ← pos1 + i6
+      let i7 ← lift (UScalar.cast .U64 count)
+      let bytes3 ← put_word_at bytes2 pos2 i7
+      let i8 ← pos2 + 8#usize
+      let i9 ← lift (UScalar.cast .U64 offset)
+      let bytes4 ← put_word_at bytes3 i8 i9
+      let pos3 ← pos2 + 16#usize
+      let (_, index_mut_back) ← Slice.index_mut_usize counts rank
+      let (_, index_mut_back1) ← Slice.index_mut_usize offsets rank
+      let r ← chunked_rank_step offset count width
+      match r with
+      | core.result.Result.Ok next =>
+        let rank1 ← rank + 1#usize
+        let s := index_mut_back1 offset
+        let s1 := index_mut_back count
+        ok (cont (bytes4, s1, s, pos3, next, rank1))
+      | core.result.Result.Err _ =>
+        let offsets1 := index_mut_back1 offset
+        let counts1 := index_mut_back count
+        ok (done (none, bytes4, counts1, offsets1))
+  else ok (done (some offset, bytes, counts, offsets))
+
+/-- [mpi_protocol_kernel::chunked_rank_records]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-1586:1 -/
+@[rust_loop]
+def chunked_rank_records_loop
+  (bytes : Slice Std.U8) (global : Slice Std.Usize) (decomp : Slice Std.Usize)
+  (coords : Slice Std.Usize) (parts : Slice Std.Usize)
+  (extra_elements : Std.Usize) (width : Std.Usize) (counts : Slice Std.Usize)
+  (offsets : Slice Std.Usize) (m : Std.Usize) (pos : Std.Usize)
+  (offset : Std.Usize) (rank : Std.Usize) :
+  Result ((Option Std.Usize) × (Slice Std.U8) × (Slice Std.Usize) × (Slice
+    Std.Usize))
+  := do
+  loop
+    (fun (bytes1, counts1, offsets1, pos1, offset1, rank1) =>
+      chunked_rank_records_loop.body global decomp coords parts extra_elements
+      width m bytes1 counts1 offsets1 pos1 offset1 rank1)
+    (bytes, counts, offsets, pos, offset, rank)
+
+/-- [mpi_protocol_kernel::chunked_rank_records]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1541:0-1586:1 -/
+def chunked_rank_records
+  (bytes : Slice Std.U8) (pos : Std.Usize) (global : Slice Std.Usize)
+  (decomp : Slice Std.Usize) (coords : Slice Std.Usize)
+  (parts : Slice Std.Usize) (extra_elements : Std.Usize) (width : Std.Usize)
+  (header_len : Std.Usize) (counts : Slice Std.Usize)
+  (offsets : Slice Std.Usize) :
+  Result ((Option Std.Usize) × (Slice Std.U8) × (Slice Std.Usize) × (Slice
+    Std.Usize))
+  := do
+  let m := Slice.len decomp
+  chunked_rank_records_loop bytes global decomp coords parts extra_elements
+    width counts offsets m pos header_len 0#usize
+
+/-- [mpi_protocol_kernel::chunked_header_table]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1598:0-1656:1
+    Visibility: public -/
+def chunked_header_table
+  (bytes : Slice Std.U8) (type_code : Std.U64) (width : Std.Usize)
+  (global : Slice Std.Usize) (extra : Slice Std.Usize) (grid : Slice Std.Usize)
+  (decomp : Slice Std.Usize) (perm : Slice Std.Usize)
+  (coords : Slice Std.Usize) (parts : Slice Std.Usize) («end» : Std.Usize)
+  (counts : Slice Std.Usize) (offsets : Slice Std.Usize) :
+  Result ((core.result.Result Unit MpiProtocolKernelError) × (Slice Std.U8) ×
+    (Slice Std.Usize) × (Slice Std.Usize))
+  := do
+  let n := Slice.len global
+  let e := Slice.len extra
+  let m := Slice.len grid
+  let header_len := Slice.len bytes
+  let i ← lift (core.num.U64.from_le_bytes CHUNKED_MAGIC)
+  let bytes1 ← put_word_at bytes 0#usize i
+  let bytes2 ← put_word_at bytes1 8#usize CHUNKED_VERSION
+  let i1 ← lift (UScalar.cast .U64 header_len)
+  let bytes3 ← put_word_at bytes2 16#usize i1
+  let i2 ← lift (UScalar.cast .U64 «end»)
+  let bytes4 ← put_word_at bytes3 24#usize i2
+  let bytes5 ← put_word_at bytes4 32#usize type_code
+  let i3 ← lift (UScalar.cast .U64 width)
+  let bytes6 ← put_word_at bytes5 40#usize i3
+  let i4 ← lift (UScalar.cast .U64 n)
+  let bytes7 ← put_word_at bytes6 48#usize i4
+  let i5 ← lift (UScalar.cast .U64 e)
+  let bytes8 ← put_word_at bytes7 56#usize i5
+  let i6 ← lift (UScalar.cast .U64 m)
+  let bytes9 ← put_word_at bytes8 64#usize i6
+  let i7 := Slice.len counts
+  let i8 ← lift (UScalar.cast .U64 i7)
+  let bytes10 ← put_word_at bytes9 72#usize i8
+  let bytes11 ← put_word_at bytes10 80#usize 1#u64
+  let bytes12 ← put_word_at bytes11 88#usize 0#u64
+  let bytes13 ← put_usize_words bytes12 96#usize global 0#usize n
+  let i9 ← 8#usize * n
+  let i10 ← 96#usize + i9
+  let bytes14 ← put_usize_words bytes13 i10 extra 0#usize e
+  let i11 ← n + e
+  let i12 ← 8#usize * i11
+  let i13 ← 96#usize + i12
+  let bytes15 ← put_usize_words bytes14 i13 grid 0#usize m
+  let i14 ← i11 + m
+  let i15 ← 8#usize * i14
+  let i16 ← 96#usize + i15
+  let bytes16 ← put_usize_words bytes15 i16 decomp 0#usize m
+  let i17 ← 2#usize * m
+  let i18 ← i11 + i17
+  let i19 ← 8#usize * i18
+  let i20 ← 96#usize + i19
+  let bytes17 ← put_usize_words bytes16 i20 perm 0#usize n
+  let o ← product_zero_first_usize extra
+  match o with
+  | none =>
+    ok (core.result.Result.Err MpiProtocolKernelError.InvalidChunkedMetadata,
+      bytes17, counts, offsets)
+  | some elements =>
+    let i21 ← 2#usize * n
+    let i22 ← i21 + e
+    let i23 ← i22 + i17
+    let i24 ← 8#usize * i23
+    let i25 ← 96#usize + i24
+    let (o1, bytes18, counts1, offsets1) ←
+      chunked_rank_records bytes17 i25 global decomp coords parts elements
+        width header_len counts offsets
+    match o1 with
+    | none =>
+      ok (core.result.Result.Err MpiProtocolKernelError.InvalidChunkedMetadata,
+        bytes18, counts1, offsets1)
+    | some last =>
+      if last != «end»
+      then
+        ok (core.result.Result.Err
+          MpiProtocolKernelError.InvalidChunkedMetadata, bytes18, counts1,
+          offsets1)
+      else ok (core.result.Result.Ok (), bytes18, counts1, offsets1)
+
 end PencilSpec.Impl.MpiProtocolKernel

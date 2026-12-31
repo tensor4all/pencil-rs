@@ -10,8 +10,8 @@ use crate::mpi_io::{
     root_read_broadcast, sync_agreed, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, StoredScalarStatus,
-    chunked_header_geometry, chunked_parse_ranks, chunked_parse_scalar_header, chunked_rank_step,
+    CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, StoredScalarStatus, chunked_header_geometry,
+    chunked_header_table, chunked_parse_ranks, chunked_parse_scalar_header,
     chunked_validate_prefix,
 };
 use crate::options::{InfoGuard, agree_options};
@@ -34,13 +34,6 @@ fn put_all(b: &mut Vec<u8>, xs: impl IntoIterator<Item = usize>) {
 fn word(b: &[u8], i: usize) -> Result<usize, IoError> {
     let v = crate::mpi_protocol_kernel::read_u64_le(b, i * 8).ok_or_else(invalid)?;
     usize::try_from(v).map_err(|_| invalid())
-}
-fn product(v: &[usize]) -> Result<usize, IoError> {
-    if v.contains(&0) {
-        return Ok(0);
-    }
-    v.iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b).ok_or_else(invalid))
 }
 fn prepared<T>(c: &CartesianCommunicator, r: Result<T, IoError>) -> Result<T, IoError> {
     agree_local(c, r, "chunked preparation")
@@ -69,7 +62,7 @@ fn header(
     decomp: &[usize],
     perm: &[usize],
 ) -> Result<Header, IoError> {
-    let (n, e, m, ranks) = (global.len(), extra.len(), grid.len(), c.size() as usize);
+    let (m, ranks) = (grid.len(), c.size() as usize);
     let geometry = chunked_header_geometry(global, extra, grid, decomp, perm, ranks, typ.width())
         .map_err(|_| invalid())?;
     let (len, end) = (geometry.header_len, geometry.end);
@@ -82,60 +75,41 @@ fn header(
     {
         return Err(invalid());
     }
-    let mut b = try_vec_cap(len)?;
-    b.extend_from_slice(&CHUNKED_MAGIC);
-    put_all(
-        &mut b,
-        [
-            CHUNKED_VERSION as usize,
-            len,
-            end,
-            typ.code() as usize,
-            typ.width(),
-            n,
-            e,
-            m,
-            ranks,
-            1,
-            0,
-        ],
-    );
-    put_all(
-        &mut b,
-        [global, extra, grid, decomp, perm]
-            .into_iter()
-            .flatten()
-            .copied(),
-    );
-    let mut offsets = Vec::new();
-    let mut counts = Vec::new();
-    offsets.try_reserve_exact(ranks).map_err(|_| invalid())?;
-    counts.try_reserve_exact(ranks).map_err(|_| invalid())?;
-    let mut offset = len;
+    let mut b = try_vec_zeroed(len)?;
+    let scratch = |len: usize| try_vec_zeroed::<usize>(len).map_err(|_| invalid());
+    let (mut counts, mut offsets) = (scratch(ranks)?, scratch(ranks)?);
+    let mut table = scratch(3 * ranks * m)?;
+    let (coords, parts) = table.split_at_mut(ranks * m);
     for rank in 0..c.size() {
-        let coords = c.rank_to_coordinates(rank);
-        if coords.len() != m {
+        let rank_coords = c.rank_to_coordinates(rank);
+        if rank_coords.len() != m {
             return Err(invalid());
         }
-        put_all(&mut b, coords.iter().map(|&x| x as usize));
-        let mut count = product(extra)?;
-        for (axis, &g) in global.iter().enumerate() {
-            let range = if let Some(j) = decomp.iter().position(|&a| a == axis) {
-                partition_range(g, grid[j], coords[j] as usize).map_err(|_| invalid())?
-            } else {
-                0..g
-            };
-            put_all(&mut b, [range.start, range.end]);
-            count = count.checked_mul(range.len()).ok_or_else(invalid)?;
+        for (j, &x) in rank_coords.iter().enumerate() {
+            let k = rank as usize * m + j;
+            let range =
+                partition_range(global[decomp[j]], grid[j], x as usize).map_err(|_| invalid())?;
+            coords[k] = x as usize;
+            parts[2 * k] = range.start;
+            parts[2 * k + 1] = range.end;
         }
-        put_all(&mut b, [count, offset]);
-        counts.push(count);
-        offsets.push(offset);
-        offset = chunked_rank_step(offset, count, typ.width()).map_err(|_| invalid())?;
     }
-    if offset != end || b.len() != len {
-        return Err(invalid());
-    }
+    chunked_header_table(
+        &mut b,
+        typ.code(),
+        typ.width(),
+        global,
+        extra,
+        grid,
+        decomp,
+        perm,
+        coords,
+        parts,
+        end,
+        &mut counts,
+        &mut offsets,
+    )
+    .map_err(|_| invalid())?;
     let mut provenance = Vec::new();
     put_all(&mut provenance, grid.iter().chain(perm).copied());
     Ok(Header {

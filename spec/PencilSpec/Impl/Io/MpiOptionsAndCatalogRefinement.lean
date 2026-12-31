@@ -570,7 +570,7 @@ theorem le64_to_le_bytes (v : Std.U64) :
     (core.num.U64.to_le_bytes v).val.map (fun b => UInt8.ofNat b.val) = le64 v.val := by
   rw [le64_of_bytes _ (by simp), to_le_bytes_leValue]
 
-private theorem toBytes_take (s : Slice Std.U8) (n : ℕ) :
+theorem toBytes_take (s : Slice Std.U8) (n : ℕ) :
     (toBytes s).take n = (s.val.take n).map fun b => UInt8.ofNat b.val := by
   simp [toBytes, List.map_take]
 
@@ -581,7 +581,7 @@ private theorem fits_of_prefix (cur : Slice Std.U8) (o : ℕ) (P S T : Bytes)
   simp only [List.length_append, List.length_take, toBytes_length] at this
   omega
 
-private theorem take_setSlice {α : Type} (l s : List α) (i n : ℕ) (hn : s.length = n)
+theorem take_setSlice {α : Type} (l s : List α) (i n : ℕ) (hn : s.length = n)
     (h : i + n ≤ l.length) : (l.setSlice! i s).take (i + n) = l.take i ++ s := by
   subst hn
   have hm : min s.length (l.length - i) = s.length := min_eq_left (by omega)
@@ -601,7 +601,7 @@ private theorem range_index_mut_ok (out : Slice Std.U8) (o e : Std.Usize) (h1 : 
   rw [ite_eq_left (by scalar_tac)]
   exact ⟨_, _, rfl, by simp, fun _ => by simp⟩
 
-private theorem put_word_at_spec (out : Slice Std.U8) (o : Std.Usize) (v : Std.U64)
+theorem put_word_at_spec (out : Slice Std.U8) (o : Std.Usize) (v : Std.U64)
     (h : o.val + 8 ≤ out.length) :
     ∃ out', put_word_at out o v = ok out' ∧
       out'.val = out.val.setSlice! o.val (core.num.U64.to_le_bytes v).val := by

@@ -314,6 +314,8 @@ fn new_options_and_raw_contracts() {
     let world = universe.world();
     let directory = owned_temp_dir(&world, "pencil-io-new-options");
     let n = world.size() as usize;
+    // Raw reads first, so the first decode of each scalar type is a raw read.
+    all_raw_scalars(&world, &directory);
 
     // Old writer + new option-bearing reader, including a permuted reader layout.
     let path = directory.join("native.pio");
