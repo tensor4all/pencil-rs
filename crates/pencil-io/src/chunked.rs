@@ -10,9 +10,9 @@ use crate::mpi_io::{
     root_read_broadcast, sync_agreed, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, StoredScalarStatus, chunked_header_geometry,
-    chunked_header_table, chunked_parse_ranks, chunked_parse_scalar_header,
-    chunked_validate_prefix,
+    CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, ChunkedRanks, StoredScalarStatus,
+    chunked_header_geometry, chunked_header_table, chunked_parse_ranks,
+    chunked_parse_scalar_header, chunked_validate_prefix,
 };
 use crate::options::{InfoGuard, agree_options};
 use crate::{DatasetInfo, IoElement, IoError, MpiIoMode, MpiIoOptions, ScalarType, ffi};
@@ -46,11 +46,39 @@ fn entry(c: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
 
 struct Header {
     bytes: Vec<u8>,
-    // The calling rank's payload count and offset; the full table stays in `header()`.
+    // The calling rank's payload count and offset; per-rank scratch never outlives one rank.
     count: usize,
     offset: usize,
     end: usize,
     info: DatasetInfo,
+}
+struct MpiChunkedRanks<'a> {
+    comm: &'a CartesianCommunicator,
+    global: &'a [usize],
+    grid: &'a [usize],
+    decomp: &'a [usize],
+    coords: Vec<i32>,
+}
+impl ChunkedRanks for MpiChunkedRanks<'_> {
+    fn load_rank(&mut self, rank: usize) -> bool {
+        // Drop the previous rank's coordinates before allocating the next rank's.
+        self.coords = Vec::new();
+        self.coords = self.comm.rank_to_coordinates(rank as i32);
+        self.coords.len() == self.grid.len() && self.coords.iter().all(|&x| x >= 0)
+    }
+    fn coord(&self, grid_axis: usize) -> usize {
+        self.coords[grid_axis] as usize
+    }
+    fn part(&self, grid_axis: usize) -> Option<(usize, usize)> {
+        let coord = usize::try_from(self.coords[grid_axis]).ok()?;
+        let range = partition_range(
+            self.global[self.decomp[grid_axis]],
+            self.grid[grid_axis],
+            coord,
+        )
+        .ok()?;
+        Some((range.start, range.end))
+    }
 }
 // Reconstructing the unique canonical table validates *every* rank, including
 // empty ranks. Exact offsets imply header exclusion, no gaps/overlap and coverage.
@@ -67,36 +95,27 @@ fn header(
     let geometry = chunked_header_geometry(global, extra, grid, decomp, perm, ranks, typ.width())
         .map_err(|_| invalid())?;
     let (len, end) = (geometry.header_len, geometry.end);
-    let layout = c.get_layout();
-    if layout
-        .dims
-        .iter()
-        .map(|&x| x as usize)
-        .ne(grid.iter().copied())
     {
-        return Err(invalid());
-    }
-    let mut b = try_vec_zeroed(len)?;
-    // Within `len / 8` words: `m <= global.len()` once the geometry is accepted.
-    let mut table = try_vec_zeroed::<usize>(ranks * (2 + 3 * m)).map_err(|_| invalid())?;
-    let (counts, rest) = table.split_at_mut(ranks);
-    let (offsets, rest) = rest.split_at_mut(ranks);
-    let (coords, parts) = rest.split_at_mut(ranks * m);
-    for rank in 0..c.size() {
-        let rank_coords = c.rank_to_coordinates(rank);
-        if rank_coords.len() != m {
+        let layout = c.get_layout();
+        if layout
+            .dims
+            .iter()
+            .map(|&x| x as usize)
+            .ne(grid.iter().copied())
+        {
             return Err(invalid());
         }
-        for (j, &x) in rank_coords.iter().enumerate() {
-            let k = rank as usize * m + j;
-            let range =
-                partition_range(global[decomp[j]], grid[j], x as usize).map_err(|_| invalid())?;
-            coords[k] = x as usize;
-            parts[2 * k] = range.start;
-            parts[2 * k + 1] = range.end;
-        }
     }
-    chunked_header_table(
+    let mut b = try_vec_zeroed(len)?;
+    let mut source = MpiChunkedRanks {
+        comm: c,
+        global,
+        grid,
+        decomp,
+        coords: Vec::new(),
+    };
+    let my_rank = c.rank() as usize;
+    let rank = chunked_header_table(
         &mut b,
         typ.code(),
         typ.width(),
@@ -105,20 +124,19 @@ fn header(
         grid,
         decomp,
         perm,
-        coords,
-        parts,
+        ranks,
+        my_rank,
         end,
-        counts,
-        offsets,
+        &mut source,
     )
     .map_err(|_| invalid())?;
+    drop(source);
     let mut provenance = Vec::with_capacity(8 * (m + perm.len()));
     put_all(&mut provenance, grid.iter().chain(perm).copied());
-    let rank = c.rank() as usize;
     Ok(Header {
         bytes: b,
-        count: table[rank],
-        offset: table[ranks + rank],
+        count: rank.count,
+        offset: rank.offset,
         end,
         info: DatasetInfo {
             name: None,

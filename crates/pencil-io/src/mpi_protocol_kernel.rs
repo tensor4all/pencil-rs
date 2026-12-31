@@ -1905,57 +1905,87 @@ pub fn v1_catalog_arrays_check(
 }
 
 // Chunked header table (#445, 8c). `chunked.rs::header` validates the layout with
-// `chunked_header_geometry`, takes each rank's coordinates from the communicator and the
-// ranges of its grid axes from `pencil_array::partition_range`, and passes them here.
+// `chunked_header_geometry` and streams each rank's coordinates and `pencil_array::partition_range`
+// bounds through `ChunkedRanks`, keeping only one rank's coordinates live at a time.
 
-/// Writes `values[start..start + len]` as little-endian words from byte `pos`.
-// Callers keep `start + len <= values.len()` and `pos + 8 * len <= bytes.len()`.
-fn put_usize_words(bytes: &mut [u8], pos: usize, values: &[usize], start: usize, len: usize) {
+/// Rank coordinates and decomposed-axis partition ranges for a chunked header.
+pub trait ChunkedRanks {
+    /// Loads `rank`'s coordinates, returning `false` if their count mismatches `grid.len()` or any
+    /// coordinate is negative.
+    fn load_rank(&mut self, rank: usize) -> bool;
+    /// Coordinate `grid_axis` of the currently loaded rank.
+    fn coord(&self, grid_axis: usize) -> usize;
+    /// Partition `(start, end)` of decomposed axis `grid_axis` of the currently loaded rank, or
+    /// `None` if its coordinate is out of range.
+    fn part(&self, grid_axis: usize) -> Option<(usize, usize)>;
+}
+
+/// The calling rank's payload element count and byte offset from [`chunked_header_table`].
+pub struct ChunkedHeaderRank {
+    pub count: usize,
+    pub offset: usize,
+}
+
+/// Writes `values` as little-endian words from byte `pos`.
+// Callers keep `pos + 8 * values.len() <= bytes.len()`.
+fn put_usize_words(bytes: &mut [u8], pos: usize, values: &[usize]) {
     let mut i = 0;
-    while i < len {
-        put_word_at(bytes, pos + 8 * i, values[start + i] as u64);
+    while i < values.len() {
+        put_word_at(bytes, pos + 8 * i, values[i] as u64);
         i += 1;
     }
 }
 
-/// The range of spatial `axis` on one rank: `parts[base + 2 * j]..parts[base + 2 * j + 1]` for
-/// the first grid axis `j` with `decomp[j] == axis`, or the whole axis.
-// Callers keep `axis < global.len()` and `base + 2 * decomp.len() <= parts.len()`.
-fn chunked_axis_range(
+/// Writes the `m` coordinates of the currently loaded rank as little-endian words from byte `pos`.
+// Callers keep `pos + 8 * m <= bytes.len()`.
+fn put_rank_coords<R: ChunkedRanks>(bytes: &mut [u8], pos: usize, source: &R, m: usize) {
+    let mut j = 0;
+    while j < m {
+        put_word_at(bytes, pos + 8 * j, source.coord(j) as u64);
+        j += 1;
+    }
+}
+
+/// The range of spatial `axis` on the currently loaded rank: `source.part(j)` for the first grid
+/// axis `j` with `decomp[j] == axis`, or the whole axis.
+// Callers keep `axis < global.len()`.
+fn chunked_axis_range<R: ChunkedRanks>(
     global: &[usize],
     decomp: &[usize],
-    parts: &[usize],
-    base: usize,
+    source: &R,
     axis: usize,
-) -> (usize, usize) {
+) -> Option<(usize, usize)> {
     let mut j = 0;
     while j < decomp.len() {
         if decomp[j] == axis {
-            return (parts[base + 2 * j], parts[base + 2 * j + 1]);
+            return source.part(j);
         }
         j += 1;
     }
-    (0, global[axis])
+    Some((0, global[axis]))
 }
 
-/// Writes the `start, end` words of every axis range of one rank from byte `pos` and returns
-/// `extra_elements` times the range lengths, or `None` on an overflow.
-// Callers keep `pos + 16 * global.len() <= bytes.len()` and the `chunked_axis_range` bounds.
+/// Writes the `start, end` words of every axis range of the currently loaded rank from byte `pos`
+/// and returns `extra_elements` times the range lengths, or `None` on an invalid partition or
+/// overflow.
+// Callers keep `pos + 16 * global.len() <= bytes.len()`.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
-fn chunked_rank_ranges(
+fn chunked_rank_ranges<R: ChunkedRanks>(
     bytes: &mut [u8],
     pos: usize,
     global: &[usize],
     decomp: &[usize],
-    parts: &[usize],
-    base: usize,
+    source: &R,
     extra_elements: usize,
 ) -> Option<usize> {
     let mut count = extra_elements;
     let mut axis = 0;
     while axis < global.len() {
-        let (start, end) = chunked_axis_range(global, decomp, parts, base, axis);
+        let (start, end) = match chunked_axis_range(global, decomp, source, axis) {
+            Some(range) => range,
+            None => return None,
+        };
         put_word_at(bytes, pos + 16 * axis, start as u64);
         put_word_at(bytes, pos + 16 * axis + 8, end as u64);
         let len = end.saturating_sub(start);
@@ -1968,43 +1998,39 @@ fn chunked_rank_ranges(
     Some(count)
 }
 
-/// Writes the rank records from byte `pos`: for rank `r` and `m = decomp.len()`, its coordinates
-/// `coords[r * m..(r + 1) * m]`, the ranges built from `parts[2 * r * m..2 * (r + 1) * m]`, its
-/// element count and its payload offset, the first offset being `header_len`. Fills `counts` and
-/// `offsets` and returns the payload end, or `None` on an overflow.
-// Callers keep `pos + 8 * counts.len() * (m + 2 * global.len() + 2) <= bytes.len()`,
-// `coords.len() == counts.len() * m`, `parts.len() == 2 * coords.len()` and
-// `offsets.len() == counts.len()`. Pinned Aeneas does not model `?` on `Option`.
+/// Writes the rank records from byte `pos`: for each rank `r < ranks`, loads rank `r` through
+/// `source`, writes its `m = decomp.len()` coordinates, its axis ranges, its element count and its
+/// payload offset, the first offset being `header_len`. Returns `(payload_end, my_count,
+/// my_offset)` recording `my_rank`'s count and offset, or `None` on an invalid rank/partition or
+/// overflow.
+// Callers keep `pos + 8 * ranks * (m + 2 * global.len() + 2) <= bytes.len()`.
+// Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::too_many_arguments, clippy::question_mark)]
-fn chunked_rank_records(
+fn chunked_rank_records<R: ChunkedRanks>(
     bytes: &mut [u8],
     pos: usize,
     global: &[usize],
     decomp: &[usize],
-    coords: &[usize],
-    parts: &[usize],
+    ranks: usize,
+    my_rank: usize,
     extra_elements: usize,
     width: usize,
     header_len: usize,
-    counts: &mut [usize],
-    offsets: &mut [usize],
-) -> Option<usize> {
+    source: &mut R,
+) -> Option<(usize, usize, usize)> {
     let m = decomp.len();
     let mut pos = pos;
     let mut offset = header_len;
+    let mut my_count = 0;
+    let mut my_offset = 0;
     let mut rank = 0;
-    while rank < counts.len() {
-        put_usize_words(bytes, pos, coords, rank * m, m);
+    while rank < ranks {
+        if !source.load_rank(rank) {
+            return None;
+        }
+        put_rank_coords(bytes, pos, source, m);
         pos += 8 * m;
-        let count = match chunked_rank_ranges(
-            bytes,
-            pos,
-            global,
-            decomp,
-            parts,
-            2 * rank * m,
-            extra_elements,
-        ) {
+        let count = match chunked_rank_ranges(bytes, pos, global, decomp, source, extra_elements) {
             Some(count) => count,
             None => return None,
         };
@@ -2012,28 +2038,29 @@ fn chunked_rank_records(
         put_word_at(bytes, pos, count as u64);
         put_word_at(bytes, pos + 8, offset as u64);
         pos += 16;
-        counts[rank] = count;
-        offsets[rank] = offset;
+        if rank == my_rank {
+            my_count = count;
+            my_offset = offset;
+        }
         offset = match chunked_rank_step(offset, count, width) {
             Ok(next) => next,
             Err(_) => return None,
         };
         rank += 1;
     }
-    Some(offset)
+    Some((offset, my_count, my_offset))
 }
 
 /// Writes a chunked header into `bytes`, which holds exactly its words: magic, version, header
-/// length, payload `end`, `type_code`, `width`, the ranks of `global`, `extra` and `grid`, the
-/// rank count `counts.len()`, the commit word 1 and a reserved 0; then the `global`, `extra`,
-/// `grid`, `decomp` and `perm` words and the rank records of `chunked_rank_records`. Fills
-/// `counts` and `offsets`. An overflow, or a payload that does not end at `end`, is
-/// `InvalidChunkedMetadata`.
+/// length, payload `end`, `type_code`, `width`, the ranks of `global`, `extra` and `grid`,
+/// `ranks`, the commit word 1 and a reserved 0; then the `global`, `extra`, `grid`, `decomp` and
+/// `perm` words and the rank records of `chunked_rank_records`. Returns `my_rank`'s element count
+/// and payload offset. An invalid rank/partition, overflow, or a payload that does not end at
+/// `end` is `InvalidChunkedMetadata`.
 // Callers keep `bytes.len()` the `header_len` of `chunked_header_geometry` for these slices and
-// `counts.len()` ranks, `decomp.len() == grid.len()`, `perm.len() == global.len()` and the
-// `chunked_rank_records` lengths.
+// `ranks`, `decomp.len() == grid.len()`, `perm.len() == global.len()` and `my_rank < ranks`.
 #[allow(clippy::too_many_arguments)]
-pub fn chunked_header_table(
+pub fn chunked_header_table<R: ChunkedRanks>(
     bytes: &mut [u8],
     type_code: u64,
     width: usize,
@@ -2042,12 +2069,11 @@ pub fn chunked_header_table(
     grid: &[usize],
     decomp: &[usize],
     perm: &[usize],
-    coords: &[usize],
-    parts: &[usize],
+    ranks: usize,
+    my_rank: usize,
     end: usize,
-    counts: &mut [usize],
-    offsets: &mut [usize],
-) -> Result<(), MpiProtocolKernelError> {
+    source: &mut R,
+) -> Result<ChunkedHeaderRank, MpiProtocolKernelError> {
     let (n, e, m) = (global.len(), extra.len(), grid.len());
     let header_len = bytes.len();
     put_word_at(bytes, 0, u64::from_le_bytes(CHUNKED_MAGIC));
@@ -2059,36 +2085,35 @@ pub fn chunked_header_table(
     put_word_at(bytes, 48, n as u64);
     put_word_at(bytes, 56, e as u64);
     put_word_at(bytes, 64, m as u64);
-    put_word_at(bytes, 72, counts.len() as u64);
+    put_word_at(bytes, 72, ranks as u64);
     put_word_at(bytes, 80, 1);
     put_word_at(bytes, 88, 0);
-    put_usize_words(bytes, 96, global, 0, n);
-    put_usize_words(bytes, 96 + 8 * n, extra, 0, e);
-    put_usize_words(bytes, 96 + 8 * (n + e), grid, 0, m);
-    put_usize_words(bytes, 96 + 8 * (n + e + m), decomp, 0, m);
-    put_usize_words(bytes, 96 + 8 * (n + e + 2 * m), perm, 0, n);
+    put_usize_words(bytes, 96, global);
+    put_usize_words(bytes, 96 + 8 * n, extra);
+    put_usize_words(bytes, 96 + 8 * (n + e), grid);
+    put_usize_words(bytes, 96 + 8 * (n + e + m), decomp);
+    put_usize_words(bytes, 96 + 8 * (n + e + 2 * m), perm);
     let extra_elements = match product_zero_first_usize(extra) {
         Some(elements) => elements,
         None => return Err(MpiProtocolKernelError::InvalidChunkedMetadata),
     };
-    let last = match chunked_rank_records(
+    let (last, count, offset) = match chunked_rank_records(
         bytes,
         96 + 8 * (2 * n + e + 2 * m),
         global,
         decomp,
-        coords,
-        parts,
+        ranks,
+        my_rank,
         extra_elements,
         width,
         header_len,
-        counts,
-        offsets,
+        source,
     ) {
-        Some(last) => last,
+        Some(result) => result,
         None => return Err(MpiProtocolKernelError::InvalidChunkedMetadata),
     };
     if last != end {
         return Err(MpiProtocolKernelError::InvalidChunkedMetadata);
     }
-    Ok(())
+    Ok(ChunkedHeaderRank { count, offset })
 }
