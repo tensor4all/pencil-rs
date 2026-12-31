@@ -2172,6 +2172,57 @@ fn descriptor_operation_separates_reads_writes_and_options() {
     assert!(!path.exists());
 }
 
+/// A parallel HDF5 collection read is the first decode of each member: `i32` and `i64` members
+/// read back from `write_hdf5_collection` equal their sources.
+#[cfg(feature = "parallel-hdf5")]
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn hdf5_collection_reads_decode_every_member() {
+    fn case<T: crate::IoElement + PartialEq + std::fmt::Debug>(
+        world: &mpi::topology::SimpleCommunicator,
+        path: &Path,
+        value: impl Fn(usize, usize) -> T,
+    ) {
+        let topology = MpiTopology::new(world, [world.size() as usize, 1]).unwrap();
+        let pencil = Pencil::new(topology, [3, 5], [0, 1]).unwrap();
+        let comm = pencil.topology().communicator();
+        let member = |m: usize| {
+            let mut a =
+                PencilArray::from_elem(pencil.clone(), ExtraShape::new([2]).unwrap(), value(0, 0))
+                    .unwrap();
+            for (i, v) in a.as_mut_slice().iter_mut().enumerate() {
+                *v = value(m, i);
+            }
+            a
+        };
+        let sources: Vec<_> = (1..4).map(member).collect();
+        let views: Vec<_> = sources.iter().map(PencilArray::view).collect();
+        crate::write_hdf5_collection(path, comm, &views).unwrap();
+        let mut dest: Vec<_> = (0..3).map(|_| member(0)).collect();
+        let mut dest_views: Vec<_> = dest.iter_mut().map(PencilArray::view_mut).collect();
+        crate::read_hdf5_collection(path, comm, &mut dest_views).unwrap();
+        let equal = dest
+            .iter()
+            .zip(&sources)
+            .all(|(d, s)| d.as_slice() == s.as_slice());
+        assert!(
+            support::all_ranks(world, equal),
+            "collection members differ"
+        );
+    }
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let directory = owned_temp_dir(&world, "pencil-io-hdf5-collection-decode");
+    let rank = world.rank() as usize;
+    case(&world, &directory.join("i32.h5"), |m, i| {
+        (m * 100_000 + rank * 1000 + i) as i32
+    });
+    case(&world, &directory.join("i64.h5"), |m, i| {
+        (m * 100_000 + rank * 1000 + i) as i64
+    });
+    cleanup_owned_temp_dir(&world, &directory);
+}
+
 // #445 11d: direct-entry tests and MPI wire-call checks for the eight
 // collective I/O agreement protocols.
 

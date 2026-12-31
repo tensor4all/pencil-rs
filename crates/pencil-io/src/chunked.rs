@@ -10,9 +10,9 @@ use crate::mpi_io::{
     root_read_broadcast, sync_agreed, write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    CHUNKED_MAGIC, CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, StoredScalarStatus,
-    chunked_header_geometry, chunked_parse_ranks, chunked_parse_scalar_header, chunked_rank_step,
-    chunked_validate_prefix,
+    CHUNKED_PREFIX_BYTES, CHUNKED_VERSION, ChunkedRanks, StoredScalarStatus,
+    chunked_header_geometry, chunked_header_table, chunked_parse_ranks,
+    chunked_parse_scalar_header, chunked_validate_prefix,
 };
 use crate::options::{InfoGuard, agree_options};
 use crate::{DatasetInfo, IoElement, IoError, MpiIoMode, MpiIoOptions, ScalarType, ffi};
@@ -35,13 +35,6 @@ fn word(b: &[u8], i: usize) -> Result<usize, IoError> {
     let v = crate::mpi_protocol_kernel::read_u64_le(b, i * 8).ok_or_else(invalid)?;
     usize::try_from(v).map_err(|_| invalid())
 }
-fn product(v: &[usize]) -> Result<usize, IoError> {
-    if v.contains(&0) {
-        return Ok(0);
-    }
-    v.iter()
-        .try_fold(1usize, |a, &b| a.checked_mul(b).ok_or_else(invalid))
-}
 fn prepared<T>(c: &CartesianCommunicator, r: Result<T, IoError>) -> Result<T, IoError> {
     agree_local(c, r, "chunked preparation")
 }
@@ -53,10 +46,39 @@ fn entry(c: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
 
 struct Header {
     bytes: Vec<u8>,
-    offsets: Vec<usize>,
-    counts: Vec<usize>,
+    // The calling rank's payload count and offset; per-rank scratch never outlives one rank.
+    count: usize,
+    offset: usize,
     end: usize,
     info: DatasetInfo,
+}
+struct MpiChunkedRanks<'a> {
+    comm: &'a CartesianCommunicator,
+    global: &'a [usize],
+    grid: &'a [usize],
+    decomp: &'a [usize],
+    coords: Vec<i32>,
+}
+impl ChunkedRanks for MpiChunkedRanks<'_> {
+    fn load_rank(&mut self, rank: usize) -> bool {
+        // Drop the previous rank's coordinates before allocating the next rank's.
+        self.coords = Vec::new();
+        self.coords = self.comm.rank_to_coordinates(rank as i32);
+        self.coords.len() == self.grid.len() && self.coords.iter().all(|&x| x >= 0)
+    }
+    fn coord(&self, grid_axis: usize) -> usize {
+        self.coords[grid_axis] as usize
+    }
+    fn part(&self, grid_axis: usize) -> Option<(usize, usize)> {
+        let coord = usize::try_from(self.coords[grid_axis]).ok()?;
+        let range = partition_range(
+            self.global[self.decomp[grid_axis]],
+            self.grid[grid_axis],
+            coord,
+        )
+        .ok()?;
+        Some((range.start, range.end))
+    }
 }
 // Reconstructing the unique canonical table validates *every* rank, including
 // empty ranks. Exact offsets imply header exclusion, no gaps/overlap and coverage.
@@ -69,79 +91,52 @@ fn header(
     decomp: &[usize],
     perm: &[usize],
 ) -> Result<Header, IoError> {
-    let (n, e, m, ranks) = (global.len(), extra.len(), grid.len(), c.size() as usize);
+    let (m, ranks) = (grid.len(), c.size() as usize);
     let geometry = chunked_header_geometry(global, extra, grid, decomp, perm, ranks, typ.width())
         .map_err(|_| invalid())?;
     let (len, end) = (geometry.header_len, geometry.end);
-    let layout = c.get_layout();
-    if layout
-        .dims
-        .iter()
-        .map(|&x| x as usize)
-        .ne(grid.iter().copied())
     {
-        return Err(invalid());
-    }
-    let mut b = try_vec_cap(len)?;
-    b.extend_from_slice(&CHUNKED_MAGIC);
-    put_all(
-        &mut b,
-        [
-            CHUNKED_VERSION as usize,
-            len,
-            end,
-            typ.code() as usize,
-            typ.width(),
-            n,
-            e,
-            m,
-            ranks,
-            1,
-            0,
-        ],
-    );
-    put_all(
-        &mut b,
-        [global, extra, grid, decomp, perm]
-            .into_iter()
-            .flatten()
-            .copied(),
-    );
-    let mut offsets = Vec::new();
-    let mut counts = Vec::new();
-    offsets.try_reserve_exact(ranks).map_err(|_| invalid())?;
-    counts.try_reserve_exact(ranks).map_err(|_| invalid())?;
-    let mut offset = len;
-    for rank in 0..c.size() {
-        let coords = c.rank_to_coordinates(rank);
-        if coords.len() != m {
+        let layout = c.get_layout();
+        if layout
+            .dims
+            .iter()
+            .map(|&x| x as usize)
+            .ne(grid.iter().copied())
+        {
             return Err(invalid());
         }
-        put_all(&mut b, coords.iter().map(|&x| x as usize));
-        let mut count = product(extra)?;
-        for (axis, &g) in global.iter().enumerate() {
-            let range = if let Some(j) = decomp.iter().position(|&a| a == axis) {
-                partition_range(g, grid[j], coords[j] as usize).map_err(|_| invalid())?
-            } else {
-                0..g
-            };
-            put_all(&mut b, [range.start, range.end]);
-            count = count.checked_mul(range.len()).ok_or_else(invalid)?;
-        }
-        put_all(&mut b, [count, offset]);
-        counts.push(count);
-        offsets.push(offset);
-        offset = chunked_rank_step(offset, count, typ.width()).map_err(|_| invalid())?;
     }
-    if offset != end || b.len() != len {
-        return Err(invalid());
-    }
-    let mut provenance = Vec::new();
+    let mut b = try_vec_zeroed(len)?;
+    let mut source = MpiChunkedRanks {
+        comm: c,
+        global,
+        grid,
+        decomp,
+        coords: Vec::new(),
+    };
+    let my_rank = c.rank() as usize;
+    let rank = chunked_header_table(
+        &mut b,
+        typ.code(),
+        typ.width(),
+        global,
+        extra,
+        grid,
+        decomp,
+        perm,
+        ranks,
+        my_rank,
+        end,
+        &mut source,
+    )
+    .map_err(|_| invalid())?;
+    drop(source);
+    let mut provenance = Vec::with_capacity(8 * (m + perm.len()));
     put_all(&mut provenance, grid.iter().chain(perm).copied());
     Ok(Header {
         bytes: b,
-        offsets,
-        counts,
+        count: rank.count,
+        offset: rank.offset,
         end,
         info: DatasetInfo {
             name: None,
@@ -258,7 +253,7 @@ fn view_header<T: IoElement, const N: usize, const M: usize>(
                 &pencil.decomposition().map(|a| a.index()),
                 &pencil.permutation().axes().map(|a| a.index()),
             )?;
-            if local_elements != h.counts[c.rank() as usize] {
+            if local_elements != h.count {
                 return Err(invalid());
             }
             Ok((h, bytes))
@@ -286,7 +281,6 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
         view.extra_shape().dimensions(),
         view.len(),
     )?;
-    let rank = c.rank() as usize;
     let payload = prepared(
         c,
         (|| {
@@ -303,7 +297,7 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
         write_root_bytes(c, f, 0, b, "chunked header write").map_err(|(agreement, _)| agreement)?;
         agree_phase(
             c,
-            matches!(ffi::file_write_at(f,h.offsets[rank] as i64,&payload,options.mode==MpiIoMode::Collective),Ok(n) if n==payload.len()),
+            matches!(ffi::file_write_at(f,h.offset as i64,&payload,options.mode==MpiIoMode::Collective),Ok(n) if n==payload.len()),
             "chunked payload write",
         )?;
         sync_agreed(c, f, "chunked payload sync")?;
@@ -349,14 +343,13 @@ fn read_inner<T: IoElement, const N: usize, const M: usize>(
         view.extra_shape().dimensions(),
         view.len(),
     )?;
-    let rank = c.rank() as usize;
     let packed = with_file(c, path, options, false, inject, |f| {
         let found = scan(c, f)?;
         agree_phase(c, found.bytes == h.bytes, "chunked writer layout")?;
         let mut b = prepared(c, try_vec_zeroed(n))?;
         agree_phase(
             c,
-            matches!(ffi::file_read_at(f,h.offsets[rank] as i64,&mut b,options.mode==MpiIoMode::Collective),Ok(n) if n==b.len()),
+            matches!(ffi::file_read_at(f,h.offset as i64,&mut b,options.mode==MpiIoMode::Collective),Ok(n) if n==b.len()),
             "chunked payload read",
         )?;
         Ok(b)
