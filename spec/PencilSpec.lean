@@ -173,6 +173,7 @@ import PencilSpec.Impl.Hdf5ControlKernel
 import PencilSpec.Impl.Io.Hdf5ControlsRefinement
 import PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement
 import PencilSpec.Impl.Io.IoDecisionsRefinement
+import PencilSpec.Impl.Io.V1HeaderRefinement
 import PencilSpec.Impl.Io.IndexDecodeRefinement
 import PencilSpec.Impl.Io.IndexPackRefinement
 import PencilSpec.Impl.Io.IntegerCodecRefinement
