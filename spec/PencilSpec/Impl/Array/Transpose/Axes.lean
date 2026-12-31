@@ -201,7 +201,7 @@ private lemma pa_va_post_ok (dims : Std.Usize) (axes : Slice Std.Usize)
 
 /-! ### `invert_permutation` -/
 
-private lemma pa_write_inverse_spec (axes inverse : Slice Std.Usize)
+lemma pa_write_inverse_spec (axes inverse : Slice Std.Usize)
     (hb : ∀ a ∈ vals axes, a < inverse.length) (hnd : (vals axes).Nodup) :
     write_inverse axes inverse ⦃ inv' => inv'.length = inverse.length ∧
       ∀ p < axes.length, (vals inv')[(vals axes)[p]!]! = p ⦄ := by

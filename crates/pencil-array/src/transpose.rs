@@ -1402,20 +1402,22 @@ fn permuted_region_walk<const N: usize>(
     region: &[AxisRange; N],
     wire_perm: &[usize; N],
 ) -> Result<RegionWalk<N>, TransposeError> {
+    let empty = AxisRange { start: 0, end: 0 };
     let mut wire_inv = [0usize; N];
-    for (wire_axis, &logical_axis) in wire_perm.iter().enumerate() {
-        wire_inv[logical_axis] = wire_axis;
-    }
-    let local_ranges: [AxisRange; N] = std::array::from_fn(|k| {
-        let range = &layout.local_ranges[wire_perm[k]];
-        AxisRange {
-            start: range.start,
-            end: range.end,
-        }
-    });
-    let region_w: [AxisRange; N] = std::array::from_fn(|k| region[wire_perm[k]]);
-    let perm_w: [usize; N] =
-        std::array::from_fn(|m| wire_inv[layout.permutation.axes()[m].index()]);
+    let mut local_ranges = [empty; N];
+    let mut region_w = [empty; N];
+    let mut perm_w = [0usize; N];
+    transpose_kernel::permute_walk_axes(
+        &axis_ranges(layout.local_ranges),
+        region,
+        &layout.permutation.axes().map(SpatialAxis::index),
+        wire_perm,
+        &mut wire_inv,
+        &mut local_ranges,
+        &mut region_w,
+        &mut perm_w,
+    )
+    .map_err(kernel_error)?;
     build_walk(&local_ranges, &layout.shape_memory, &perm_w, &region_w)
 }
 
@@ -1429,109 +1431,6 @@ fn region_walk<const N: usize>(
         &layout.permutation.axes().map(SpatialAxis::index),
         region,
     )
-}
-
-/// Advances the odometer over the outer walk axes to the next payload
-/// position. The payload order is column-major in the walk's axis order, so
-/// only the storage offset needs carrying.
-///
-/// A wrapping axis first gives back the advance it already accumulated
-/// (`counter * stride`) rather than adding its stride and subtracting the whole
-/// extent afterwards. The stride of a length-1 axis is not bounded by
-/// `max_offset` (that axis contributes `0 * stride` to the span), so the
-/// add-first form can overflow `usize` even though every visited offset is
-/// inside the region.
-#[inline]
-fn advance_region<const N: usize>(
-    walk: &RegionWalk<N>,
-    counter: &mut [usize; N],
-    offset: &mut usize,
-) {
-    let Ok(next) =
-        transpose_kernel::advance_region_outer(&walk.extent, &walk.stride, counter, *offset)
-    else {
-        unreachable!("region walk preflight bounds every visited offset")
-    };
-    *offset = next;
-}
-
-#[inline]
-fn copy_run<T: Copy>(
-    destination: &mut [T],
-    destination_stride: usize,
-    source: &[T],
-    source_stride: usize,
-    len: usize,
-) {
-    if destination_stride == 1 && source_stride == 1 {
-        destination[..len].copy_from_slice(&source[..len]);
-    } else {
-        for index in 0..len {
-            destination[index * destination_stride] = source[index * source_stride];
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct Strided2d {
-    pub(crate) src_base: usize,
-    pub(crate) dst_base: usize,
-    pub(crate) src_col_stride: usize,
-    pub(crate) dst_row_stride: usize,
-}
-
-/// Cache-oblivious recursive 2D transpose where `src` is contiguous along
-/// `rows` and `dst` is contiguous along `cols`, writing each element via
-/// `copy_elem`. Uses divide-and-conquer rather than architecture-specific cache
-/// tile constants.
-fn copy_2d_oblivious_with<T, F>(
-    src: &[T],
-    dst: &mut [T],
-    desc: Strided2d,
-    rows: Range<usize>,
-    cols: Range<usize>,
-    copy_elem: &mut F,
-) where
-    F: FnMut(&mut T, &T),
-{
-    // Amortizes recursive call overhead without encoding any hardware cache size.
-    const RECURSION_BASE: usize = 16;
-    let dr = rows.end - rows.start;
-    let dc = cols.end - cols.start;
-    if dr <= RECURSION_BASE && dc <= RECURSION_BASE {
-        for r in rows {
-            let d_row = desc.dst_base + r * desc.dst_row_stride;
-            let s_r = desc.src_base + r;
-            for c in cols.clone() {
-                copy_elem(&mut dst[d_row + c], &src[s_r + c * desc.src_col_stride]);
-            }
-        }
-        return;
-    }
-    if dr >= dc {
-        let mid = rows.start + dr / 2;
-        copy_2d_oblivious_with(src, dst, desc, rows.start..mid, cols.clone(), copy_elem);
-        copy_2d_oblivious_with(src, dst, desc, mid..rows.end, cols, copy_elem);
-    } else {
-        let mid = cols.start + dc / 2;
-        copy_2d_oblivious_with(src, dst, desc, rows.clone(), cols.start..mid, copy_elem);
-        copy_2d_oblivious_with(src, dst, desc, rows, mid..cols.end, copy_elem);
-    }
-}
-
-/// Cache-oblivious 2D transpose for `Copy` elements (distributed pack/unpack
-/// and self-region transfer), preserving plain bitwise assignment without
-/// invoking `Clone::clone_from`.
-fn copy_2d_oblivious_copy<T: Copy>(
-    src: &[T],
-    dst: &mut [T],
-    desc: Strided2d,
-    rows: Range<usize>,
-    cols: Range<usize>,
-) {
-    copy_2d_oblivious_with(src, dst, desc, rows, cols, &mut |dst_elem, src_elem| {
-        *dst_elem = *src_elem;
-    });
 }
 
 fn copy_region_payload<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION: bool>(
@@ -1561,99 +1460,31 @@ fn copy_region<T: Copy, const N: usize, const SRC_PACKED: bool, const DST_PACKED
     source: &[T],
     destination: &mut [T],
 ) {
-    if source_walk.run_len == 0 {
-        return;
-    }
     if !SRC_PACKED && !DST_PACKED {
         debug_assert_eq!(source_walk.outer_len, destination_walk.outer_len);
         debug_assert_eq!(source_walk.run_len, destination_walk.run_len);
         debug_assert_eq!(source_walk.extent, destination_walk.extent);
     }
-    let run_len = source_walk.run_len;
-    let src_run_stride = if SRC_PACKED {
-        1
-    } else {
-        source_walk.run_stride
-    };
-    let dst_run_stride = if DST_PACKED {
-        1
-    } else {
-        destination_walk.run_stride
-    };
-    if (N == 2 || N == 3) && !(src_run_stride == 1 && dst_run_stride == 1) {
-        let e = source_walk.extent.as_slice();
-        let ext = [e[0], e[1], if N == 3 { e[2] } else { 1 }];
-        let strides = |w: &RegionWalk<N>, packed: bool| {
-            if packed {
-                [1, run_len, if N == 3 { run_len * e[1] } else { 0 }]
-            } else {
-                let s = w.stride.as_slice();
-                [w.run_stride, s[1], if N == 3 { s[2] } else { 0 }]
-            }
-        };
-        let s_strides = strides(source_walk, SRC_PACKED);
-        let d_strides = strides(destination_walk, DST_PACKED);
-        if let Some((s, d)) = [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)]
-            .into_iter()
-            .find(|&(s, d)| s_strides[s] == 1 && d_strides[d] == 1)
-        {
-            let o = 3 - s - d;
-            let s_start = if SRC_PACKED { 0 } else { source_walk.start };
-            let d_start = if DST_PACKED {
-                0
-            } else {
-                destination_walk.start
-            };
-            for idx in 0..ext[o] {
-                copy_2d_oblivious_copy(
-                    source,
-                    destination,
-                    Strided2d {
-                        src_base: s_start + idx * s_strides[o],
-                        dst_base: d_start + idx * d_strides[o],
-                        src_col_stride: s_strides[d],
-                        dst_row_stride: d_strides[s],
-                    },
-                    0..ext[s],
-                    0..ext[d],
-                );
-            }
-            return;
-        }
-    }
     let mut source_counter = [0usize; N];
     let mut destination_counter = [0usize; N];
-    let mut source_offset = if SRC_PACKED { 0 } else { source_walk.start };
-    let mut destination_offset = if DST_PACKED {
-        0
-    } else {
-        destination_walk.start
-    };
-    for position in 0..source_walk.outer_len {
-        copy_run(
-            &mut destination[destination_offset..],
-            dst_run_stride,
-            &source[source_offset..],
-            src_run_stride,
-            run_len,
-        );
-        if position + 1 == source_walk.outer_len {
-            break;
-        }
-        if SRC_PACKED {
-            source_offset += run_len;
-        } else {
-            advance_region(source_walk, &mut source_counter, &mut source_offset);
-        }
-        if DST_PACKED {
-            destination_offset += run_len;
-        } else {
-            advance_region(
-                destination_walk,
-                &mut destination_counter,
-                &mut destination_offset,
-            );
-        }
+    let copied = transpose_kernel::copy_region(
+        &source_walk.extent,
+        source_walk.outer_len,
+        SRC_PACKED,
+        source_walk.start,
+        source_walk.run_stride,
+        &source_walk.stride,
+        &mut source_counter,
+        DST_PACKED,
+        destination_walk.start,
+        destination_walk.run_stride,
+        &destination_walk.stride,
+        &mut destination_counter,
+        source,
+        destination,
+    );
+    if copied.is_err() {
+        unreachable!("region walk preflight bounds every visited offset");
     }
 }
 
