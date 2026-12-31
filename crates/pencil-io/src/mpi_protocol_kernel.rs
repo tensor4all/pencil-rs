@@ -1973,5 +1973,5 @@ pub fn catalog_fixed_header(operation: u64) -> [u64; 5] {
 
 /// `catalog::agree_path`'s local path check: non-empty, at most `MAX_CATALOG_PATH_BYTES`, no NUL.
 pub fn valid_catalog_path(path: &[u8]) -> bool {
-    !path.is_empty() && path.len() <= MAX_CATALOG_PATH_BYTES && !contains_nul_u8(path)
+    !path.is_empty() && path.len() <= MAX_CATALOG_PATH_BYTES && !path.contains(&0)
 }

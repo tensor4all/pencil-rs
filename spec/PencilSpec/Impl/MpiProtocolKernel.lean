@@ -3510,8 +3510,9 @@ def valid_catalog_path (path : Slice Std.U8) : Result Bool := do
     let i := Slice.len path
     let i1 ← MAX_CATALOG_PATH_BYTES
     if i <= i1
-    then let b1 ← contains_nul_u8 path
-         ok (¬ b1)
+    then
+      let b1 ← core.slice.Slice.contains core.cmp.PartialEqU8 path 0#u8
+      ok (¬ b1)
     else ok false
 
 end PencilSpec.Impl.MpiProtocolKernel

@@ -234,20 +234,14 @@ private theorem max_catalog_path_bytes_eq :
   apply WP.spec_mono (Usize.mul_spec (x := 64#usize) (y := 1024#usize) (by simp; omega))
   intro z hz; simpa using hz
 
-private theorem protocol_contains_nul_spec (bytes : Slice Std.U8) :
-    MpiProtocolKernel.contains_nul_u8 bytes = ok ((toBytes bytes).contains 0) := by
-  have h : MpiProtocolKernel.contains_nul_u8 bytes = Hdf5ControlKernel.contains_nul_u8 bytes := by
-    unfold MpiProtocolKernel.contains_nul_u8 MpiProtocolKernel.contains_nul_u8_loop
-      MpiProtocolKernel.contains_nul_u8_loop.body Hdf5ControlKernel.contains_nul_u8
-      Hdf5ControlKernel.contains_nul_u8_loop Hdf5ControlKernel.contains_nul_u8_loop.body; rfl
-  rw [h, pathk_contains_nul_spec]
-
 theorem valid_catalog_path_spec (path : Slice Std.U8) :
     valid_catalog_path path =
       ok (!(toBytes path).isEmpty && decide ((toBytes path).length ≤ 64 * 1024) &&
         !(toBytes path).contains 0) := by
   obtain ⟨m, hm, hmv⟩ := max_catalog_path_bytes_eq
   have hlen : (toBytes path).length = path.len.val := by rw [toBytes_length, Slice.len_val]
+  have hnul : core.slice.Slice.contains core.cmp.PartialEqU8 path 0#u8 =
+      ok ((toBytes path).contains 0) := primary_path_has_nul_spec path
   unfold valid_catalog_path
   simp only [core.slice.Slice.is_empty, bind_ok]
   by_cases he : path.val = []
@@ -260,7 +254,7 @@ theorem valid_catalog_path_spec (path : Slice Std.U8) :
       | cons _ _ => simp [toBytes, h]
     rw [hne, Bool.not_false, Bool.true_and, hlen]
     by_cases hle : path.len.val ≤ 64 * 1024
-    · rw [ite_eq_left (by rw [UScalar.le_equiv, hmv]; exact hle), protocol_contains_nul_spec,
+    · rw [ite_eq_left (by rw [UScalar.le_equiv, hmv]; exact hle), hnul,
         bind_ok, decide_eq_true hle, Bool.true_and]
       cases (toBytes path).contains 0 <;> rfl
     · rw [ite_eq_right (by rw [UScalar.le_equiv, hmv]; exact hle), decide_eq_false hle,

@@ -2851,3 +2851,153 @@ fn agree_path_protocol_and_wire_calls() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn catalog_header_mismatch_skips_path_as_ref() {
+    use crate::CatalogError;
+    use std::cell::Cell;
+    use std::path::Path;
+
+    struct CountingPath<'a> {
+        path: &'a Path,
+        calls: &'a Cell<usize>,
+    }
+
+    impl AsRef<Path> for CountingPath<'_> {
+        fn as_ref(&self) -> &Path {
+            self.calls.set(self.calls.get() + 1);
+            self.path
+        }
+    }
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+
+    if size > 1 {
+        let calls = Cell::new(0usize);
+        let path = Path::new("unused_catalog.pio");
+        let res = if rank == 0 {
+            super::read_mpi_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        } else {
+            super::read_mpi_named_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        };
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            ) && calls.get() == 0
+        });
+
+        let calls = Cell::new(0usize);
+        let res = if rank == 0 {
+            super::read_mpi_named_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        } else {
+            super::read_mpi_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        };
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            ) && calls.get() == 0
+        });
+
+        #[cfg(feature = "parallel-hdf5")]
+        {
+            let calls = Cell::new(0usize);
+            let res = if rank == 0 {
+                super::read_hdf5_catalog(
+                    CountingPath {
+                        path,
+                        calls: &calls,
+                    },
+                    comm,
+                )
+            } else {
+                super::read_mpi_catalog(
+                    CountingPath {
+                        path,
+                        calls: &calls,
+                    },
+                    comm,
+                )
+            };
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+                ) && calls.get() == 0
+            });
+        }
+    }
+
+    // Positive control: once the header agrees, `AsRef<Path>` runs exactly once before path
+    // validation rejects an empty path.
+    let empty = Path::new("");
+    let calls = Cell::new(0usize);
+    let res = super::read_mpi_catalog(
+        CountingPath {
+            path: empty,
+            calls: &calls,
+        },
+        comm,
+    );
+    every_rank(&world, || {
+        matches!(res, Err(CatalogError::Io(IoError::InvalidPath))) && calls.get() == 1
+    });
+
+    let calls = Cell::new(0usize);
+    let res = super::read_mpi_named_catalog(
+        CountingPath {
+            path: empty,
+            calls: &calls,
+        },
+        comm,
+    );
+    every_rank(&world, || {
+        matches!(res, Err(CatalogError::Io(IoError::InvalidPath))) && calls.get() == 1
+    });
+
+    #[cfg(feature = "parallel-hdf5")]
+    {
+        let calls = Cell::new(0usize);
+        let res = super::read_hdf5_catalog(
+            CountingPath {
+                path: empty,
+                calls: &calls,
+            },
+            comm,
+        );
+        every_rank(&world, || {
+            matches!(res, Err(CatalogError::Io(IoError::InvalidPath))) && calls.get() == 1
+        });
+    }
+}

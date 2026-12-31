@@ -139,12 +139,13 @@ fn agree<C: CommunicatorCollectives>(
 ) -> Result<(), CatalogError> {
     crate::mpi_io::agree_phase(c, ok, why).map_err(Into::into)
 }
-pub(crate) fn agree_path(
+pub(crate) fn agree_path<P: AsRef<Path> + ?Sized>(
     c: &CartesianCommunicator,
     op: u64,
-    p: &Path,
+    p: &P,
 ) -> Result<CString, CatalogError> {
     catalog_header(c, op)?;
+    let p = p.as_ref();
     let local = path_bytes(p);
     let valid = local
         .as_ref()
@@ -199,7 +200,7 @@ fn open<P: AsRef<Path>>(
     op: u64,
     p: P,
 ) -> Result<(crate::mpi_io::CommGuard, FileGuard), CatalogError> {
-    let p = agree_path(c, op, p.as_ref())?;
+    let p = agree_path(c, op, &p)?;
     let (file, d) = open_guarded(
         c,
         duplicate_comm(c)?,
@@ -299,7 +300,7 @@ pub fn read_hdf5_catalog<P: AsRef<Path>>(
     p: P,
     c: &CartesianCommunicator,
 ) -> Result<Vec<DatasetInfo>, CatalogError> {
-    let _ = agree_path(c, HDF5_CATALOG_OP, p.as_ref())?;
+    let _ = agree_path(c, HDF5_CATALOG_OP, &p)?;
     crate::hdf5_io::inspect_catalog(p.as_ref(), c)
 }
 
