@@ -2117,3 +2117,75 @@ pub fn chunked_header_table<R: ChunkedRanks>(
     }
     Ok(ChunkedHeaderRank { count, offset })
 }
+
+// ---------------------------------------------------------------------------
+// Collective I/O agreement protocols (#445, PR 11d).
+// ---------------------------------------------------------------------------
+
+pub const AGREEMENT_CHUNK_BYTES: usize = 512;
+pub const CATALOG_NAMESPACE: u64 = 0x494f_0000_0003;
+pub const MAX_CATALOG_PATH_BYTES: usize = 64 * 1024;
+
+/// The `MPI_MIN` word of `agree_phase` and `catalog::agree_path`'s validity gate: `1` for local
+/// success and `0` for local failure.
+pub fn phase_word(local_ok: bool) -> i32 {
+    i32::from(local_ok)
+}
+
+/// Whether the `MPI_MIN` word of `agree_phase` reports that every rank succeeded.
+pub fn phase_passed(reduced: i32) -> bool {
+    reduced == 1
+}
+
+/// Whether the lane-wise `MPI_MIN` and `MPI_MAX` words of `agree_values` agree.
+pub fn values_equal_u64(minimum: &[u64], maximum: &[u64]) -> bool {
+    minimum == maximum
+}
+
+/// Whether the lane-wise `MPI_MIN` and `MPI_MAX` bytes of one `agree_byte_content` chunk agree.
+pub fn bytes_equal_u8(minimum: &[u8], maximum: &[u8]) -> bool {
+    minimum == maximum
+}
+
+/// Number of `AGREEMENT_CHUNK_BYTES`-byte chunks in `agree_byte_content` without `usize` overflow.
+pub fn agreement_chunk_count(len: usize) -> usize {
+    if len == 0 {
+        0
+    } else {
+        (len - 1) / AGREEMENT_CHUNK_BYTES + 1
+    }
+}
+
+/// Byte range `[start, end)` of chunk `chunk` in `agree_byte_content`, for
+/// `chunk < agreement_chunk_count(len)`.
+pub fn agreement_chunk_bounds(len: usize, chunk: usize) -> (usize, usize) {
+    let start = chunk * AGREEMENT_CHUNK_BYTES;
+    let rem = len - start;
+    let chunk_len = if rem < AGREEMENT_CHUNK_BYTES {
+        rem
+    } else {
+        AGREEMENT_CHUNK_BYTES
+    };
+    (start, start + chunk_len)
+}
+
+/// The five fixed header words of `descriptor_agreement`.
+pub fn primary_fixed_header(operation: u64, local_len: usize, local_valid: bool) -> [u64; 5] {
+    [
+        IO_NAMESPACE,
+        operation,
+        FORMAT_VERSION,
+        local_len as u64,
+        if local_valid { 1 } else { 0 },
+    ]
+}
+
+/// The five fixed header words of `catalog::catalog_header`.
+pub fn catalog_fixed_header(operation: u64) -> [u64; 5] {
+    [CATALOG_NAMESPACE, operation, FORMAT_VERSION, 0, 0]
+}
+
+/// `catalog::agree_path`'s local path check: non-empty, at most `MAX_CATALOG_PATH_BYTES`, no NUL.
+pub fn valid_catalog_path(path: &[u8]) -> bool {
+    !path.is_empty() && path.len() <= MAX_CATALOG_PATH_BYTES && !path.contains(&0)
+}
