@@ -444,10 +444,7 @@ theorem pack_loop_refines (PS PD : Pencil (n + 1) M) (t : Fin M)
       (peers k).send_displacement.val = sendDisp PS PD t cS k.val)
     (hloc : local_len.val = (PS.layout cS).localLen)
     (hsendFit : sendLen PS PD t cS extra_count.val ≤ Usize.max)
-    (hsrcFit : (PS.layout cS).localLen * extra_count.val ≤ Usize.max)
-    (inputs : Fin (PS.parts t) → PackPeerInputs n)
-    (hinp : ∀ k : Fin (PS.parts t), 0 < sendSize PS PD t cS k.val →
-      (inputs k).Valid PS PD t w cS k) :
+    (hsrcFit : (PS.layout cS).localLen * extra_count.val ≤ Usize.max) :
     (∀ k : Fin (PS.parts t),
       if extra_count.val = 0 ∨ sendSize PS PD t cS k.val = 0 ∨ skip_coord = some (peers k).coordinate then
         peer_transfer_slice (peers k) true skip_coord none extra_count = ok (.Ok none)
@@ -465,21 +462,22 @@ theorem pack_loop_refines (PS PD : Pencil (n + 1) M) (t : Fin M)
         (peer_transfer_slice (peers k) true skip_coord none extra_count = ok (.Ok none) →
           buf k.succ = buf k.castSucc) ∧
         (∀ sl, peer_transfer_slice (peers k) true skip_coord none extra_count = ok (.Ok (some sl)) →
-          (∀ x, x < sl.segment_start.val ∨ sl.segment_end.val ≤ x →
-            (buf k.succ)[x]? = (buf k.castSucc)[x]?) ∧
-          ∀ (batch : Std.Usize), batch.val < extra_count.val →
-            ∀ b, batch_block_bounds batch 0#usize local_len batch sl.segment_start sl.spatial_len =
-              ok (.Ok b) →
-            ∀ (src_s dst_s : Slice T),
-              src_s.length = (PS.layout cS).localLen →
-              dst_s.length = sl.spatial_len.val →
-              (∀ i < src_s.length, src_s.val[i]? = src_buf[b.src_start.val + i]?) →
-              (∀ i < dst_s.length, dst_s.val[i]? = (buf k.castSucc)[b.dst_start.val + i]?) →
-              ∀ c1 c2 dst',
-                copy_region inst (inputs k).extent (inputs k).outer_len false (inputs k).start
-                  (inputs k).rs (inputs k).stride (inputs k).sc true 0#usize 1#usize
-                  (inputs k).stride (inputs k).dc src_s dst_s = ok (.Ok (), c1, c2, dst') →
-                ∀ i < sl.spatial_len.val, (buf k.succ)[b.dst_start.val + i]? = dst'.val[i]?)) →
+          ∃ (inp : PackPeerInputs n), inp.Valid PS PD t w cS k ∧
+            (∀ x, x < sl.segment_start.val ∨ sl.segment_end.val ≤ x →
+              (buf k.succ)[x]? = (buf k.castSucc)[x]?) ∧
+            ∀ (batch : Std.Usize), batch.val < extra_count.val →
+              ∀ b, batch_block_bounds batch 0#usize local_len batch sl.segment_start sl.spatial_len =
+                ok (.Ok b) →
+              ∀ (src_s dst_s : Slice T),
+                src_s.length = (PS.layout cS).localLen →
+                dst_s.length = sl.spatial_len.val →
+                (∀ i < src_s.length, src_s.val[i]? = src_buf[b.src_start.val + i]?) →
+                (∀ i < dst_s.length, dst_s.val[i]? = (buf k.castSucc)[b.dst_start.val + i]?) →
+                ∀ c1 c2 dst',
+                  copy_region inst inp.extent inp.outer_len false inp.start
+                    inp.rs inp.stride inp.sc true 0#usize 1#usize
+                    inp.stride inp.dc src_s dst_s = ok (.Ok (), c1, c2, dst') →
+                  ∀ i < sl.spatial_len.val, (buf k.succ)[b.dst_start.val + i]? = dst'.val[i]?)) →
       (∀ i : Fin (sendLen PS PD t cS extra_count.val),
         let k := ((PeerSlot.peerEquiv (PS.parts t) extra_count.val (sendSize PS PD t cS)).symm i).1
         if skip_coord = some (peers k).coordinate then
@@ -569,7 +567,7 @@ theorem pack_loop_refines (PS PD : Pencil (n + 1) M) (t : Fin M)
         dsimp only at hp
         rw [ite_eq_right hns, ite_eq_left (hfitPeer k)] at hp
         obtain ⟨sl, hslRun, hslLen, hslStart, hslEnd, hbody⟩ := hp
-        obtain ⟨hpres_out, hbatch_step⟩ := (hsteps k).2 sl hslRun
+        obtain ⟨inp, hinp_k, hpres_out, hbatch_step⟩ := (hsteps k).2 sl hslRun
         refine ⟨fun x hx => ?_, fun x hnx => ?_⟩
         · obtain ⟨e, s, rfl⟩ := send_seg_slot_decomp PS PD t w cS extra_count.val k hx.2.1 hx.2.2
           have hbatch_fit : e.val ≤ Usize.max := by
@@ -610,10 +608,10 @@ theorem pack_loop_refines (PS PD : Pencil (n + 1) M) (t : Fin M)
           let dst_s := listSubSlice (buf k.castSucc)
             (sendSegStart PS PD t cS extra_count.val k.val batchU.val)
             (sendSize PS PD t cS k.val) hdstSliceFit hmaxSz
-          obtain ⟨he, hs, hst, hrs, hol, hcS, hcD, hzS, hzD⟩ := hinp k hpos
+          obtain ⟨he, hs, hst, hrs, hol, hcS, hcD, hzS, hzD⟩ := hinp_k
           obtain ⟨b, c1, c2, dst', hbb, hbss, hbds, -, hcopy, hpack, -⟩ :=
-            hbody hpos (inputs k).extent (inputs k).stride (inputs k).sc (inputs k).dc
-              (inputs k).outer_len (inputs k).start (inputs k).rs local_len batchU src_s dst_s
+            hbody hpos inp.extent inp.stride inp.sc inp.dc
+              inp.outer_len inp.start inp.rs local_len batchU src_s dst_s
               hmaxLoc hloc hbe hsrcBatchFit he hs hst hrs hol hcS hcD hzS hzD
               (by rw [listSubSlice_len]) (by rw [listSubSlice_len])
               (fun i hi => by
@@ -712,10 +710,7 @@ theorem send_buffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       (peers k).send_displacement.val = sendDisp PS PD t cS k.val)
     (hloc : local_len.val = (PS.layout cS).localLen)
     (hsendFit : sendLen PS PD t cS extra_count.val ≤ Usize.max)
-    (hsrcFit : (PS.layout cS).localLen * extra_count.val ≤ Usize.max)
-    (inputs : Fin (PS.parts t) → PackPeerInputs n)
-    (hinp : ∀ k : Fin (PS.parts t), 0 < sendSize PS PD t cS k.val →
-      (inputs k).Valid PS PD t w cS k) :
+    (hsrcFit : (PS.layout cS).localLen * extra_count.val ≤ Usize.max) :
     (∀ k : Fin (PS.parts t),
       if extra_count.val = 0 ∨ sendSize PS PD t cS k.val = 0 then
         peer_transfer_slice (peers k) true none none extra_count = ok (.Ok none)
@@ -733,28 +728,29 @@ theorem send_buffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
         (peer_transfer_slice (peers k) true none none extra_count = ok (.Ok none) →
           buf k.succ = buf k.castSucc) ∧
         (∀ sl, peer_transfer_slice (peers k) true none none extra_count = ok (.Ok (some sl)) →
-          (∀ x, x < sl.segment_start.val ∨ sl.segment_end.val ≤ x →
-            (buf k.succ)[x]? = (buf k.castSucc)[x]?) ∧
-          ∀ (batch : Std.Usize), batch.val < extra_count.val →
-            ∀ b, batch_block_bounds batch 0#usize local_len batch sl.segment_start sl.spatial_len =
-              ok (.Ok b) →
-            ∀ (src_s dst_s : Slice T),
-              src_s.length = (PS.layout cS).localLen →
-              dst_s.length = sl.spatial_len.val →
-              (∀ i < src_s.length, src_s.val[i]? = src_buf[b.src_start.val + i]?) →
-              (∀ i < dst_s.length, dst_s.val[i]? = (buf k.castSucc)[b.dst_start.val + i]?) →
-              ∀ c1 c2 dst',
-                copy_region inst (inputs k).extent (inputs k).outer_len false (inputs k).start
-                  (inputs k).rs (inputs k).stride (inputs k).sc true 0#usize 1#usize
-                  (inputs k).stride (inputs k).dc src_s dst_s = ok (.Ok (), c1, c2, dst') →
-                ∀ i < sl.spatial_len.val, (buf k.succ)[b.dst_start.val + i]? = dst'.val[i]?)) →
+          ∃ (inp : PackPeerInputs n), inp.Valid PS PD t w cS k ∧
+            (∀ x, x < sl.segment_start.val ∨ sl.segment_end.val ≤ x →
+              (buf k.succ)[x]? = (buf k.castSucc)[x]?) ∧
+            ∀ (batch : Std.Usize), batch.val < extra_count.val →
+              ∀ b, batch_block_bounds batch 0#usize local_len batch sl.segment_start sl.spatial_len =
+                ok (.Ok b) →
+              ∀ (src_s dst_s : Slice T),
+                src_s.length = (PS.layout cS).localLen →
+                dst_s.length = sl.spatial_len.val →
+                (∀ i < src_s.length, src_s.val[i]? = src_buf[b.src_start.val + i]?) →
+                (∀ i < dst_s.length, dst_s.val[i]? = (buf k.castSucc)[b.dst_start.val + i]?) →
+                ∀ c1 c2 dst',
+                  copy_region inst inp.extent inp.outer_len false inp.start
+                    inp.rs inp.stride inp.sc true 0#usize 1#usize
+                    inp.stride inp.dc src_s dst_s = ok (.Ok (), c1, c2, dst') →
+                  ∀ i < sl.spatial_len.val, (buf k.succ)[b.dst_start.val + i]? = dst'.val[i]?)) →
       (∀ i : Fin (sendLen PS PD t cS extra_count.val),
         (buf (Fin.last (PS.parts t)))[(wireSendEquiv PS PD t w cS extra_count.val i).val]? =
           some (sendBuffer PS PD t cS extra_count.val src i)) ∧
       (∀ x, sendLen PS PD t cS extra_count.val ≤ x →
         (buf (Fin.last (PS.parts t)))[x]? = (buf 0)[x]?)) := by
   obtain ⟨h1, h2⟩ := pack_loop_refines (inst := inst) PS PD t w cS peers none extra_count
-    local_len src hpeers hloc hsendFit hsrcFit inputs hinp
+    local_len src hpeers hloc hsendFit hsrcFit
   refine ⟨fun k => by simpa using h1 k, fun src_buf buf hl hv hb hs => ?_⟩
   obtain ⟨ha, ht⟩ := h2 src_buf buf hl hv hb hs
   exact ⟨fun i => by simpa using ha i, ht⟩
@@ -997,8 +993,9 @@ theorem self_copy_value_final (PS PD : Pencil (n + 1) M) (t : Fin M) (c : Fin M 
     (hsrcLoc : src_local_len.val = (PS.layout c).localLen)
     (hdstLoc : dst_local_len.val = (PD.layout c).localLen) :
     let selfReg := sendRegion PS PD t c (c t)
-    ∃ spU, region_spatial_len self_ranges = ok (.Ok spU) ∧ spU.val = selfReg.size ∧
-      (0 < extra_count.val → 0 < selfReg.size →
+    0 < extra_count.val →
+      ∃ spU, region_spatial_len self_ranges = ok (.Ok spU) ∧ spU.val = selfReg.size ∧
+        (0 < selfReg.size →
         ∀ (extent sstride dstride sc dc : Slice Std.Usize)
           (outer_len run_len sstart srs smax dstart drs dmax : Std.Usize),
           (PS.layout c).localLen ≤ Usize.max →
@@ -1087,13 +1084,13 @@ theorem self_copy_value_final (PS PD : Pencil (n + 1) M) (t : Fin M) (c : Fin M 
                           dstFinal[dstSlot PD c 0 g]? = some (selfCopyValue PS c src 0 g)) ∧
                         (∀ x, (∀ g ∈ selfReg.toSet, x ≠ dstSlot PD c 0 g) →
                           dstFinal[x]? = dst_block_s.val[x]?))) := by
-  intro selfReg
+  intro selfReg _
   have hle : ∀ a : Fin (n + 1), selfReg.lo a ≤ selfReg.hi a := fun a => by
     unfold selfReg sendRegion Region.inter
     dsimp only
     split_ifs <;> omega
   obtain ⟨spU, hres, hsp⟩ := region_len_ok self_ranges selfReg hstarts hends hle hszFit
-  refine ⟨spU, hres, hsp, fun _ hpos extent sstride dstride sc dc outer_len run_len sstart srs smax
+  refine ⟨spU, hres, hsp, fun hpos extent sstride dstride sc dc outer_len run_len sstart srs smax
       dstart drs dmax hmaxS hmaxD he hsS hsD hstS hstD hrsS hrsD hol hrl hmoS hmoD hcS hcD hzS hzD => ?_⟩
   have hlt_lo : ∀ a, selfReg.lo a < selfReg.hi a := lo_lt_hi_of_size_pos selfReg hpos
   have hpS : Preflight (PS.layout c) selfReg := preflight_inter_left _ _ _ hlt_lo
@@ -1254,9 +1251,10 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       ((PeerSlot.peerEquiv (PS.parts t) extra_count.val (recvSize PS PD t c)).symm i).1.val ≠ c t →
       recv_buf[(wireRecvEquiv PS PD t w c extra_count.val i).val]? =
         some (exchangedBuffer PS PD t c hct extra_count.val src i)) :
-    -- Step 1 (`copy_self_region_regions`): self region length & copy for any writer on the self peer
-    (∃ spU, region_spatial_len self_ranges = ok (.Ok spU) ∧
-      spU.val = (sendRegion PS PD t c (c t)).size) ∧
+    -- Step 1 (`copy_self_region_regions`): staged after the zero-extra check
+    (0 < extra_count.val →
+      ∃ spU, region_spatial_len self_ranges = ok (.Ok spU) ∧
+        spU.val = (sendRegion PS PD t c (c t)).size) ∧
     -- Step 2 (`transfer_region_regions` with `skip_coord = some selfCoord`):
     -- self peer is ALWAYS skipped (`Ok none`), and every non-self peer matches `skipSelfAt`
     (∀ j : Fin (PS.parts t),
@@ -1271,15 +1269,13 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
     -- Value agreement at every writer `wr = (j, e, g)` on BOTH `Serial`/multi-batch and
     -- single-batch parallel `Exec::copy` slab-split:
     (∀ (wr : Fin (PS.parts t) × Fin extra_count.val × (Fin (n + 1) → ℕ))
-       (hwr : wr.2.2 ∈ (recvRegion PS PD t c wr.1.val).toSet)
-       (selfInp : SelfCopyInputs n) (peerInp : UnpackPeerInputs n),
+       (hwr : wr.2.2 ∈ (recvRegion PS PD t c wr.1.val).toSet),
        (PS.layout c).localLen ≤ Usize.max →
        (PD.layout c).localLen ≤ Usize.max →
-       (wr.1.val = c t → selfInp.Valid PS PD t c) →
-       (wr.1.val ≠ c t → peerInp.Valid PS PD t w c wr.1) →
        if wr.1.val = c t then
          -- Step 2 skips self, step 1 copies `skipSelfAt` (`Serial` + `Exec` slab-split)
          peer_transfer_slice (peers wr.1) false (some selfCoord) none extra_count = ok (.Ok none) ∧
+         ∀ (selfInp : SelfCopyInputs n), selfInp.Valid PS PD t c →
          (∀ (first : ℕ) (src_batch dst_batch : Std.Usize) (src_block_s dst_block_s : Slice T),
            src_batch.val = wr.2.1.val →
            src_batch.val = first + dst_batch.val →
@@ -1338,6 +1334,7 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
          ∃ sl, peer_transfer_slice (peers wr.1) false (some selfCoord) none extra_count =
              ok (.Ok (some sl)) ∧
            sl.use_send_source = false ∧
+           ∀ (peerInp : UnpackPeerInputs n), peerInp.Valid PS PD t w c wr.1 →
            (∀ (first : ℕ) (src_batch dst_batch : Std.Usize) (src_block_s dst_block_s : Slice T),
              src_batch.val = wr.2.1.val →
              src_batch.val = first + dst_batch.val →
@@ -1392,7 +1389,7 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
                                ∀ y < part.length, dstFinal[base.val + y]? = part'.val[y]?) →
                            dstFinal[dstSlot PD c wr.2.1.val wr.2.2]? =
                              some (skipSelfAt PS PD t c hct extra_count.val wr hwr src))) := by
-  obtain ⟨spU, hspRun, hspVal, hselfBody⟩ :=
+  have hselfAll :=
     self_copy_value_final (inst := inst) PS PD t c extra_count src_local_len dst_local_len
       self_ranges src hstarts hends hszFit hsrcLoc hdstLoc
   have hfitPeer : ∀ j : Fin (PS.parts t),
@@ -1427,7 +1424,8 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       rw [ite_eq_right hsk]
       obtain ⟨sl, h1, h2, h3, h4, -⟩ := hu
       exact ⟨sl, h1, h2, h3, h4⟩
-  refine ⟨⟨spU, hspRun, hspVal⟩, hstep2, fun wr hwr selfInp peerInp hmaxS hmaxD hselfV hpeerV => ?_⟩
+  refine ⟨fun hex_pos => let ⟨spU, hspRun, hspVal, _⟩ := hselfAll hex_pos; ⟨spU, hspRun, hspVal⟩,
+    hstep2, fun wr hwr hmaxS hmaxD => ?_⟩
   have hex_pos : 0 < extra_count.val := Nat.lt_of_le_of_lt (Nat.zero_le _) wr.2.1.isLt
   have hsz_pos : 0 < recvSize PS PD t c wr.1.val :=
     Nat.lt_of_le_of_lt (Nat.zero_le _) (Region.payload_lt _ wr.2.2 hwr)
@@ -1442,13 +1440,14 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
     have hg_self : wr.2.2 ∈ (sendRegion PS PD t c (c t)).toSet := by rwa [hselfReg]
     have hsz_self : 0 < (sendRegion PS PD t c (c t)).size := by
       rw [hselfReg]; exact hsz_pos
-    obtain ⟨he, hsS, hsD, hstS, hstD, hrsS, hrsD, hol, hrl, hmoS, hmoD, hcS, hcD, hzS, hzD⟩ :=
-      hselfV hself
-    obtain ⟨hbl, hsl⟩ := hselfBody hex_pos hsz_self selfInp.extent selfInp.sstride selfInp.dstride
+    obtain ⟨_, _, _, hselfBody⟩ := hselfAll hex_pos
+    refine ⟨hnone, fun selfInp hselfV => ?_⟩
+    obtain ⟨he, hsS, hsD, hstS, hstD, hrsS, hrsD, hol, hrl, hmoS, hmoD, hcS, hcD, hzS, hzD⟩ := hselfV
+    obtain ⟨hbl, hsl⟩ := hselfBody hsz_self selfInp.extent selfInp.sstride selfInp.dstride
       selfInp.sc selfInp.dc selfInp.outer_len selfInp.run_len selfInp.sstart selfInp.srs
       selfInp.smax selfInp.dstart selfInp.drs selfInp.dmax hmaxS hmaxD
       he hsS hsD hstS hstD hrsS hrsD hol hrl hmoS hmoD hcS hcD hzS hzD
-    refine ⟨hnone, fun first src_batch dst_batch src_block_s dst_block_s hbe hbatch hsf hdf hslen hdlen hsval => ?_,
+    refine ⟨fun first src_batch dst_batch src_block_s dst_block_s hbe hbatch hsf hdf hslen hdlen hsval => ?_,
       fun hex1 src_block_s dst_block_s hslen hdlen hsval => ?_⟩
     · obtain ⟨b, c1, c2, dst', hbb, -, hcopy, hwrites, -⟩ :=
         hbl first src_batch dst_batch src_block_s dst_block_s hbatch hsf hdf hslen hdlen hsval
@@ -1476,7 +1475,8 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
     dsimp only at hu
     rw [ite_eq_right hns, ite_eq_left (hfitPeer wr.1)] at hu
     obtain ⟨sl, hslRun, huse, -, -, -, hbody⟩ := hu
-    obtain ⟨he, hs, hpsb, hst, hrs, hol, hrl, hmo, hcS, hcD, hzS, hzD⟩ := hpeerV hself
+    refine ⟨sl, hslRun, huse, fun peerInp hpeerV => ?_⟩
+    obtain ⟨he, hs, hpsb, hst, hrs, hol, hrl, hmo, hcS, hcD, hzS, hzD⟩ := hpeerV
     obtain ⟨hbl, hsl⟩ := hbody hsz_pos peerInp.extent peerInp.stride peerInp.pstride_buf peerInp.sc
       peerInp.dc peerInp.outer_len peerInp.run_len peerInp.start peerInp.rs peerInp.max_off
       hmaxD he hs hpsb hst hrs hol hrl hmo hcS hcD hzS hzD
@@ -1490,7 +1490,7 @@ theorem skip_self_at_final (PS PD : Pencil (n + 1) M) (t : Fin M)
         rw [unpackIndex_eq]
         exact congrArg Sigma.fst (PeerSlot.peerEquiv_symm_index (size := recvSize PS PD t c) _)
       rw [hpeer]; exact hself
-    refine ⟨sl, hslRun, huse, fun first src_batch dst_batch src_block_s dst_block_s hbe hbatch hdf hslen hdlen hsval => ?_,
+    refine ⟨fun first src_batch dst_batch src_block_s dst_block_s hbe hbatch hdf hslen hdlen hsval => ?_,
       fun hex1 src_block_s dst_block_s hslen hdlen hsval => ?_⟩
     · have hbe_lt : src_batch.val < extra_count.val := by rw [hbe]; exact wr.2.1.isLt
       obtain ⟨b, c1, c2, dst', hbb, hcopy, hwrites, -⟩ :=
