@@ -298,11 +298,156 @@ fn total_rank_bound(
     assert_agreed!(after == before, "chunked mutated image unchanged");
     None
 }
+/// Every header word of a chunked file over `global`, `extra`, the communicator's grid and rank
+/// map, `decomp` and `perm`, rebuilt from `partition_range` alone.
+fn expected_header(
+    c: &mpi::topology::CartesianCommunicator,
+    global: &[usize],
+    extra: &[usize],
+    decomp: &[usize],
+    perm: &[usize],
+    code: u64,
+    width: usize,
+) -> Vec<u64> {
+    let grid: Vec<usize> = c.get_layout().dims.iter().map(|&d| d as usize).collect();
+    let (n, e, m, ranks) = (global.len(), extra.len(), grid.len(), c.size() as usize);
+    let len = 8 * (12 + 2 * n + e + 2 * m + ranks * (m + 2 * n + 2));
+    let mut w = vec![0, 4, len, 0, code as usize, width, n, e, m, ranks, 1, 0];
+    for words in [global, extra, &grid, decomp, perm] {
+        w.extend_from_slice(words);
+    }
+    let mut offset = len;
+    for rank in 0..c.size() {
+        let coords: Vec<usize> = c
+            .rank_to_coordinates(rank)
+            .iter()
+            .map(|&x| x as usize)
+            .collect();
+        w.extend_from_slice(&coords);
+        let mut count: usize = extra.iter().product();
+        for (axis, &g) in global.iter().enumerate() {
+            let range = match decomp.iter().position(|&a| a == axis) {
+                Some(j) => partition_range(g, grid[j], coords[j]).unwrap(),
+                None => 0..g,
+            };
+            w.extend_from_slice(&[range.start, range.end]);
+            count *= range.len();
+        }
+        w.extend_from_slice(&[count, offset]);
+        offset += count * width;
+    }
+    w[3] = offset;
+    let mut words: Vec<u64> = w.into_iter().map(|x| x as u64).collect();
+    words[0] = u64::from_le_bytes(*b"PNCHUNK4");
+    words
+}
+/// Writes `pencil` with `extra`, compares every header word with `expected_header` and reads the
+/// payload back.
+fn header_case<const N: usize, const M: usize>(
+    dir: &Path,
+    name: &str,
+    pencil: Arc<Pencil<N, M>>,
+    extra: &[usize],
+) {
+    let c = pencil.topology().communicator();
+    let shape = ExtraShape::new(extra.to_vec()).unwrap();
+    let mut src = PencilArray::from_elem(pencil.clone(), shape.clone(), 0i64).unwrap();
+    for (i, v) in src.as_mut_slice().iter_mut().enumerate() {
+        *v = i64::from(c.rank()) * 1000 + i as i64;
+    }
+    let path = dir.join(name);
+    let opts = MpiIoOptions::default();
+    let written = write_mpi_chunked(&path, src.view(), &opts);
+    assert!(agreed(c, written.is_ok()), "{name} write: {written:?}");
+    let decomp = pencil.decomposition().map(|a| a.index());
+    let perm = pencil.permutation().axes().map(|a| a.index());
+    let expected = expected_header(
+        c,
+        pencil.global_shape(),
+        extra,
+        &decomp,
+        &perm,
+        i64::CODE,
+        i64::WIDTH,
+    );
+    let bytes = observed(c, "chunked header words image", root_read_status(c, &path));
+    assert!(bytes.len() >= 8 * expected.len(), "{name} short header");
+    let actual: Vec<u64> = (0..expected.len()).map(|i| u64_word(&bytes, i)).collect();
+    assert_eq!(actual, expected, "{name} header words");
+    let mut dst = PencilArray::from_elem(pencil.clone(), shape, -1i64).unwrap();
+    let read = read_mpi_chunked(&path, dst.view_mut(), &opts);
+    assert!(agreed(c, read.is_ok()), "{name} read: {read:?}");
+    assert_eq!(dst.as_slice(), src.as_slice(), "{name} readback");
+}
+/// Header words for undecomposed axes, a grid axis that decomposes a later spatial axis, empty
+/// ranks and a zero extra extent.
+fn header_words(world: &mpi::topology::SimpleCommunicator, dir: &Path) {
+    let size = world.size() as usize;
+    let one = MpiTopology::new(world, [size]).unwrap();
+    let two = MpiTopology::new(world, [size, 1]).unwrap();
+    let permuted = AxisPermutation::new([2, 0, 1]).unwrap();
+    header_case(
+        dir,
+        "header-undecomposed",
+        Pencil::new_permuted(one.clone(), [3, 5, 2], [1], permuted).unwrap(),
+        &[2],
+    );
+    header_case(
+        dir,
+        "header-later-axis",
+        Pencil::new(two, [7, 2, 3], [2, 0]).unwrap(),
+        &[3],
+    );
+    header_case(
+        dir,
+        "header-zero-extra",
+        Pencil::new(one, [4, 6], [0]).unwrap(),
+        &[0, 2],
+    );
+}
+/// Reads a pre-encoded `i32` file (code 5, width 4, the header of `expected_header` and
+/// `to_le_bytes` payloads), so its words do not come from the crate's scalar table.
+fn i32_fixture(world: &mpi::topology::SimpleCommunicator, dir: &Path) {
+    let t = MpiTopology::new(world, [world.size() as usize]).unwrap();
+    let c = t.communicator();
+    let pencil = Pencil::new(t.clone(), [7], [0]).unwrap();
+    let value = |e: usize, x: usize| (100 * e + x) as i32 - 50;
+    let mut words = expected_header(c, &[7], &[2], &[0], &[0], 5, 4);
+    let mut bytes: Vec<u8> = words.drain(..).flat_map(u64::to_le_bytes).collect();
+    for rank in 0..c.size() {
+        let x = c.rank_to_coordinates(rank)[0] as usize;
+        let r = partition_range(7, c.size() as usize, x).unwrap();
+        for e in 0..2 {
+            for x in r.clone() {
+                bytes.extend_from_slice(&value(e, x).to_le_bytes());
+            }
+        }
+    }
+    let path = dir.join("i32-fixture");
+    replace(c, &path, &bytes);
+    let opts = MpiIoOptions::default();
+    let catalog = read_mpi_chunked_catalog(&path, c, &opts);
+    let catalog_ok = catalog.as_ref().is_ok_and(|info| {
+        info.scalar_type().code() == 5 && info.global_shape() == [7u64].as_slice()
+    });
+    assert!(agreed(c, catalog_ok), "i32 fixture catalog: {catalog:?}");
+    let mut dst = PencilArray::from_elem(pencil, ExtraShape::new([2]).unwrap(), 0i32).unwrap();
+    let read = read_mpi_chunked(&path, dst.view_mut(), &opts);
+    let r = dst.pencil().local_ranges()[0].clone();
+    let values_ok = read.is_ok()
+        && (0..2).all(|e| {
+            r.clone()
+                .enumerate()
+                .all(|(i, x)| dst.view().get_local(&[e], [i]).copied() == Some(value(e, x)))
+        });
+    assert!(agreed(c, values_ok), "i32 fixture read: {read:?}");
+}
 #[test]
 fn chunked() {
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let dir = owned_temp_dir(&world, "chunked");
+    i32_fixture(&world, &dir);
     if let Some(wire) = total_rank_bound(&world, &dir) {
         cleanup_owned_temp_dir(&world, &dir);
         drop(universe);
@@ -311,6 +456,7 @@ fn chunked() {
             wire.rank, wire.size, wire.actual
         );
     }
+    header_words(&world, &dir);
     macro_rules! real { ($($t:ty),*)=> { $(scalar(&world,&dir,|i|i as $t);)* }; }
     real!(i32, i64, f32, f64);
     scalar(&world, &dir, |i| {

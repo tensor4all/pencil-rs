@@ -28,6 +28,7 @@ rust-contracts	one	ka:240s	1,2,4,6	pencil-io	system,parallel-hdf5	named_mpi,name
 rust-contracts	one	ka:240s	1,4,6	pencil-io	system,parallel-hdf5	new_options,collections,named_collections,hdf5_filters,catalog,chunked,hdf5_session,external_views_io	-	-
 rust-contracts	one	ka:240s	1,4,6	pencil-io	system,parallel-hdf5	mpi_session	mpi_file_session_lifecycle_and_collective_errors	exact
 rust-contracts	one	ka:240s	1,4,6	pencil-io	system,parallel-hdf5	lib	tests::post_cleanup_errors_preserve_destination_and_valid_commits	exact
+rust-contracts	one	ka:240s	1,4,6	pencil-io	system,parallel-hdf5	lib	tests::hdf5_collection_reads_decode_every_member	exact,ignored
 rust-contracts	one	ka:240s	1,4	pencil-io	system,parallel-hdf5	lib	tests::named_key_sites_take_utf8_names_and_reject_bad_structure	exact,ignored
 rust-contracts	one	ka:240s	1	pencil-io	no-default+system	staging_memory	staging_peak_is_one_payload	exact
 rust-contracts	one	ka:240s	1	pencil-io	system,hdf5,parallel-hdf5	staging_memory	staging_peak_is_one_payload	exact
