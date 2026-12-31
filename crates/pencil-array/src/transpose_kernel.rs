@@ -2499,3 +2499,123 @@ fn copy_run<T: Clone>(src: &[T], dst: &mut [T], src_off: usize, dst_off: usize, 
         i += 1;
     }
 }
+
+/// Selected buffer slice for one peer in `transfer_region_regions`.
+#[derive(Clone, Copy)]
+pub struct PeerTransferSlice {
+    pub use_send_source: bool,
+    pub spatial_len: usize,
+    pub segment_start: usize,
+    pub segment_end: usize,
+}
+
+/// Selects the peer's packed segment slice across `extra_count` batches, or `Ok(None)` when the
+/// peer is skipped (`extra_count == 0`, empty region, or `skip_coord == Some(peer.coordinate)`).
+/// When unpacking (`!is_pack`) with `packed_self_coord == Some(peer.coordinate)`, selects the
+/// send buffer (`use_send_source = true`) and `peer.send_displacement`.
+#[inline(always)]
+pub fn peer_transfer_slice(
+    peer: PeerSegment,
+    is_pack: bool,
+    skip_coord: Option<usize>,
+    packed_self_coord: Option<usize>,
+    extra_count: usize,
+) -> Result<Option<PeerTransferSlice>, TransposeKernelError> {
+    if extra_count == 0 {
+        return Ok(None);
+    }
+    let spatial_len = if is_pack {
+        peer.send_len
+    } else {
+        peer.receive_len
+    };
+    if spatial_len == 0 {
+        return Ok(None);
+    }
+    if let Some(skip) = skip_coord
+        && skip == peer.coordinate
+    {
+        return Ok(None);
+    }
+    let use_send_source = match packed_self_coord {
+        Some(coord) => !is_pack && coord == peer.coordinate,
+        None => false,
+    };
+    let displacement = if is_pack || use_send_source {
+        peer.send_displacement
+    } else {
+        peer.receive_displacement
+    };
+    let segment_start = match displacement.checked_mul(extra_count) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let segment_len = match spatial_len.checked_mul(extra_count) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let segment_end = match segment_start.checked_add(segment_len) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    Ok(Some(PeerTransferSlice {
+        use_send_source,
+        spatial_len,
+        segment_start,
+        segment_end,
+    }))
+}
+
+/// Source and destination slice bounds for one trailing batch in `transfer_region_regions` or
+/// `Region::blocks`.
+#[derive(Clone, Copy)]
+pub struct BatchBlockBounds {
+    pub src_start: usize,
+    pub src_end: usize,
+    pub dst_start: usize,
+    pub dst_end: usize,
+}
+
+/// Computes the source and destination slice bounds for one trailing batch (`src_batch` from
+/// `src_segment_start` with block length `src_block`; `dst_batch` from `dst_segment_start` with
+/// block length `dst_block`).
+#[inline(always)]
+pub fn batch_block_bounds(
+    src_batch: usize,
+    src_segment_start: usize,
+    src_block: usize,
+    dst_batch: usize,
+    dst_segment_start: usize,
+    dst_block: usize,
+) -> Result<BatchBlockBounds, TransposeKernelError> {
+    let src_off = match src_batch.checked_mul(src_block) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let src_start = match src_segment_start.checked_add(src_off) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let src_end = match src_start.checked_add(src_block) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let dst_off = match dst_batch.checked_mul(dst_block) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let dst_start = match dst_segment_start.checked_add(dst_off) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    let dst_end = match dst_start.checked_add(dst_block) {
+        Some(v) => v,
+        None => return Err(TransposeKernelError::CountOverflow),
+    };
+    Ok(BatchBlockBounds {
+        src_start,
+        src_end,
+        dst_start,
+        dst_end,
+    })
+}

@@ -175,12 +175,60 @@ staged composition under `MpiSemantics` of:
 1. `agree_descriptor` (`descriptor_header`, `expand_for_max`, `MPI_Allreduce(MAX, u64, 10)`,
    `paired_max_agrees`, `descriptor_ready`, readiness gate, `MPI_Allreduce(MIN/MAX, u32)`,
    `slices_equal_u32`);
-2. broadcast shape (`broadcast_shape_into` via `fixedShape_final`) gated via `gate_word` /
-   `gate_outcome`;
+2. broadcast shape (`broadcast_shape_dims` / `broadcast_shape_into`) with per-merge shape
+   reservations (`alloc1` before merge 1, `alloc2` before merge 2 when reached on a third input,
+   deriving `m.shape` from the first reached failure) gated via `gate_word` / `gate_outcome`;
 3. layout alignment + compatible shape gate;
 4. stride tables (`checked_product`, `firstStrides_final`) gated via `gate_word` / `gate_outcome`;
 5. `plan_counts` gated via `gate_word` / `gate_outcome`;
 6. `reservePartials` (`reserve_agreed_vec`). -/
+private lemma broadcastShape_length_eq {a b s : List ℕ} (h : broadcastShape a b = some s) :
+    a.length = b.length := by
+  induction a generalizing b s with
+  | nil => cases b <;> simp_all [broadcastShape]
+  | cons x xs ih =>
+    cases b with
+    | nil => simp [broadcastShape] at h
+    | cons y ys =>
+      unfold broadcastShape at h
+      split_ifs at h
+      · obtain ⟨t, ht, -⟩ := Option.map_eq_some_iff.mp h; simp [ih ht]
+      · obtain ⟨t, ht, -⟩ := Option.map_eq_some_iff.mp h; simp [ih ht]
+
+private lemma broadcast_shape_dims_step (l r : Slice Std.Usize)
+    (alloc : Option LayoutPreflight.Error) :
+    ∃ (res : Except LayoutPreflight.Error (Option (Slice Std.Usize)))
+      (fault : Option LayoutPreflight.Error),
+      (if l.length = r.length then
+        match alloc with
+        | some e => res = .error e ∧ fault = some e
+        | none =>
+          (do
+            let (merged, sh) ← broadcast_shape_into l r
+            ok (.ok (if merged then some sh else none))) = ok res ∧
+          fault = none
+      else res = .ok none ∧ fault = none) ∧
+      unlessFault fault (.ok (broadcastShape (vals l) (vals r))) =
+        res.map (Option.map vals) := by
+  by_cases hlen : l.length = r.length
+  · simp only [hlen, ↓reduceIte]
+    cases alloc with
+    | some e => exact ⟨.error e, some e, ⟨rfl, rfl⟩, rfl⟩
+    | none =>
+      obtain ⟨merged, sh, hk, hm⟩ := broadcastShape_final l r
+      refine ⟨.ok (if merged then some sh else none), none, ⟨by simp [hk], rfl⟩, ?_⟩
+      simp only [unlessFault, hm]
+      cases merged <;> rfl
+  · simp only [hlen, ↓reduceIte]
+    refine ⟨.ok none, none, ⟨rfl, rfl⟩, ?_⟩
+    simp only [unlessFault, Except.map, Option.map]
+    cases hbs : broadcastShape (vals l) (vals r) with
+    | none => rfl
+    | some s =>
+      have h := broadcastShape_length_eq hbs
+      simp only [vals, List.length_map] at h
+      exact absurd h hlen
+
 theorem prepareFixed_final (sem : MpiSemantics k) (bits : β → List ℕ)
     (ranks : Fin k → MapReduce.Rank α β) (m : Resources k) (hmax : m.usizeMax = Usize.max)
     (common : Bool)
@@ -234,25 +282,47 @@ theorem prepareFixed_final (sem : MpiSemantics k) (bits : β → List ℕ)
                             | false =>
                               prepareFixed bits ranks m common r = .error .descriptorMismatch
                             | true =>
-                              ∃ (shapeRes : Fin k →
-                                  Except LayoutPreflight.Error (Option (Slice Std.Usize)))
-                                (wordShape : Fin k → Std.I32),
-                                (∀ s, match m.shape s with
-                                  | some e => shapeRes s = .error e
-                                  | none =>
-                                    (do
-                                      let step := fun (l r : Slice Std.Usize) =>
-                                        if l.length = r.length then do
-                                          let (merged, sh) ← broadcast_shape_into l r
-                                          ok (if merged then some sh else none)
-                                        else (ok none : Result (Option (Slice Std.Usize)))
-                                      let first ← step (extA s) (extB s)
-                                      match extC s, first with
-                                      | none, sh => ok (.ok sh)
-                                      | some _, none => ok (.error .preconditionFailed)
-                                      | some d, some sh => do let t ← step sh d; ok (.ok t)) =
-                                      ok (shapeRes s)) ∧
-                                (∀ s, gate_word (shapeRes s).isOk = ok (wordShape s)) ∧
+                              ∀ (alloc1 : Fin k → Option LayoutPreflight.Error),
+                                ∃ (firstRes : Fin k →
+                                    Except LayoutPreflight.Error (Option (Slice Std.Usize))),
+                                  (∀ s,
+                                    if (extA s).length = (extB s).length then
+                                      match alloc1 s with
+                                      | some e => firstRes s = .error e
+                                      | none =>
+                                        (do
+                                          let (merged, sh) ← broadcast_shape_into (extA s) (extB s)
+                                          ok (.ok (if merged then some sh else none))) =
+                                            ok (firstRes s)
+                                    else firstRes s = .ok none) ∧
+                                  ∀ (alloc2 : Fin k → Option LayoutPreflight.Error),
+                                    ∃ (shapeRes : Fin k →
+                                        Except LayoutPreflight.Error (Option (Slice Std.Usize)))
+                                      (shapeFault : Fin k → Option LayoutPreflight.Error),
+                                      (∀ s,
+                                        match extC s, firstRes s with
+                                        | _, .error e =>
+                                          shapeRes s = .error e ∧ shapeFault s = some e
+                                        | none, .ok sh =>
+                                          shapeRes s = .ok sh ∧ shapeFault s = none
+                                        | some _, .ok none =>
+                                          shapeRes s = .error .preconditionFailed ∧
+                                          shapeFault s = none
+                                        | some d, .ok (some sh) =>
+                                          if sh.length = d.length then
+                                            match alloc2 s with
+                                            | some e =>
+                                              shapeRes s = .error e ∧ shapeFault s = some e
+                                            | none =>
+                                              (do
+                                                let (merged, sh2) ← broadcast_shape_into sh d
+                                                ok (.ok (if merged then some sh2 else none))) =
+                                                  ok (shapeRes s) ∧
+                                              shapeFault s = none
+                                          else shapeRes s = .ok none ∧ shapeFault s = none) ∧
+                                      ((∀ s, m.shape s = shapeFault s) →
+                                        ∃ wordShape : Fin k → Std.I32,
+                                          (∀ s, gate_word (shapeRes s).isOk = ok (wordShape s)) ∧
                                 ∀ reducedShape : Std.I32,
                                   [reducedShape.val] =
                                     sem.allreduceMin (fun s => [(wordShape s).val]) r →
@@ -374,7 +444,7 @@ theorem prepareFixed_final (sem : MpiSemantics k) (bits : β → List ℕ)
                                                                       prepareFixed bits ranks m
                                                                         common r =
                                                                           .error
-                                                                            .preconditionFailed := by
+                                                                            .preconditionFailed) := by
   have had := agreeDescriptor_final sem operation n dim expected paired hpaired
     (fun s => halves ((ranks s).words bits)) r
   have hhdrEq : (fun s => ![4, (operation s).val, (n s).val, (dim s).val,
@@ -419,45 +489,98 @@ theorem prepareFixed_final (sem : MpiSemantics k) (bits : β → List ℕ)
       cases eq with
       | false => unfold prepareFixed; rw [hcdRes]; rfl
       | true =>
-        -- Stage 2: shape step (broadcast kernel guarded on successful shape reservation)
-        have hshapeStep : ∀ s, ∃ sr : Except LayoutPreflight.Error (Option (Slice Std.Usize)),
-            (match m.shape s with
-              | some e => sr = .error e
+        -- Stage 2: per-merge shape reservations (alloc1 before merge 1, alloc2 before merge 2)
+        intro alloc1
+        have hstep1 : ∀ s, ∃ (fr : Except LayoutPreflight.Error (Option (Slice Std.Usize)))
+            (f1 : Option LayoutPreflight.Error),
+            (if (extA s).length = (extB s).length then
+              match alloc1 s with
+              | some e => fr = .error e ∧ f1 = some e
               | none =>
                 (do
-                  let step := fun (l r : Slice Std.Usize) =>
-                    if l.length = r.length then do
-                      let (merged, sh) ← broadcast_shape_into l r
-                      ok (if merged then some sh else none)
-                    else (ok none : Result (Option (Slice Std.Usize)))
-                  let first ← step (extA s) (extB s)
-                  match extC s, first with
-                  | none, sh => ok (.ok sh)
-                  | some _, none => ok (.error .preconditionFailed)
-                  | some d, some sh => do let t ← step sh d; ok (.ok t)) = ok sr) ∧
-            unlessFault (m.shape s) (fixedShape (ranks s).extents) =
+                  let (merged, sh) ← broadcast_shape_into (extA s) (extB s)
+                  ok (.ok (if merged then some sh else none))) = ok fr ∧
+                f1 = none
+            else fr = .ok none ∧ f1 = none) ∧
+            unlessFault f1 (.ok (broadcastShape (vals (extA s)) (vals (extB s)))) =
+              fr.map (Option.map vals) :=
+          fun s => broadcast_shape_dims_step (extA s) (extB s) (alloc1 s)
+        choose firstRes fault1 hfirstK hfirstModel using hstep1
+        refine ⟨firstRes, fun s => ?_, fun alloc2 => ?_⟩
+        · have hk := hfirstK s
+          split_ifs at hk ⊢
+          · cases ha : alloc1 s with
+            | some e => rw [ha] at hk; exact hk.1
+            | none => rw [ha] at hk; exact hk.1
+          · exact hk.1
+        have hstep2 : ∀ s, ∃ (sr : Except LayoutPreflight.Error (Option (Slice Std.Usize)))
+            (sf : Option LayoutPreflight.Error),
+            (match extC s, firstRes s with
+              | _, .error e => sr = .error e ∧ sf = some e
+              | none, .ok sh => sr = .ok sh ∧ sf = none
+              | some _, .ok none => sr = .error .preconditionFailed ∧ sf = none
+              | some d, .ok (some sh) =>
+                if sh.length = d.length then
+                  match alloc2 s with
+                  | some e => sr = .error e ∧ sf = some e
+                  | none =>
+                    (do
+                      let (merged, sh2) ← broadcast_shape_into sh d
+                      ok (.ok (if merged then some sh2 else none))) = ok sr ∧
+                    sf = none
+                else sr = .ok none ∧ sf = none) ∧
+            unlessFault sf (fixedShape (ranks s).extents) =
               sr.map (Option.map vals) := by
           intro s
-          cases hm : m.shape s with
-          | some e => exact ⟨.error e, rfl, rfl⟩
-          | none =>
-            obtain ⟨sr, hsrK, hsrVal⟩ := fixedShape_final (extA s) (extB s) (extC s)
-            refine ⟨sr, hsrK, ?_⟩
-            simp only [unlessFault, hext s]; exact hsrVal
-        choose shapeRes hshapeK hshapeModel using hshapeStep
+          have hfm := hfirstModel s
+          cases hfr : firstRes s with
+          | error e =>
+            refine ⟨.error e, some e, ?_, rfl⟩
+            cases extC s <;> exact ⟨rfl, rfl⟩
+          | ok o =>
+            rw [hfr] at hfm
+            have hf1none : fault1 s = none := by
+              cases hf1 : fault1 s with
+              | none => rfl
+              | some e => rw [hf1] at hfm; simp [unlessFault, Except.map] at hfm
+            rw [hf1none] at hfm
+            have hbs1 : broadcastShape (vals (extA s)) (vals (extB s)) = o.map vals := by
+              simpa [unlessFault, Except.map] using hfm
+            cases hec : extC s with
+            | none =>
+              refine ⟨.ok o, none, ⟨rfl, rfl⟩, ?_⟩
+              simp only [unlessFault, hext s, hec, Option.map_none, Option.toList_none,
+                fixedShape, hbs1, Except.map]
+            | some d =>
+              cases o with
+              | none =>
+                refine ⟨.error .preconditionFailed, none, ⟨rfl, rfl⟩, ?_⟩
+                simp only [unlessFault, hext s, hec, Option.map_some, Option.toList_some,
+                  fixedShape, hbs1, Option.map_none, Except.map]
+              | some sh =>
+                obtain ⟨sr, sf, h2k, h2m⟩ := broadcast_shape_dims_step sh d (alloc2 s)
+                refine ⟨sr, sf, h2k, ?_⟩
+                simp only [hext s, hec, Option.map_some, Option.toList_some, fixedShape,
+                  hbs1, Option.map_some]
+                exact h2m
+        choose shapeRes shapeFault hshapeK hshapeModel using hstep2
+        refine ⟨shapeRes, shapeFault, hshapeK, fun hmShape => ?_⟩
         let shAlg : Fin k → Except LayoutPreflight.Error (Option (List ℕ)) := fun s =>
           let sh := unlessFault (m.shape s) (fixedShape (ranks s).extents)
           if common then withError .preconditionFailed sh else sh
+        have hshapeModelM : ∀ s, unlessFault (m.shape s) (fixedShape (ranks s).extents) =
+            (shapeRes s).map (Option.map vals) := fun s => by
+          rw [hmShape s]; exact hshapeModel s
         have hshIsOk : ∀ s, (shAlg s).isOk = (shapeRes s).isOk := by
           intro s
-          simp only [shAlg, hshapeModel s]
+          simp only [shAlg, hshapeModelM s]
           cases shapeRes s with
           | error e => cases common <;> rfl
           | ok v => cases common <;> rfl
         obtain ⟨wordShape, hwordShape, hgateShape⟩ :=
           agree_gate_step sem .preconditionFailed shAlg r
         simp only [hshIsOk] at hwordShape hgateShape
-        refine ⟨shapeRes, wordShape, hshapeK, hwordShape, fun reducedShape hredShape => ?_⟩
+        refine ⟨wordShape, hwordShape, fun reducedShape hredShape => ?_⟩
         obtain ⟨goShape, hgoShape, hshBranch⟩ := hgateShape reducedShape hredShape
         refine ⟨goShape, hgoShape, ?_⟩
         have hprep2 : prepareFixed bits ranks m common r =
@@ -487,16 +610,17 @@ theorem prepareFixed_final (sem : MpiSemantics k) (bits : β → List ℕ)
           have hnoFault : ∀ s, m.shape s = none := by
             intro s
             have hok := hallShape s
-            cases hm : m.shape s with
+            have hm := hshapeModelM s
+            cases hms : m.shape s with
             | none => rfl
             | some e =>
-              have hk := hshapeK s
-              rw [hm] at hk
-              rw [hk] at hok
-              cases hok
+              rw [hms] at hm
+              cases hsr : shapeRes s with
+              | error _ => rw [hsr] at hok; cases hok
+              | ok _ => rw [hsr] at hm; simp [unlessFault, Except.map] at hm
           have hfixedModel : ∀ s, fixedShape (ranks s).extents =
               (shapeRes s).map (Option.map vals) := fun s => by
-            have := hshapeModel s
+            have := hshapeModelM s
             rw [hnoFault s] at this
             exact this
           -- Stage 3: alignment + shape.isSome

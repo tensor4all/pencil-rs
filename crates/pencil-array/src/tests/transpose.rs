@@ -2312,3 +2312,658 @@ fn prepare_in_place_checks_state_and_layouts() {
         }
     }
 }
+
+/// `transfer_region_regions` and `copy_self_region_regions`: distinct send/receive displacements,
+/// `extra_count = 0`, empty peer skipping, `skip_self`, `packed_self`, and both `Serial` and
+/// `Exec<'_>` (multi-batch and single-batch parallel slab-split).
+#[test]
+fn transfer_region_segments_skip_packed_self_and_parallel_unpack() {
+    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+
+    // 4 peers where peer 0 has send_len != receive_len so peer 1 (self) has distinct
+    // send_displacement (6) and receive_displacement (12), peer 2 is empty, and peer 3 is non-self.
+    let src_local = [0..5, 0..6]; // local_len = 30
+    let dst_local = [0..5, 0..6]; // local_len = 30
+    let perm_src = AxisPermutation::identity();
+    let perm_dst = AxisPermutation::new([1, 0]).unwrap();
+    let src_layout = LocalLayout {
+        local_ranges: &src_local,
+        shape_memory: [5, 6],
+        permutation: &perm_src,
+        local_len: 30,
+    };
+    let dst_layout = LocalLayout {
+        local_ranges: &dst_local,
+        shape_memory: perm_dst.permute([5, 6]),
+        permutation: &perm_dst,
+        local_len: 30,
+    };
+    let wire_perm = [1, 0];
+    // Peer 0 has send_len != receive_len so peer 1 (self) has distinct send_disp (6) and recv_disp (12).
+    let peers = TestPeers::from_regions([
+        ([0..2, 0..3], [0..3, 0..4]), // peer 0: send 6, recv 12
+        ([2..4, 0..3], [0..3, 4..6]), // peer 1 (self): send 6 (disp 6), recv 6 (disp 12)
+        ([4..4, 0..3], [4..4, 0..3]), // peer 2: empty
+        ([4..5, 0..6], [3..5, 0..6]), // peer 3: send 6 (disp 12), recv 12 (disp 18)
+    ]);
+    assert_eq!(peers.segments[1].send_len, 6);
+    assert_eq!(peers.segments[1].receive_len, 6);
+    assert_eq!(peers.segments[1].send_displacement, 6);
+    assert_eq!(peers.segments[1].receive_displacement, 12);
+    let total_send: usize = peers.segments.iter().map(|p| p.send_len).sum();
+    let total_recv: usize = peers.segments.iter().map(|p| p.receive_len).sum();
+    let extra = 3usize;
+    let source: Vec<u64> = (100..(100 + 30 * extra) as u64).collect();
+    let send_sentinel = u64::MAX - 1;
+    let dst_sentinel = u64::MAX - 2;
+
+    // 1. extra_count = 0 writes nothing on pack, unpack, or self-copy.
+    {
+        let mut send0 = vec![send_sentinel; 8];
+        transfer_region_regions::<_, 2, true>(
+            &peers.segments,
+            &peers.send,
+            None,
+            None,
+            &src_layout,
+            &wire_perm,
+            0,
+            &source,
+            &mut send0,
+            &mut Serial,
+        );
+        assert!(send0.iter().all(|&v| v == send_sentinel));
+
+        let mut dst0 = vec![dst_sentinel; 8];
+        transfer_region_regions::<_, 2, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &dst_layout,
+            &wire_perm,
+            0,
+            &send0,
+            &mut dst0,
+            &mut Serial,
+        );
+        assert!(dst0.iter().all(|&v| v == dst_sentinel));
+
+        copy_self_region_regions(
+            (&src_layout, &peers.send[1]),
+            &source,
+            (&dst_layout, &peers.receive[1]),
+            &mut dst0,
+            0,
+            &mut Serial,
+        );
+        assert!(dst0.iter().all(|&v| v == dst_sentinel));
+    }
+
+    // 2. Pack with skip_self = Some(1) vs None: exact sendSegStart and wire_perm order.
+    let expected_pack = |skip: Option<usize>| {
+        let mut buf = vec![send_sentinel; total_send * extra + 4];
+        for (peer, reg) in peers.segments.iter().zip(&peers.send) {
+            if peer.send_len == 0 || skip == Some(peer.coordinate) {
+                continue;
+            }
+            let r = range_array(reg);
+            let mut perm_local = [0..0, 0..0];
+            let mut perm_reg = [0..0, 0..0];
+            for d in 0..2 {
+                perm_local[d] = src_local[wire_perm[d]].clone();
+                perm_reg[d] = r[wire_perm[d]].clone();
+            }
+            let p_eff = AxisPermutation::new([1, 0]).unwrap(); // wire_perm composed with identity
+            let offs =
+                reference_region_offsets(&perm_local, &src_layout.shape_memory, &p_eff, &perm_reg);
+            let seg_start = peer.send_displacement * extra;
+            for b in 0..extra {
+                for (s, &off) in offs.iter().enumerate() {
+                    buf[seg_start + b * peer.send_len + s] = source[b * 30 + off];
+                }
+            }
+        }
+        buf
+    };
+    let mut send_skip = vec![send_sentinel; total_send * extra + 4];
+    transfer_region_regions::<_, 2, true>(
+        &peers.segments,
+        &peers.send,
+        Some(1),
+        None,
+        &src_layout,
+        &wire_perm,
+        extra,
+        &source,
+        &mut send_skip,
+        &mut Serial,
+    );
+    assert_eq!(send_skip, expected_pack(Some(1)));
+    assert!(
+        send_skip[6 * extra..12 * extra]
+            .iter()
+            .all(|&v| v == send_sentinel)
+    );
+
+    let mut send_all = vec![send_sentinel; total_send * extra + 4];
+    transfer_region_regions::<_, 2, true>(
+        &peers.segments,
+        &peers.send,
+        None,
+        None,
+        &src_layout,
+        &wire_perm,
+        extra,
+        &source,
+        &mut send_all,
+        &mut Serial,
+    );
+    assert_eq!(send_all, expected_pack(None));
+
+    // 3. Unpack with packed_self = Some((1, &send_all)) and poison in receive's self segment
+    //    (proves self reads send_all at send_displacement*extra, non-self reads receive at recv_displacement*extra).
+    let mut receive = vec![0u64; total_recv * extra];
+    for (i, slot) in receive.iter_mut().enumerate() {
+        *slot = 5000 + i as u64;
+    }
+    for slot in &mut receive[12 * extra..18 * extra] {
+        *slot = u64::MAX; // poison self receive segment
+    }
+    let expected_unpack_in_place = {
+        let mut dst = vec![dst_sentinel; 30 * extra + 5];
+        for (peer, reg) in peers.segments.iter().zip(&peers.receive) {
+            if peer.receive_len == 0 {
+                continue;
+            }
+            let r = range_array(reg);
+            let mut perm_local = [0..0, 0..0];
+            let mut perm_reg = [0..0, 0..0];
+            for d in 0..2 {
+                perm_local[d] = dst_local[wire_perm[d]].clone();
+                perm_reg[d] = r[wire_perm[d]].clone();
+            }
+            // perm_dst is [1, 0], wire_perm is [1, 0], so combined permutation is identity [0, 1].
+            let p_eff = AxisPermutation::identity();
+            let offs =
+                reference_region_offsets(&perm_local, &dst_layout.shape_memory, &p_eff, &perm_reg);
+            let (src_buf, disp) = if peer.coordinate == 1 {
+                (&send_all[..], peer.send_displacement)
+            } else {
+                (&receive[..], peer.receive_displacement)
+            };
+            let seg_start = disp * extra;
+            for b in 0..extra {
+                for (s, &off) in offs.iter().enumerate() {
+                    dst[b * 30 + off] = src_buf[seg_start + b * peer.receive_len + s];
+                }
+            }
+        }
+        dst
+    };
+    for use_exec in [false, true] {
+        let mut dst = vec![dst_sentinel; 30 * extra + 5];
+        if use_exec {
+            transfer_region_regions::<_, 2, false>(
+                &peers.segments,
+                &peers.receive,
+                None,
+                Some((1, &send_all)),
+                &dst_layout,
+                &wire_perm,
+                extra,
+                &receive,
+                &mut dst,
+                &mut exec,
+            );
+        } else {
+            transfer_region_regions::<_, 2, false>(
+                &peers.segments,
+                &peers.receive,
+                None,
+                Some((1, &send_all)),
+                &dst_layout,
+                &wire_perm,
+                extra,
+                &receive,
+                &mut dst,
+                &mut Serial,
+            );
+        }
+        assert_eq!(dst, expected_unpack_in_place);
+        assert!(dst[30 * extra..].iter().all(|&v| v == dst_sentinel));
+    }
+
+    // 4. Single-batch large Exec::copy parallel slab-split with nonzero send_displacement != receive_displacement
+    //    on packed_self AND non-self peer (130x260 = 33,800 >= 2 * 16,384).
+    {
+        let big_local = [0..130, 0..260];
+        let big_perm = AxisPermutation::new([1, 0]).unwrap();
+        let big_layout = LocalLayout {
+            local_ranges: &big_local,
+            shape_memory: big_perm.permute([130, 260]),
+            permutation: &big_perm,
+            local_len: 130 * 260,
+        };
+        // Peer 0: small send (10), big recv (130*130=16900).
+        // Peer 1 (self): big send (130*130=16900, disp=10), big recv (130*130=16900, disp=16900).
+        // Wait: to hit >= 32768 elements on a single peer slab-split, make peer 1 have 130*256 = 33280!
+        let big_peers = TestPeers::from_regions([
+            ([0..1, 0..10], [0..130, 0..4]),      // peer 0: send 10, recv 520
+            ([0..130, 4..260], [0..130, 4..260]), // peer 1 (self): send=recv=33280, send_disp=10, recv_disp=520
+        ]);
+        let send_total = 10 + 130 * 256;
+        let recv_total = 520 + 130 * 256;
+        let send_big: Vec<u64> = (1..=send_total as u64).collect();
+        let mut recv_big: Vec<u64> = (100_000..100_000 + recv_total as u64).collect();
+        for v in &mut recv_big[520..] {
+            *v = u64::MAX; // poison self receive segment
+        }
+        let mut dst_serial = vec![dst_sentinel; 130 * 260 + 3];
+        let mut dst_exec = vec![dst_sentinel; 130 * 260 + 3];
+        transfer_region_regions::<_, 2, false>(
+            &big_peers.segments,
+            &big_peers.receive,
+            None,
+            Some((1, &send_big)),
+            &big_layout,
+            &[0, 1],
+            1,
+            &recv_big,
+            &mut dst_serial,
+            &mut Serial,
+        );
+        transfer_region_regions::<_, 2, false>(
+            &big_peers.segments,
+            &big_peers.receive,
+            None,
+            Some((1, &send_big)),
+            &big_layout,
+            &[0, 1],
+            1,
+            &recv_big,
+            &mut dst_exec,
+            &mut exec,
+        );
+        assert_eq!(dst_exec, dst_serial);
+        assert!(!dst_exec[..130 * 260].contains(&u64::MAX));
+        assert!(dst_exec[130 * 260..].iter().all(|&v| v == dst_sentinel));
+
+        // 5. `copy_self_region_regions`: empty region skipped, multi-batch Serial+Exec, and
+        //    single-batch 130x260 Exec slab-split.
+        let empty_reg = axis_ranges(&[0..0, 0..4]);
+        let mut dst_empty = vec![dst_sentinel; 30];
+        copy_self_region_regions(
+            (&src_layout, &empty_reg),
+            &source,
+            (&dst_layout, &empty_reg),
+            &mut dst_empty,
+            1,
+            &mut Serial,
+        );
+        assert!(dst_empty.iter().all(|&v| v == dst_sentinel));
+
+        let self_reg = axis_ranges(&[1..4, 2..5]);
+        let s_offs = reference_region_offsets(
+            &src_local,
+            &src_layout.shape_memory,
+            &perm_src,
+            &[1..4, 2..5],
+        );
+        let d_offs = reference_region_offsets(
+            &dst_local,
+            &dst_layout.shape_memory,
+            &perm_dst,
+            &[1..4, 2..5],
+        );
+        let mut expected_self = vec![dst_sentinel; 30 * extra + 3];
+        for b in 0..extra {
+            for (&so, &doff) in s_offs.iter().zip(&d_offs) {
+                expected_self[b * 30 + doff] = source[b * 30 + so];
+            }
+        }
+        for use_exec in [false, true] {
+            let mut dst = vec![dst_sentinel; 30 * extra + 3];
+            if use_exec {
+                copy_self_region_regions(
+                    (&src_layout, &self_reg),
+                    &source,
+                    (&dst_layout, &self_reg),
+                    &mut dst,
+                    extra,
+                    &mut exec,
+                );
+            } else {
+                copy_self_region_regions(
+                    (&src_layout, &self_reg),
+                    &source,
+                    (&dst_layout, &self_reg),
+                    &mut dst,
+                    extra,
+                    &mut Serial,
+                );
+            }
+            assert_eq!(dst, expected_self);
+        }
+
+        let big_src_perm = AxisPermutation::identity();
+        let big_src_layout = LocalLayout {
+            local_ranges: &big_local,
+            shape_memory: [130, 260],
+            permutation: &big_src_perm,
+            local_len: 130 * 260,
+        };
+        let big_self_reg = axis_ranges(&[0..130, 4..260]);
+        let big_self_src: Vec<u64> = (1..=(130 * 260) as u64).collect();
+        let mut self_s = vec![dst_sentinel; 130 * 260 + 2];
+        let mut self_e = vec![dst_sentinel; 130 * 260 + 2];
+        copy_self_region_regions(
+            (&big_src_layout, &big_self_reg),
+            &big_self_src,
+            (&big_layout, &big_self_reg),
+            &mut self_s,
+            1,
+            &mut Serial,
+        );
+        copy_self_region_regions(
+            (&big_src_layout, &big_self_reg),
+            &big_self_src,
+            (&big_layout, &big_self_reg),
+            &mut self_e,
+            1,
+            &mut exec,
+        );
+        assert_eq!(self_e, self_s);
+        assert!(self_e[130 * 260..].iter().all(|&v| v == dst_sentinel));
+    }
+}
+
+/// `pack_source` (F13 self-send-segment skip vs pack), `unpack_views`, `unpack_in_place`, and
+/// `timed_finish_in_place` (including `begin_in_place_write` poisoning on panic) across both
+/// `Serial` and `Exec<'_>` (multi-batch and single-batch slab-split).
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn pack_unpack_and_finish_in_place_follow_exchange_and_poison_contracts() {
+    struct PanicUnpack;
+    impl<T: Copy> Unpack<T> for PanicUnpack {
+        fn copy<const N: usize>(&mut self, _region: Region<'_, T, N>, _dst: &mut [T]) {
+            panic!("forced unpack panic");
+        }
+    }
+
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+
+    // Small multi-batch plan + large single-batch plan (to hit Exec::copy slab-split >= 32768).
+    let ([source, destination], cores) = world_plans(&world);
+    let big_topo = crate::MpiTopology::<1>::new(&world, [world.size() as usize]).unwrap();
+    let big_src = Pencil::new(
+        Arc::clone(&big_topo),
+        [132 * world.size() as usize, 260 * world.size() as usize],
+        [0],
+    )
+    .unwrap();
+    let big_dst = Pencil::new(
+        big_topo,
+        [132 * world.size() as usize, 260 * world.size() as usize],
+        [1],
+    )
+    .unwrap();
+    let big_core = TransposePlanCore::new(
+        Arc::clone(&big_src),
+        Arc::clone(&big_dst),
+        CommunicationMode::AllToAllv,
+    )
+    .unwrap();
+
+    let reference_wire_offsets =
+        |pencil: &Pencil<2, 1>, reg: &[AxisRange; 2], wire_perm: &[usize; 2]| {
+            let local = pencil.local_ranges();
+            let r = range_array(reg);
+            let perm = pencil.permutation();
+            let mut p_local = [0..0, 0..0];
+            let mut p_reg = [0..0, 0..0];
+            let mut inv_w = [0usize; 2];
+            for (i, &a) in wire_perm.iter().enumerate() {
+                inv_w[a] = i;
+                p_local[i] = local[a].clone();
+                p_reg[i] = r[a].clone();
+            }
+            let mut eff_perm = [0usize; 2];
+            for (i, a) in perm.axes().iter().enumerate() {
+                eff_perm[i] = inv_w[a.index()];
+            }
+            let eff = AxisPermutation::new(eff_perm).unwrap();
+            reference_region_offsets(&p_local, &pencil.local_shape_memory(), &eff, &p_reg)
+        };
+
+    for core in &cores {
+        let extra = ExtraShape::new([3]).unwrap();
+        let extra_count = extra.element_count();
+        let req = core.workspace_requirements(&extra).unwrap();
+        let src_len = core.source.local_len();
+        let dst_len = core.destination.local_len();
+        let source_buf: Vec<u64> = (1..=(src_len * extra_count) as u64)
+            .map(|v| v * 17 + 3)
+            .collect();
+        let sentinel = u64::MAX - 7;
+
+        // 1. `pack_source` with `skip_self = true` leaves self send segment untouched (F13).
+        let mut send_skip = vec![sentinel; req.send_len];
+        core.pack_source(true, &source_buf, &mut send_skip, req.send_len, extra_count);
+        let self_seg = core.segments[core.self_peer_index];
+        let self_start = self_seg.send_displacement * extra_count;
+        let self_end = self_start + self_seg.send_len * extra_count;
+        assert!(
+            send_skip[self_start..self_end]
+                .iter()
+                .all(|&v| v == sentinel)
+        );
+        for (idx, (peer, reg)) in core.segments.iter().zip(core.send_regions()).enumerate() {
+            if idx == core.self_peer_index || peer.send_len == 0 {
+                continue;
+            }
+            let offs = reference_wire_offsets(&core.source, reg, &core.wire_perm);
+            let seg = peer.send_displacement * extra_count;
+            for b in 0..extra_count {
+                for (s, &off) in offs.iter().enumerate() {
+                    assert_eq!(
+                        send_skip[seg + b * peer.send_len + s],
+                        source_buf[b * src_len + off]
+                    );
+                }
+            }
+        }
+
+        // 2. `pack_source` with `skip_self = false` packs EVERY peer including self.
+        let mut send_all = vec![sentinel; req.send_len];
+        core.pack_source(false, &source_buf, &mut send_all, req.send_len, extra_count);
+        for (peer, reg) in core.segments.iter().zip(core.send_regions()) {
+            if peer.send_len == 0 {
+                continue;
+            }
+            let offs = reference_wire_offsets(&core.source, reg, &core.wire_perm);
+            let seg = peer.send_displacement * extra_count;
+            for b in 0..extra_count {
+                for (s, &off) in offs.iter().enumerate() {
+                    assert_eq!(
+                        send_all[seg + b * peer.send_len + s],
+                        source_buf[b * src_len + off]
+                    );
+                }
+            }
+        }
+
+        // Build receive buffer with distinct non-self values and POISON in the self receive segment.
+        let mut receive_buf: Vec<u64> = (1..=req.receive_len as u64)
+            .map(|v| 100_000 + v * 13)
+            .collect();
+        let self_rstart = self_seg.receive_displacement * extra_count;
+        let self_rend = self_rstart + self_seg.receive_len * extra_count;
+        for slot in &mut receive_buf[self_rstart..self_rend] {
+            *slot = u64::MAX;
+        }
+
+        // Expected destination buffer for both `unpack_views` and `unpack_in_place` (with tail).
+        let mut expected_dst = vec![sentinel; dst_len * extra_count + 5];
+        for (idx, (peer, reg)) in core.segments.iter().zip(core.receive_regions()).enumerate() {
+            if peer.receive_len == 0 {
+                continue;
+            }
+            if idx == core.self_peer_index {
+                let s_offs = reference_region_offsets(
+                    core.source.local_ranges(),
+                    &core.source.local_shape_memory(),
+                    core.source.permutation(),
+                    &range_array(&core.send_regions()[idx]),
+                );
+                let d_offs = reference_region_offsets(
+                    core.destination.local_ranges(),
+                    &core.destination.local_shape_memory(),
+                    core.destination.permutation(),
+                    &range_array(reg),
+                );
+                for b in 0..extra_count {
+                    for (&so, &doff) in s_offs.iter().zip(&d_offs) {
+                        expected_dst[b * dst_len + doff] = source_buf[b * src_len + so];
+                    }
+                }
+            } else {
+                let offs = reference_wire_offsets(&core.destination, reg, &core.wire_perm);
+                let seg = peer.receive_displacement * extra_count;
+                for b in 0..extra_count {
+                    for (s, &off) in offs.iter().enumerate() {
+                        expected_dst[b * dst_len + off] =
+                            receive_buf[seg + b * peer.receive_len + s];
+                    }
+                }
+            }
+        }
+
+        // 3. `unpack_views`: Serial and Exec both match `expected_dst` and preserve tail.
+        let mut dst_views_s = vec![sentinel; dst_len * extra_count + 5];
+        core.unpack_views(
+            &source_buf,
+            &mut dst_views_s,
+            &receive_buf,
+            extra_count,
+            Serial,
+        );
+        assert_eq!(dst_views_s, expected_dst);
+
+        let mut dst_views_e = vec![sentinel; dst_len * extra_count + 5];
+        core.unpack_views(
+            &source_buf,
+            &mut dst_views_e,
+            &receive_buf,
+            extra_count,
+            exec.reborrow(),
+        );
+        assert_eq!(dst_views_e, expected_dst);
+
+        // 4. `unpack_in_place`: Serial and Exec read self from `send_all` and non-self from `receive_buf`.
+        let mut dst_ip_s = vec![sentinel; dst_len * extra_count + 5];
+        core.unpack_in_place(&mut dst_ip_s, &send_all, &receive_buf, extra_count, Serial);
+        assert_eq!(dst_ip_s, expected_dst);
+
+        let mut dst_ip_e = vec![sentinel; dst_len * extra_count + 5];
+        core.unpack_in_place(
+            &mut dst_ip_e,
+            &send_all,
+            &receive_buf,
+            extra_count,
+            exec.reborrow(),
+        );
+        assert_eq!(dst_ip_e, expected_dst);
+
+        // 5. `timed_finish_in_place`: Serial & Exec commit destination layout and write storage;
+        //    a panic inside `Unpack::copy` leaves the array poisoned (`begin_in_place_write`).
+        let ws = TransposeWorkspace::from_vecs(send_all.clone(), receive_buf.clone());
+        for use_exec in [false, true] {
+            let mut array = ManyPencilArray::from_elem(
+                vec![Arc::clone(&source), Arc::clone(&destination)],
+                0,
+                extra.clone(),
+                sentinel,
+            )
+            .unwrap();
+            let prepared = core.prepare_in_place(&array, &ws).unwrap();
+            let expected_idx = prepared.destination_index;
+            if use_exec {
+                core.timed_finish_in_place(&mut array, &prepared, &ws, None, exec.reborrow());
+            } else {
+                core.timed_finish_in_place(&mut array, &prepared, &ws, None, Serial);
+            }
+            assert_eq!(array.active_index(), Ok(expected_idx));
+            assert_eq!(
+                array.active_view().unwrap().as_slice(),
+                &expected_dst[..dst_len * extra_count]
+            );
+        }
+
+        // Poison transition through `timed_finish_in_place`:
+        let mut poison_array = ManyPencilArray::from_elem(
+            vec![Arc::clone(&source), Arc::clone(&destination)],
+            0,
+            extra.clone(),
+            sentinel,
+        )
+        .unwrap();
+        let prepared = core.prepare_in_place(&poison_array, &ws).unwrap();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            core.timed_finish_in_place(&mut poison_array, &prepared, &ws, None, PanicUnpack);
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(poison_array.active_index(), Err(ArrayError::Poisoned));
+    }
+
+    // 6. Single-batch large `Exec::copy` slab-split directly through `unpack_views`,
+    //    `unpack_in_place`, and `timed_finish_in_place` (extra = 1, local_len >= 34,320).
+    {
+        let extra1 = ExtraShape::scalar();
+        let req1 = big_core.workspace_requirements(&extra1).unwrap();
+        let src_len = big_core.source.local_len();
+        let dst_len = big_core.destination.local_len();
+        let src_big: Vec<u64> = (1..=src_len as u64).map(|v| v * 31 + 5).collect();
+        let mut send_big = vec![u64::MAX; req1.send_len];
+        big_core.pack_source(false, &src_big, &mut send_big, req1.send_len, 1);
+        let mut recv_big: Vec<u64> = (1..=req1.receive_len as u64)
+            .map(|v| 9_000_000 + v)
+            .collect();
+        let self_seg = big_core.segments[big_core.self_peer_index];
+        for slot in &mut recv_big
+            [self_seg.receive_displacement..self_seg.receive_displacement + self_seg.receive_len]
+        {
+            *slot = u64::MAX;
+        }
+        let mut dst_s = vec![0u64; dst_len];
+        let mut dst_e = vec![0u64; dst_len];
+        big_core.unpack_views(&src_big, &mut dst_s, &recv_big, 1, Serial);
+        big_core.unpack_views(&src_big, &mut dst_e, &recv_big, 1, exec.reborrow());
+        assert_eq!(dst_e, dst_s);
+        assert!(!dst_e.contains(&u64::MAX));
+
+        let mut ip_s = vec![0u64; dst_len];
+        let mut ip_e = vec![0u64; dst_len];
+        big_core.unpack_in_place(&mut ip_s, &send_big, &recv_big, 1, Serial);
+        big_core.unpack_in_place(&mut ip_e, &send_big, &recv_big, 1, exec.reborrow());
+        assert_eq!(ip_e, dst_s);
+        assert_eq!(ip_s, dst_s);
+
+        let ws1 = TransposeWorkspace::from_vecs(send_big, recv_big);
+        let mut big_arr = ManyPencilArray::from_elem(
+            vec![Arc::clone(&big_src), Arc::clone(&big_dst)],
+            0,
+            extra1,
+            0u64,
+        )
+        .unwrap();
+        let prep1 = big_core.prepare_in_place(&big_arr, &ws1).unwrap();
+        big_core.timed_finish_in_place(&mut big_arr, &prep1, &ws1, None, exec.reborrow());
+        assert_eq!(big_arr.active_index(), Ok(prep1.destination_index));
+        assert_eq!(big_arr.active_view().unwrap().as_slice(), &dst_s[..]);
+    }
+}

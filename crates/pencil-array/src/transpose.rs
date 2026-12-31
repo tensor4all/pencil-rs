@@ -1504,52 +1504,68 @@ fn transfer_region_regions<T: Copy, const N: usize, const PAYLOAD_IS_DESTINATION
     destination: &mut [T],
     unpack: &mut impl Unpack<T>,
 ) {
-    if extra_count == 0 {
-        return;
-    }
     let msg = if PAYLOAD_IS_DESTINATION {
         "checked exchange preflight validated send transfer"
     } else {
         "checked exchange preflight validated receive transfer"
     };
     for (peer, region) in segments.iter().zip(regions) {
-        let (spatial_len, displacement) = if PAYLOAD_IS_DESTINATION {
-            (peer.send_len, peer.send_displacement)
-        } else {
-            (peer.receive_len, peer.receive_displacement)
-        };
-        if skip_peer_coordinate == Some(peer.coordinate) || spatial_len == 0 {
+        let Some(slice) = (match transpose_kernel::peer_transfer_slice(
+            *peer,
+            PAYLOAD_IS_DESTINATION,
+            skip_peer_coordinate,
+            packed_self.map(|(coord, _)| coord),
+            extra_count,
+        ) {
+            Ok(slice) => slice,
+            Err(_) => unreachable!("{msg}"),
+        }) else {
             continue;
-        }
+        };
         // The self intersection is the same rectangle on both sides, but the
         // two prefix sums need not agree. The receive hole has no payload.
-        let (source, displacement) = match packed_self {
-            Some((coord, send)) if coord == peer.coordinate => (send, peer.send_displacement),
-            _ => (source, displacement),
+        let source = if slice.use_send_source {
+            packed_self.expect("use_send_source requires packed_self").1
+        } else {
+            source
         };
         let storage_walk = permuted_region_walk(layout, region, wire_perm).expect(msg);
-        debug_assert_eq!(storage_walk.outer_len * storage_walk.run_len, spatial_len);
+        debug_assert_eq!(
+            storage_walk.outer_len * storage_walk.run_len,
+            slice.spatial_len
+        );
         let max_offset = (extra_count - 1)
             .checked_mul(layout.local_len)
             .and_then(|extra_offset| extra_offset.checked_add(storage_walk.max_offset))
             .expect(msg);
         debug_assert!(max_offset < layout.local_len.saturating_mul(extra_count));
-        let segment_start = displacement.checked_mul(extra_count).expect(msg);
-        let segment_end = segment_start
-            .checked_add(spatial_len.checked_mul(extra_count).expect(msg))
-            .expect(msg);
         if PAYLOAD_IS_DESTINATION {
-            for (src, dst) in source
-                .chunks_exact(layout.local_len)
-                .zip(destination[segment_start..segment_end].chunks_exact_mut(spatial_len))
-            {
-                copy_region_payload::<T, N, true>(&storage_walk, src, dst);
+            debug_assert!(slice.segment_end <= destination.len());
+            for batch in 0..extra_count {
+                let bounds = match transpose_kernel::batch_block_bounds(
+                    batch,
+                    0,
+                    layout.local_len,
+                    batch,
+                    slice.segment_start,
+                    slice.spatial_len,
+                ) {
+                    Ok(bounds) => bounds,
+                    Err(_) => unreachable!("{msg}"),
+                };
+                copy_region_payload::<T, N, true>(
+                    &storage_walk,
+                    &source[bounds.src_start..bounds.src_end],
+                    &mut destination[bounds.dst_start..bounds.dst_end],
+                );
             }
         } else {
+            debug_assert!(slice.segment_end <= source.len());
             unpack.copy(
                 Region {
-                    src: &source[segment_start..segment_end],
-                    src_block: spatial_len,
+                    src: source,
+                    src_segment_start: slice.segment_start,
+                    src_block: slice.spatial_len,
                     dst_block: layout.local_len,
                     src_walk: None,
                     dst_walk: &storage_walk,
@@ -1588,6 +1604,7 @@ fn copy_self_region_regions<T: Copy, const N: usize>(
     unpack.copy(
         Region {
             src: source_storage,
+            src_segment_start: 0,
             src_block: source_layout.local_len,
             dst_block: destination_layout.local_len,
             src_walk: Some(&source_walk),

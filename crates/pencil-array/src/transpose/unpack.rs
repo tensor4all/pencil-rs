@@ -45,6 +45,7 @@ impl<T: Copy> Unpack<T> for Serial {
 
 pub(crate) struct Region<'a, T, const N: usize> {
     pub(super) src: &'a [T],
+    pub(super) src_segment_start: usize,
     pub(super) src_block: usize,
     pub(super) dst_block: usize,
     pub(super) src_walk: Option<&'a RegionWalk<N>>,
@@ -53,13 +54,27 @@ pub(crate) struct Region<'a, T, const N: usize> {
 
 impl<T: Copy, const N: usize> Region<'_, T, N> {
     fn blocks(&self, first: usize, dst: &mut [T]) {
-        for (i, block) in dst.chunks_exact_mut(self.dst_block).enumerate() {
-            let src = &self.src[(first + i) * self.src_block..];
+        if self.dst_block == 0 {
+            return;
+        }
+        let batches = dst.len() / self.dst_block;
+        for i in 0..batches {
+            let bounds = match transpose_kernel::batch_block_bounds(
+                first + i,
+                self.src_segment_start,
+                self.src_block,
+                i,
+                0,
+                self.dst_block,
+            ) {
+                Ok(bounds) => bounds,
+                Err(_) => unreachable!("checked exchange preflight validated block bounds"),
+            };
+            let src = &self.src[bounds.src_start..bounds.src_end];
+            let block = &mut dst[bounds.dst_start..bounds.dst_end];
             match self.src_walk {
                 Some(walk) => copy_region_between(walk, self.dst_walk, src, block),
-                None => {
-                    copy_region_payload::<_, N, false>(self.dst_walk, &src[..self.src_block], block)
-                }
+                None => copy_region_payload::<_, N, false>(self.dst_walk, src, block),
             }
         }
     }
@@ -86,6 +101,18 @@ impl<T: Copy + Send + Sync> Unpack<T> for Exec<'_> {
         else {
             return region.blocks(0, dst);
         };
+        let bounds = match transpose_kernel::batch_block_bounds(
+            0,
+            region.src_segment_start,
+            region.src_block,
+            0,
+            0,
+            region.dst_block,
+        ) {
+            Ok(bounds) => bounds,
+            Err(_) => unreachable!("checked exchange preflight validated block bounds"),
+        };
+        let region_src = &region.src[bounds.src_start..bounds.src_end];
         let dst = &mut dst[split.dst_start..split.dst_start + split.dst_len];
         let source = region.src_walk.copied().unwrap_or_else(|| walk.packed());
         for_each_slab(self.reborrow(), dst, split.slab, |first, part| {
@@ -97,7 +124,7 @@ impl<T: Copy + Send + Sync> Unpack<T> for Exec<'_> {
                 count,
                 split.dst_start + first * split.slab,
             );
-            copy_region_between(&src_walk, &dst_walk, region.src, part);
+            copy_region_between(&src_walk, &dst_walk, region_src, part);
         });
     }
 }

@@ -295,6 +295,18 @@ fn named_hdf5_matrix() {
     append_hdf5_named(&path, "α/温度", a.view()).unwrap();
     read_hdf5_named(&path, "α/温度", ar.view_mut()).unwrap();
     assert_i32(&ar, 2);
+    // The link is the lowercase hex of the UTF-8 bytes CE B1 2F E6 B8 A9 E5 BA A6.
+    root_status(&world, || {
+        let file = h5(File::open(&path))?;
+        let present = h5(file.group("/pencil_io_named_v4"))?.link_exists("ceb12fe6b8a9e5baa6");
+        h5(file.close())?;
+        if present {
+            Ok(())
+        } else {
+            Err("lowercase hex link".into())
+        }
+    })
+    .unwrap();
     let before_duplicate = std::fs::read(&path).unwrap();
     assert!(matches!(
         append_hdf5_named(&path, "B", b.view()),

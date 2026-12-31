@@ -137,10 +137,7 @@ pub(crate) fn named_link_component<C: CommunicatorCollectives>(
     let mut hex = Vec::new();
     reserve_cap_agreed(comm, &mut hex, hex_len, "named link allocation")
         .map_err(NamedIoError::Io)?;
-    for byte in name.bytes() {
-        hex.push(b"0123456789abcdef"[(byte >> 4) as usize]);
-        hex.push(b"0123456789abcdef"[(byte & 15) as usize]);
-    }
+    crate::hdf5_control_kernel::push_hex_link(name.as_bytes(), &mut hex);
     hex.push(0);
     CString::from_vec_with_nul(hex).map_err(|_| NamedIoError::InvalidName)
 }
@@ -1892,11 +1889,7 @@ fn read_schema_metadata(
             spatial_rank,
             width: elem_width,
         } => {
-            let metadata_ok = expected.matches(Attribute::Version, &version)
-                && expected.matches(Attribute::Rank, &nvals)
-                && expected.matches(Attribute::TypeCode, &type_code)
-                && expected.matches(Attribute::Width, &width)
-                && expected.matches(Attribute::ExtraRank, &erank)
+            let metadata_ok = expected.matches_view(&version, &nvals, &type_code, &width, &erank)
                 && rank_in_range(erank[0]);
             let commit_result = accept_commit(commit[0]);
             metadata_gate(
