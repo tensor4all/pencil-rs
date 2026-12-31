@@ -98,7 +98,7 @@ def main() -> None:
         "bad_status": (swap(pending["decl"], dict(pending, status="done")), pairs, finals, "bad status"),
         "bad_reason": (swap(pending["decl"], dict(pending, status="trusted:review", note="x")), pairs, finals,
                        "unknown trusted reason"),
-        "bad_glue_kind": (swap(pending["decl"], dict(pending, status="glue:element-copy", note="x")), pairs,
+        "bad_glue_kind": (swap(SERIAL, dict(glue, status="glue:element-copy")), pairs,
                           finals, "unknown glue kind"),
         "pending_no_target": (swap(pending["decl"], dict(pending, target="")), pairs, finals,
                               "without a valid target"),

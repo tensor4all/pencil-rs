@@ -392,3 +392,30 @@ pub fn norm_edge(
         NormEdgeOutcome::Scaled
     }
 }
+
+/// How `MpiTopology::validate_dimension_count` resolves the reduced dimension count `M`.
+pub enum DimensionCountOutcome {
+    Ok,
+    InconsistentDimensions,
+    ZeroDimensions,
+    CountOverflow,
+}
+
+/// Checks the reduced dimension count `M` after its MIN and MAX all-reduces:
+/// a mismatch across ranks wins, then zero dimensions, then `M > i32::MAX`.
+#[inline]
+pub fn validate_dimension_count(
+    dimensions: usize,
+    minimum: u64,
+    maximum: u64,
+) -> DimensionCountOutcome {
+    if minimum != maximum {
+        DimensionCountOutcome::InconsistentDimensions
+    } else if dimensions == 0 {
+        DimensionCountOutcome::ZeroDimensions
+    } else if dimensions > i32::MAX as usize {
+        DimensionCountOutcome::CountOverflow
+    } else {
+        DimensionCountOutcome::Ok
+    }
+}

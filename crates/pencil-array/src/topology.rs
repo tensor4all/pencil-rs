@@ -1,13 +1,14 @@
-use std::{fmt, sync::Arc};
+use std::{fmt, slice, sync::Arc};
 
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::collective::SystemOperation;
 use mpi::topology::{CartesianCommunicator, Communicator, IntoTopology};
 
 use crate::{
     GeometryError, TopologyError,
-    array_control_kernel::{self, ArrayControlKernelError},
+    array_control_kernel::{self, ArrayControlKernelError, DimensionCountOutcome},
     checked::checked_product,
-    preflight::agree_preflight,
+    preflight::{agree_preflight, all_reduce},
+    preflight_kernel,
 };
 
 /// Owned Cartesian MPI topology and 1D axis subcommunicators (collective on
@@ -30,9 +31,9 @@ impl<const M: usize> MpiTopology<M> {
         let dims = Self::collective_result(comm, Self::validate_grid(comm, process_grid))?;
         let mut minimum = [0i32; M];
         let mut maximum = [0i32; M];
-        comm.all_reduce_into(&dims[..], &mut minimum[..], SystemOperation::min());
-        comm.all_reduce_into(&dims[..], &mut maximum[..], SystemOperation::max());
-        if minimum != maximum {
+        all_reduce(comm, &dims[..], &mut minimum[..], SystemOperation::min());
+        all_reduce(comm, &dims[..], &mut maximum[..], SystemOperation::max());
+        if !preflight_kernel::slices_equal_i32(&minimum, &maximum) {
             return Err(TopologyError::InconsistentProcessGrid);
         }
         let periods = [false; M];
@@ -170,16 +171,25 @@ impl<const M: usize> MpiTopology<M> {
         let dimensions = M as u64;
         let mut minimum = 0u64;
         let mut maximum = 0u64;
-        comm.all_reduce_into(&dimensions, &mut minimum, SystemOperation::min());
-        comm.all_reduce_into(&dimensions, &mut maximum, SystemOperation::max());
-        if minimum != maximum {
-            return Err(TopologyError::InconsistentDimensions);
-        }
-        if M == 0 {
-            Err(TopologyError::ZeroDimensions)
-        } else {
-            i32::try_from(M).map_err(|_| GeometryError::CountOverflow)?;
-            Ok(())
+        all_reduce(
+            comm,
+            slice::from_ref(&dimensions),
+            slice::from_mut(&mut minimum),
+            SystemOperation::min(),
+        );
+        all_reduce(
+            comm,
+            slice::from_ref(&dimensions),
+            slice::from_mut(&mut maximum),
+            SystemOperation::max(),
+        );
+        match array_control_kernel::validate_dimension_count(M, minimum, maximum) {
+            DimensionCountOutcome::Ok => Ok(()),
+            DimensionCountOutcome::InconsistentDimensions => {
+                Err(TopologyError::InconsistentDimensions)
+            }
+            DimensionCountOutcome::ZeroDimensions => Err(TopologyError::ZeroDimensions),
+            DimensionCountOutcome::CountOverflow => Err(GeometryError::CountOverflow.into()),
         }
     }
 

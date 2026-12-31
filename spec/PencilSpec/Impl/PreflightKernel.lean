@@ -18,6 +18,16 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.PreflightKernel
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [preflight_kernel::PreflightKernelError]
     Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 4:0-6:1
     Visibility: public -/
@@ -598,5 +608,61 @@ def global_count
   Result (Option Std.Usize)
   := do
   ok (Usize.checked_mul extra_count global_len)
+
+/-- [preflight_kernel::slices_equal_i32]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 299:0-301:1
+    Visibility: public -/
+def slices_equal_i32
+  (left : Slice Std.I32) (right : Slice Std.I32) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqI32 left right
+
+/-- [preflight_kernel::slices_equal_u32]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 305:0-307:1
+    Visibility: public -/
+def slices_equal_u32
+  (left : Slice Std.U32) (right : Slice Std.U32) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU32 left right
+
+/-- [preflight_kernel::ManyLengthOutcome]
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 310:0-315:1
+    Visibility: public -/
+@[discriminant isize]
+inductive ManyLengthOutcome where
+| Proceed : ManyLengthOutcome
+| LocalFailed : ManyLengthOutcome
+| PeerFailed : ManyLengthOutcome
+| LengthMismatch : ManyLengthOutcome
+
+/-- [preflight_kernel::many_length_words]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 319:0-324:1
+    Visibility: public -/
+def many_length_words
+  (expected : Option Std.Usize) : Result (Array Std.U64 2#usize) := do
+  match expected with
+  | none => ok (Array.repeat 2#usize 0#u64)
+  | some len =>
+    let i ← lift (UScalar.cast .U64 len)
+    ok (Array.make 2#usize [ 1#u64, i ])
+
+/-- [preflight_kernel::many_length_outcome]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 328:0-340:1
+    Visibility: public -/
+def many_length_outcome
+  (local_ok : Bool) (min : Array Std.U64 2#usize) (max : Array Std.U64 2#usize)
+  :
+  Result ManyLengthOutcome
+  := do
+  let i ← Array.index_usize min 0#usize
+  if i = 0#u64
+  then
+    if local_ok
+    then ok ManyLengthOutcome.PeerFailed
+    else ok ManyLengthOutcome.LocalFailed
+  else
+    let i1 ← Array.index_usize min 1#usize
+    let i2 ← Array.index_usize max 1#usize
+    if i1 != i2
+    then ok ManyLengthOutcome.LengthMismatch
+    else ok ManyLengthOutcome.Proceed
 
 end PencilSpec.Impl.PreflightKernel

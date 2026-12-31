@@ -102,6 +102,10 @@ import PencilSpec.Impl.PreflightKernel
 import PencilSpec.Impl.Array.PreflightKernelRefinement
 import PencilSpec.Impl.Array.ExecutionPreflightRefinement
 import PencilSpec.Impl.Array.HeaderGateRefinement
+import PencilSpec.Impl.Array.TopologyProtocolRefinement
+import PencilSpec.Impl.Array.LayoutPreflightRefinement
+import PencilSpec.Impl.Array.MapReduceProtocolRefinement
+import PencilSpec.Impl.Array.NormProtocolRefinement
 import PencilSpec.Impl.Array.CollectiveProtocol.Lockstep
 import PencilSpec.Impl.ScalarCodeKernel
 import PencilSpec.Impl.FormatKernel
