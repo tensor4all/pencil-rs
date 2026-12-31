@@ -146,6 +146,7 @@ import PencilSpec.Impl.Array.Transpose.PreflightCommon
 import PencilSpec.Impl.Array.Transpose.ExecDescriptor
 import PencilSpec.Impl.Array.Transpose.PeerTable
 import PencilSpec.Impl.Array.Transpose.RegionCopy
+import PencilSpec.Impl.Array.Transpose.SlabCopy
 import PencilSpec.Impl.Array.Transpose.PeerWalks
 import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.Array.SpatialRemap.Coords

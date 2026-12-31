@@ -1272,7 +1272,8 @@ fn gather_ranges(ranges: &[AxisRange], axes: &[usize], out: &mut [AxisRange]) {
 /// payload order instead (the side's strides are then unused). Runs whose side strides are not both one use the cache-oblivious 2D tiles of
 /// `copy_region_tiles` when the region has two or three axes and two unit-stride axes exist;
 /// otherwise `copy_region_runs` copies run by run. A region dense on both sides (`dense_side`) is
-/// one contiguous copy. Both counters must be zero on axes `1..`.
+/// copied in contiguous chunks of `max(512, run_len)` elements, with a shorter final tail when the
+/// total length is not a multiple of the chunk size. Both counters must be zero on axes `1..`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub fn copy_region<T: Copy>(
@@ -1346,10 +1347,11 @@ pub fn copy_region<T: Copy>(
     )
 }
 
-/// Smallest piece of a dense copy; pieces are never shorter than a run, so a dense copy makes no
-/// more `assign_contiguous` calls than the run loop. Measured on the distributed transpose: one
-/// large copy (taking memcpy's string-store path) left the in-place unpack that reads it back up
-/// to 3% slower than run-sized copies.
+/// Minimum chunk size for a dense copy; every chunk has length `max(DENSE_CHUNK, run_len)` except
+/// for a shorter final tail when the total length is not a multiple of the chunk size, so a dense
+/// copy makes no more `assign_contiguous` calls than the run loop. Measured on the distributed
+/// transpose: one large copy (taking memcpy's string-store path) left the in-place unpack that
+/// reads it back up to 3% slower than chunked copies.
 const DENSE_CHUNK: usize = 512;
 
 /// `assign_contiguous` of `len` elements in pieces of at most `chunk` (positive).
@@ -1766,6 +1768,118 @@ fn assign_leaf<T: Copy>(
         }
         r += 1;
     }
+}
+
+/// Axis and aligned destination slice bounds for splitting a single-batch region walk into
+/// disjoint slabs along its widest-stride axis.
+#[derive(Clone, Copy)]
+pub struct SlabSplit {
+    pub axis: usize,
+    pub slab: usize,
+    pub dst_start: usize,
+    pub dst_len: usize,
+}
+
+/// Selects the widest-stride axis of a walk (breaking ties toward the highest axis index) and the
+/// aligned destination range `[dst_start .. dst_start + dst_len)` holding `extent[axis]` slabs of
+/// length `slab = stride[axis]`. Returns `None` when the walk has no splittable axis
+/// (`extent.is_empty()`, `extent[axis] < 2`, or `stride[axis] == 0`).
+#[inline(always)]
+pub fn select_slab_split(
+    extent: &[usize],
+    stride: &[usize],
+    start: usize,
+) -> Result<Option<SlabSplit>, TransposeKernelError> {
+    let n = extent.len();
+    if stride.len() != n {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut axis = 0usize;
+    let mut slab = stride[0];
+    let mut i = 1usize;
+    while i < n {
+        if stride[i] >= slab {
+            slab = stride[i];
+            axis = i;
+        }
+        i += 1;
+    }
+    if extent[axis] < 2 || slab == 0 {
+        return Ok(None);
+    }
+    let dst_start = start / slab * slab;
+    let dst_len = extent[axis] * slab;
+    Ok(Some(SlabSplit {
+        axis,
+        slab,
+        dst_start,
+        dst_len,
+    }))
+}
+
+/// Writes the column-major packed strides of `extent` (`stride_out[a] = prod_{k < a} extent[k]`)
+/// and returns `max_offset = prod(extent) - 1`.
+#[inline(always)]
+pub fn packed_walk_strides(
+    extent: &[usize],
+    stride_out: &mut [usize],
+) -> Result<usize, TransposeKernelError> {
+    let n = extent.len();
+    if n == 0 || stride_out.len() != n {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    let mut len = 1usize;
+    let mut axis = 0usize;
+    while axis < n {
+        stride_out[axis] = len;
+        len *= extent[axis];
+        axis += 1;
+    }
+    Ok(len - 1)
+}
+
+/// Restricts a region walk to the contiguous sub-slab `first..first + count` along `axis` and
+/// rebases its offsets by subtracting `base`. Updates `extent` in place and returns the updated
+/// scalar walk summary.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn slab_walk(
+    extent: &mut [usize],
+    stride: &[usize],
+    start: usize,
+    outer_len: usize,
+    run_len: usize,
+    run_stride: usize,
+    max_offset: usize,
+    axis: usize,
+    first: usize,
+    count: usize,
+    base: usize,
+) -> Result<RegionWalkSummary, TransposeKernelError> {
+    let n = extent.len();
+    if n == 0 || stride.len() != n || axis >= n {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    let axis_extent = extent[axis];
+    let axis_stride = stride[axis];
+    let new_start = start + first * axis_stride - base;
+    let new_max_offset = max_offset - ((axis_extent - first - count) * axis_stride + base);
+    let (new_outer_len, new_run_len) = if axis == 0 {
+        (outer_len, count)
+    } else {
+        (outer_len / axis_extent * count, run_len)
+    };
+    extent[axis] = count;
+    Ok(RegionWalkSummary {
+        start: new_start,
+        outer_len: new_outer_len,
+        run_len: new_run_len,
+        run_stride,
+        max_offset: new_max_offset,
+    })
 }
 
 /// Advances the odometer over axes `1..` and returns the next run's storage offset. A wrapping

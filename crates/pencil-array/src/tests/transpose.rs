@@ -476,6 +476,550 @@ fn strided_runs_pack_and_unpack_match_reference() {
         assert_eq!(packed, expected_packed, "{axes:?}");
         assert_eq!(storage, expected_storage, "{axes:?}");
     }
+
+    // Large 4D strided single-batch unpack exercises Exec::copy slab splitting on strided runs
+    // when threadteam/parallel is enabled, with non-zero start and sentinel neighbor slots.
+    let big_local: [Range<usize>; 4] = [0..34, 0..18, 0..8, 0..10];
+    let big_shape = [34, 18, 8, 10];
+    let big_len: usize = big_shape.iter().product();
+    let big_region = [1..33, 1..17, 0..8, 1..9];
+    let big_peers = TestPeers::from_regions([(big_region.clone(), big_region.clone())]);
+    let big_payload_len = big_peers.segments[0].send_len;
+    assert!(big_payload_len >= 32 * 1024);
+    let perm = AxisPermutation::new([1, 0, 2, 3]).unwrap();
+    let big_layout = LocalLayout {
+        local_ranges: &big_local,
+        shape_memory: perm.permute(big_shape),
+        permutation: &perm,
+        local_len: big_len,
+    };
+    let big_offsets =
+        reference_region_offsets(&big_local, &big_layout.shape_memory, &perm, &big_region);
+    let big_src: Vec<usize> = (1..=big_len).collect();
+    let mut big_packed = vec![0usize; big_payload_len];
+    let mut big_expected = vec![usize::MAX; big_len];
+    for (linear, &off) in big_offsets.iter().enumerate() {
+        big_expected[off] = big_src[off];
+        big_packed[linear] = big_src[off];
+    }
+    let mut actual_packed = vec![0usize; big_payload_len];
+    transfer_region_regions::<_, 4, true>(
+        &big_peers.segments,
+        &big_peers.send,
+        None,
+        None,
+        &big_layout,
+        &[0, 1, 2, 3],
+        1,
+        &big_src,
+        &mut actual_packed,
+        &mut Serial,
+    );
+    assert_eq!(actual_packed, big_packed);
+
+    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+    let mut big_storage = vec![usize::MAX; big_len];
+    transfer_region_regions::<_, 4, false>(
+        &big_peers.segments,
+        &big_peers.receive,
+        None,
+        None,
+        &big_layout,
+        &[0, 1, 2, 3],
+        1,
+        &actual_packed,
+        &mut big_storage,
+        &mut exec,
+    );
+    assert_eq!(big_storage, big_expected);
+}
+
+/// Multi-chunk dense copies (> 512 elements with run_len < 512 and run_len > 512), wide
+/// cache-oblivious tiles (> 16 extent), and Exec::copy single-batch slab splitting and multi-batch
+/// unpacking through `transfer_region_regions`.
+#[test]
+fn transfer_regions_dense_chunks_oblivious_and_parallel_slabs() {
+    // 1. Multi-chunk dense copies: 257x3 (run_len = 257 < 512 -> chunks 512 + 259) and
+    //    513x2 (run_len = 513 > 512 -> chunks 513 + 513), with sentinel neighbors preserved.
+    for (local, region) in [
+        ([0..257, 0..5], [0..257, 1..4]),
+        ([0..513, 0..4], [0..513, 1..3]),
+    ] {
+        let shape = [local[0].end - local[0].start, local[1].end - local[1].start];
+        let local_len = shape[0] * shape[1];
+        let perm = AxisPermutation::identity();
+        let layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: shape,
+            permutation: &perm,
+            local_len,
+        };
+        let offsets = reference_region_offsets(&local, &shape, &perm, &region);
+        let peers = TestPeers::from_regions([(region.clone(), region)]);
+        let source: Vec<usize> = (10..10 + local_len).collect();
+        let expected_packed: Vec<usize> = offsets.iter().map(|&o| source[o]).collect();
+        let mut expected_storage = vec![usize::MAX; local_len];
+        for (i, &o) in offsets.iter().enumerate() {
+            expected_storage[o] = expected_packed[i];
+        }
+        let mut packed = vec![usize::MAX; offsets.len()];
+        let mut storage = vec![usize::MAX; local_len];
+        transfer_region_regions::<_, 2, true>(
+            &peers.segments,
+            &peers.send,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            1,
+            &source,
+            &mut packed,
+            &mut Serial,
+        );
+        transfer_region_regions::<_, 2, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            1,
+            &packed,
+            &mut storage,
+            &mut Serial,
+        );
+        assert_eq!(packed, expected_packed);
+        assert_eq!(storage, expected_storage);
+    }
+
+    // 2. Wide cache-oblivious tiles (> 16 extent) in 2D and 3D.
+    {
+        let local = [1..21, 2..23];
+        let shape = [20, 21];
+        let local_len = 20 * 21;
+        let region = [2..19, 3..21]; // 17 x 18
+        let perm = AxisPermutation::new([1, 0]).unwrap();
+        let layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: perm.permute(shape),
+            permutation: &perm,
+            local_len,
+        };
+        let offsets = reference_region_offsets(&local, &layout.shape_memory, &perm, &region);
+        let peers = TestPeers::from_regions([(region.clone(), region)]);
+        let source: Vec<usize> = (1..=local_len).collect();
+        let expected_packed: Vec<usize> = offsets.iter().map(|&o| source[o]).collect();
+        let mut expected_storage = vec![usize::MAX; local_len];
+        for (i, &o) in offsets.iter().enumerate() {
+            expected_storage[o] = expected_packed[i];
+        }
+        let mut packed = vec![usize::MAX; offsets.len()];
+        let mut storage = vec![usize::MAX; local_len];
+        transfer_region_regions::<_, 2, true>(
+            &peers.segments,
+            &peers.send,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            1,
+            &source,
+            &mut packed,
+            &mut Serial,
+        );
+        transfer_region_regions::<_, 2, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            1,
+            &packed,
+            &mut storage,
+            &mut Serial,
+        );
+        assert_eq!(packed, expected_packed);
+        assert_eq!(storage, expected_storage);
+    }
+
+    // 3. Exec::copy single-batch slab splitting (256x256 full and offset sub-region, both axis
+    //    orders so both axis = 1 and axis = 0 split) and multi-batch parallel unpack.
+    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    for (local, region, axes) in [
+        ([0..256, 0..256], [0..256, 0..256], [0, 1]),
+        ([0..256, 0..256], [0..256, 0..256], [1, 0]),
+        ([0..260, 0..262], [2..258, 3..259], [0, 1]),
+        ([0..260, 0..262], [2..258, 3..259], [1, 0]),
+    ] {
+        let shape = [local[0].end - local[0].start, local[1].end - local[1].start];
+        let local_len = shape[0] * shape[1];
+        let perm = AxisPermutation::new(axes).unwrap();
+        let layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: perm.permute(shape),
+            permutation: &perm,
+            local_len,
+        };
+        let offsets = reference_region_offsets(&local, &layout.shape_memory, &perm, &region);
+        let peers = TestPeers::from_regions([(region.clone(), region)]);
+        let source: Vec<usize> = (1..=local_len).collect();
+        let mut packed = vec![usize::MAX; offsets.len()];
+        let mut expected_storage = vec![usize::MAX; local_len];
+        for &o in &offsets {
+            expected_storage[o] = source[o];
+        }
+        transfer_region_regions::<_, 2, true>(
+            &peers.segments,
+            &peers.send,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            1,
+            &source,
+            &mut packed,
+            &mut Serial,
+        );
+        let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+        let mut storage = vec![usize::MAX; local_len];
+        transfer_region_regions::<_, 2, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            1,
+            &packed,
+            &mut storage,
+            &mut exec,
+        );
+        assert_eq!(storage, expected_storage, "{axes:?} {local:?}");
+    }
+
+    // 3D non-square single-batch Exec::copy slab splitting (64x32x16 = 32768 elements) ensures
+    // packed_walk_strides uses every axis extent, not just extent[0].
+    {
+        let local = [0..66, 0..34, 0..18];
+        let region = [1..65, 1..33, 1..17];
+        let shape = [66, 34, 18];
+        let local_len = 66 * 34 * 18;
+        let perm = AxisPermutation::new([1, 0, 2]).unwrap();
+        let layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: perm.permute(shape),
+            permutation: &perm,
+            local_len,
+        };
+        let offsets = reference_region_offsets(&local, &layout.shape_memory, &perm, &region);
+        let peers = TestPeers::from_regions([(region.clone(), region)]);
+        let source: Vec<usize> = (1..=local_len).collect();
+        let mut packed = vec![usize::MAX; offsets.len()];
+        let mut expected_storage = vec![usize::MAX; local_len];
+        for &o in &offsets {
+            expected_storage[o] = source[o];
+        }
+        transfer_region_regions::<_, 3, true>(
+            &peers.segments,
+            &peers.send,
+            None,
+            None,
+            &layout,
+            &[0, 1, 2],
+            1,
+            &source,
+            &mut packed,
+            &mut Serial,
+        );
+        let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+        let mut storage = vec![usize::MAX; local_len];
+        transfer_region_regions::<_, 3, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &layout,
+            &[0, 1, 2],
+            1,
+            &packed,
+            &mut storage,
+            &mut exec,
+        );
+        assert_eq!(storage, expected_storage);
+    }
+
+    // Multi-batch Exec::copy (extra_count = 2, 128x128 -> 32768 elements).
+    {
+        let local = [0..130, 0..130];
+        let region = [1..129, 1..129];
+        let shape = [130, 130];
+        let local_len = 130 * 130;
+        let perm = AxisPermutation::new([1, 0]).unwrap();
+        let layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: perm.permute(shape),
+            permutation: &perm,
+            local_len,
+        };
+        let offsets = reference_region_offsets(&local, &layout.shape_memory, &perm, &region);
+        let peers = TestPeers::from_regions([(region.clone(), region)]);
+        let extra_count = 2usize;
+        let payload_len = offsets.len() * extra_count;
+        let received: Vec<usize> = (1..=payload_len).collect();
+        let mut expected = vec![usize::MAX; local_len * extra_count];
+        for b in 0..extra_count {
+            for (i, &o) in offsets.iter().enumerate() {
+                expected[b * local_len + o] = received[b * offsets.len() + i];
+            }
+        }
+        let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+        let mut storage = vec![usize::MAX; local_len * extra_count];
+        transfer_region_regions::<_, 2, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &layout,
+            &[0, 1],
+            extra_count,
+            &received,
+            &mut storage,
+            &mut exec,
+        );
+        assert_eq!(storage, expected);
+    }
+}
+
+/// Multi-chunk dense copies (> 512 elements), wide cache-oblivious tiles (> 16 extent), and
+/// Exec::copy single-batch slab splitting and multi-batch copies through
+/// `copy_self_region_regions`.
+#[test]
+fn self_copy_dense_chunks_oblivious_and_parallel_slabs() {
+    // 1. Multi-chunk dense self-copies: 257x3 and 513x2.
+    for (src_local, dst_local, region) in [
+        ([0..257, 0..5], [0..257, 0..6], [0..257, 1..4]),
+        ([0..513, 0..4], [0..513, 0..5], [0..513, 1..3]),
+    ] {
+        let src_shape = [
+            src_local[0].end - src_local[0].start,
+            src_local[1].end - src_local[1].start,
+        ];
+        let dst_shape = [
+            dst_local[0].end - dst_local[0].start,
+            dst_local[1].end - dst_local[1].start,
+        ];
+        let src_len = src_shape[0] * src_shape[1];
+        let dst_len = dst_shape[0] * dst_shape[1];
+        let perm = AxisPermutation::identity();
+        let src_layout = LocalLayout {
+            local_ranges: &src_local,
+            shape_memory: src_shape,
+            permutation: &perm,
+            local_len: src_len,
+        };
+        let dst_layout = LocalLayout {
+            local_ranges: &dst_local,
+            shape_memory: dst_shape,
+            permutation: &perm,
+            local_len: dst_len,
+        };
+        let src_offsets = reference_region_offsets(&src_local, &src_shape, &perm, &region);
+        let dst_offsets = reference_region_offsets(&dst_local, &dst_shape, &perm, &region);
+        let source: Vec<usize> = (1..=src_len).collect();
+        let mut expected = vec![usize::MAX; dst_len];
+        for (&so, &doff) in src_offsets.iter().zip(&dst_offsets) {
+            expected[doff] = source[so];
+        }
+        let mut dst = vec![usize::MAX; dst_len];
+        let region_ar = axis_ranges(&region);
+        copy_self_region_regions(
+            (&src_layout, &region_ar),
+            &source,
+            (&dst_layout, &region_ar),
+            &mut dst,
+            1,
+            &mut Serial,
+        );
+        assert_eq!(dst, expected);
+    }
+
+    // 2. Wide cache-oblivious tiles (> 16 extent): 17x18 permuted self-copy.
+    {
+        let src_local = [1..21, 2..23];
+        let dst_local = [0..22, 1..24];
+        let region = [2..19, 3..21]; // 17 x 18
+        let src_shape = [20, 21];
+        let dst_shape = [22, 23];
+        let src_len = 20 * 21;
+        let dst_len = 22 * 23;
+        let p_src = AxisPermutation::identity();
+        let p_dst = AxisPermutation::new([1, 0]).unwrap();
+        let src_layout = LocalLayout {
+            local_ranges: &src_local,
+            shape_memory: src_shape,
+            permutation: &p_src,
+            local_len: src_len,
+        };
+        let dst_layout = LocalLayout {
+            local_ranges: &dst_local,
+            shape_memory: p_dst.permute(dst_shape),
+            permutation: &p_dst,
+            local_len: dst_len,
+        };
+        let src_offsets = reference_region_offsets(&src_local, &src_shape, &p_src, &region);
+        let dst_offsets =
+            reference_region_offsets(&dst_local, &dst_layout.shape_memory, &p_dst, &region);
+        let source: Vec<usize> = (1..=src_len).collect();
+        let mut expected = vec![usize::MAX; dst_len];
+        for (&so, &doff) in src_offsets.iter().zip(&dst_offsets) {
+            expected[doff] = source[so];
+        }
+        let mut dst = vec![usize::MAX; dst_len];
+        let region_ar = axis_ranges(&region);
+        copy_self_region_regions(
+            (&src_layout, &region_ar),
+            &source,
+            (&dst_layout, &region_ar),
+            &mut dst,
+            1,
+            &mut Serial,
+        );
+        assert_eq!(dst, expected);
+    }
+
+    // 3. Exec::copy single-batch slab splitting (256x256 full and offset sub-regions, identity and
+    //    transposed permutations so both axis = 1 and axis = 0 split) and multi-batch self-copy.
+    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    for (src_local, dst_local, region, src_axes, dst_axes) in [
+        (
+            [0..256, 0..256],
+            [0..256, 0..256],
+            [0..256, 0..256],
+            [0, 1],
+            [0, 1],
+        ),
+        (
+            [0..256, 0..256],
+            [0..256, 0..256],
+            [0..256, 0..256],
+            [0, 1],
+            [1, 0],
+        ),
+        (
+            [0..262, 0..261],
+            [0..260, 0..264],
+            [2..258, 3..259],
+            [0, 1],
+            [0, 1],
+        ),
+        (
+            [0..262, 0..261],
+            [0..260, 0..264],
+            [2..258, 3..259],
+            [0, 1],
+            [1, 0],
+        ),
+        (
+            [0..262, 0..261],
+            [0..260, 0..264],
+            [2..258, 3..259],
+            [1, 0],
+            [0, 1],
+        ),
+    ] {
+        let src_shape = [
+            src_local[0].end - src_local[0].start,
+            src_local[1].end - src_local[1].start,
+        ];
+        let dst_shape = [
+            dst_local[0].end - dst_local[0].start,
+            dst_local[1].end - dst_local[1].start,
+        ];
+        let src_len = src_shape[0] * src_shape[1];
+        let dst_len = dst_shape[0] * dst_shape[1];
+        let p_src = AxisPermutation::new(src_axes).unwrap();
+        let p_dst = AxisPermutation::new(dst_axes).unwrap();
+        let src_layout = LocalLayout {
+            local_ranges: &src_local,
+            shape_memory: p_src.permute(src_shape),
+            permutation: &p_src,
+            local_len: src_len,
+        };
+        let dst_layout = LocalLayout {
+            local_ranges: &dst_local,
+            shape_memory: p_dst.permute(dst_shape),
+            permutation: &p_dst,
+            local_len: dst_len,
+        };
+        let src_offsets =
+            reference_region_offsets(&src_local, &src_layout.shape_memory, &p_src, &region);
+        let dst_offsets =
+            reference_region_offsets(&dst_local, &dst_layout.shape_memory, &p_dst, &region);
+        let source: Vec<usize> = (1..=src_len).collect();
+        let mut expected = vec![usize::MAX; dst_len];
+        for (&so, &doff) in src_offsets.iter().zip(&dst_offsets) {
+            expected[doff] = source[so];
+        }
+        let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+        let mut dst = vec![usize::MAX; dst_len];
+        let region_ar = axis_ranges(&region);
+        copy_self_region_regions(
+            (&src_layout, &region_ar),
+            &source,
+            (&dst_layout, &region_ar),
+            &mut dst,
+            1,
+            &mut exec,
+        );
+        assert_eq!(dst, expected, "{src_axes:?} -> {dst_axes:?}");
+    }
+
+    // Multi-batch Exec::copy (extra_count = 2, 128x128 -> 32768 elements).
+    {
+        let local = [0..130, 0..130];
+        let region = [1..129, 1..129];
+        let shape = [130, 130];
+        let local_len = 130 * 130;
+        let p_src = AxisPermutation::identity();
+        let p_dst = AxisPermutation::new([1, 0]).unwrap();
+        let src_layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: shape,
+            permutation: &p_src,
+            local_len,
+        };
+        let dst_layout = LocalLayout {
+            local_ranges: &local,
+            shape_memory: p_dst.permute(shape),
+            permutation: &p_dst,
+            local_len,
+        };
+        let src_offsets = reference_region_offsets(&local, &shape, &p_src, &region);
+        let dst_offsets =
+            reference_region_offsets(&local, &dst_layout.shape_memory, &p_dst, &region);
+        let extra_count = 2usize;
+        let source: Vec<usize> = (1..=local_len * extra_count).collect();
+        let mut expected = vec![usize::MAX; local_len * extra_count];
+        for b in 0..extra_count {
+            for (&so, &doff) in src_offsets.iter().zip(&dst_offsets) {
+                expected[b * local_len + doff] = source[b * local_len + so];
+            }
+        }
+        let mut exec = threadteam::Exec::new(&pool, pool.width().get()).unwrap();
+        let mut dst = vec![usize::MAX; local_len * extra_count];
+        let region_ar = axis_ranges(&region);
+        copy_self_region_regions(
+            (&src_layout, &region_ar),
+            &source,
+            (&dst_layout, &region_ar),
+            &mut dst,
+            extra_count,
+            &mut exec,
+        );
+        assert_eq!(dst, expected);
+    }
 }
 
 #[test]
