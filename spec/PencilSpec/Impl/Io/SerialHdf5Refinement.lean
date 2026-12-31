@@ -564,101 +564,135 @@ theorem shape_bytes_fit_spec (elements : Option Std.U64) (bytes_rule : Bool) (wi
       | none => rw [hc] at hm; simp [core.option.Option.is_some]; omega
       | some z => rw [hc] at hm; simp [core.option.Option.is_some]; omega
 
+/-- One `serial_hdf5::read_attribute` `?` gate in `validate_metadata`: when `read_attribute`
+rejects a missing attribute, bad rank/length (`attribute_length`), or non-`u64` datatype
+(`read = .error ()`), `validate_metadata` returns `MetadataMismatch` immediately without reading
+later attributes or calling later kernels; only on `.ok a` does `next a` run. -/
+def attrReadStage {α : Type} (read : Except Unit α) (next : α → Check) : Check :=
+  match read with
+  | .error () => .error (.failed .metadataMismatch)
+  | .ok a => next a
+
 /-- `serial_hdf5::validate_metadata<T>(dataset, global, extra)` staged branch-by-branch in Rust's
-exact read/check order: only `version` and `code` are bound before `check_retired_scalar`; every
-later attribute (`rank`, `width`, `extraRank`, `commit`, `extraAttr`/`extraExists`,
-`global`/`grid`/`perm`) and every downstream kernel is bound only on the branch that reaches it.
-`extraReadOk = false` and `shapeReadOk = false` cover shape-attribute `read_attribute`
-`MetadataMismatch` (missing, wrong type, or wrong length) as `shapesOk = false` without requiring
-the unreadable shape slices. Every rejected branch and the success branch equal
-`Attributes.readSerial`. -/
-theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version.val = [ver])
-    (code : Std.U64) (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) :
-    ∃ rw k,
-      FormatKernel.retired_scalar_width code = ok rw ∧
-      check_retired_scalar version rw.isSome = ok k ∧
-      (∀ e, k = .Err e → ∀ rank width extraRank commit shapesOk,
-        Attributes.readSerial ⟨ver.val, commit, rank, code.val, width, extraRank, shapesOk⟩
-          (requestedOf vglobal vextra vcode vwidth) = .error (.unsupportedScalar code.val)) ∧
-      (k = .Ok false → ∀ rank width extraRank commit shapesOk,
-        Attributes.readSerial ⟨ver.val, commit, rank, code.val, width, extraRank, shapesOk⟩
-          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-      (k = .Ok true → ∀ rank : Std.U64,
-        ∃ r, scalar_matches (one rank) (UScalar.cast .U64 vglobal.len) = ok r ∧
-          (r = false → ∀ width extraRank commit shapesOk,
-            Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width, extraRank, shapesOk⟩
-              (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-          (r = true →
-            ∃ c, scalar_matches (one code) vcode = ok c ∧
-              (c = false → ∀ width extraRank commit shapesOk,
-                Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width, extraRank, shapesOk⟩
-                  (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-              (c = true → ∀ width : Std.U64,
-                ∃ w, scalar_matches (one width) (UScalar.cast .U64 vwidth) = ok w ∧
-                  (w = false → ∀ extraRank commit shapesOk,
-                    Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width.val, extraRank, shapesOk⟩
+exact read/check order: every scalar `read_attribute` call (`verRead`, `codeRead`, `rankRead`,
+`widthRead`, `extraRankRead`, `commitRead`) is staged through `attrReadStage` at its exact call
+site, returning `MetadataMismatch` on `.error ()` (missing attribute, `attribute_length`
+rejection, or non-`u64` datatype — including a `u32`-typed retired code before
+`check_retired_scalar`) without binding later attributes or running later kernels. Only on `.ok`
+does each attribute value enter scope: `verRead` (`version.val = [ver]` from `read_len = Some 1`)
+and `codeRead` precede `check_retired_scalar`; `rankRead`, `widthRead`, `extraRankRead`, and
+`commitRead` are each bound only on the branch that reaches them; `extraReadOk = false` and
+`shapeReadOk = false` cover shape-attribute `read_attribute` `MetadataMismatch` as
+`shapesOk = false` without requiring unreadable shape slices. Every rejected branch after scalar
+reads succeed and the success branch equal `Attributes.readSerial`. -/
+theorem readSerial_final (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize)
+    (verRead : Except Unit Std.U64) :
+    (verRead = .error () → ∀ next, attrReadStage verRead next = .error (.failed .metadataMismatch)) ∧
+    (∀ ver : Std.U64, verRead = .ok ver → ∀ version : Slice Std.U64, version.val = [ver] →
+      (∀ next, attrReadStage verRead next = next ver) ∧
+      ∀ codeRead : Except Unit Std.U64,
+        (codeRead = .error () → ∀ next, attrReadStage codeRead next = .error (.failed .metadataMismatch)) ∧
+        (∀ code : Std.U64, codeRead = .ok code →
+          (∀ next, attrReadStage codeRead next = next code) ∧
+          ∃ rw k,
+            FormatKernel.retired_scalar_width code = ok rw ∧
+            check_retired_scalar version rw.isSome = ok k ∧
+            (∀ e, k = .Err e → ∀ rank width extraRank commit shapesOk,
+              Attributes.readSerial ⟨ver.val, commit, rank, code.val, width, extraRank, shapesOk⟩
+                (requestedOf vglobal vextra vcode vwidth) = .error (.unsupportedScalar code.val)) ∧
+            (k = .Ok false → ∀ rank width extraRank commit shapesOk,
+              Attributes.readSerial ⟨ver.val, commit, rank, code.val, width, extraRank, shapesOk⟩
+                (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+            (k = .Ok true → ∀ rankRead : Except Unit Std.U64,
+              (rankRead = .error () → ∀ next, attrReadStage rankRead next = .error (.failed .metadataMismatch)) ∧
+              (∀ rank : Std.U64, rankRead = .ok rank →
+                (∀ next, attrReadStage rankRead next = next rank) ∧
+                ∃ r, scalar_matches (one rank) (UScalar.cast .U64 vglobal.len) = ok r ∧
+                  (r = false → ∀ width extraRank commit shapesOk,
+                    Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width, extraRank, shapesOk⟩
                       (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                  (w = true → ∀ extraRank : Std.U64,
-                    ∃ e, scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len) = ok e ∧
-                      (e = false → ∀ commit shapesOk,
-                        Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
+                  (r = true →
+                    ∃ c, scalar_matches (one code) vcode = ok c ∧
+                      (c = false → ∀ width extraRank commit shapesOk,
+                        Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width, extraRank, shapesOk⟩
                           (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                      (e = true → ∀ commit : Std.U64,
-                        ∃ s, SchemaKernel.commit_state commit = ok s ∧
-                          (s ≠ .Complete → ∀ shapesOk,
-                            Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
-                              (requestedOf vglobal vextra vcode vwidth) =
-                              match s with
-                              | .Incomplete => .error (.failed .incompleteFile)
-                              | .Invalid => .error (.failed .invalidFile)
-                              | .Complete => .ok ()) ∧
-                          (s = .Complete → ∀ extraReadOk : Bool,
-                            (extraReadOk = false →
-                              Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                      (c = true → ∀ widthRead : Except Unit Std.U64,
+                        (widthRead = .error () → ∀ next, attrReadStage widthRead next = .error (.failed .metadataMismatch)) ∧
+                        (∀ width : Std.U64, widthRead = .ok width →
+                          (∀ next, attrReadStage widthRead next = next width) ∧
+                          ∃ w, scalar_matches (one width) (UScalar.cast .U64 vwidth) = ok w ∧
+                            (w = false → ∀ extraRank commit shapesOk,
+                              Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width.val, extraRank, shapesOk⟩
                                 (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                            (extraReadOk = true → ∀ (extraAttr : Slice Std.U64) (extraExists : Bool),
-                              ∃ x, (if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
-                                    else ok (!extraExists)) = ok x ∧
-                                (x = false →
-                                  Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
-                                    (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                (x = true → ∀ shapeReadOk : Bool,
-                                  (shapeReadOk = false →
-                                    Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                            (w = true → ∀ extraRankRead : Except Unit Std.U64,
+                              (extraRankRead = .error () → ∀ next, attrReadStage extraRankRead next = .error (.failed .metadataMismatch)) ∧
+                              (∀ extraRank : Std.U64, extraRankRead = .ok extraRank →
+                                (∀ next, attrReadStage extraRankRead next = next extraRank) ∧
+                                ∃ e, scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len) = ok e ∧
+                                  (e = false → ∀ commit shapesOk,
+                                    Attributes.readSerial ⟨ver.val, commit, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
                                       (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                  (shapeReadOk = true → ∀ (global grid perm : Slice Std.U64),
-                                    let stored := if 0 < vextra.length then extraAttr else noExtra
-                                    ∃ ec bf,
-                                      FormatKernel.element_count_u64_two global stored = ok ec ∧
-                                      shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf ∧
-                                      (bf = false →
-                                        Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
-                                          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                      (bf = true →
-                                        ∃ vs, FormatKernel.valid_shape global = ok vs ∧
-                                          (vs = false →
+                                  (e = true → ∀ commitRead : Except Unit Std.U64,
+                                    (commitRead = .error () → ∀ next, attrReadStage commitRead next = .error (.failed .metadataMismatch)) ∧
+                                    (∀ commit : Std.U64, commitRead = .ok commit →
+                                      (∀ next, attrReadStage commitRead next = next commit) ∧
+                                      ∃ s, SchemaKernel.commit_state commit = ok s ∧
+                                        (s ≠ .Complete → ∀ shapesOk,
+                                          Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, shapesOk⟩
+                                            (requestedOf vglobal vextra vcode vwidth) =
+                                            match s with
+                                            | .Incomplete => .error (.failed .incompleteFile)
+                                            | .Invalid => .error (.failed .invalidFile)
+                                            | .Complete => .ok ()) ∧
+                                        (s = .Complete → ∀ extraReadOk : Bool,
+                                          (extraReadOk = false →
                                             Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
                                               (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                          (vs = true →
-                                            ∃ gs, SchemaKernel.same_extents global vglobal = ok gs ∧
-                                              (gs = false →
+                                          (extraReadOk = true → ∀ (extraAttr : Slice Std.U64) (extraExists : Bool),
+                                            ∃ x, (if 0 < vextra.length then SchemaKernel.same_extents extraAttr vextra
+                                                  else ok (!extraExists)) = ok x ∧
+                                              (x = false →
                                                 Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
                                                   (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                              (gs = true →
-                                                ∃ xs, SchemaKernel.same_extents stored vextra = ok xs ∧
-                                                  (xs = false →
-                                                    Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
-                                                      (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                                  (xs = true →
-                                                    ∃ g, SchemaKernel.check_writer_grid grid vglobal.len = ok g ∧
-                                                      (g ≠ .Ok () →
-                                                        Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
-                                                          (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
-                                                      (g = .Ok () →
-                                                        ∃ p, FormatKernel.is_permutation perm vglobal.len = ok p ∧
-                                                          Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, p⟩
-                                                            (requestedOf vglobal vextra vcode vwidth) =
-                                                            if p then .ok () else .error (.failed .metadataMismatch))))))))))))))) := by
+                                              (x = true → ∀ shapeReadOk : Bool,
+                                                (shapeReadOk = false →
+                                                  Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                    (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                (shapeReadOk = true → ∀ (global grid perm : Slice Std.U64),
+                                                  let stored := if 0 < vextra.length then extraAttr else noExtra
+                                                  ∃ ec bf,
+                                                    FormatKernel.element_count_u64_two global stored = ok ec ∧
+                                                    shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf ∧
+                                                    (bf = false →
+                                                      Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                        (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                    (bf = true →
+                                                      ∃ vs, FormatKernel.valid_shape global = ok vs ∧
+                                                        (vs = false →
+                                                          Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                            (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                        (vs = true →
+                                                          ∃ gs, SchemaKernel.same_extents global vglobal = ok gs ∧
+                                                            (gs = false →
+                                                              Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                                (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                            (gs = true →
+                                                              ∃ xs, SchemaKernel.same_extents stored vextra = ok xs ∧
+                                                                (xs = false →
+                                                                  Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                                    (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                                (xs = true →
+                                                                  ∃ g, SchemaKernel.check_writer_grid grid vglobal.len = ok g ∧
+                                                                    (g ≠ .Ok () →
+                                                                      Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, false⟩
+                                                                        (requestedOf vglobal vextra vcode vwidth) = .error (.failed .metadataMismatch)) ∧
+                                                                    (g = .Ok () →
+                                                                      ∃ p, FormatKernel.is_permutation perm vglobal.len = ok p ∧
+                                                                        Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, p⟩
+                                                                          (requestedOf vglobal vextra vcode vwidth) =
+                                                                          if p then .ok () else .error (.failed .metadataMismatch))))))))))))))))))))) := by
+  refine ⟨fun h next => by rw [h]; rfl, fun ver hver version hv => ⟨fun next => by rw [hver]; rfl, fun codeRead => ?_⟩⟩
+  refine ⟨fun h next => by rw [h]; rfl, fun code hcode => ⟨fun next => by rw [hcode]; rfl, ?_⟩⟩
   obtain ⟨rw, k, hrw, hk, hkv⟩ := IoDecisionsRefinement.hdf5Retired_final version code
   rw [hv] at hkv
   simp only [PencilSpec.Algorithm.Io.IoFormat.hdf5Retired] at hkv
@@ -668,7 +702,7 @@ theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version
     have hb : (ver.val == 4 && (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome) = true := by
       cases h1 : (ver.val == 4) <;> cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome <;>
         simp only [h1, h2, Bool.false_and, Bool.true_and, ↓reduceIte] at hkv ⊢ <;>
-        first | rfl | cases hkv
+        cases hkv
     unfold Attributes.readSerial require
     rw [hb]; rfl
   · intro hf rank width extraRank commit shapesOk
@@ -676,15 +710,16 @@ theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version
     have h4 : (ver.val == 4) = false := by
       cases h1 : (ver.val == 4) <;> cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome <;>
         simp only [h1, h2, Bool.false_and, Bool.true_and, ↓reduceIte] at hkv ⊢ <;>
-        first | rfl | cases hkv
+        cases hkv
     unfold Attributes.readSerial Attributes.matchesView requestedOf require
     simp only [h4, Bool.false_and, Bool.not_false, ↓reduceIte]; rfl
-  · intro ht rank
+  · intro ht rankRead
+    refine ⟨fun h next => by rw [h]; rfl, fun rank hrank => ⟨fun next => by rw [hrank]; rfl, ?_⟩⟩
     rw [ht] at hkv
     have h4 : (ver.val == 4) = true := by
       cases h1 : (ver.val == 4) <;> cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome <;>
         simp only [h1, h2, Bool.false_and, Bool.true_and, ↓reduceIte] at hkv ⊢ <;>
-        first | rfl | cases hkv
+        cases hkv
     have hnr : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome = false := by
       cases h2 : (PencilSpec.Algorithm.Io.IoFormat.retired.lookup code.val).isSome
       · rfl
@@ -703,7 +738,8 @@ theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version
         unfold Attributes.readSerial Attributes.matchesView requestedOf require
         simp only [List.length_map, Slice.length] at hr ⊢
         rw [h4, hnr, hr, hf]; rfl
-      · intro hc width
+      · intro hc widthRead
+        refine ⟨fun h next => by rw [h]; rfl, fun width hwidth => ⟨fun next => by rw [hwidth]; rfl, ?_⟩⟩
         have hwm : scalar_matches (one width) (UScalar.cast .U64 vwidth) = ok (width.val == vwidth.val) := by
           simpa [cast_u64_val] using one_matches width (UScalar.cast .U64 vwidth)
         refine ⟨width.val == vwidth.val, hwm, ?_, ?_⟩
@@ -711,7 +747,8 @@ theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version
           unfold Attributes.readSerial Attributes.matchesView requestedOf require
           simp only [List.length_map, Slice.length] at hr ⊢
           rw [h4, hnr, hr, hc, hf]; rfl
-        · intro hw extraRank
+        · intro hw extraRankRead
+          refine ⟨fun h next => by rw [h]; rfl, fun extraRank her => ⟨fun next => by rw [her]; rfl, ?_⟩⟩
           have hem : scalar_matches (one extraRank) (UScalar.cast .U64 vextra.len) = ok (extraRank.val == vextra.length) := by
             simpa [cast_u64_val, Slice.len_val] using one_matches extraRank (UScalar.cast .U64 vextra.len)
           refine ⟨extraRank.val == vextra.length, hem, ?_, ?_⟩
@@ -719,7 +756,8 @@ theorem readSerial_final (version : Slice Std.U64) (ver : Std.U64) (hv : version
             unfold Attributes.readSerial Attributes.matchesView requestedOf require
             simp only [List.length_map, Slice.length] at hr hf ⊢
             rw [h4, hnr, hr, hc, hw, hf]; rfl
-          · intro he commit
+          · intro he commitRead
+            refine ⟨fun h next => by rw [h]; rfl, fun commit hcommit => ⟨fun next => by rw [hcommit]; rfl, ?_⟩⟩
             obtain ⟨s, hs, hacc⟩ := IoDecisionsRefinement.acceptCommit_hdf5_final commit
             have hhead : ∀ shapesOk,
                 Attributes.readSerial ⟨ver.val, commit.val, rank.val, code.val, width.val, extraRank.val, shapesOk⟩

@@ -225,22 +225,6 @@ impl<T: IoElement> crate::index_decode_kernel::LeEncode for T {
     }
 }
 
-#[cfg(feature = "hdf5")]
-impl<T: IoElement> crate::serial_layout_kernel::LeDecode for T {
-    #[inline]
-    fn decode_le(bytes: &[u8]) -> Self {
-        <T as IoElement>::decode_le(bytes)
-    }
-}
-
-#[cfg(feature = "hdf5")]
-impl<T: IoElement> crate::serial_layout_kernel::LeEncode for T {
-    #[inline]
-    fn encode_le(self, out: &mut Vec<u8>) {
-        <T as IoElement>::encode_le(self, out)
-    }
-}
-
 #[cfg(any(feature = "mpi", feature = "hdf5"))]
 pub(crate) fn try_vec_cap<T>(len: usize) -> Result<Vec<T>, IoError> {
     let mut out = Vec::new();

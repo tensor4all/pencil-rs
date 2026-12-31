@@ -26,6 +26,20 @@ use crate::{
 
 const _: () = assert!(serial_layout_kernel::SERIAL_MAX_RANK == H5S_MAX_RANK as usize);
 
+impl<T: IoElement> serial_layout_kernel::LeDecode for T {
+    #[inline]
+    fn decode_le(bytes: &[u8]) -> Self {
+        <T as IoElement>::decode_le(bytes)
+    }
+}
+
+impl<T: IoElement> serial_layout_kernel::LeEncode for T {
+    #[inline]
+    fn encode_le(self, out: &mut Vec<u8>) {
+        <T as IoElement>::encode_le(self, out)
+    }
+}
+
 const GROUP: &str = "pencil_io_v4";
 const DATASET: &str = "/pencil_io_v4/data";
 

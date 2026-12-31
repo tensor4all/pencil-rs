@@ -115,8 +115,11 @@ theorem hexLink_ne_zero (key : String) : 0 ∉ hexLink key := by
   · exact hexDigit_ne_zero _ (by have := b.toNat_lt; omega) h.symm
   · exact hexDigit_ne_zero _ (Nat.mod_lt _ (by decide)) h.symm
 
-/-- `named_link_component`'s allocation gate after a valid name: a failed `reserve_cap_agreed`
-returns `AllocationFailed` before `push_hex_link`; only on success does `push` run. -/
+/-- `named_link_component`'s allocation gate after a valid name: when `reserve_cap_agreed` fails
+(`allocOk = false`), `none` abstracts either error returned before `push_hex_link`
+(`AllocationFailed` on a rank whose local `try_reserve_exact` failed, or `CollectivePrecondition`
+on a rank whose local reservation succeeded while a peer failed); only on success (`allocOk = true`)
+does `push` run. -/
 def linkAllocStage (allocOk : Bool) (push : Result (alloc.vec.Vec Std.U8)) :
     Result (Option (alloc.vec.Vec Std.U8)) :=
   if allocOk then do
@@ -152,8 +155,10 @@ private theorem valid_name_bounds (key : String) (nm : Slice Std.U8)
 /-- `hex_digit` on every nibble is `NamedCollections.hexDigit`, and `named_link_component`'s call
 to `push_hex_link` (the only caller, on `byte >> 4` and `byte & 15`) is staged behind
 `valid_named_key_structure` (`InvalidName` on `false`, `nm.length ≤ 1024` discharging `2 * len + 1 ≤ Usize.max`
-on `true`) and `reserve_cap_agreed` (`allocOk`): only on success does `push_hex_link` run on the
-empty reserved vector and append `hexDigit (b / 16), hexDigit (b % 16)` for every byte. -/
+on `true`) and `reserve_cap_agreed` (`allocOk = false` yields `none`, abstracting both local
+`AllocationFailed` and peer `CollectivePrecondition`, before `push_hex_link`): only on success does
+`push_hex_link` run on the empty reserved vector and append `hexDigit (b / 16), hexDigit (b % 16)`
+for every byte. -/
 theorem hexDigit_final (nibble : Std.U8) (h : nibble.val < 16) (key : String) (nm : Slice Std.U8)
     (hname : toBytes nm = key.toUTF8.data.toList) (allocOk : Bool) :
     (∃ d : Std.U8, hex_digit nibble = ok d ∧ UInt8.ofNat d.val = hexDigit nibble.val) ∧
@@ -181,9 +186,10 @@ theorem hexDigit_final (nibble : Std.U8) (h : nibble.val < 16) (key : String) (n
 /-- `named_link_component` staged on every `&str` key: `valid_named_key_structure` runs first
 (`false` returns `InvalidName` matching `checkName key = .error .invalidName`; `true` establishes
 `checkName key = .ok ()` and `nm.length ≤ 1024`, discharging `2 * nm.length + 1 ≤ Usize.max` on
-32- and 64-bit `usize`), then `reserve_cap_agreed` (`allocOk = false` returns `AllocationFailed`
-before `push_hex_link`); only on success does `push_hex_link` write `NamedCollections.hexLink key`
-(`2 * nm.length` non-NUL bytes) into the empty reserved vector. -/
+32- and 64-bit `usize`), then `reserve_cap_agreed` (`allocOk = false` yields `none`, abstracting
+both local `AllocationFailed` and peer `CollectivePrecondition`, before `push_hex_link`); only on
+success does `push_hex_link` write `NamedCollections.hexLink key` (`2 * nm.length` non-NUL bytes)
+into the empty reserved vector. -/
 theorem hexLink_final (key : String) (nm : Slice Std.U8)
     (hname : toBytes nm = key.toUTF8.data.toList) (allocOk : Bool) :
     ∃ okName, MpiProtocolKernel.valid_named_key_structure nm = ok okName ∧
