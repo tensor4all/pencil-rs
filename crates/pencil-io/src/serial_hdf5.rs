@@ -26,6 +26,20 @@ use crate::{
 
 const _: () = assert!(serial_layout_kernel::SERIAL_MAX_RANK == H5S_MAX_RANK as usize);
 
+impl<T: IoElement> serial_layout_kernel::LeDecode for T {
+    #[inline]
+    fn decode_le(bytes: &[u8]) -> Self {
+        <T as IoElement>::decode_le(bytes)
+    }
+}
+
+impl<T: IoElement> serial_layout_kernel::LeEncode for T {
+    #[inline]
+    fn encode_le(self, out: &mut Vec<u8>) {
+        <T as IoElement>::encode_le(self, out)
+    }
+}
+
 const GROUP: &str = "pencil_io_v4";
 const DATASET: &str = "/pencil_io_v4/data";
 
@@ -52,9 +66,7 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
 ) -> Result<(), IoError> {
     let (shape, bytes) = layout::<T>(global_shape, extra_shape, values.len())?;
     let mut packed = try_vec_cap(bytes)?;
-    for &value in values {
-        value.encode_le(&mut packed);
-    }
+    serial_layout_kernel::serial_pack(values, &mut packed);
     hdf5_metno::sync::sync(|| {
         let datatype = datatype::<T>()?;
         let space = native(Dataspace::try_new(shape), "HDF5 serial dataspace")?;
@@ -208,10 +220,7 @@ pub fn read_hdf5_serial<P: AsRef<Path>, T: IoElement>(
         result.and(closed)
     })?;
     // IoElement is sealed: decoding exact-width chunks cannot fail or allocate.
-    let width = T::WIDTH;
-    for (value, bytes) in destination.iter_mut().zip(packed.chunks_exact(width)) {
-        *value = T::decode_le(bytes);
-    }
+    serial_layout_kernel::serial_unpack(&packed, T::WIDTH, destination);
     Ok(())
 }
 

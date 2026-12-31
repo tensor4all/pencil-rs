@@ -18,6 +18,60 @@ pub enum NativeAxisSlot {
     Extra { axis: usize },
 }
 
+/// One canonical little-endian scalar encoder (`IoElement::encode_le`, implemented for every
+/// `IoElement` in `format.rs`): appends the `width` bytes of `self` to `out`.
+pub trait LeEncode {
+    fn encode_le(self, out: &mut Vec<u8>);
+}
+
+/// One canonical little-endian scalar decoder (`IoElement::decode_le`, implemented for every
+/// `IoElement` in `format.rs`).
+pub trait LeDecode {
+    fn decode_le(bytes: &[u8]) -> Self;
+}
+
+/// Appends the encoding of every value in order: the serial HDF5 payload.
+pub fn serial_pack<T: LeEncode + Copy>(values: &[T], out: &mut Vec<u8>) {
+    let mut index = 0;
+    while index < values.len() {
+        values[index].encode_le(out);
+        index += 1;
+    }
+}
+
+/// Decodes the `width` bytes at `index * width` of `packed` into `destination[index]` for every
+/// slot. Callers pass `packed.len() == destination.len() * width`.
+pub fn serial_unpack<T: LeDecode>(packed: &[u8], width: usize, destination: &mut [T]) {
+    let mut index = 0;
+    while index < destination.len() {
+        let start = index * width;
+        destination[index] = T::decode_le(&packed[start..start + width]);
+        index += 1;
+    }
+}
+
+/// A scalar metadata expectation: the stored attribute is exactly `[expected]`.
+pub fn scalar_matches(read: &[u64], expected: u64) -> bool {
+    read.len() == 1 && read[0] == expected
+}
+
+/// `metadata_acceptance`'s payload size check: the zero-first element count exists and, under the
+/// byte rule, its product with a nonzero `width` fits `u64`; a zero byte width always fits.
+pub fn shape_bytes_fit(elements: Option<u64>, bytes_rule: bool, width: u64) -> bool {
+    if bytes_rule && width == 0 {
+        return true;
+    }
+    match elements {
+        None => false,
+        Some(elements) => {
+            if !bytes_rule {
+                return true;
+            }
+            elements.checked_mul(width).is_some()
+        }
+    }
+}
+
 /// The HDF5 readers' version check of a stored `version` attribute, and their rejection of a
 /// `retired` scalar code: only a current-version dataset reports it.
 pub fn check_retired_scalar(

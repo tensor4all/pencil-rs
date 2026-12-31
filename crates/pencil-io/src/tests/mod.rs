@@ -1750,9 +1750,13 @@ fn named_key_sites_take_utf8_names_and_reject_bad_structure() {
         record(&world, name, &source.view(), 32, "record").map(|_| ())
     });
     #[cfg(feature = "parallel-hdf5")]
-    site("named_link_component", &|name| {
-        crate::hdf5_io::named_link_component(&world, name).map(|_| ())
-    });
+    {
+        site("named_link_component", &|name| {
+            crate::hdf5_io::named_link_component(&world, name).map(|_| ())
+        });
+        let link = crate::hdf5_io::named_link_component(&world, "é/𝄞").unwrap();
+        assert_eq!(link.to_bytes(), b"c3a92ff09d849e");
+    }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 

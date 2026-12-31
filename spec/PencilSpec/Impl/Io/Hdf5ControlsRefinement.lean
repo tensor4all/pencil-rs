@@ -512,7 +512,7 @@ private theorem pathk_is_dot_spec (bytes : Slice Std.U8) (start len : Std.Usize)
       symm; simp only [decide_eq_false_iff_not]
       rintro (e | e) <;> have := congrArg List.length e <;> simp [toBytes_length] at this <;> omega
 
-private theorem pathk_valid_component_spec (bytes : Slice Std.U8) (start len : Std.Usize)
+theorem pathk_valid_component_spec (bytes : Slice Std.U8) (start len : Std.Usize)
     (h : start.val + len.val ≤ bytes.length) :
     valid_component bytes start len =
       ok (validComponentBytes (((toBytes bytes).drop start.val).take len.val)) := by
@@ -547,7 +547,7 @@ private theorem pathk_drop_split (l : Bytes) (s i : ℕ) (hsi : s ≤ i) :
   conv_lhs => rw [← List.take_append_drop (i - s) (l.drop s)]
   rw [List.drop_drop, Nat.add_sub_cancel' hsi]
 
-private theorem pathk_components_spec (path : Slice Std.U8) :
+theorem pathk_components_spec (path : Slice Std.U8) :
     valid_hdf5_components path = ok (decide (((toBytes path).splitOn 47).length ≤ 32) &&
       ((toBytes path).splitOn 47).all validComponentBytes) := by
   have hl : path.length = path.val.length := rfl
@@ -707,5 +707,21 @@ theorem valid_hdf5_path_bytes_validPathImpl_final (path : Slice Std.U8)
   have h := validPathBytes_fromUTF8 ⟨(toBytes path).toArray⟩ utf8
   simp only at h
   rw [valid_hdf5_path_bytes_spec, h]
+
+/-- `valid_component` on every in-bounds component is `validComponentBytes` of its bytes, and
+`valid_path` (through `valid_hdf5_path_bytes` and `valid_hdf5_components`) applies it to every
+`/`-component of the path (#445 final). -/
+theorem valid_component_validComponentBytes_final (path bytes : Slice Std.U8) (start len : Std.Usize)
+    (h : start.val + len.val ≤ bytes.length) :
+    valid_component bytes start len =
+        ok (validComponentBytes (((toBytes bytes).drop start.val).take len.val)) ∧
+      valid_hdf5_components path = ok (decide (((toBytes path).splitOn 47).length ≤ 32) &&
+        ((toBytes path).splitOn 47).all validComponentBytes) ∧
+      valid_hdf5_path_bytes path = ok (!(toBytes path).isEmpty &&
+        decide ((toBytes path).length ≤ 4096) && !(toBytes path).contains 0 &&
+        decide (((toBytes path).splitOn 47).length ≤ 32) &&
+        ((toBytes path).splitOn 47).all validComponentBytes) :=
+  ⟨pathk_valid_component_spec bytes start len h, pathk_components_spec path,
+    valid_hdf5_path_bytes_spec path⟩
 
 end PencilSpec.Impl.Io.Hdf5ControlsRefinement
