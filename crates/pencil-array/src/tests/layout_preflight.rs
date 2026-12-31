@@ -230,5 +230,20 @@ fn collective_descriptor_and_agree_descriptor_wire_contracts() {
             Err(CollectiveError::CollectiveDescriptorMismatch)
         );
         assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+
+        // Same header, differing payload field (`root`) fails after the u32 MIN/MAX comparison.
+        assert_eq!(
+            prepare_layout::<i64, i64, 1, 1>(&view, 1, u64::from(rank0), "cb"),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(
+            take_wire_trace(),
+            [
+                ("MAX", "u64", 10, cart),
+                ("MIN", "i32", 1, cart),
+                ("MIN", "u32", expected_len, cart),
+                ("MAX", "u32", expected_len, cart),
+            ]
+        );
     }
 }

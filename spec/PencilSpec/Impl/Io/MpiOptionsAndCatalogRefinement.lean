@@ -601,7 +601,7 @@ theorem range_index_mut_ok (out : Slice Std.U8) (o e : Std.Usize) (h1 : o.val �
   rw [ite_eq_left (by scalar_tac)]
   exact ⟨_, _, rfl, by simp, fun _ => by simp⟩
 
-private theorem put_word_at_spec (out : Slice Std.U8) (o : Std.Usize) (v : Std.U64)
+theorem put_word_at_spec (out : Slice Std.U8) (o : Std.Usize) (v : Std.U64)
     (h : o.val + 8 ≤ out.length) :
     ∃ out', put_word_at out o v = ok out' ∧
       out'.val = out.val.setSlice! o.val (core.num.U64.to_le_bytes v).val := by

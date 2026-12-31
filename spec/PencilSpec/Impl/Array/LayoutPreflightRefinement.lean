@@ -46,71 +46,20 @@ lemma wireU32_getD (s : Slice Std.U32) (i : ℕ) : (wireU32 s).getD i 0 = ((s.va
   rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem!_eq_getElem?_getD]
   cases s.val[i]? <;> rfl
 
-private lemma u32_or_xor_eq_zero_iff (d x y : Std.U32) :
-    (d ||| (x ^^^ y)) = 0#u32 ↔ d = 0#u32 ∧ x = y := by
-  have hb (a b : Std.U32) : a = b ↔ a.bv = b.bv :=
-    ⟨fun h => by rw [h], fun h => UScalar.eq_of_val_eq (by rw [← UScalar.bv_toNat, ← UScalar.bv_toNat]; exact congrArg BitVec.toNat h)⟩
-  simp only [hb, UScalar.bv_or, UScalar.bv_xor]
-  change (d.bv ||| (x.bv ^^^ y.bv)) = 0#32 ↔ d.bv = 0#32 ∧ x.bv = y.bv
-  rw [BitVec.or_eq_zero_iff, BitVec.xor_eq_zero_iff]
-
-private lemma slices_equal_u32_loop_spec (left right : Slice Std.U32)
-    (hlen : left.length = right.length) :
-    slices_equal_u32_loop left right 0#u32 0#usize ⦃ d =>
-      (d = 0#u32) ↔ ∀ j < left.length, left.val[j]! = right.val[j]! ⦄ := by
-  wp_slice_loop' slices_equal_u32_loop body slices_equal_u32_loop.body
-    measure (fun st : Std.U32 × Std.Usize => left.length - st.2.val)
-    inv (fun st : Std.U32 × Std.Usize => st.2.val ≤ left.length ∧
-      ((st.1 = 0#u32) ↔ ∀ t < st.2.val, left.val[t]! = right.val[t]!))
-    as st ⟨hj, hpre⟩ if hlt' | hge
-  · wp_idx left st.2 as x rfl
-    wp_idx right st.2 as y rfl
-    have hjr : st.2.val < right.val.length := by simp only [Slice.length] at hlen hlt' ⊢; omega
-    rw [getElem_eq_getElem! _ _ hlt', getElem_eq_getElem! _ _ hjr]
-    simp only [lift, bind_ok]
-    have := slice_len_le_max left
-    wp_add_one st.2 as j1 hj1
-    wp_ok
-    refine ⟨⟨by omega, ?_⟩, by omega⟩
-    rw [u32_or_xor_eq_zero_iff, hpre]
-    constructor
-    · rintro ⟨hall, heq⟩ t ht
-      rcases Nat.lt_succ_iff_lt_or_eq.mp (hj1 ▸ ht) with ht | rfl
-      · exact hall t ht
-      · exact heq
-    · intro hall
-      exact ⟨fun t ht => hall t (by omega), hall st.2.val (by omega)⟩
-  · wp_ok
-    have hlen_eq : st.2.val = left.length := by omega
-    simpa [hlen_eq] using hpre
-  · exact ⟨Nat.zero_le _, by simp⟩
+private theorem u32_ne_spec (x y : Std.U32) :
+    core.cmp.PartialEqU32.ne x y ⦃ b => b ↔ ¬ x = y ⦄ := by
+  simp [liftFun2, core.cmp.impls.PartialEqU32.ne]
 
 /-- `slices_equal_u32` decides lane-wise equality of two `u32` slices. -/
 theorem slices_equal_u32_spec (left right : Slice Std.U32) :
     slices_equal_u32 left right = ok (decide (left.val = right.val)) := by
   unfold slices_equal_u32
-  by_cases hlen : left.length = right.length
-  · have hbne : (Slice.len left != Slice.len right) = false := by
-      rw [bne_eq_false_iff_eq]; exact UScalar.eq_of_val_eq hlen
-    simp only [hbne, Bool.false_eq_true, ↓reduceIte]
-    obtain ⟨d, hd, hdp⟩ := wp_spec_to_exists (slices_equal_u32_loop_spec left right hlen)
-    rw [hd, bind_ok]; congr 1
-    apply decide_eq_decide.mpr
-    rw [hdp]
-    constructor
-    · intro h
-      apply List.ext_getElem hlen
-      intro i hi hi'
-      have := h i hi
-      rwa [← getElem_eq_getElem! _ _ hi, ← getElem_eq_getElem! _ _ hi'] at this
-    · intro h j hj; rw [h]
-  · have hbne : (Slice.len left != Slice.len right) = true := by
-      rw [bne_iff_ne]; intro h; exact hlen (congrArg UScalar.val h)
-    simp only [hbne, ↓reduceIte]
-    congr 1
-    symm
-    rw [decide_eq_false_iff_not]
-    exact fun h => hlen (congrArg List.length h)
+  apply eq_ok_of_spec
+  apply WP.spec_mono
+    (core.slice.cmp.PartialEqSlice.eq_homo_spec core.cmp.PartialEqU32 left right u32_ne_spec)
+  intro b hb
+  have h := Slice.eq_iff left right
+  cases b <;> simp_all
 
 /-- **`LayoutPreflight.reductionsEqual`** (`collective_descriptor`): on equal-length `u32` buffers
 reduced by `MPI_Allreduce(MIN)` and `MPI_Allreduce(MAX)`, `slices_equal_u32` decides
@@ -269,19 +218,15 @@ theorem collectiveDescriptor_final (sem : MpiSemantics k)
 each rank builds its 5-word header with `descriptor_header`, expands it with `expand_for_max`,
 runs `MPI_Allreduce(MAX, u64, 10)` and checks `paired_max_agrees`. Mismatch returns
 `CollectiveDescriptorMismatch` before building the descriptor or entering `collective_descriptor`;
-agreement proceeds into `collectiveDescriptor_final` (`descriptor_ready`, readiness gate, and on
-`Proceed` the `u32` MIN/MAX reductions with `slices_equal_u32`). -/
+only after header agreement are `built` (the descriptor closure result) and `zeros` (the MIN/MAX
+receive-buffer reservation) bound and passed to `collectiveDescriptor_final`. -/
 theorem agreeDescriptor_final (sem : MpiSemantics k)
     (operation : Fin k → Std.U64) (n m : Fin k → Std.Usize)
     (expected : Fin k → Option Std.Usize) (paired : Fin k → Slice Std.U64)
     (hpaired : ∀ s, (paired s).length = 10)
-    (payload : Fin k → List ℕ) (zeros : Fin k → Bool)
-    (built : Fin k → Option (Slice Std.U32))
-    (hbuilt : ∀ s words, built s = some words → hvals words = payload s) (r : Fin k) :
+    (payload : Fin k → List ℕ) (r : Fin k) :
     let headerFn := fun s => ![4, (operation s).val, (n s).val, (m s).val,
       ((expected s).map (·.val)).getD (2 ^ 64 - 1)]
-    let ready := fun s => descriptorReady ((expected s).map (·.val)) (payload s)
-      ((built s).isSome && zeros s)
     ∃ (hdr : Fin k → Std.Array Std.U64 5#usize) (sent : Fin k → Slice Std.U64),
       (∀ s, descriptor_header (operation s) (n s) (m s) (expected s) = ok (hdr s) ∧
         expand_for_max (Array.to_slice (hdr s)) (paired s) = ok (.Ok (), sent s)) ∧
@@ -289,29 +234,34 @@ theorem agreeDescriptor_final (sem : MpiSemantics k)
         wire reducedHdr = sem.allreduceMax (fun s => wire (sent s)) r →
         ∃ hdrOk, paired_max_agrees reducedHdr 5#usize = ok (.Ok hdrOk) ∧
           match hdrOk with
-          | false => agreeDescriptor headerFn ready payload r = .error .descriptorMismatch
+          | false => ∀ ready, agreeDescriptor headerFn ready payload r = .error .descriptorMismatch
           | true =>
-            (∀ s, match built s with
-              | none => ready s = false
-              | some words => ∃ rd, descriptor_ready (Slice.len words) (expected s) = ok rd ∧
-                  ready s = (rd && zeros s)) ∧
-            ∃ word : Fin k → Std.I32, (∀ s, gate_word (ready s) = ok (word s)) ∧
-              ∀ reducedGate : Std.I32,
-                [reducedGate.val] = sem.allreduceMin (fun s => [(word s).val]) r →
-                ∃ go, gate_outcome (ready r) reducedGate = ok go ∧
-                  match go with
-                  | .LocalFailed | .PeerFailed =>
-                    agreeDescriptor headerFn ready payload r = .error .preparationFailed
-                  | .Proceed =>
-                    ∃ (send : Fin k → Slice Std.U32),
-                      (∀ s, built s = some (send s) ∧ (send s).length = (payload r).length) ∧
-                      ∀ (minimum maximum : Slice Std.U32),
-                        wireU32 minimum = sem.allreduceMin (fun s => wireU32 (send s)) r →
-                        wireU32 maximum = sem.allreduceMax (fun s => wireU32 (send s)) r →
-                        ∃ eq, slices_equal_u32 minimum maximum = ok eq ∧
-                          agreeDescriptor headerFn ready payload r =
-                            if eq then .ok () else .error .descriptorMismatch := by
-  intro headerFn ready
+            ∀ (built : Fin k → Option (Slice Std.U32)),
+              (∀ s words, built s = some words → hvals words = payload s) →
+              ∀ (zeros : Fin k → Bool),
+                let ready := fun s => descriptorReady ((expected s).map (·.val)) (payload s)
+                  ((built s).isSome && zeros s)
+                (∀ s, match built s with
+                  | none => ready s = false
+                  | some words => ∃ rd, descriptor_ready (Slice.len words) (expected s) = ok rd ∧
+                      ready s = (rd && zeros s)) ∧
+                ∃ word : Fin k → Std.I32, (∀ s, gate_word (ready s) = ok (word s)) ∧
+                  ∀ reducedGate : Std.I32,
+                    [reducedGate.val] = sem.allreduceMin (fun s => [(word s).val]) r →
+                    ∃ go, gate_outcome (ready r) reducedGate = ok go ∧
+                      match go with
+                      | .LocalFailed | .PeerFailed =>
+                        agreeDescriptor headerFn ready payload r = .error .preparationFailed
+                      | .Proceed =>
+                        ∃ (send : Fin k → Slice Std.U32),
+                          (∀ s, built s = some (send s) ∧ (send s).length = (payload r).length) ∧
+                          ∀ (minimum maximum : Slice Std.U32),
+                            wireU32 minimum = sem.allreduceMin (fun s => wireU32 (send s)) r →
+                            wireU32 maximum = sem.allreduceMax (fun s => wireU32 (send s)) r →
+                            ∃ eq, slices_equal_u32 minimum maximum = ok eq ∧
+                              agreeDescriptor headerFn ready payload r =
+                                if eq then .ok () else .error .descriptorMismatch := by
+  intro headerFn
   have hhdr : ∀ s, ∃ h : Std.Array Std.U64 5#usize,
       descriptor_header (operation s) (n s) (m s) (expected s) = ok h ∧
       ∀ i : Fin 5, ((Array.to_slice h).val[i.val]!).val = headerFn s i := by
@@ -339,6 +289,9 @@ theorem agreeDescriptor_final (sem : MpiSemantics k)
   refine ⟨decide (headersEqual headerFn), hpm, ?_⟩
   by_cases hh : headersEqual headerFn
   · simp only [hh, decide_true]
+    intro built hbuilt zeros
+    let ready := fun s => descriptorReady ((expected s).map (·.val)) (payload s)
+      ((built s).isSome && zeros s)
     have hagree : agreeDescriptor headerFn ready payload r = collectiveDescriptor ready payload r := by
       unfold agreeDescriptor; rw [ite_eq_right (not_not.mpr hh)]
     rw [hagree]
@@ -352,16 +305,17 @@ theorem agreeDescriptor_final (sem : MpiSemantics k)
       exact ready_length (hall s) (hall t) h4
     exact collectiveDescriptor_final sem expected payload built hbuilt zeros heqlen r
   · simp only [hh, decide_false]
+    intro ready
     unfold agreeDescriptor; rw [ite_eq_left hh]
 
 /-- **`LayoutPreflight.prepareLayout`** (`prepare_layout`):
 composes `layout_descriptor_len`, `agree_descriptor` (header via `descriptor_header` +
-`expand_for_max` + `MPI_Allreduce(MAX, u64, 10)` + `paired_max_agrees`, then descriptor build via
-`fill_layout_descriptor` on ranks with a known length and successful allocation, then
-`descriptor_ready` + readiness gate + `u32` MIN/MAX reductions + `slices_equal_u32`), and on
-descriptor agreement `global_count` gated by `agree_preflight` (`gate_word` ->
-`MPI_Allreduce(MIN, i32, 1)` -> `gate_outcome`). Every stage exits cleanly without binding later
-buffers or collective outputs. -/
+`expand_for_max` + `MPI_Allreduce(MAX, u64, 10)` + `paired_max_agrees`; only on header agreement
+are descriptor allocation `allocDesc` and MIN/MAX receive-buffer reservation `allocRecv` bound
+separately with `m.allocates s = (allocDesc s && allocRecv s)`, running `fill_layout_descriptor`
+whenever `expected s = some _` and `allocDesc s = true`, then `descriptor_ready`, readiness
+`rd && allocRecv s`, readiness gate, `u32` MIN/MAX reductions, and `slices_equal_u32`), and on
+descriptor agreement `global_count` gated by `agree_preflight`. -/
 theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m : Machine k)
     (hmax : m.usizeMax = Usize.max)
     (lenArgs : Fin k → LenArgs) (hlenArgs : ∀ s, (lenArgs s).Describes (calls s))
@@ -390,55 +344,57 @@ theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m :
           match hdrOk with
           | false => prepareLayout calls m r = .error .descriptorMismatch
           | true =>
-            ∀ (descBuf : Fin k → Slice Std.U32),
-              (∀ s len, expected s = some len → m.allocates s = true →
-                (descBuf s).length = len.val) →
-              ∃ (built : Fin k → Option (Slice Std.U32))
-                (ready : Fin k → Bool)
-                (wordReady : Fin k → Std.I32),
-                (∀ s, match expected s, m.allocates s with
-                  | some _, true => ∃ words rd,
-                      fill_layout_descriptor (fillArgs s).shape (fillArgs s).decomposition
-                        (fillArgs s).permutation (fillArgs s).extra (fillArgs s).grid
-                        (fillArgs s).operation (fillArgs s).root (fillArgs s).layouts
-                        (fillArgs s).element (fillArgs s).result (fillArgs s).callback
-                        (descBuf s) = ok (.Ok (), words) ∧
-                      built s = some words ∧
-                      descriptor_ready (Slice.len words) (expected s) = ok rd ∧
-                      ready s = rd
-                  | _, _ => built s = none ∧ ready s = false) ∧
-                (∀ s, gate_word (ready s) = ok (wordReady s)) ∧
-                ∀ reducedReady : Std.I32,
-                  [reducedReady.val] = sem.allreduceMin (fun s => [(wordReady s).val]) r →
-                  ∃ goReady, gate_outcome (ready r) reducedReady = ok goReady ∧
-                    match goReady with
-                    | .LocalFailed | .PeerFailed =>
-                      prepareLayout calls m r = .error .preparationFailed
-                    | .Proceed =>
-                      ∃ (send : Fin k → Slice Std.U32),
-                        (∀ s, built s = some (send s) ∧
-                          (send s).length = (calls r).payload.length) ∧
-                        ∀ (minimum maximum : Slice Std.U32),
-                          wireU32 minimum = sem.allreduceMin (fun s => wireU32 (send s)) r →
-                          wireU32 maximum = sem.allreduceMax (fun s => wireU32 (send s)) r →
-                          ∃ eq, slices_equal_u32 minimum maximum = ok eq ∧
-                            match eq with
-                            | false => prepareLayout calls m r = .error .descriptorMismatch
-                            | true =>
-                              ∃ (gc : Fin k → Option Std.Usize) (wordCnt : Fin k → Std.I32),
-                                (∀ s, global_count (extraCount s) (globalLen s) = ok (gc s) ∧
-                                  gate_word (gc s).isSome = ok (wordCnt s)) ∧
-                                ∀ reducedCnt : Std.I32,
-                                  [reducedCnt.val] =
-                                    sem.allreduceMin (fun s => [(wordCnt s).val]) r →
-                                  ∃ goCnt, gate_outcome (gc r).isSome reducedCnt = ok goCnt ∧
-                                    match goCnt with
-                                    | .Proceed => ∃ cnt, gc r = some cnt ∧
-                                        prepareLayout calls m r = .ok cnt.val
-                                    | .LocalFailed =>
-                                        prepareLayout calls m r = .error .countOverflow
-                                    | .PeerFailed =>
-                                        prepareLayout calls m r = .error .preconditionFailed := by
+            ∀ (allocDesc allocRecv : Fin k → Bool),
+              (∀ s, m.allocates s = (allocDesc s && allocRecv s)) →
+              ∀ (descBuf : Fin k → Slice Std.U32),
+                (∀ s len, expected s = some len → allocDesc s = true →
+                  (descBuf s).length = len.val) →
+                ∃ (built : Fin k → Option (Slice Std.U32))
+                  (ready : Fin k → Bool)
+                  (wordReady : Fin k → Std.I32),
+                  (∀ s, match expected s, allocDesc s with
+                    | some _, true => ∃ words rd,
+                        fill_layout_descriptor (fillArgs s).shape (fillArgs s).decomposition
+                          (fillArgs s).permutation (fillArgs s).extra (fillArgs s).grid
+                          (fillArgs s).operation (fillArgs s).root (fillArgs s).layouts
+                          (fillArgs s).element (fillArgs s).result (fillArgs s).callback
+                          (descBuf s) = ok (.Ok (), words) ∧
+                        built s = some words ∧
+                        descriptor_ready (Slice.len words) (expected s) = ok rd ∧
+                        ready s = (rd && allocRecv s)
+                    | _, _ => built s = none ∧ ready s = false) ∧
+                  (∀ s, gate_word (ready s) = ok (wordReady s)) ∧
+                  ∀ reducedReady : Std.I32,
+                    [reducedReady.val] = sem.allreduceMin (fun s => [(wordReady s).val]) r →
+                    ∃ goReady, gate_outcome (ready r) reducedReady = ok goReady ∧
+                      match goReady with
+                      | .LocalFailed | .PeerFailed =>
+                        prepareLayout calls m r = .error .preparationFailed
+                      | .Proceed =>
+                        ∃ (send : Fin k → Slice Std.U32),
+                          (∀ s, built s = some (send s) ∧
+                            (send s).length = (calls r).payload.length) ∧
+                          ∀ (minimum maximum : Slice Std.U32),
+                            wireU32 minimum = sem.allreduceMin (fun s => wireU32 (send s)) r →
+                            wireU32 maximum = sem.allreduceMax (fun s => wireU32 (send s)) r →
+                            ∃ eq, slices_equal_u32 minimum maximum = ok eq ∧
+                              match eq with
+                              | false => prepareLayout calls m r = .error .descriptorMismatch
+                              | true =>
+                                ∃ (gc : Fin k → Option Std.Usize) (wordCnt : Fin k → Std.I32),
+                                  (∀ s, global_count (extraCount s) (globalLen s) = ok (gc s) ∧
+                                    gate_word (gc s).isSome = ok (wordCnt s)) ∧
+                                  ∀ reducedCnt : Std.I32,
+                                    [reducedCnt.val] =
+                                      sem.allreduceMin (fun s => [(wordCnt s).val]) r →
+                                    ∃ goCnt, gate_outcome (gc r).isSome reducedCnt = ok goCnt ∧
+                                      match goCnt with
+                                      | .Proceed => ∃ cnt, gc r = some cnt ∧
+                                          prepareLayout calls m r = .ok cnt.val
+                                      | .LocalFailed =>
+                                          prepareLayout calls m r = .error .countOverflow
+                                      | .PeerFailed =>
+                                          prepareLayout calls m r = .error .preconditionFailed := by
   have hexp : ∀ s, ∃ e,
       layout_descriptor_len (lenArgs s).shape (lenArgs s).decomposition
         (lenArgs s).permutation (lenArgs s).extra (lenArgs s).grid (lenArgs s).names = ok e ∧
@@ -483,10 +439,11 @@ theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m :
   refine ⟨decide (headersEqual fun s => (calls s).header m.usizeMax), hpm, ?_⟩
   by_cases hh : headersEqual (fun s => (calls s).header m.usizeMax)
   · simp only [hh, decide_true]
-    intro descBuf hdescBuf
-    -- Build descriptor on each rank with expected = some _ and allocates = true
+    intro allocDesc allocRecv halloc descBuf hdescBuf
+    -- Build descriptor on each rank with expected = some _ and allocDesc = true;
+    -- readiness also requires allocRecv = true (MIN/MAX receive buffers in collective_descriptor).
     have hbuild : ∀ s, ∃ (b : Option (Slice Std.U32)) (rd : Bool),
-        (match expected s, m.allocates s with
+        (match expected s, allocDesc s with
           | some _, true => ∃ words dr,
               fill_layout_descriptor (fillArgs s).shape (fillArgs s).decomposition
                 (fillArgs s).permutation (fillArgs s).extra (fillArgs s).grid
@@ -495,17 +452,17 @@ theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m :
                 (descBuf s) = ok (.Ok (), words) ∧
               b = some words ∧
               descriptor_ready (Slice.len words) (expected s) = ok dr ∧
-              rd = dr
+              rd = (dr && allocRecv s)
           | _, _ => b = none ∧ rd = false) ∧
         (∀ w, b = some w → hvals w = (calls s).payload) ∧
         rd = (calls s).ready m.usizeMax (m.allocates s) ∧
-        b.isSome = ((expected s).isSome && m.allocates s) := by
+        b.isSome = ((expected s).isSome && allocDesc s) := by
       intro s
       cases he : expected s with
       | none =>
         have hce : (calls s).expected m.usizeMax = none := by rw [hmax, ← hexpVal s, he]; rfl
         refine ⟨none, false, ?_, (fun _ h => by cases h), ?_, rfl⟩
-        · cases m.allocates s <;> exact ⟨rfl, rfl⟩
+        · cases allocDesc s <;> exact ⟨rfl, rfl⟩
         · simp [Call.ready, descriptorReady, hce]
       | some len =>
         have hce : (calls s).expected m.usizeMax = some len.val := by
@@ -515,11 +472,13 @@ theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m :
           split_ifs at hce with hle
           injection hce with hce
           rw [Call.payload, halves_length, hce]
-        cases ha : m.allocates s with
+        cases ha : allocDesc s with
         | false =>
+          have hma : m.allocates s = false := by rw [halloc s, ha]; rfl
           refine ⟨none, false, ⟨rfl, rfl⟩, (fun _ h => by cases h), ?_, by simp⟩
-          simp [Call.ready, descriptorReady, hce]
+          simp [Call.ready, descriptorReady, hce, hma]
         | true =>
+          have hma : m.allocates s = allocRecv s := by rw [halloc s, ha]; rfl
           have hblen : (descBuf s).length = (calls s).payload.length := by
             rw [hdescBuf s len he ha, hpayLen]
           obtain ⟨words, hfill, hpay⟩ :=
@@ -528,20 +487,19 @@ theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m :
           have hlenw : (Slice.len words).val = (calls s).payload.length := by
             rw [Slice.len_val, ← hpay]; simp [hvals, Slice.length]
           have hdr := descriptor_ready_final (some (Slice.len words)) (expected s) (calls s).payload
-            (fun w hw => by cases hw; exact hlenw) true
+            (fun w hw => by cases hw; exact hlenw) (allocRecv s)
           obtain ⟨dr, hdrOk, hdrEq⟩ := hdr
-          simp only [Bool.and_true] at hdrEq
           rw [he] at hdrOk
-          refine ⟨some words, dr, ⟨words, dr, hfill, rfl, hdrOk, rfl⟩,
+          refine ⟨some words, dr && allocRecv s, ⟨words, dr, hfill, rfl, hdrOk, rfl⟩,
             (fun w hw => by cases hw; exact hpay), ?_, rfl⟩
-          rw [Call.ready, hmax, ← hexpVal s, hdrEq]
+          rw [Call.ready, hmax, ← hexpVal s, hma, hdrEq]
     choose built ready hbuildSpec hbuiltPay hreadyEq hbuiltSome using hbuild
     have hreadyFn : ready = fun s => (calls s).ready m.usizeMax (m.allocates s) :=
       funext hreadyEq
     have hbound : ∀ s (i : Fin 5), (calls s).header m.usizeMax i < 2 ^ 64 := fun s i => by
       rw [← hhdrVal s i]; exact ((Array.to_slice (hdr s)).val[i.val]!).hBounds
     have heqlen : (∀ s, descriptorReady ((expected s).map (·.val)) (calls s).payload
-        ((built s).isSome && true) = true) →
+        ((built s).isSome && allocRecv s) = true) →
         ∀ s t, (calls s).payload.length = (calls t).payload.length := by
       intro hall s t
       have hsame := (headersEqual_iff (fun u => (calls u).header m.usizeMax) hbound).mp hh
@@ -550,13 +508,13 @@ theorem prepareLayout_final (sem : MpiSemantics k) (calls : Fin k → Call) (m :
       simp only [Call.header, hmax, ← hexpVal] at h4
       exact ready_length (hall s) (hall t) h4
     have hcdReady : (fun s => descriptorReady ((expected s).map (·.val)) (calls s).payload
-        ((built s).isSome && true)) = ready := by
+        ((built s).isSome && allocRecv s)) = ready := by
       funext s
-      rw [hreadyEq s, Call.ready, hmax, ← hexpVal s, hbuiltSome s, Bool.and_true]
-      cases he : expected s <;> cases m.allocates s <;> simp [descriptorReady]
+      rw [hreadyEq s, Call.ready, hmax, ← hexpVal s, hbuiltSome s, halloc s]
+      cases he : expected s <;> cases allocDesc s <;> cases allocRecv s <;> simp [descriptorReady]
     obtain ⟨-, wordReady, hwordReady, hcd⟩ :=
       collectiveDescriptor_final sem expected (fun s => (calls s).payload) built hbuiltPay
-        (fun _ => true) heqlen r
+        allocRecv heqlen r
     rw [hcdReady] at hwordReady hcd
     refine ⟨built, ready, wordReady, hbuildSpec, hwordReady, fun reducedReady hredReady => ?_⟩
     obtain ⟨goReady, hgoReady, hcdBranch⟩ := hcd reducedReady hredReady

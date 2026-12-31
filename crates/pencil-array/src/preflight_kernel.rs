@@ -297,32 +297,13 @@ pub fn global_count(extra_count: usize, global_len: usize) -> Option<usize> {
 /// True when `left` and `right` have the same length and equal `i32` lanes.
 #[inline]
 pub fn slices_equal_i32(left: &[i32], right: &[i32]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < left.len() {
-        if left[i] != right[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    left == right
 }
 
 /// True when `left` and `right` have the same length and equal `u32` lanes.
 #[inline]
 pub fn slices_equal_u32(left: &[u32], right: &[u32]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0u32;
-    let mut i = 0;
-    while i < left.len() {
-        diff |= left[i] ^ right[i];
-        i += 1;
-    }
-    diff == 0
+    left == right
 }
 
 /// How `prepare_map_reduce_many` resolves its four-word `[ok, expected]` MAX reduction.

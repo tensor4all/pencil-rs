@@ -18,6 +18,16 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.PreflightKernel
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [preflight_kernel::PreflightKernelError]
     Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 4:0-6:1
     Visibility: public -/
@@ -599,96 +609,22 @@ def global_count
   := do
   ok (Usize.checked_mul extra_count global_len)
 
-/-- [preflight_kernel::slices_equal_i32]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 304:4-311:1
-    Visibility: public -/
-@[rust_loop_body]
-def slices_equal_i32_loop.body
-  (left : Slice Std.I32) (right : Slice Std.I32) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len left
-  if i < i1
-  then
-    let i2 ← Slice.index_usize left i
-    let i3 ← Slice.index_usize right i
-    if i2 != i3
-    then ok (done false)
-    else let i4 ← i + 1#usize
-         ok (cont i4)
-  else ok (done true)
-
-/-- [preflight_kernel::slices_equal_i32]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 304:4-311:1
-    Visibility: public -/
-@[rust_loop]
-def slices_equal_i32_loop
-  (left : Slice Std.I32) (right : Slice Std.I32) (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => slices_equal_i32_loop.body left right i1)
-    i
-
 /-- [preflight_kernel::slices_equal_i32]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 299:0-311:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 299:0-301:1
     Visibility: public -/
 def slices_equal_i32
   (left : Slice Std.I32) (right : Slice Std.I32) : Result Bool := do
-  let i := Slice.len left
-  let i1 := Slice.len right
-  if i != i1
-  then ok false
-  else slices_equal_i32_loop left right 0#usize
-
-/-- [preflight_kernel::slices_equal_u32]: loop body 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 321:4-324:5
-    Visibility: public -/
-@[rust_loop_body]
-def slices_equal_u32_loop.body
-  (left : Slice Std.U32) (right : Slice Std.U32) (diff : Std.U32)
-  (i : Std.Usize) :
-  Result (ControlFlow (Std.U32 × Std.Usize) Std.U32)
-  := do
-  let i1 := Slice.len left
-  if i < i1
-  then
-    let i2 ← Slice.index_usize left i
-    let i3 ← Slice.index_usize right i
-    let i4 ← lift (i2 ^^^ i3)
-    let diff1 ← lift (diff ||| i4)
-    let i5 ← i + 1#usize
-    ok (cont (diff1, i5))
-  else ok (done diff)
-
-/-- [preflight_kernel::slices_equal_u32]: loop 0:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 321:4-324:5
-    Visibility: public -/
-@[rust_loop]
-def slices_equal_u32_loop
-  (left : Slice Std.U32) (right : Slice Std.U32) (diff : Std.U32)
-  (i : Std.Usize) :
-  Result Std.U32
-  := do
-  loop
-    (fun (diff1, i1) => slices_equal_u32_loop.body left right diff1 i1)
-    (diff, i)
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqI32 left right
 
 /-- [preflight_kernel::slices_equal_u32]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 315:0-326:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 305:0-307:1
     Visibility: public -/
 def slices_equal_u32
   (left : Slice Std.U32) (right : Slice Std.U32) : Result Bool := do
-  let i := Slice.len left
-  let i1 := Slice.len right
-  if i != i1
-  then ok false
-  else
-    let diff ← slices_equal_u32_loop left right 0#u32 0#usize
-    ok (diff = 0#u32)
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU32 left right
 
 /-- [preflight_kernel::ManyLengthOutcome]
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 329:0-334:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 310:0-315:1
     Visibility: public -/
 @[discriminant isize]
 inductive ManyLengthOutcome where
@@ -698,7 +634,7 @@ inductive ManyLengthOutcome where
 | LengthMismatch : ManyLengthOutcome
 
 /-- [preflight_kernel::many_length_words]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 338:0-343:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 319:0-324:1
     Visibility: public -/
 def many_length_words
   (expected : Option Std.Usize) : Result (Array Std.U64 2#usize) := do
@@ -709,7 +645,7 @@ def many_length_words
     ok (Array.make 2#usize [ 1#u64, i ])
 
 /-- [preflight_kernel::many_length_outcome]:
-    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 347:0-359:1
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 328:0-340:1
     Visibility: public -/
 def many_length_outcome
   (local_ok : Bool) (min : Array Std.U64 2#usize) (max : Array Std.U64 2#usize)

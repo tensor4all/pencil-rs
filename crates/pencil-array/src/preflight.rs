@@ -52,8 +52,9 @@ pub(crate) fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
     comm.all_reduce_into(send, receive, op);
 }
 
-/// Issues an `Allgather` routed through preflight; test builds record the element type, receive
-/// count and communicator at the call itself.
+/// Issues an `Allgather` routed through preflight; test builds record the element type, total
+/// receive-buffer length (`k * per_sender_count`, not MPI's per-sender receive count), and
+/// communicator at the call itself.
 #[inline]
 pub(crate) fn all_gather<C: CommunicatorCollectives, T: Equivalence>(
     comm: &C,

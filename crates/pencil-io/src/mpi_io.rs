@@ -17,9 +17,68 @@ use crate::mpi_protocol_kernel::{
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
-    COMMIT_MARKER, DatasetInfo, FORMAT_VERSION, INCOMPLETE_MARKER, IO_NAMESPACE, IoError,
-    MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, ScalarType,
+    COMMIT_MARKER, DatasetInfo, FORMAT_VERSION, INCOMPLETE_MARKER, IoError, MAX_DESCRIPTOR_BYTES,
+    MAX_HEADER_BYTES, ScalarType,
 };
+
+#[cfg(test)]
+pub(crate) type AgreementWireCall = (&'static str, &'static str, usize, ffi::MPI_Comm);
+
+#[cfg(test)]
+thread_local! {
+    static AGREEMENT_WIRE_TRACE: std::cell::RefCell<Vec<AgreementWireCall>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_agreement_wire_trace() -> Vec<AgreementWireCall> {
+    AGREEMENT_WIRE_TRACE.with(|trace| trace.take())
+}
+
+/// Issues every `Allreduce` of the collective I/O agreement protocols; test builds record its
+/// operator, element type, count and communicator at the MPI call boundary.
+#[inline]
+pub(crate) fn agreement_all_reduce<C: CommunicatorCollectives, T: mpi::datatype::Equivalence>(
+    comm: &C,
+    send: &[T],
+    receive: &mut [T],
+    op: SystemOperation,
+) {
+    #[cfg(test)]
+    {
+        let name = if op.as_raw() == SystemOperation::max().as_raw() {
+            "MAX"
+        } else if op.as_raw() == SystemOperation::min().as_raw() {
+            "MIN"
+        } else {
+            "other"
+        };
+        let call = (name, std::any::type_name::<T>(), send.len(), comm.as_raw());
+        AGREEMENT_WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
+    }
+    comm.all_reduce_into(send, receive, op);
+}
+
+/// Issues every `Allgather` of the collective I/O agreement protocols; test builds record its
+/// operation, element type, per-rank count and communicator at the MPI call boundary.
+#[inline]
+pub(crate) fn agreement_all_gather<C: CommunicatorCollectives, T: mpi::datatype::Equivalence>(
+    comm: &C,
+    send: &[T],
+    receive: &mut [T],
+) {
+    #[cfg(test)]
+    {
+        let call = (
+            "ALLGATHER",
+            std::any::type_name::<T>(),
+            send.len(),
+            comm.as_raw(),
+        );
+        AGREEMENT_WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
+    }
+    comm.all_gather_into(send, receive);
+}
 
 pub(crate) const HEADER_PREFIX_BYTES: usize = mpi_protocol_kernel::V1_PREFIX_BYTES as usize;
 pub(crate) const MPI_LOCAL_BYTE_LIMIT_WHAT: &str = "MPI local byte count";
@@ -1119,17 +1178,22 @@ pub(crate) fn agree_phase<C>(comm: &C, local_ok: bool, phase: &'static str) -> R
 where
     C: CommunicatorCollectives,
 {
-    let local = i32::from(local_ok);
+    let local = mpi_protocol_kernel::phase_word(local_ok);
     let mut all = 0;
-    comm.all_reduce_into(&local, &mut all, SystemOperation::min());
-    if all == 1 {
+    agreement_all_reduce(
+        comm,
+        std::slice::from_ref(&local),
+        std::slice::from_mut(&mut all),
+        SystemOperation::min(),
+    );
+    if mpi_protocol_kernel::phase_passed(all) {
         Ok(())
     } else {
         Err(IoError::CollectivePrecondition { phase })
     }
 }
 
-const AGREEMENT_CHUNK_BYTES: usize = 512;
+const AGREEMENT_CHUNK_BYTES: usize = mpi_protocol_kernel::AGREEMENT_CHUNK_BYTES;
 
 pub(crate) fn agree_bytes<C: CommunicatorCollectives>(
     comm: &C,
@@ -1144,12 +1208,25 @@ pub(crate) fn agree_byte_content<C: CommunicatorCollectives>(
     comm: &C,
     bytes: &[u8],
 ) -> Result<(), IoError> {
-    for chunk in bytes.chunks(AGREEMENT_CHUNK_BYTES) {
+    let chunks = mpi_protocol_kernel::agreement_chunk_count(bytes.len());
+    for chunk_idx in 0..chunks {
+        let (start, end) = mpi_protocol_kernel::agreement_chunk_bounds(bytes.len(), chunk_idx);
+        let chunk = &bytes[start..end];
         let (mut minimum, mut maximum) =
             ([0u8; AGREEMENT_CHUNK_BYTES], [0u8; AGREEMENT_CHUNK_BYTES]);
-        comm.all_reduce_into(chunk, &mut minimum[..chunk.len()], SystemOperation::min());
-        comm.all_reduce_into(chunk, &mut maximum[..chunk.len()], SystemOperation::max());
-        if minimum[..chunk.len()] != maximum[..chunk.len()] {
+        agreement_all_reduce(
+            comm,
+            chunk,
+            &mut minimum[..chunk.len()],
+            SystemOperation::min(),
+        );
+        agreement_all_reduce(
+            comm,
+            chunk,
+            &mut maximum[..chunk.len()],
+            SystemOperation::max(),
+        );
+        if !mpi_protocol_kernel::bytes_equal_u8(&minimum[..chunk.len()], &maximum[..chunk.len()]) {
             return Err(IoError::CollectiveDescriptorMismatch);
         }
     }
@@ -1524,13 +1601,7 @@ pub(crate) fn descriptor_agreement<const N: usize, const M: usize>(
     );
     let local_valid = descriptor.is_ok();
     let local_len = descriptor.as_ref().map_or(0, |descriptor| descriptor.len);
-    let fixed = [
-        IO_NAMESPACE,
-        operation,
-        FORMAT_VERSION,
-        u64::try_from(local_len).unwrap_or(u64::MAX),
-        u64::from(local_valid),
-    ];
+    let fixed = mpi_protocol_kernel::primary_fixed_header(operation, local_len, local_valid);
     if let Err(mismatch) = crate::options::agree_values(comm, &fixed) {
         return Err(if local_valid {
             mismatch
@@ -1580,7 +1651,7 @@ pub(crate) fn gather_agreed<C: CommunicatorCollectives>(
     let total = check_allgather_limit(comm, bytes.len(), what, what)?;
     let mut gathered: Vec<u8> = Vec::new();
     reserve_agreed(comm, &mut gathered, total, phase)?;
-    comm.all_gather_into(bytes, &mut gathered);
+    agreement_all_gather(comm, bytes, &mut gathered);
     if mpi_protocol_kernel::gathered_chunks_equal(&gathered, bytes) {
         Ok(())
     } else {

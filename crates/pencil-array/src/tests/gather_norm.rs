@@ -143,7 +143,8 @@ fn norm_protocols_wire_calls_and_norm_by_edges() {
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let size = usize::try_from(world.size()).unwrap();
-    let rank0 = world.rank() == 0;
+    let rank = usize::try_from(world.rank()).unwrap();
+    let rank0 = rank == 0;
     let w = world.as_raw();
 
     // 1. `finish_scaled_norm` directly on `world`: 1 call on NaN, 2 on +Inf/zero, 3 on finitePos.
@@ -174,16 +175,25 @@ fn norm_protocols_wire_calls_and_norm_by_edges() {
         [("MAX", "u32", 6, w), ("MAX", "f64", 1, w)]
     );
 
-    let local_scale = if rank0 { 3.0 } else { 0.0 };
+    let local_scale = if rank == 0 {
+        3.0
+    } else if rank == 1 {
+        4.0
+    } else {
+        0.0
+    };
     let scaled_res: f64 = finish_scaled_norm(&world, [0; 6], local_scale, 4, |g| {
-        if rank0 {
+        if rank == 0 {
             let r = 3.0 / g;
+            r * r
+        } else if rank == 1 {
+            let r = 4.0 / g;
             r * r
         } else {
             0.0
         }
     });
-    assert_eq!(scaled_res, 3.0);
+    assert_eq!(scaled_res, if size > 1 { 5.0 } else { 3.0 });
     assert_eq!(
         take_wire_trace(),
         [
@@ -237,6 +247,26 @@ fn norm_protocols_wire_calls_and_norm_by_edges() {
     let (a, b) = check_pair(c(3.0, 0.0), c(0.0, 4.0), 3);
     assert_eq!(a, 5.0);
     assert_eq!(b, 5.0);
+
+    // Multi-rank contributing finite norm: rank 0 contributes 3.0 and rank 1 contributes 4.0,
+    // so zeroing any nonzero rank's scaled sum fails at size > 1.
+    {
+        let values = if rank == 0 {
+            vec![c(3.0, 0.0), c(0.0, 0.0)]
+        } else if rank == 1 {
+            vec![c(0.0, 4.0), c(0.0, 0.0)]
+        } else {
+            vec![c(0.0, 0.0); 2]
+        };
+        let arr = PencilArray::from_vec(Arc::clone(&pencil), ExtraShape::scalar(), values).unwrap();
+        let view = arr.view();
+        let want = if size > 1 { 5.0 } else { 3.0 };
+        take_wire_trace();
+        assert_eq!(l2_norm(&view).unwrap(), want);
+        assert_eq!(take_wire_trace().len(), 8);
+        assert_eq!(norm_by(&view, |&v| v).unwrap(), want);
+        assert_eq!(take_wire_trace().len(), 8);
+    }
 
     let (a, b) = check_pair(c(0.0, -0.0), c(0.0, 0.0), 2);
     assert_eq!(a, 0.0);

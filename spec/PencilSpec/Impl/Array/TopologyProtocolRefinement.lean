@@ -79,68 +79,20 @@ theorem validate_dimension_count_spec (dimensions : Std.Usize) (minimum maximum 
       rw [bne_iff_ne]; intro h; exact hne (congrArg UScalar.val h)
     simp [hbeq, hne]
 
-private lemma slices_equal_i32_loop_spec (left right : Slice Std.I32)
-    (hlen : left.length = right.length) :
-    slices_equal_i32_loop left right 0#usize ⦃ b =>
-      b = decide (∀ j < left.length, left.val[j]! = right.val[j]!) ⦄ := by
-  wp_slice_loop' slices_equal_i32_loop body slices_equal_i32_loop.body
-    measure (fun j : Std.Usize => left.length - j.val)
-    inv (fun j : Std.Usize => j.val ≤ left.length ∧
-      ∀ t < j.val, left.val[t]! = right.val[t]!)
-    as j ⟨hj, hpre⟩ if hlt' | hge
-  · wp_idx left j as x rfl
-    wp_idx right j as y rfl
-    have hjr : j.val < right.val.length := by simp only [Slice.length] at hlen hlt' ⊢; omega
-    rw [getElem_eq_getElem! _ _ hlt', getElem_eq_getElem! _ _ hjr]
-    by_cases heq : left.val[j.val]! = right.val[j.val]!
-    · have hbne : (left.val[j.val]! != right.val[j.val]!) = false := by simp [heq]
-      simp only [hbne, Bool.false_eq_true, ↓reduceIte]
-      have := slice_len_le_max left
-      wp_add_one j as j1 hj1
-      wp_ok
-      refine ⟨⟨by omega, fun t ht => ?_⟩, by omega⟩
-      rcases Nat.lt_succ_iff_lt_or_eq.mp (hj1 ▸ ht) with ht | rfl
-      · exact hpre t ht
-      · exact heq
-    · have hbne : (left.val[j.val]! != right.val[j.val]!) = true := by
-        rw [bne_iff_ne]; exact heq
-      simp only [hbne, ↓reduceIte]
-      wp_ok
-      symm
-      rw [decide_eq_false_iff_not]
-      exact fun hall => heq (hall j.val hlt')
-  · wp_ok
-    symm
-    rw [decide_eq_true_eq]
-    intro t ht
-    exact hpre t (by omega)
-  · exact ⟨Nat.zero_le _, fun _ ht => absurd ht (Nat.not_lt_zero _)⟩
+private theorem i32_ne_spec (x y : Std.I32) :
+    core.cmp.PartialEqI32.ne x y ⦃ b => b ↔ ¬ x = y ⦄ := by
+  simp [liftFun2, core.cmp.impls.PartialEqI32.ne]
 
 /-- `slices_equal_i32` decides lane-wise equality of two `i32` slices. -/
 theorem slices_equal_i32_spec (left right : Slice Std.I32) :
     slices_equal_i32 left right = ok (decide (left.val = right.val)) := by
   unfold slices_equal_i32
-  by_cases hlen : left.length = right.length
-  · have hbne : (Slice.len left != Slice.len right) = false := by
-      rw [bne_eq_false_iff_eq]; exact UScalar.eq_of_val_eq hlen
-    simp only [hbne, Bool.false_eq_true, ↓reduceIte]
-    obtain ⟨b, hb, hbp⟩ := wp_spec_to_exists (slices_equal_i32_loop_spec left right hlen)
-    rw [hb]; congr 1; rw [hbp]
-    apply decide_eq_decide.mpr
-    constructor
-    · intro h
-      apply List.ext_getElem hlen
-      intro i hi hi'
-      have := h i hi
-      rwa [← getElem_eq_getElem! _ _ hi, ← getElem_eq_getElem! _ _ hi'] at this
-    · intro h j hj; rw [h]
-  · have hbne : (Slice.len left != Slice.len right) = true := by
-      rw [bne_iff_ne]; intro h; exact hlen (congrArg UScalar.val h)
-    simp only [hbne, ↓reduceIte]
-    congr 1
-    symm
-    rw [decide_eq_false_iff_not]
-    exact fun h => hlen (congrArg List.length h)
+  apply eq_ok_of_spec
+  apply WP.spec_mono
+    (core.slice.cmp.PartialEqSlice.eq_homo_spec core.cmp.PartialEqI32 left right i32_ne_spec)
+  intro b hb
+  have h := Slice.eq_iff left right
+  cases b <;> simp_all
 
 /-- **`Construction.topologyNew`** for `MpiTopology::new` (`topology.rs`), staged in Rust's exact
 execution order under `MpiSemantics`:

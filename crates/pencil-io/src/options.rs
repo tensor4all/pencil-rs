@@ -108,9 +108,9 @@ pub(crate) fn agree_values<C: CommunicatorCollectives, const K: usize>(
     values: &[u64; K],
 ) -> Result<(), IoError> {
     let (mut minimum, mut maximum) = ([0u64; K], [0u64; K]);
-    comm.all_reduce_into(values, &mut minimum, SystemOperation::min());
-    comm.all_reduce_into(values, &mut maximum, SystemOperation::max());
-    if minimum != maximum {
+    crate::mpi_io::agreement_all_reduce(comm, values, &mut minimum, SystemOperation::min());
+    crate::mpi_io::agreement_all_reduce(comm, values, &mut maximum, SystemOperation::max());
+    if !mpi_protocol_kernel::values_equal_u64(&minimum, &maximum) {
         return Err(IoError::CollectiveDescriptorMismatch);
     }
     Ok(())

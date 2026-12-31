@@ -245,7 +245,8 @@ fn reserve_agreed_vec_and_map_reduce_protocols() {
 
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
-    let rank0 = world.rank() == 0;
+    let rank = usize::try_from(world.rank()).unwrap();
+    let rank0 = rank == 0;
     let w = world.as_raw();
 
     // 1. `reserve_agreed_vec` directly on `world` before any topology setup.
@@ -353,26 +354,36 @@ fn reserve_agreed_vec_and_map_reduce_protocols() {
     let align_trace = take_wire_trace();
     assert_eq!(align_trace.len(), 6);
 
-    // `map_reduce2` (`prepareFixed`, `common = false`): success + allgather.
+    // `map_reduce2` (`prepareFixed`, `common = false`): broadcast `[2, 1]` x `[1, 5]` -> `[2, 5]` + allgather.
+    let e15 = extra(&[1, 5]);
+    let b5 = storage(8, 5 * spatial);
     take_wire_trace();
-    assert!(map_reduce2(&view(&e21, &a), &view(&e13, &b), 0, |x, y| *x + *y, reduce,).is_ok());
+    assert!(map_reduce2(&view(&e21, &a), &view(&e15, &b5), 0, |x, y| *x + *y, reduce,).is_ok());
     let trace2 = take_wire_trace();
     assert_eq!(trace2.last(), Some(&("ALLGATHER", "i64", size, cart)));
 
-    // `map_reduce_many` (`prepareMany` + `mapReduce`): verifies 4-word u64 MAX, ALLGATHER, and exact fold.
+    // `map_reduce_many` (`prepareMany` + `mapReduce`): vary values by rank so reversing
+    // `partials.into_iter()` fails at >1 ranks, and verify 4-word u64 MAX + ALLGATHER + exact fold.
+    let a_ranked: Vec<i64> = a.iter().map(|&v| v + (rank as i64) * 17).collect();
     let ordered = [view(&e21, &a), view(&e13, &b)];
-    let mut visits = Vec::new();
-    for j in 0..3 {
-        for i in 0..2 {
-            for s in 0..spatial {
-                visits.push(a[i * spatial + s] + b[j * spatial + s]);
+    let ordered_ranked = [view(&e21, &a_ranked), view(&e13, &b)];
+    let expected_many = (0..size).fold(0i64, |acc, r| {
+        let mut partial = 0i64;
+        for j in 0..3 {
+            for i in 0..2 {
+                for s in 0..spatial {
+                    partial = reduce(
+                        partial,
+                        (a[i * spatial + s] + (r as i64) * 17) + b[j * spatial + s],
+                    );
+                }
             }
         }
-    }
-    let expected_many = expected(size, visits.into_iter());
+        reduce(acc, partial)
+    });
     take_wire_trace();
     assert_eq!(
-        map_reduce_many(comm, &ordered, 0, |xs| *xs[0] + *xs[1], reduce).unwrap(),
+        map_reduce_many(comm, &ordered_ranked, 0, |xs| *xs[0] + *xs[1], reduce).unwrap(),
         expected_many
     );
     let trace_many = take_wire_trace();
