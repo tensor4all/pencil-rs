@@ -18,6 +18,16 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.MpiProtocolKernel
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [mpi_protocol_kernel::MpiProtocolKernelError]
     Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 3:0-23:1
     Visibility: public -/
@@ -2621,50 +2631,21 @@ def allgather_total
       ok (core.result.Result.Ok i2)
     else ok (core.result.Result.Err AllgatherLimitError.Limit)
 
-/-- [mpi_protocol_kernel::chunk_equal]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1501:4-1508:1 -/
-@[rust_loop_body]
-def chunk_equal_loop.body
-  (bytes : Slice Std.U8) (chunk : Slice Std.U8) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len bytes
-  if i < i1
-  then
-    let i2 ← Slice.index_usize chunk i
-    let i3 ← Slice.index_usize bytes i
-    if i2 != i3
-    then ok (done false)
-    else let i4 ← i + 1#usize
-         ok (cont i4)
-  else ok (done true)
-
-/-- [mpi_protocol_kernel::chunk_equal]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1501:4-1508:1 -/
-@[rust_loop]
-def chunk_equal_loop
-  (bytes : Slice Std.U8) (chunk : Slice Std.U8) (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => chunk_equal_loop.body bytes chunk i1)
-    i
-
 /-- [mpi_protocol_kernel::chunk_equal]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1498:0-1508:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1497:0-1499:1 -/
 def chunk_equal
   (gathered : Slice Std.U8) («at» : Std.Usize) (bytes : Slice Std.U8) :
   Result Bool
   := do
   let i := Slice.len bytes
   let i1 ← «at» + i
-  let chunk ←
+  let s ←
     core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
       Std.U8) gathered { start := «at», «end» := i1 }
-  chunk_equal_loop bytes chunk 0#usize
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 s bytes
 
 /-- [mpi_protocol_kernel::gathered_chunks_equal]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1515:4-1522:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1506:4-1513:1
     Visibility: public -/
 @[rust_loop_body]
 def gathered_chunks_equal_loop.body
@@ -2684,7 +2665,7 @@ def gathered_chunks_equal_loop.body
   else ok (done true)
 
 /-- [mpi_protocol_kernel::gathered_chunks_equal]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1515:4-1522:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1506:4-1513:1
     Visibility: public -/
 @[rust_loop]
 def gathered_chunks_equal_loop
@@ -2697,7 +2678,7 @@ def gathered_chunks_equal_loop
     chunk
 
 /-- [mpi_protocol_kernel::gathered_chunks_equal]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1512:0-1522:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1503:0-1513:1
     Visibility: public -/
 def gathered_chunks_equal
   (gathered : Slice Std.U8) (bytes : Slice Std.U8) : Result Bool := do
@@ -2707,7 +2688,7 @@ def gathered_chunks_equal
   gathered_chunks_equal_loop gathered bytes count 0#usize
 
 /-- [mpi_protocol_kernel::PrimaryDescriptorError]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1525:0-1530:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1516:0-1521:1
     Visibility: public -/
 @[discriminant isize]
 inductive PrimaryDescriptorError where
@@ -2715,12 +2696,12 @@ inductive PrimaryDescriptorError where
 | SizeLimit : PrimaryDescriptorError
 
 /-- [mpi_protocol_kernel::IO_NAMESPACE]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1532:0-1532:42
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1523:0-1523:42
     Visibility: public -/
 @[global_simps, irreducible] def IO_NAMESPACE : Std.U64 := 1229914112#u64
 
 /-- [mpi_protocol_kernel::primary_descriptor_push]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1536:0-1551:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1527:0-1542:1
     Visibility: public -/
 def primary_descriptor_push
   (out : Slice Std.U8) (len : Std.Usize) (src : Slice Std.U8) :
@@ -2740,7 +2721,7 @@ def primary_descriptor_push
     else ok (core.result.Result.Err PrimaryDescriptorError.SizeLimit, out)
 
 /-- [mpi_protocol_kernel::primary_push_words]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1560:4-1565:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1551:4-1556:1 -/
 @[rust_loop_body]
 def primary_push_words_loop.body
   (values : Slice Std.U64) (out : Slice Std.U8) (len : Std.Usize)
@@ -2768,7 +2749,7 @@ def primary_push_words_loop.body
   else ok (done (core.result.Result.Ok len, out))
 
 /-- [mpi_protocol_kernel::primary_push_words]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1560:4-1565:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1551:4-1556:1 -/
 @[rust_loop]
 def primary_push_words_loop
   (out : Slice Std.U8) (values : Slice Std.U64) (len : Std.Usize)
@@ -2781,7 +2762,7 @@ def primary_push_words_loop
     (out, len, i)
 
 /-- [mpi_protocol_kernel::primary_push_words]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1553:0-1565:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1544:0-1556:1 -/
 @[reducible]
 def primary_push_words
   (out : Slice Std.U8) (len : Std.Usize) (values : Slice Std.U64) :
@@ -2791,7 +2772,7 @@ def primary_push_words
   primary_push_words_loop out values len 0#usize
 
 /-- [mpi_protocol_kernel::primary_push_usizes]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1574:4-1579:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1565:4-1570:1 -/
 @[rust_loop_body]
 def primary_push_usizes_loop.body
   (values : Slice Std.Usize) (out : Slice Std.U8) (len : Std.Usize)
@@ -2820,7 +2801,7 @@ def primary_push_usizes_loop.body
   else ok (done (core.result.Result.Ok len, out))
 
 /-- [mpi_protocol_kernel::primary_push_usizes]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1574:4-1579:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1565:4-1570:1 -/
 @[rust_loop]
 def primary_push_usizes_loop
   (out : Slice Std.U8) (values : Slice Std.Usize) (len : Std.Usize)
@@ -2833,7 +2814,7 @@ def primary_push_usizes_loop
     (out, len, i)
 
 /-- [mpi_protocol_kernel::primary_push_usizes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1567:0-1579:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1558:0-1570:1 -/
 @[reducible]
 def primary_push_usizes
   (out : Slice Std.U8) (len : Std.Usize) (values : Slice Std.Usize) :
@@ -2843,7 +2824,7 @@ def primary_push_usizes
   primary_push_usizes_loop out values len 0#usize
 
 /-- [mpi_protocol_kernel::write_primary_descriptor]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1587:0-1620:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1578:0-1611:1
     Visibility: public -/
 def write_primary_descriptor
   (out : Slice Std.U8) (path : Slice Std.U8) (operation : Std.U64)
@@ -2943,7 +2924,7 @@ def write_primary_descriptor
       ok (r1, out1)
 
 /-- [mpi_protocol_kernel::mpi_call_operation]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1624:0-1632:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1615:0-1623:1
     Visibility: public -/
 def mpi_call_operation (write : Bool) (options : Bool) : Result Std.U64 := do
   if write
@@ -2954,47 +2935,8 @@ def mpi_call_operation (write : Bool) (options : Bool) : Result Std.U64 := do
        then ok 42#u64
        else ok 2#u64
 
-/-- [mpi_protocol_kernel::usizes_equal]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1639:4-1646:1 -/
-@[rust_loop_body]
-def usizes_equal_loop.body
-  (left : Slice Std.Usize) (right : Slice Std.Usize) (i : Std.Usize) :
-  Result (ControlFlow Std.Usize Bool)
-  := do
-  let i1 := Slice.len left
-  if i < i1
-  then
-    let i2 ← Slice.index_usize left i
-    let i3 ← Slice.index_usize right i
-    if i2 != i3
-    then ok (done false)
-    else let i4 ← i + 1#usize
-         ok (cont i4)
-  else ok (done true)
-
-/-- [mpi_protocol_kernel::usizes_equal]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1639:4-1646:1 -/
-@[rust_loop]
-def usizes_equal_loop
-  (left : Slice Std.Usize) (right : Slice Std.Usize) (i : Std.Usize) :
-  Result Bool
-  := do
-  loop
-    (fun i1 => usizes_equal_loop.body left right i1)
-    i
-
-/-- [mpi_protocol_kernel::usizes_equal]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1634:0-1646:1 -/
-def usizes_equal
-  (left : Slice Std.Usize) (right : Slice Std.Usize) : Result Bool := do
-  let i := Slice.len left
-  let i1 := Slice.len right
-  if i != i1
-  then ok false
-  else usizes_equal_loop left right 0#usize
-
 /-- [mpi_protocol_kernel::member_compatible]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1651:0-1660:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1628:0-1637:1
     Visibility: public -/
 def member_compatible
   (same_communicator : Bool) (same_layout : Bool)
@@ -3006,7 +2948,9 @@ def member_compatible
   then
     if same_layout
     then
-      let b ← usizes_equal first_extra extra
+      let b ←
+        core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqUsize first_extra
+          extra
       if b
       then ok (first_len = len)
       else ok false

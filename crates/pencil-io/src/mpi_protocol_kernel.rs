@@ -1493,18 +1493,9 @@ pub fn allgather_total(len: usize, ranks: u64) -> Result<usize, AllgatherLimitEr
     }
 }
 
-// Callers keep `at + bytes.len() <= gathered.len()`; the checked subslice drops
-// the per-byte bounds checks.
+// Callers keep `at + bytes.len() <= gathered.len()`.
 fn chunk_equal(gathered: &[u8], at: usize, bytes: &[u8]) -> bool {
-    let chunk = &gathered[at..at + bytes.len()];
-    let mut i = 0;
-    while i < bytes.len() {
-        if chunk[i] != bytes[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
+    &gathered[at..at + bytes.len()] == bytes
 }
 
 /// `gathered.chunks_exact(bytes.len()).all(|chunk| chunk == bytes)`: every whole chunk equals the
@@ -1631,20 +1622,6 @@ pub fn mpi_call_operation(write: bool, options: bool) -> u64 {
     }
 }
 
-fn usizes_equal(left: &[usize], right: &[usize]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < left.len() {
-        if left[i] != right[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
 /// `prepare_metadata`'s comparison of one collection member with member zero: the caller's
 /// communicator handle (`same_communicator`), `Pencil::same_layout` (`same_layout`), the extra
 /// shape and the local length.
@@ -1656,5 +1633,5 @@ pub fn member_compatible(
     first_len: usize,
     len: usize,
 ) -> bool {
-    same_communicator && same_layout && usizes_equal(first_extra, extra) && first_len == len
+    same_communicator && same_layout && first_extra == extra && first_len == len
 }

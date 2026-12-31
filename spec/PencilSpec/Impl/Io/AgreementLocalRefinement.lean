@@ -19,6 +19,9 @@ their agreements, for both `usize` widths:
   and `build_descriptor_build_final` (`build_descriptor`): `Agreement.Primary.{push, fields, build}`.
 - `mpi_call_operation_final` (`write_mpi_inner`, `read_mpi_inner`): `AgreementEntry.Call.operation`.
 - `member_compatible_final` (`prepare_metadata`): `Collections.Call.compatible`.
+
+Slice comparisons are Rust's `==` on slices (`memcmp`), refined through Aeneas's
+`PartialEqSlice.eq_homo_spec`.
 -/
 
 namespace PencilSpec.Impl.Io.AgreementLocalRefinement
@@ -76,33 +79,21 @@ theorem allgather_total_withinLimit_final (len : Std.Usize) (ranks : Std.U64) :
 
 /-! ## The gathered chunks -/
 
-theorem chunk_equal_loop_spec (bytes chunk : Slice Std.U8) (hl : chunk.length = bytes.length) :
-    chunk_equal_loop bytes chunk 0#usize = ok (decide (chunk.val = bytes.val)) := by
+/-- `<[T] as PartialEq>::eq` (`==` on slices) on a type with a lawful `ne`. -/
+theorem slice_eq_ok {α : Type} [DecidableEq α] (pe : core.cmp.PartialEq α α)
+    (hne : ∀ x y, pe.ne x y ⦃ b => b ↔ ¬ x = y ⦄) (s1 s2 : Slice α) :
+    core.slice.cmp.PartialEqSlice.eq pe s1 s2 = ok (decide (s1.val = s2.val)) := by
   apply eq_ok_of_spec
-  wp_slice_loop chunk_equal_loop body chunk_equal_loop.body
-    measure (fun i : Std.Usize => bytes.length - i.val)
-    inv (fun i => i.val ≤ bytes.length ∧ chunk.val.take i.val = bytes.val.take i.val)
-    as i ⟨hi, he⟩ if hlt | hge
-  · have h1 : i.val < chunk.val.length := by simp only [Slice.length] at *; omega
-    have h2 : i.val < bytes.val.length := by simp only [Slice.length] at *; omega
-    wp_idx chunk i as a ha
-    wp_idx bytes i as b hb
-    by_cases hab : a = b
-    · simp only [hab, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-      wp_step_i bytes i as i1 hi1
-      wp_ok ⟨⟨by omega, by
-        rw [hi1, List.take_succ_eq_append_getElem (l := chunk.val) h1,
-          List.take_succ_eq_append_getElem (l := bytes.val) h2, he, ← ha, ← hb, hab]⟩, by omega⟩
-    · simp only [show (a != b) = true by simpa using hab, ↓reduceIte]
-      wp_ok
-      rw [eq_comm, decide_eq_false_iff_not]
-      intro heq
-      exact hab (by rw [ha, hb]; exact List.getElem_of_eq heq _)
-  · wp_ok
-    have h1 : chunk.val.take i.val = chunk.val := List.take_of_length_le (by scalar_tac)
-    have h2 : bytes.val.take i.val = bytes.val := List.take_of_length_le (by scalar_tac)
-    rw [h1, h2] at he
-    simp [he]
+  apply WP.spec_mono (core.slice.cmp.PartialEqSlice.eq_homo_spec pe s1 s2 hne)
+  intro b hb
+  have h := Slice.eq_iff s1 s2
+  cases b <;> simp_all
+
+theorem u8_ne_spec (x y : Std.U8) : core.cmp.PartialEqU8.ne x y ⦃ b => b ↔ ¬ x = y ⦄ := by
+  simp [liftFun2, core.cmp.impls.PartialEqU8.ne]
+
+theorem usize_ne_spec (x y : Std.Usize) : core.cmp.PartialEqUsize.ne x y ⦃ b => b ↔ ¬ x = y ⦄ := by
+  simp [liftFun2, core.cmp.impls.PartialEqUsize.ne]
 
 theorem map_ofNat_injective :
     Function.Injective (List.map fun x : Std.U8 => UInt8.ofNat x.val) :=
@@ -121,7 +112,7 @@ theorem chunk_equal_spec (gathered bytes : Slice Std.U8) (at' : Std.Usize)
     core.slice.index.SliceIndexRangeUsizeSlice.index]
   rw [ite_eq_left (by scalar_tac)]
   simp only [bind_ok]
-  rw [chunk_equal_loop_spec _ _ (by simp [Slice.length, List.slice]; scalar_tac)]
+  rw [slice_eq_ok _ u8_ne_spec]
   have hs : List.slice at'.val e.val gathered.val = (gathered.val.drop at'.val).take bytes.length := by
     simp [List.slice, hev, Slice.length]
   simp only [toBytes, ← List.map_drop, ← List.map_take, map_ofNat_injective.eq_iff, ← hs,
@@ -195,49 +186,9 @@ theorem mpi_call_operation_final (c : AgreementEntry.Call) :
 
 /-! ## Collection members -/
 
-theorem usizes_equal_spec (left right : Slice Std.Usize) :
-    usizes_equal left right = ok (decide (vals left = vals right)) := by
-  unfold usizes_equal
-  dsimp only
-  by_cases hl : left.length = right.length
-  · rw [show (left.len != right.len) = false by simpa using slice_len_eq_false hl]
-    simp only [Bool.false_eq_true, ↓reduceIte]
-    apply eq_ok_of_spec
-    wp_slice_loop usizes_equal_loop body usizes_equal_loop.body
-      measure (fun i : Std.Usize => left.length - i.val)
-      inv (fun i => i.val ≤ left.length ∧ (vals left).take i.val = (vals right).take i.val)
-      as i ⟨hi, he⟩ if hlt | hge
-    · have h1 : i.val < left.val.length := by simp only [Slice.length] at *; omega
-      have h2 : i.val < right.val.length := by simp only [Slice.length] at *; omega
-      have hmax := slice_len_le_max left
-      wp_idx left i as a ha
-      wp_idx right i as b hb
-      by_cases hab : a = b
-      · simp only [hab, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-        wp_add_one i as i1 hi1
-        wp_ok ⟨⟨by omega, by
-          rw [hi1, vals_take_succ left i.val hlt, vals_take_succ right i.val (by omega), he, ← ha,
-            ← hb, hab]⟩, by omega⟩
-      · simp only [show (a != b) = true by simpa using hab, ↓reduceIte]
-        wp_ok
-        rw [eq_comm, decide_eq_false_iff_not]
-        intro heq
-        apply hab
-        have := congrArg (fun l => l[i.val]?) heq
-        simp only [vals, List.getElem?_map, List.getElem?_eq_getElem h1,
-          List.getElem?_eq_getElem h2, Option.map_some, Option.some.injEq] at this
-        rw [ha, hb]
-        exact UScalar.eq_of_val_eq this
-    · wp_ok
-      rw [vals_take_eq_self left (by omega), vals_take_eq_self right (by omega)] at he
-      simp [he]
-  · rw [show (left.len != right.len) = true by simpa using slice_len_ne_true hl]
-    simp only [↓reduceIte, ok.injEq]
-    rw [eq_comm, decide_eq_false_iff_not]
-    intro h
-    apply hl
-    have := congrArg List.length h
-    simpa [vals, Slice.length] using this
+theorem vals_eq_iff (left right : Slice Std.Usize) : vals left = vals right ↔ left.val = right.val := by
+  have hinj : Function.Injective (fun x : Std.Usize => x.val) := fun x y h => UScalar.eq_of_val_eq h
+  exact (List.map_injective_iff.mpr hinj).eq_iff
 
 /-- **`Collections.Call.compatible`**: `member_compatible`, called by `prepare_metadata`'s
 `MemberFlags` closure for member `i` with its communicator handle compared with the caller's
@@ -255,7 +206,8 @@ theorem member_compatible_final {N M count : ℕ} [NeZero count] (c : Collection
       ok (Collections.Call.compatible c i) := by
   classical
   unfold member_compatible Collections.Call.compatible
-  rw [usizes_equal_spec, hfirst, hextra]
+  rw [slice_eq_ok _ usize_ne_spec]
+  simp only [← vals_eq_iff, hfirst, hextra]
   cases hs : same_communicator <;> cases hy : same_layout <;>
     simp_all [usize_eq_iff]; split_ifs <;> simp_all
 
