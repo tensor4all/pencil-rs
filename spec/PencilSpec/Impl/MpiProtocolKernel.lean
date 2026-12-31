@@ -18,6 +18,16 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.MpiProtocolKernel
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [mpi_protocol_kernel::MpiProtocolKernelError]
     Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 3:0-23:1
     Visibility: public -/
@@ -129,7 +139,7 @@ def scalar_status
     Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 90:0-93:1
     Visibility: public -/
 structure NamedRecordCheck where
-  payload_bytes : Std.Usize
+  payload_bytes : Std.U64
   scalar : NamedRecordScalar
 
 /-- [mpi_protocol_kernel::V1_MAGIC]
@@ -860,49 +870,6 @@ def checked_product
   := do
   checked_product_loop values start 0#usize
 
-/-- [mpi_protocol_kernel::check_named_record]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 500:0-539:1
-    Visibility: public -/
-def check_named_record
-  (width : Std.Usize) (metadata_len : Std.Usize)
-  (declared_payload : Option Std.Usize) (global : Slice Std.Usize)
-  (extra : Slice Std.Usize) (name_valid : Bool)
-  (scalar_status1 : Option NamedRecordScalar) :
-  Result (Option NamedRecordCheck)
-  := do
-  let i := Slice.len global
-  let i1 := Slice.len extra
-  let o ← named_record_layout i i1 metadata_len
-  let b := core.option.Option.is_none o
-  if b
-  then ok none
-  else
-    if name_valid
-    then
-      let o1 ← checked_product 1#usize global
-      match o1 with
-      | none => ok none
-      | some elements =>
-        let o2 ← checked_product elements extra
-        match o2 with
-        | none => ok none
-        | some elements1 =>
-          match scalar_status1 with
-          | none => ok none
-          | some scalar =>
-            let o3 ← lift (Usize.checked_mul elements1 width)
-            match o3 with
-            | none => ok none
-            | some bytes =>
-              let declared_matches ←
-                match declared_payload with
-                | none => ok true
-                | some declared => ok (declared = bytes)
-              if declared_matches
-              then ok (some { payload_bytes := bytes, scalar })
-              else ok none
-    else ok none
-
 /-- [mpi_protocol_kernel::checked_prefix_u64]: loop body 0:
     Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-558:1 -/
 @[rust_loop_body]
@@ -947,6 +914,53 @@ def checked_prefix_u64
   Result (Option Std.U64)
   := do
   checked_prefix_u64_loop values cap start 0#usize
+
+/-- [mpi_protocol_kernel::check_named_record]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 500:0-539:1
+    Visibility: public -/
+def check_named_record
+  (width : Std.Usize) (metadata_len : Std.Usize)
+  (declared_payload : Option Std.Usize) (global : Slice Std.Usize)
+  (extra : Slice Std.Usize) (name_valid : Bool)
+  (scalar_status1 : Option NamedRecordScalar) :
+  Result (Option NamedRecordCheck)
+  := do
+  let i := Slice.len global
+  let i1 := Slice.len extra
+  let o ← named_record_layout i i1 metadata_len
+  let b := core.option.Option.is_none o
+  if b
+  then ok none
+  else
+    if name_valid
+    then
+      let o1 ← checked_prefix_u64 1#u64 global core.num.U64.MAX
+      match o1 with
+      | none => ok none
+      | some elements =>
+        let o2 ← checked_prefix_u64 elements extra core.num.U64.MAX
+        match o2 with
+        | none => ok none
+        | some elements1 =>
+          match scalar_status1 with
+          | none => ok none
+          | some scalar =>
+            let i2 ← lift (UScalar.cast .U64 width)
+            let o3 ← lift (U64.checked_mul elements1 i2)
+            match o3 with
+            | none => ok none
+            | some bytes =>
+              let declared_matches ←
+                match declared_payload with
+                | none => ok true
+                | some declared =>
+                  do
+                  let i3 ← lift (UScalar.cast .U64 declared)
+                  ok (i3 = bytes)
+              if declared_matches
+              then ok (some { payload_bytes := bytes, scalar })
+              else ok none
+    else ok none
 
 /-- [mpi_protocol_kernel::check_mpi_global_payload]:
     Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 564:0-593:1
@@ -2585,5 +2599,535 @@ def first_incompatible
   Result Std.U64
   := do
   first_incompatible_loop MemberCompatibilityInst members count 0#usize
+
+/-- [mpi_protocol_kernel::utf8_continuation]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1471:0-1473:1 -/
+def utf8_continuation (byte : Std.U8) : Result Bool := do
+  let i ← lift (byte &&& 192#u8)
+  ok (i = 128#u8)
+
+/-- [mpi_protocol_kernel::utf8_sequence_len]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1479:0-1525:1 -/
+def utf8_sequence_len
+  (bytes : Slice Std.U8) («at» : Std.Usize) : Result Std.Usize := do
+  let lead ← Slice.index_usize bytes «at»
+  let i := Slice.len bytes
+  let left ← i - «at»
+  let i1 ← lift (lead &&& 128#u8)
+  if i1 = 0#u8
+  then ok 1#usize
+  else
+    let i2 ← lift (lead &&& 224#u8)
+    if i2 = 192#u8
+    then
+      if left > 1#usize
+      then
+        let i3 ← «at» + 1#usize
+        let i4 ← Slice.index_usize bytes i3
+        let b ← utf8_continuation i4
+        if b
+        then
+          let i5 ← lift (lead &&& 31#u8)
+          let i6 ← lift (UScalar.cast .U32 i5)
+          let i7 ← i6 <<< 6#i32
+          let i8 ← Slice.index_usize bytes i3
+          let i9 ← lift (i8 &&& 63#u8)
+          let i10 ← lift (UScalar.cast .U32 i9)
+          let scalar ← lift (i7 ||| i10)
+          if scalar >= 128#u32
+          then ok 2#usize
+          else ok 0#usize
+        else ok 0#usize
+      else ok 0#usize
+    else
+      let i3 ← lift (lead &&& 240#u8)
+      if i3 = 224#u8
+      then
+        if left > 2#usize
+        then
+          let i4 ← «at» + 1#usize
+          let i5 ← Slice.index_usize bytes i4
+          let b ← utf8_continuation i5
+          if b
+          then
+            let i6 ← «at» + 2#usize
+            let i7 ← Slice.index_usize bytes i6
+            let b1 ← utf8_continuation i7
+            if b1
+            then
+              let i8 ← lift (lead &&& 15#u8)
+              let i9 ← lift (UScalar.cast .U32 i8)
+              let i10 ← i9 <<< 12#i32
+              let i11 ← Slice.index_usize bytes i4
+              let i12 ← lift (i11 &&& 63#u8)
+              let i13 ← lift (UScalar.cast .U32 i12)
+              let i14 ← i13 <<< 6#i32
+              let i15 ← lift (i10 ||| i14)
+              let i16 ← Slice.index_usize bytes i6
+              let i17 ← lift (i16 &&& 63#u8)
+              let i18 ← lift (UScalar.cast .U32 i17)
+              let scalar ← lift (i15 ||| i18)
+              if scalar >= 2048#u32
+              then
+                if scalar < 55296#u32
+                then ok 3#usize
+                else if scalar > 57343#u32
+                     then ok 3#usize
+                     else ok 0#usize
+              else ok 0#usize
+            else ok 0#usize
+          else ok 0#usize
+        else ok 0#usize
+      else
+        let i4 ← lift (lead &&& 248#u8)
+        if i4 = 240#u8
+        then
+          if left > 3#usize
+          then
+            let i5 ← «at» + 1#usize
+            let i6 ← Slice.index_usize bytes i5
+            let b ← utf8_continuation i6
+            if b
+            then
+              let i7 ← «at» + 2#usize
+              let i8 ← Slice.index_usize bytes i7
+              let b1 ← utf8_continuation i8
+              if b1
+              then
+                let i9 ← «at» + 3#usize
+                let i10 ← Slice.index_usize bytes i9
+                let b2 ← utf8_continuation i10
+                if b2
+                then
+                  let i11 ← lift (lead &&& 7#u8)
+                  let i12 ← lift (UScalar.cast .U32 i11)
+                  let i13 ← i12 <<< 18#i32
+                  let i14 ← Slice.index_usize bytes i5
+                  let i15 ← lift (i14 &&& 63#u8)
+                  let i16 ← lift (UScalar.cast .U32 i15)
+                  let i17 ← i16 <<< 12#i32
+                  let i18 ← lift (i13 ||| i17)
+                  let i19 ← Slice.index_usize bytes i7
+                  let i20 ← lift (i19 &&& 63#u8)
+                  let i21 ← lift (UScalar.cast .U32 i20)
+                  let i22 ← i21 <<< 6#i32
+                  let i23 ← lift (i18 ||| i22)
+                  let i24 ← Slice.index_usize bytes i9
+                  let i25 ← lift (i24 &&& 63#u8)
+                  let i26 ← lift (UScalar.cast .U32 i25)
+                  let scalar ← lift (i23 ||| i26)
+                  if scalar >= 65536#u32
+                  then if scalar <= 1114111#u32
+                       then ok 4#usize
+                       else ok 0#usize
+                  else ok 0#usize
+                else ok 0#usize
+              else ok 0#usize
+            else ok 0#usize
+          else ok 0#usize
+        else ok 0#usize
+
+/-- [mpi_protocol_kernel::valid_utf8]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1530:4-1538:1
+    Visibility: public -/
+@[rust_loop_body]
+def valid_utf8_loop.body
+  (bytes : Slice Std.U8) («at» : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i := Slice.len bytes
+  if «at» < i
+  then
+    let len ← utf8_sequence_len bytes «at»
+    if len = 0#usize
+    then ok (done false)
+    else let at1 ← «at» + len
+         ok (cont at1)
+  else ok (done true)
+
+/-- [mpi_protocol_kernel::valid_utf8]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1530:4-1538:1
+    Visibility: public -/
+@[rust_loop]
+def valid_utf8_loop
+  (bytes : Slice Std.U8) («at» : Std.Usize) : Result Bool := do
+  loop
+    (fun at1 => valid_utf8_loop.body bytes at1)
+    «at»
+
+/-- [mpi_protocol_kernel::valid_utf8]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1528:0-1538:1
+    Visibility: public -/
+@[reducible]
+def valid_utf8 (bytes : Slice Std.U8) : Result Bool := do
+  valid_utf8_loop bytes 0#usize
+
+/-- [mpi_protocol_kernel::unsupported_scalar_status]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1541:0-1543:1
+    Visibility: public -/
+def unsupported_scalar_status (code : Std.U64) : Result Std.U64 := do
+  let i ← STATUS_UNSUPPORTED_SCALAR
+  ok (i ||| code)
+
+/-- [mpi_protocol_kernel::AllgatherLimitError]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1549:0-1554:1
+    Visibility: public -/
+@[discriminant isize]
+inductive AllgatherLimitError where
+| Overflow : AllgatherLimitError
+| Limit : AllgatherLimitError
+
+/-- [mpi_protocol_kernel::MAX_ALLGATHER_BYTES]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1556:0-1556:54
+    Visibility: public -/
+@[global_simps, irreducible]
+def MAX_ALLGATHER_BYTES : Result Std.U64 := do
+  let i ← 64#u64 * 1024#u64
+  i * 1024#u64
+
+/-- [mpi_protocol_kernel::allgather_total]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1559:0-1570:1
+    Visibility: public -/
+def allgather_total
+  (len : Std.Usize) (ranks : Std.U64) :
+  Result (core.result.Result Std.Usize AllgatherLimitError)
+  := do
+  let i ← lift (UScalar.cast .U64 len)
+  let o ← lift (U64.checked_mul i ranks)
+  match o with
+  | none => ok (core.result.Result.Err AllgatherLimitError.Overflow)
+  | some total =>
+    let i1 ← MAX_ALLGATHER_BYTES
+    if total <= i1
+    then
+      let i2 ← lift (UScalar.cast .Usize total)
+      ok (core.result.Result.Ok i2)
+    else ok (core.result.Result.Err AllgatherLimitError.Limit)
+
+/-- [mpi_protocol_kernel::chunk_equal]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1573:0-1575:1 -/
+def chunk_equal
+  (gathered : Slice Std.U8) («at» : Std.Usize) (bytes : Slice Std.U8) :
+  Result Bool
+  := do
+  let i := Slice.len bytes
+  let i1 ← «at» + i
+  let s ←
+    core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
+      Std.U8) gathered { start := «at», «end» := i1 }
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 s bytes
+
+/-- [mpi_protocol_kernel::gathered_chunks_equal]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1582:4-1589:1
+    Visibility: public -/
+@[rust_loop_body]
+def gathered_chunks_equal_loop.body
+  (gathered : Slice Std.U8) (bytes : Slice Std.U8) (count : Std.Usize)
+  (chunk : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  if chunk < count
+  then
+    let i := Slice.len bytes
+    let i1 ← chunk * i
+    let b ← chunk_equal gathered i1 bytes
+    if b
+    then let chunk1 ← chunk + 1#usize
+         ok (cont chunk1)
+    else ok (done false)
+  else ok (done true)
+
+/-- [mpi_protocol_kernel::gathered_chunks_equal]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1582:4-1589:1
+    Visibility: public -/
+@[rust_loop]
+def gathered_chunks_equal_loop
+  (gathered : Slice Std.U8) (bytes : Slice Std.U8) (count : Std.Usize)
+  (chunk : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun chunk1 => gathered_chunks_equal_loop.body gathered bytes count chunk1)
+    chunk
+
+/-- [mpi_protocol_kernel::gathered_chunks_equal]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1579:0-1589:1
+    Visibility: public -/
+def gathered_chunks_equal
+  (gathered : Slice Std.U8) (bytes : Slice Std.U8) : Result Bool := do
+  let i := Slice.len gathered
+  let i1 := Slice.len bytes
+  let count ← i / i1
+  gathered_chunks_equal_loop gathered bytes count 0#usize
+
+/-- [mpi_protocol_kernel::PrimaryDescriptorError]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1592:0-1595:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PrimaryDescriptorError where
+| SizeLimit : PrimaryDescriptorError
+
+/-- [mpi_protocol_kernel::primary_path_has_nul]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1599:0-1601:1
+    Visibility: public -/
+def primary_path_has_nul (path : Slice Std.U8) : Result Bool := do
+  core.slice.Slice.contains core.cmp.PartialEqU8 path 0#u8
+
+/-- [mpi_protocol_kernel::IO_NAMESPACE]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1603:0-1603:42
+    Visibility: public -/
+@[global_simps, irreducible] def IO_NAMESPACE : Std.U64 := 1229914112#u64
+
+/-- [mpi_protocol_kernel::primary_descriptor_push]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1607:0-1622:1
+    Visibility: public -/
+def primary_descriptor_push
+  (out : Slice Std.U8) (len : Std.Usize) (src : Slice Std.U8) :
+  Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
+    Std.U8))
+  := do
+  let i := Slice.len src
+  let o ← lift (Usize.checked_add len i)
+  match o with
+  | none => ok (core.result.Result.Err PrimaryDescriptorError.SizeLimit, out)
+  | some «end» =>
+    let i1 := Slice.len out
+    if «end» <= i1
+    then
+      let (i2, out1) ← put_bytes out len src
+      ok (core.result.Result.Ok i2, out1)
+    else ok (core.result.Result.Err PrimaryDescriptorError.SizeLimit, out)
+
+/-- [mpi_protocol_kernel::primary_push_words]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1631:4-1636:1 -/
+@[rust_loop_body]
+def primary_push_words_loop.body
+  (values : Slice Std.U64) (out : Slice Std.U8) (len : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × Std.Usize × Std.Usize)
+    ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice Std.U8)))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let a ← lift (core.num.U64.to_le_bytes i2)
+    let s ← lift (Array.to_slice a)
+    let (r, out1) ← primary_descriptor_push out len s
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let i3 ← i + 1#usize
+      ok (cont (out1, val, i3))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+      ok (done (r1, out1))
+  else ok (done (core.result.Result.Ok len, out))
+
+/-- [mpi_protocol_kernel::primary_push_words]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1631:4-1636:1 -/
+@[rust_loop]
+def primary_push_words_loop
+  (out : Slice Std.U8) (values : Slice Std.U64) (len : Std.Usize)
+  (i : Std.Usize) :
+  Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
+    Std.U8))
+  := do
+  loop
+    (fun (out1, len1, i1) => primary_push_words_loop.body values out1 len1 i1)
+    (out, len, i)
+
+/-- [mpi_protocol_kernel::primary_push_words]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1624:0-1636:1 -/
+@[reducible]
+def primary_push_words
+  (out : Slice Std.U8) (len : Std.Usize) (values : Slice Std.U64) :
+  Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
+    Std.U8))
+  := do
+  primary_push_words_loop out values len 0#usize
+
+/-- [mpi_protocol_kernel::primary_push_usizes]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1645:4-1650:1 -/
+@[rust_loop_body]
+def primary_push_usizes_loop.body
+  (values : Slice Std.Usize) (out : Slice Std.U8) (len : Std.Usize)
+  (i : Std.Usize) :
+  Result (ControlFlow ((Slice Std.U8) × Std.Usize × Std.Usize)
+    ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice Std.U8)))
+  := do
+  let i1 := Slice.len values
+  if i < i1
+  then
+    let i2 ← Slice.index_usize values i
+    let i3 ← lift (UScalar.cast .U64 i2)
+    let a ← lift (core.num.U64.to_le_bytes i3)
+    let s ← lift (Array.to_slice a)
+    let (r, out1) ← primary_descriptor_push out len s
+    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+    match cf with
+    | core.ops.control_flow.ControlFlow.Continue val =>
+      let i4 ← i + 1#usize
+      ok (cont (out1, val, i4))
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r1 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+      ok (done (r1, out1))
+  else ok (done (core.result.Result.Ok len, out))
+
+/-- [mpi_protocol_kernel::primary_push_usizes]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1645:4-1650:1 -/
+@[rust_loop]
+def primary_push_usizes_loop
+  (out : Slice Std.U8) (values : Slice Std.Usize) (len : Std.Usize)
+  (i : Std.Usize) :
+  Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
+    Std.U8))
+  := do
+  loop
+    (fun (out1, len1, i1) => primary_push_usizes_loop.body values out1 len1 i1)
+    (out, len, i)
+
+/-- [mpi_protocol_kernel::primary_push_usizes]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1638:0-1650:1 -/
+@[reducible]
+def primary_push_usizes
+  (out : Slice Std.U8) (len : Std.Usize) (values : Slice Std.Usize) :
+  Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
+    Std.U8))
+  := do
+  primary_push_usizes_loop out values len 0#usize
+
+/-- [mpi_protocol_kernel::write_primary_descriptor]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1658:0-1688:1
+    Visibility: public -/
+def write_primary_descriptor
+  (out : Slice Std.U8) (path : Slice Std.U8) (operation : Std.U64)
+  (shape : Slice Std.Usize) (extra : Slice Std.Usize) (grid : Slice Std.Usize)
+  (decomposition : Slice Std.Usize) (permutation : Slice Std.Usize)
+  (type_code : Std.U64) (width : Std.Usize) :
+  Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
+    Std.U8))
+  := do
+  let i := Slice.len shape
+  let i1 ← lift (UScalar.cast .U64 i)
+  let i2 := Slice.len grid
+  let i3 ← lift (UScalar.cast .U64 i2)
+  let i4 ← lift (UScalar.cast .U64 width)
+  let i5 := Slice.len extra
+  let i6 ← lift (UScalar.cast .U64 i5)
+  let s ←
+    lift (Array.to_slice
+      (Array.make 8#usize [
+        IO_NAMESPACE, operation, FORMAT_VERSION, i1, i3, type_code, i4, i6
+        ]))
+  let (r, out1) ← primary_push_words out 0#usize s
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, out2) ← primary_push_usizes out1 val shape
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (r2, out3) ← primary_push_usizes out2 val1 extra
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (r3, out4) ← primary_push_usizes out3 val2 grid
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let (r4, out5) ← primary_push_usizes out4 val3 decomposition
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val4 =>
+            let (r5, out6) ← primary_push_usizes out5 val4 permutation
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val5 =>
+              let i7 := Slice.len path
+              let i8 ← lift (UScalar.cast .U64 i7)
+              let a ← lift (core.num.U64.to_le_bytes i8)
+              let s1 ← lift (Array.to_slice a)
+              let (r6, out7) ← primary_descriptor_push out6 val5 s1
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue val6 =>
+                primary_descriptor_push out7 val6 path
+              | core.ops.control_flow.ControlFlow.Break residual =>
+                let r7 ←
+                  core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                    Std.Usize (core.convert.FromSame PrimaryDescriptorError)
+                    residual
+                ok (r7, out7)
+            | core.ops.control_flow.ControlFlow.Break residual =>
+              let r6 ←
+                core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                  Std.Usize (core.convert.FromSame PrimaryDescriptorError)
+                  residual
+              ok (r6, out6)
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            let r5 ←
+              core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+                Std.Usize (core.convert.FromSame PrimaryDescriptorError)
+                residual
+            ok (r5, out5)
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          let r4 ←
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+          ok (r4, out4)
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r3 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+        ok (r3, out3)
+    | core.ops.control_flow.ControlFlow.Break residual =>
+      let r2 ←
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+      ok (r2, out2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+    ok (r1, out1)
+
+/-- [mpi_protocol_kernel::mpi_call_operation]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1692:0-1700:1
+    Visibility: public -/
+def mpi_call_operation (write : Bool) (options : Bool) : Result Std.U64 := do
+  if write
+  then if options
+       then ok 41#u64
+       else ok 1#u64
+  else if options
+       then ok 42#u64
+       else ok 2#u64
+
+/-- [mpi_protocol_kernel::member_compatible]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1705:0-1714:1
+    Visibility: public -/
+def member_compatible
+  (same_communicator : Bool) (same_layout : Bool)
+  (first_extra : Slice Std.Usize) (extra : Slice Std.Usize)
+  (first_len : Std.Usize) (len : Std.Usize) :
+  Result Bool
+  := do
+  if same_communicator
+  then
+    if same_layout
+    then
+      let b ←
+        core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqUsize first_extra
+          extra
+      if b
+      then ok (first_len = len)
+      else ok false
+    else ok false
+  else ok false
 
 end PencilSpec.Impl.MpiProtocolKernel

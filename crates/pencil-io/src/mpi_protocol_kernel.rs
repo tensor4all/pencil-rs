@@ -88,7 +88,7 @@ pub fn scalar_status(
 
 /// An accepted named record: its payload bytes and scalar status.
 pub struct NamedRecordCheck {
-    pub payload_bytes: usize,
+    pub payload_bytes: u64,
     pub scalar: NamedRecordScalar,
 }
 
@@ -492,9 +492,9 @@ fn checked_product(start: usize, values: &[usize]) -> Option<usize> {
     Some(product)
 }
 
-/// Accepts a record with a valid layout and name, a checked left-to-right element product, a
-/// known scalar status and `elements * width` bytes. A `declared_payload` must equal those
-/// bytes; `None` derives it instead.
+/// Accepts a record with a valid layout and name, a checked left-to-right `u64` element product, a
+/// known scalar status and `elements * width` bytes in `u64` on every target. A
+/// `declared_payload` must equal those bytes; `None` derives it instead.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 pub fn check_named_record(
@@ -509,11 +509,11 @@ pub fn check_named_record(
     if named_record_layout(global.len(), extra.len(), metadata_len).is_none() || !name_valid {
         return None;
     }
-    let elements = match checked_product(1, global) {
+    let elements = match checked_prefix_u64(1, global, u64::MAX) {
         Some(elements) => elements,
         None => return None,
     };
-    let elements = match checked_product(elements, extra) {
+    let elements = match checked_prefix_u64(elements, extra, u64::MAX) {
         Some(elements) => elements,
         None => return None,
     };
@@ -521,12 +521,12 @@ pub fn check_named_record(
         Some(scalar) => scalar,
         None => return None,
     };
-    let payload_bytes = match elements.checked_mul(width) {
+    let payload_bytes = match elements.checked_mul(width as u64) {
         Some(bytes) => bytes,
         None => return None,
     };
     let declared_matches = match declared_payload {
-        Some(declared) => declared == payload_bytes,
+        Some(declared) => declared as u64 == payload_bytes,
         None => true,
     };
     if !declared_matches {
@@ -1464,4 +1464,251 @@ pub fn first_incompatible<C: MemberCompatibility>(members: &C, count: usize) -> 
         index += 1;
     }
     u64::MAX
+}
+
+// Named MPI record keys, failure statuses and lookups (#445, 8b).
+
+fn utf8_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+/// The length (1 to 4) of the well-formed UTF-8 sequence that starts at `bytes[at]`, or 0. Overlong
+/// forms, surrogates and scalars above U+10FFFF are rejected. Callers keep `at < bytes.len()`.
+// Pinned Aeneas does not model `RangeInclusive::contains`.
+#[allow(clippy::manual_range_contains)]
+fn utf8_sequence_len(bytes: &[u8], at: usize) -> usize {
+    let lead = bytes[at];
+    let left = bytes.len() - at;
+    if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xe0 == 0xc0 {
+        if left > 1 && utf8_continuation(bytes[at + 1]) {
+            let scalar = (((lead & 0x1f) as u32) << 6) | ((bytes[at + 1] & 0x3f) as u32);
+            if scalar >= 0x80 { 2 } else { 0 }
+        } else {
+            0
+        }
+    } else if lead & 0xf0 == 0xe0 {
+        if left > 2 && utf8_continuation(bytes[at + 1]) && utf8_continuation(bytes[at + 2]) {
+            let scalar = (((lead & 0x0f) as u32) << 12)
+                | (((bytes[at + 1] & 0x3f) as u32) << 6)
+                | ((bytes[at + 2] & 0x3f) as u32);
+            if scalar >= 0x800 && (scalar < 0xd800 || scalar > 0xdfff) {
+                3
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if lead & 0xf8 == 0xf0 {
+        if left > 3
+            && utf8_continuation(bytes[at + 1])
+            && utf8_continuation(bytes[at + 2])
+            && utf8_continuation(bytes[at + 3])
+        {
+            let scalar = (((lead & 0x07) as u32) << 18)
+                | (((bytes[at + 1] & 0x3f) as u32) << 12)
+                | (((bytes[at + 2] & 0x3f) as u32) << 6)
+                | ((bytes[at + 3] & 0x3f) as u32);
+            if scalar >= 0x10000 && scalar <= 0x10ffff {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Whether `bytes` is well-formed UTF-8, as `str::from_utf8` decides.
+pub fn valid_utf8(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = utf8_sequence_len(bytes, at);
+        if len == 0 {
+            return false;
+        }
+        at += len;
+    }
+    true
+}
+
+/// The status word of a committed record whose scalar `code` this version no longer reads.
+pub fn unsupported_scalar_status(code: u64) -> u64 {
+    STATUS_UNSUPPORTED_SCALAR | code
+}
+
+// #445 PR 8e1: the allgather total, the gathered-chunk comparison, the primary descriptor, the
+// descriptor operation of `write_mpi`/`read_mpi` and the collection member comparison.
+
+/// Why `allgather_total` rejects a per-rank length.
+pub enum AllgatherLimitError {
+    /// The total does not fit `u64`.
+    Overflow,
+    /// The total is above `MAX_ALLGATHER_BYTES`.
+    Limit,
+}
+
+pub const MAX_ALLGATHER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The bytes an allgather of `len` bytes from each of `ranks` ranks receives.
+pub fn allgather_total(len: usize, ranks: u64) -> Result<usize, AllgatherLimitError> {
+    match (len as u64).checked_mul(ranks) {
+        Some(total) => {
+            if total <= MAX_ALLGATHER_BYTES {
+                Ok(total as usize)
+            } else {
+                Err(AllgatherLimitError::Limit)
+            }
+        }
+        None => Err(AllgatherLimitError::Overflow),
+    }
+}
+
+// Callers keep `at + bytes.len() <= gathered.len()`.
+fn chunk_equal(gathered: &[u8], at: usize, bytes: &[u8]) -> bool {
+    &gathered[at..at + bytes.len()] == bytes
+}
+
+/// `gathered.chunks_exact(bytes.len()).all(|chunk| chunk == bytes)`: every whole chunk equals the
+/// non-empty `bytes`; a partial last chunk is ignored.
+pub fn gathered_chunks_equal(gathered: &[u8], bytes: &[u8]) -> bool {
+    let count = gathered.len() / bytes.len();
+    let mut chunk = 0;
+    while chunk < count {
+        if !chunk_equal(gathered, chunk * bytes.len(), bytes) {
+            return false;
+        }
+        chunk += 1;
+    }
+    true
+}
+
+/// Why `write_primary_descriptor` rejects a call.
+pub enum PrimaryDescriptorError {
+    /// The descriptor does not fit the buffer.
+    SizeLimit,
+}
+
+/// `build_descriptor`'s path check before the descriptor buffer exists: whether the path has a NUL
+/// byte.
+pub fn primary_path_has_nul(path: &[u8]) -> bool {
+    path.contains(&0)
+}
+
+pub const IO_NAMESPACE: u64 = 0x494f_0000;
+
+/// `Descriptor::push_bytes`: appends `src` after the first `len` bytes of `out`, or `SizeLimit`
+/// when it does not fit.
+pub fn primary_descriptor_push(
+    out: &mut [u8],
+    len: usize,
+    src: &[u8],
+) -> Result<usize, PrimaryDescriptorError> {
+    match len.checked_add(src.len()) {
+        Some(end) => {
+            if end <= out.len() {
+                Ok(put_bytes(out, len, src))
+            } else {
+                Err(PrimaryDescriptorError::SizeLimit)
+            }
+        }
+        None => Err(PrimaryDescriptorError::SizeLimit),
+    }
+}
+
+fn primary_push_words(
+    out: &mut [u8],
+    len: usize,
+    values: &[u64],
+) -> Result<usize, PrimaryDescriptorError> {
+    let mut len = len;
+    let mut i = 0;
+    while i < values.len() {
+        len = primary_descriptor_push(out, len, &values[i].to_le_bytes())?;
+        i += 1;
+    }
+    Ok(len)
+}
+
+fn primary_push_usizes(
+    out: &mut [u8],
+    len: usize,
+    values: &[usize],
+) -> Result<usize, PrimaryDescriptorError> {
+    let mut len = len;
+    let mut i = 0;
+    while i < values.len() {
+        len = primary_descriptor_push(out, len, &(values[i] as u64).to_le_bytes())?;
+        i += 1;
+    }
+    Ok(len)
+}
+
+/// `build_descriptor` after `path_bytes` and `primary_path_has_nul`: writes from byte 0 of `out`
+/// the namespace, operation, format version, spatial rank, topology rank, type code, width and
+/// extra rank, then the shape, extra shape, process grid, decomposition and permutation, then the
+/// path length (each a little-endian `u64`), then the path. Returns the length, or `SizeLimit` at
+/// the first field that does not fit `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_primary_descriptor(
+    out: &mut [u8],
+    path: &[u8],
+    operation: u64,
+    shape: &[usize],
+    extra: &[usize],
+    grid: &[usize],
+    decomposition: &[usize],
+    permutation: &[usize],
+    type_code: u64,
+    width: usize,
+) -> Result<usize, PrimaryDescriptorError> {
+    let header = [
+        IO_NAMESPACE,
+        operation,
+        FORMAT_VERSION,
+        shape.len() as u64,
+        grid.len() as u64,
+        type_code,
+        width as u64,
+        extra.len() as u64,
+    ];
+    let mut len = primary_push_words(out, 0, &header)?;
+    len = primary_push_usizes(out, len, shape)?;
+    len = primary_push_usizes(out, len, extra)?;
+    len = primary_push_usizes(out, len, grid)?;
+    len = primary_push_usizes(out, len, decomposition)?;
+    len = primary_push_usizes(out, len, permutation)?;
+    len = primary_descriptor_push(out, len, &(path.len() as u64).to_le_bytes())?;
+    primary_descriptor_push(out, len, path)
+}
+
+/// The descriptor operation of `write_mpi_inner` (`write`) and `read_mpi_inner`: 1 and 2, or 41
+/// and 42 with options.
+pub fn mpi_call_operation(write: bool, options: bool) -> u64 {
+    if write {
+        if options { 41 } else { 1 }
+    } else if options {
+        42
+    } else {
+        2
+    }
+}
+
+/// `prepare_metadata`'s comparison of one collection member with member zero: the caller's
+/// communicator handle (`same_communicator`), `Pencil::same_layout` (`same_layout`), the extra
+/// shape and the local length.
+pub fn member_compatible(
+    same_communicator: bool,
+    same_layout: bool,
+    first_extra: &[usize],
+    extra: &[usize],
+    first_len: usize,
+    len: usize,
+) -> bool {
+    same_communicator && same_layout && first_extra == extra && first_len == len
 }

@@ -550,13 +550,13 @@ theorem named_record_layout_spec (spatial extra_rank metadata_len : Std.Usize) :
   rw [MAX_PROTOCOL_RANK]
   step* <;> first | scalar_tac | (simp_all [NamedScan.recordLayout]; done) | (simp_all [NamedScan.recordLayout]; omega)
 
-/-- `check_named_record` on natural numbers, for either `usize` width. -/
+/-- `check_named_record` on natural numbers: the products are `u64` on either `usize` width. -/
 def namedRecordSpec (width metadataLen : ℕ) (declared : Option ℕ) (global extra : List ℕ)
     (nameValid : Bool) (scalar : Option NamedRecordScalar) : Option (ℕ × NamedRecordScalar) :=
   if NamedScan.recordLayout global.length extra.length metadataLen = true ∧ nameValid = true then
-    match checkedPrefixProduct Usize.max 1 (global ++ extra), scalar with
+    match checkedPrefixProduct U64.max 1 (global ++ extra), scalar with
     | some elements, some s =>
-      if elements * width ≤ Usize.max ∧ (declared = none ∨ declared = some (elements * width))
+      if elements * width ≤ U64.max ∧ (declared = none ∨ declared = some (elements * width))
       then some (elements * width, s) else none
     | _, _ => none
   else none
@@ -585,15 +585,17 @@ theorem check_named_record_spec (width metadata_len : Std.Usize)
     cases name_valid with
     | false => exact ⟨none, rfl, by simp⟩
     | true =>
-    obtain ⟨o1, h1, hv1⟩ := wp_spec_to_exists (checked_product_loop_spec global 1#usize)
-    simp only [checked_product, h1, bind_ok, ↓reduceIte]
-    rw [show (1#usize).val = 1 from rfl] at hv1
+    have hmax : core.num.U64.MAX.val = U64.max := by simp [core.num.U64.MAX, U64.rMax, U64.max, U64.numBits]
+    obtain ⟨o1, h1, hv1⟩ := wp_spec_to_exists (checked_prefix_u64_spec 1#u64 global core.num.U64.MAX)
+    simp only [h1, bind_ok, ↓reduceIte]
+    rw [show (1#u64).val = 1 from rfl, hmax] at hv1
     cases o1 with
     | none => exact ⟨none, rfl, by rw [← hv1]; rfl⟩
     | some z =>
     rw [← hv1, Option.map_some, Option.bind_some]
-    obtain ⟨o2, h2, hv2⟩ := wp_spec_to_exists (checked_product_loop_spec extra z)
+    obtain ⟨o2, h2, hv2⟩ := wp_spec_to_exists (checked_prefix_u64_spec z extra core.num.U64.MAX)
     simp only [h2, bind_ok]
+    rw [hmax] at hv2
     cases o2 with
     | none => exact ⟨none, rfl, by rw [← hv2]; rfl⟩
     | some w =>
@@ -601,18 +603,21 @@ theorem check_named_record_spec (width metadata_len : Std.Usize)
     cases scalar_status with
     | none => exact ⟨none, rfl, rfl⟩
     | some sc =>
-    have hchk := Usize.checked_mul_bv_spec w width
+    have hchk := U64.checked_mul_bv_spec w (UScalar.cast .U64 width)
+    rw [cast_u64_val] at hchk
     simp only [lift, bind_ok]
-    cases h : w.checked_mul width with
+    cases h : w.checked_mul (UScalar.cast .U64 width) with
     | none => rw [h] at hchk; exact ⟨none, rfl, by simp [not_le.2 hchk]⟩
     | some bytes =>
       rw [h] at hchk; obtain ⟨hle, hb, _⟩ := hchk
       cases declared_payload with
       | none => exact ⟨some ⟨bytes, sc⟩, by simp, by simp [hb, hle]⟩
       | some d =>
-        by_cases hd : d = bytes
-        · subst hd; exact ⟨some ⟨d, sc⟩, by simp, by simp [hb, hle]⟩
-        · exact ⟨none, by simp [hd], by simp [show d.val ≠ w.val * width.val by rw [← hb]; exact fun e => hd (by scalar_tac)]⟩
+        have hcd : (UScalar.cast .U64 d = bytes) ↔ d.val = bytes.val := by
+          rw [UScalar.eq_equiv, cast_u64_val]
+        by_cases hd : d.val = bytes.val
+        · exact ⟨some ⟨bytes, sc⟩, by simp [hcd.2 hd], by simp [hb, hle, hd]⟩
+        · exact ⟨none, by simp [mt hcd.1 hd], by simp [← hb, hd]⟩
 
 def fieldsOf («name» : Bytes) (typ : Std.U64) (width : Std.Usize) (global extra : Slice Std.Usize) :
     NamedScan.Fields :=
@@ -634,21 +639,16 @@ private theorem checkRecord_unfold (f : NamedScan.Fields) (m : ℕ) (p : Option 
       guard (p = none ∨ p = some pair.1)
       return pair) := rfl
 
-private lemma usize_le_wordMax (h64 : System.Platform.numBits = 64) (x : Std.Usize) :
-    x.val ≤ NamedScan.wordMax := by
-  have h1 : x.val < 2 ^ System.Platform.numBits := x.hBounds
-  rw [h64] at h1
-  unfold NamedScan.wordMax
-  omega
+private lemma usize_le_wordMax (x : Std.Usize) : x.val ≤ NamedScan.wordMax := by
+  have := usize_lt_two_pow_64 x; unfold NamedScan.wordMax; omega
 
-private lemma usize_max_eq_wordMax (h64 : System.Platform.numBits = 64) : Usize.max = NamedScan.wordMax := by
-  simp [Usize.max, Usize.numBits, h64, NamedScan.wordMax]
+private lemma u64_max_eq_wordMax : U64.max = NamedScan.wordMax := by
+  simp [u64_max_eq, NamedScan.wordMax]
 
-/-- On a 64-bit `usize`, with the name check and scalar status supplied by the caller as
+/-- On either `usize` width, with the name check and scalar status supplied by the caller as
 `NamedScan` defines them, `check_named_record` is `NamedScan.checkRecord`; `none` as the
 declared payload is the `decode_catalog` case. -/
-theorem check_named_record_refines_checkRecord (h64 : System.Platform.numBits = 64)
-    («name» : Bytes) (typ : Std.U64) (width metadata_len : Std.Usize)
+theorem check_named_record_refines_checkRecord («name» : Bytes) (typ : Std.U64) (width metadata_len : Std.Usize)
     (declared : Option Std.Usize) (global extra : Slice Std.Usize)
     (scalar_status : Option NamedRecordScalar)
     (hstatus : statusOf scalar_status = scalarStatusImpl .namedMpi typ.val width.val) :
@@ -668,12 +668,12 @@ theorem check_named_record_refines_checkRecord (h64 : System.Platform.numBits = 
   have hall : ((global.val.map (·.val)) ++ extra.val.map (·.val)).all
       (· ≤ NamedScan.wordMax) = true := by
     simp only [List.all_eq_true, List.mem_append, List.mem_map, decide_eq_true_eq]
-    rintro _ (⟨x, _, rfl⟩ | ⟨x, _, rfl⟩) <;> exact usize_le_wordMax h64 x
+    rintro _ (⟨x, _, rfl⟩ | ⟨x, _, rfl⟩) <;> exact usize_le_wordMax x
   rw [hmap, hv, checkRecord_unfold]
   unfold namedRecordSpec fieldsOf
-  rw [usize_max_eq_wordMax h64, ← hstatus]
+  rw [u64_max_eq_wordMax, ← hstatus]
   dsimp only
-  have hw := usize_le_wordMax h64 width
+  have hw := usize_le_wordMax width
   clear hv hmap hr hstatus
   generalize checkedPrefixProduct NamedScan.wordMax 1 _ = cp
   cases cp <;> rcases scalar_status with _ | _ | _ <;> cases declared <;>
@@ -682,8 +682,7 @@ theorem check_named_record_refines_checkRecord (h64 : System.Platform.numBits = 
       (List.map (fun x => x.val) extra.val).length metadata_len.val = true <;>
     simp_all [statusOf, guard] <;> split_ifs <;> simp_all
 
-theorem check_named_record_refines_acceptRecord (h64 : System.Platform.numBits = 64)
-    («name» : Bytes) (typ : Std.U64) (width metadata_len : Std.Usize) (global extra : Slice Std.Usize)
+theorem check_named_record_refines_acceptRecord («name» : Bytes) (typ : Std.U64) (width metadata_len : Std.Usize) (global extra : Slice Std.Usize)
     (scalar_status : Option NamedRecordScalar)
     (hstatus : statusOf scalar_status = scalarStatusImpl .namedMpi typ.val width.val)
     (hmeta : metadata_len.val = (fieldsOf «name» typ width global extra).meta) :
@@ -691,7 +690,7 @@ theorem check_named_record_refines_acceptRecord (h64 : System.Platform.numBits =
         scalar_status = ok r ∧
       r.bind (fun c => if c.scalar = .Supported then some c.payload_bytes.val else none) =
         NamedScan.acceptRecord (fieldsOf «name» typ width global extra) := by
-  obtain ⟨r, hr, hv⟩ := check_named_record_refines_checkRecord h64 «name» typ width metadata_len
+  obtain ⟨r, hr, hv⟩ := check_named_record_refines_checkRecord «name» typ width metadata_len
     none global extra scalar_status hstatus
   refine ⟨r, hr, ?_⟩
   rw [hmeta, Option.map_none] at hv
@@ -880,7 +879,7 @@ theorem mpi_subarray_limits_refines_ioFormat (limit : Std.Usize)
       exact h ⟨h1, h2, List.all_eq_true.mpr fun x hx => decide_eq_true (h3 x hx)⟩
 
 /-- The named MPI record checks refine `Algorithm.Io.IoSession.NamedScan`: the layout rule
-`recordLayout`; on a 64-bit `usize`, `checkRecord` (with `none` as the declared payload for
+`recordLayout`; on either `usize` width, `checkRecord` (with `none` as the declared payload for
 `decode_catalog`) under the caller's name check and the scalar status that
 `ScalarStatusRefinement.namedScalarOf_status` derives from the `scalar_status` kernel; and the
 progress bound behind `scanRoot_terminates`. `acceptRecord` and `validHeader` are separate
@@ -890,7 +889,7 @@ theorem named_record_refines_namedScan :
       ∃ r, named_record_layout spatial extra_rank metadata_len = ok r ∧
         r.map (·.val) = if NamedScan.recordLayout spatial.val extra_rank.val metadata_len.val
           then some (spatial.val + extra_rank.val) else none) ∧
-    (System.Platform.numBits = 64 → ∀ («name» : Bytes) (typ : Std.U64)
+    (∀ («name» : Bytes) (typ : Std.U64)
       (width metadata_len : Std.Usize) (declared : Option Std.Usize)
       (global extra : Slice Std.Usize) (scalar_status : Option NamedRecordScalar),
       statusOf scalar_status = scalarStatusImpl .namedMpi typ.val width.val →
