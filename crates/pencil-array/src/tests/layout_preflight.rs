@@ -114,3 +114,121 @@ fn prepare_layout_agrees_on_every_descriptor_field() {
         assert_eq!(got, want, "{case}");
     }
 }
+
+/// Direct wire-contract test for `collective_descriptor`, `agree_descriptor`, and `prepare_layout`:
+/// exercises `collective_descriptor` and `agree_descriptor` directly on `world` before constructing
+/// any topology, and verifies the exact MPI wire calls and communicators at every stage.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn collective_descriptor_and_agree_descriptor_wire_contracts() {
+    use crate::preflight::take_wire_trace;
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    let rank0 = world.rank() == 0;
+    let w = world.as_raw();
+
+    // 1. `collective_descriptor` directly on `world`: agreed, mismatched word, missing descriptor.
+    take_wire_trace();
+    let agreed = collective_descriptor(&world, Some(vec![1u32, 2, 3, 4]), Some(4));
+    assert_eq!(agreed, Ok(vec![1u32, 2, 3, 4]));
+    assert_eq!(
+        take_wire_trace(),
+        [
+            ("MIN", "i32", 1, w),
+            ("MIN", "u32", 4, w),
+            ("MAX", "u32", 4, w)
+        ]
+    );
+
+    let words = if rank0 && size > 1 {
+        vec![1u32, 99, 3, 4]
+    } else {
+        vec![1u32, 2, 3, 4]
+    };
+    let cmp = collective_descriptor(&world, Some(words), Some(4));
+    if size > 1 {
+        assert_eq!(cmp, Err(CollectiveError::CollectiveDescriptorMismatch));
+    } else {
+        assert_eq!(cmp, Ok(vec![1u32, 2, 3, 4]));
+    }
+    assert_eq!(
+        take_wire_trace(),
+        [
+            ("MIN", "i32", 1, w),
+            ("MIN", "u32", 4, w),
+            ("MAX", "u32", 4, w)
+        ]
+    );
+
+    let missing = collective_descriptor(
+        &world,
+        if rank0 { None } else { Some(vec![1u32; 4]) },
+        Some(4),
+    );
+    assert_eq!(missing, Err(CollectiveError::PreparationFailed));
+    assert_eq!(take_wire_trace(), [("MIN", "i32", 1, w)]);
+
+    // 2. `agree_descriptor` directly on `world`: agreed header + payload, and header mismatch.
+    let ok_agree = agree_descriptor::<_, _, 2, 2>(&world, 7, Some(4), |_| Some(vec![10u32; 4]));
+    assert_eq!(ok_agree, Ok(()));
+    assert_eq!(
+        take_wire_trace(),
+        [
+            ("MAX", "u64", 10, w),
+            ("MIN", "i32", 1, w),
+            ("MIN", "u32", 4, w),
+            ("MAX", "u32", 4, w),
+        ]
+    );
+
+    if size > 1 {
+        let mut called = false;
+        let bad_hdr =
+            agree_descriptor::<_, _, 2, 2>(&world, if rank0 { 8 } else { 7 }, Some(4), |_| {
+                called = true;
+                Some(vec![10u32; 4])
+            });
+        assert_eq!(bad_hdr, Err(CollectiveError::CollectiveDescriptorMismatch));
+        assert!(
+            !called,
+            "prepare closure must not run after header mismatch"
+        );
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, w)]);
+    }
+
+    // 3. `prepare_layout` wire sequence on the Cartesian communicator.
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let pencil = Pencil::<1, 1>::new(Arc::clone(&topology), [3 * size], [0]).unwrap();
+    let data = vec![0i64; pencil.local_len()];
+    let scalar = ExtraShape::scalar();
+    let view = PencilArrayView::new(&pencil, &scalar, &data).unwrap();
+    let cart = topology.communicator().as_raw();
+    let expected_len = descriptor_len::<i64, i64, 1, 1>(&view, "cb").unwrap();
+
+    take_wire_trace();
+    assert_eq!(
+        prepare_layout::<i64, i64, 1, 1>(&view, 1, 0, "cb"),
+        Ok(3 * size)
+    );
+    assert_eq!(
+        take_wire_trace(),
+        [
+            ("MAX", "u64", 10, cart),
+            ("MIN", "i32", 1, cart),
+            ("MIN", "u32", expected_len, cart),
+            ("MAX", "u32", expected_len, cart),
+            ("MIN", "i32", 1, cart),
+        ]
+    );
+
+    if size > 1 {
+        assert_eq!(
+            prepare_layout::<i64, i64, 1, 1>(&view, if rank0 { 2 } else { 1 }, 0, "cb"),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+    }
+}

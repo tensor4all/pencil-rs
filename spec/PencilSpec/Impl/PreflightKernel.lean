@@ -599,4 +599,134 @@ def global_count
   := do
   ok (Usize.checked_mul extra_count global_len)
 
+/-- [preflight_kernel::slices_equal_i32]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 304:4-311:1
+    Visibility: public -/
+@[rust_loop_body]
+def slices_equal_i32_loop.body
+  (left : Slice Std.I32) (right : Slice Std.I32) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len left
+  if i < i1
+  then
+    let i2 ← Slice.index_usize left i
+    let i3 ← Slice.index_usize right i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [preflight_kernel::slices_equal_i32]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 304:4-311:1
+    Visibility: public -/
+@[rust_loop]
+def slices_equal_i32_loop
+  (left : Slice Std.I32) (right : Slice Std.I32) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => slices_equal_i32_loop.body left right i1)
+    i
+
+/-- [preflight_kernel::slices_equal_i32]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 299:0-311:1
+    Visibility: public -/
+def slices_equal_i32
+  (left : Slice Std.I32) (right : Slice Std.I32) : Result Bool := do
+  let i := Slice.len left
+  let i1 := Slice.len right
+  if i != i1
+  then ok false
+  else slices_equal_i32_loop left right 0#usize
+
+/-- [preflight_kernel::slices_equal_u32]: loop body 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 321:4-324:5
+    Visibility: public -/
+@[rust_loop_body]
+def slices_equal_u32_loop.body
+  (left : Slice Std.U32) (right : Slice Std.U32) (diff : Std.U32)
+  (i : Std.Usize) :
+  Result (ControlFlow (Std.U32 × Std.Usize) Std.U32)
+  := do
+  let i1 := Slice.len left
+  if i < i1
+  then
+    let i2 ← Slice.index_usize left i
+    let i3 ← Slice.index_usize right i
+    let i4 ← lift (i2 ^^^ i3)
+    let diff1 ← lift (diff ||| i4)
+    let i5 ← i + 1#usize
+    ok (cont (diff1, i5))
+  else ok (done diff)
+
+/-- [preflight_kernel::slices_equal_u32]: loop 0:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 321:4-324:5
+    Visibility: public -/
+@[rust_loop]
+def slices_equal_u32_loop
+  (left : Slice Std.U32) (right : Slice Std.U32) (diff : Std.U32)
+  (i : Std.Usize) :
+  Result Std.U32
+  := do
+  loop
+    (fun (diff1, i1) => slices_equal_u32_loop.body left right diff1 i1)
+    (diff, i)
+
+/-- [preflight_kernel::slices_equal_u32]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 315:0-326:1
+    Visibility: public -/
+def slices_equal_u32
+  (left : Slice Std.U32) (right : Slice Std.U32) : Result Bool := do
+  let i := Slice.len left
+  let i1 := Slice.len right
+  if i != i1
+  then ok false
+  else
+    let diff ← slices_equal_u32_loop left right 0#u32 0#usize
+    ok (diff = 0#u32)
+
+/-- [preflight_kernel::ManyLengthOutcome]
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 329:0-334:1
+    Visibility: public -/
+@[discriminant isize]
+inductive ManyLengthOutcome where
+| Proceed : ManyLengthOutcome
+| LocalFailed : ManyLengthOutcome
+| PeerFailed : ManyLengthOutcome
+| LengthMismatch : ManyLengthOutcome
+
+/-- [preflight_kernel::many_length_words]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 338:0-343:1
+    Visibility: public -/
+def many_length_words
+  (expected : Option Std.Usize) : Result (Array Std.U64 2#usize) := do
+  match expected with
+  | none => ok (Array.repeat 2#usize 0#u64)
+  | some len =>
+    let i ← lift (UScalar.cast .U64 len)
+    ok (Array.make 2#usize [ 1#u64, i ])
+
+/-- [preflight_kernel::many_length_outcome]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 347:0-359:1
+    Visibility: public -/
+def many_length_outcome
+  (local_ok : Bool) (min : Array Std.U64 2#usize) (max : Array Std.U64 2#usize)
+  :
+  Result ManyLengthOutcome
+  := do
+  let i ← Array.index_usize min 0#usize
+  if i = 0#u64
+  then
+    if local_ok
+    then ok ManyLengthOutcome.PeerFailed
+    else ok ManyLengthOutcome.LocalFailed
+  else
+    let i1 ← Array.index_usize min 1#usize
+    let i2 ← Array.index_usize max 1#usize
+    if i1 != i2
+    then ok ManyLengthOutcome.LengthMismatch
+    else ok ManyLengthOutcome.Proceed
+
 end PencilSpec.Impl.PreflightKernel

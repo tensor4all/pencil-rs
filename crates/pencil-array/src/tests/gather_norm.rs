@@ -130,3 +130,217 @@ fn l2_norm_edges_follow_the_flag_and_scale_order() {
     .unwrap();
     assert_eq!(l2_norm(&empty.view()).unwrap(), 0.0);
 }
+
+/// Direct wire-contract and edge tests for `finish_scaled_norm`, `l2_norm`, and `norm_by`:
+/// calls `finish_scaled_norm` directly on `world` first (1 call on NaN, 2 on Inf/zero, 3 on
+/// scaled positive), then checks `l2_norm` and `norm_by` preflight rejection and norm edges.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn norm_protocols_wire_calls_and_norm_by_edges() {
+    use crate::preflight::take_wire_trace;
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    let rank0 = world.rank() == 0;
+    let w = world.as_raw();
+
+    // 1. `finish_scaled_norm` directly on `world`: 1 call on NaN, 2 on +Inf/zero, 3 on finitePos.
+    take_wire_trace();
+    let nan_flags = if rank0 { [1, 0, 0, 0, 0, 0] } else { [0; 6] };
+    let nan_res: f64 = finish_scaled_norm(&world, nan_flags, 0.0, 4, |_| {
+        panic!("scaled sum must not run on NaN")
+    });
+    assert!(nan_res.is_nan());
+    assert_eq!(take_wire_trace(), [("MAX", "u32", 6, w)]);
+
+    let inf_flags = if rank0 { [0, 1, 0, 0, 0, 0] } else { [0; 6] };
+    let inf_res: f64 = finish_scaled_norm(&world, inf_flags, 1.0, 4, |_| {
+        panic!("scaled sum must not run on Inf")
+    });
+    assert_eq!(inf_res, f64::INFINITY);
+    assert_eq!(
+        take_wire_trace(),
+        [("MAX", "u32", 6, w), ("MAX", "f64", 1, w)]
+    );
+
+    let zero_res: f64 = finish_scaled_norm(&world, [0; 6], 0.0, 4, |_| {
+        panic!("scaled sum must not run on zero scale")
+    });
+    assert_eq!(zero_res, 0.0);
+    assert_eq!(
+        take_wire_trace(),
+        [("MAX", "u32", 6, w), ("MAX", "f64", 1, w)]
+    );
+
+    let local_scale = if rank0 { 3.0 } else { 0.0 };
+    let scaled_res: f64 = finish_scaled_norm(&world, [0; 6], local_scale, 4, |g| {
+        if rank0 {
+            let r = 3.0 / g;
+            r * r
+        } else {
+            0.0
+        }
+    });
+    assert_eq!(scaled_res, 3.0);
+    assert_eq!(
+        take_wire_trace(),
+        [
+            ("MAX", "u32", 6, w),
+            ("MAX", "f64", 1, w),
+            ("SUM", "f64", 1, w),
+        ]
+    );
+
+    // 2. `l2_norm` and `norm_by` on a Cartesian communicator: wire calls and edges.
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let pencil = Pencil::<1, 1>::new(Arc::clone(&topology), [2 * size], [0]).unwrap();
+    let cart = topology.communicator().as_raw();
+    let c = Complex64::new;
+
+    let check_pair = |a: Complex64, b: Complex64, want_norm_calls: usize| {
+        let values = if rank0 {
+            vec![a, b]
+        } else {
+            vec![c(0.0, 0.0); 2]
+        };
+        let arr = PencilArray::from_vec(Arc::clone(&pencil), ExtraShape::scalar(), values).unwrap();
+        let view = arr.view();
+
+        take_wire_trace();
+        let r_l2 = l2_norm(&view).unwrap();
+        let t_l2 = take_wire_trace();
+        assert_eq!(t_l2.len(), 5 + want_norm_calls);
+        assert_eq!(t_l2[5], ("MAX", "u32", 6, cart));
+        if want_norm_calls >= 2 {
+            assert_eq!(t_l2[6], ("MAX", "f64", 1, cart));
+        }
+        if want_norm_calls == 3 {
+            assert_eq!(t_l2[7], ("SUM", "f64", 1, cart));
+        }
+
+        take_wire_trace();
+        let r_by = norm_by(&view, |&v| v).unwrap();
+        let t_by = take_wire_trace();
+        assert_eq!(t_by.len(), 5 + want_norm_calls);
+        assert_eq!(t_by[5], ("MAX", "u32", 6, cart));
+        if want_norm_calls >= 2 {
+            assert_eq!(t_by[6], ("MAX", "f64", 1, cart));
+        }
+        if want_norm_calls == 3 {
+            assert_eq!(t_by[7], ("SUM", "f64", 1, cart));
+        }
+        (r_l2, r_by)
+    };
+
+    let (a, b) = check_pair(c(3.0, 0.0), c(0.0, 4.0), 3);
+    assert_eq!(a, 5.0);
+    assert_eq!(b, 5.0);
+
+    let (a, b) = check_pair(c(0.0, -0.0), c(0.0, 0.0), 2);
+    assert_eq!(a, 0.0);
+    assert_eq!(b, 0.0);
+
+    let (a, b) = check_pair(c(f64::MAX, f64::MAX), c(1.0, 0.0), 2);
+    assert_eq!(a, f64::INFINITY);
+    assert_eq!(b, f64::INFINITY);
+
+    let (a, b) = check_pair(c(0.0, f64::NEG_INFINITY), c(1.0, 0.0), 2);
+    assert_eq!(a, f64::INFINITY);
+    assert_eq!(b, f64::INFINITY);
+
+    let (a, b) = check_pair(c(f64::NAN, 0.0), c(f64::INFINITY, 0.0), 1);
+    assert!(a.is_nan());
+    assert!(b.is_nan());
+
+    let (a, b) = check_pair(c(0.0, f64::NAN), c(f64::INFINITY, 0.0), 1);
+    assert!(a.is_nan());
+    assert!(b.is_nan());
+
+    let empty = PencilArray::from_vec(
+        Arc::clone(&pencil),
+        ExtraShape::new([0]).unwrap(),
+        Vec::<f64>::new(),
+    )
+    .unwrap();
+    take_wire_trace();
+    assert_eq!(norm_by(&empty.view(), |&v| v).unwrap(), 0.0);
+    assert_eq!(take_wire_trace().len(), 7);
+
+    // 3. Preflight mismatch stops before any norm collective or callback invocation.
+    if size > 1 {
+        let e1 = ExtraShape::new([1]).unwrap();
+        let e2 = ExtraShape::new([2]).unwrap();
+        let v1 = vec![1.0_f64; pencil.local_len()];
+        let v2 = vec![1.0_f64; 2 * pencil.local_len()];
+        let view_l2 = if rank0 {
+            PencilArrayView::new(&pencil, &e2, &v2).unwrap()
+        } else {
+            PencilArrayView::new(&pencil, &e1, &v1).unwrap()
+        };
+        take_wire_trace();
+        assert_eq!(
+            l2_norm(&view_l2),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(take_wire_trace().len(), 4);
+
+        let mut called = false;
+        assert_eq!(
+            norm_by(&view_l2, |&v| {
+                called = true;
+                v
+            }),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert!(
+            !called,
+            "norm_by callback must not run after preflight error"
+        );
+        assert_eq!(take_wire_trace().len(), 4);
+
+        // Header-length mismatch (0 vs 1 extra axis) stops at the 10-word header MAX.
+        let scalar = ExtraShape::scalar();
+        let view_hdr = if rank0 {
+            PencilArrayView::new(&pencil, &scalar, &v1).unwrap()
+        } else {
+            PencilArrayView::new(&pencil, &e1, &v1).unwrap()
+        };
+        take_wire_trace();
+        assert_eq!(
+            l2_norm(&view_hdr),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+        assert_eq!(
+            norm_by(&view_hdr, |&v| v),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+
+        // Same-length operation mismatches (`l2_norm` vs `global_sum`, `norm_by` vs `sum_by`) stop at header MAX.
+        let view_same = PencilArrayView::new(&pencil, &e1, &v1).unwrap();
+        take_wire_trace();
+        let res_op = if rank0 {
+            l2_norm(&view_same)
+        } else {
+            global_sum(&view_same)
+        };
+        assert_eq!(res_op, Err(CollectiveError::CollectiveDescriptorMismatch));
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+
+        let id = |v: &f64| *v;
+        take_wire_trace();
+        let res_op_by = if rank0 {
+            norm_by(&view_same, id)
+        } else {
+            sum_by(&view_same, id)
+        };
+        assert_eq!(
+            res_op_by,
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+    }
+}

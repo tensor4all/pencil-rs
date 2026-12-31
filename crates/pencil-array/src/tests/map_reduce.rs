@@ -234,3 +234,251 @@ fn map_reduce3_broadcasts_three_inputs() {
         Err(CollectiveError::CollectivePreconditionFailed)
     );
 }
+
+/// Direct protocol and wire-trace tests for `reserve_agreed_vec`, `prepare_map_reduce_fixed`
+/// (`map_reduce2` / `map_reduce3`), `prepare_map_reduce_many`, and `map_reduce_many`.
+#[test]
+#[ignore = "run in an isolated MPI test process"]
+fn reserve_agreed_vec_and_map_reduce_protocols() {
+    use crate::preflight::take_wire_trace;
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().unwrap();
+    let world = universe.world();
+    let rank0 = world.rank() == 0;
+    let w = world.as_raw();
+
+    // 1. `reserve_agreed_vec` directly on `world` before any topology setup.
+    take_wire_trace();
+    assert_eq!(reserve_agreed_vec(&world, 2, Some(7i64)), Ok(vec![7, 7]));
+    assert_eq!(take_wire_trace(), [("MIN", "i32", 1, w)]);
+
+    let len = if rank0 { usize::MAX } else { 2 };
+    let res = reserve_agreed_vec(&world, len, Some(0i64));
+    let want_err = if rank0 {
+        CollectiveError::AllocationFailed {
+            elements: usize::MAX,
+        }
+    } else {
+        CollectiveError::CollectivePreconditionFailed
+    };
+    assert_eq!(res, Err(want_err));
+    assert_eq!(take_wire_trace(), [("MIN", "i32", 1, w)]);
+
+    // 2. `map_reduce2`, `map_reduce3`, and `map_reduce_many` protocols on Cartesian comm.
+    let (pencil, other, size) = pencils(&world);
+    let comm = pencil.topology().communicator();
+    let cart = comm.as_raw();
+    let spatial = pencil.local_len();
+    let (e21, e13, e23, e2) = (extra(&[2, 1]), extra(&[1, 3]), extra(&[2, 3]), extra(&[2]));
+    let (a, b, c, flat) = (
+        storage(1, 2 * spatial),
+        storage(2, 3 * spatial),
+        storage(3, 6 * spatial),
+        storage(4, 2 * spatial),
+    );
+    let elsewhere = storage(5, 3 * other.local_len());
+    let view = |e, s| PencilArrayView::new(&pencil, e, s).unwrap();
+    let elsewhere_view = PencilArrayView::new(&other, &e13, &elsewhere).unwrap();
+
+    // `map_reduce3` (`prepareFixed`, `common = true`): success emits header, descriptor, 5 gates, allgather.
+    take_wire_trace();
+    let res3 = map_reduce3(
+        comm,
+        &view(&e21, &a),
+        &view(&e13, &b),
+        &view(&e23, &c),
+        0,
+        |x, y, z| *x + *y + *z,
+        reduce,
+    );
+    assert!(res3.is_ok());
+    let trace3 = take_wire_trace();
+    assert_eq!(trace3[0], ("MAX", "u64", 10, cart));
+    assert_eq!(trace3[1], ("MIN", "i32", 1, cart));
+    assert_eq!(trace3[2].0, "MIN");
+    assert_eq!(trace3[2].1, "u32");
+    assert_eq!(trace3[2].3, cart);
+    assert_eq!(trace3[3].0, "MAX");
+    assert_eq!(trace3[3].1, "u32");
+    assert_eq!(trace3[3].2, trace3[2].2);
+    assert_eq!(trace3[3].3, cart);
+    assert_eq!(
+        &trace3[4..],
+        &[
+            ("MIN", "i32", 1, cart),
+            ("MIN", "i32", 1, cart),
+            ("MIN", "i32", 1, cart),
+            ("MIN", "i32", 1, cart),
+            ("MIN", "i32", 1, cart),
+            ("ALLGATHER", "i64", size, cart),
+        ]
+    );
+
+    // `map_reduce3` descriptor mismatch stops before shape/alignment/stride/count/partials/allgather.
+    if size > 1 {
+        take_wire_trace();
+        assert_eq!(
+            map_reduce3(
+                comm,
+                &view(&e21, &a),
+                &view(&e13, &b),
+                &view(&e23, &c),
+                i64::from(rank0),
+                |x, y, z| *x + *y + *z,
+                reduce,
+            ),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        let bad3 = take_wire_trace();
+        assert_eq!(bad3.len(), 4);
+        assert_eq!(bad3[0], ("MAX", "u64", 10, cart));
+        assert_eq!(bad3[1], ("MIN", "i32", 1, cart));
+    }
+
+    // `map_reduce3` alignment failure stops after alignment gate (before strides/counts/partials/allgather).
+    take_wire_trace();
+    assert_eq!(
+        map_reduce3(
+            comm,
+            &view(&e21, &a),
+            &elsewhere_view,
+            &view(&e23, &c),
+            0,
+            |x, y, z| *x + *y + *z,
+            reduce,
+        ),
+        Err(CollectiveError::CollectivePreconditionFailed)
+    );
+    let align_trace = take_wire_trace();
+    assert_eq!(align_trace.len(), 6);
+
+    // `map_reduce2` (`prepareFixed`, `common = false`): success + allgather.
+    take_wire_trace();
+    assert!(map_reduce2(&view(&e21, &a), &view(&e13, &b), 0, |x, y| *x + *y, reduce,).is_ok());
+    let trace2 = take_wire_trace();
+    assert_eq!(trace2.last(), Some(&("ALLGATHER", "i64", size, cart)));
+
+    // `map_reduce_many` (`prepareMany` + `mapReduce`): verifies 4-word u64 MAX, ALLGATHER, and exact fold.
+    let ordered = [view(&e21, &a), view(&e13, &b)];
+    let mut visits = Vec::new();
+    for j in 0..3 {
+        for i in 0..2 {
+            for s in 0..spatial {
+                visits.push(a[i * spatial + s] + b[j * spatial + s]);
+            }
+        }
+    }
+    let expected_many = expected(size, visits.into_iter());
+    take_wire_trace();
+    assert_eq!(
+        map_reduce_many(comm, &ordered, 0, |xs| *xs[0] + *xs[1], reduce).unwrap(),
+        expected_many
+    );
+    let trace_many = take_wire_trace();
+    assert_eq!(trace_many[0], ("MAX", "u64", 10, cart));
+    assert_eq!(trace_many[1], ("MAX", "u64", 4, cart));
+    assert_eq!(trace_many[2], ("MIN", "i32", 1, cart));
+    assert_eq!(trace_many[3].0, "MIN");
+    assert_eq!(trace_many[3].1, "u32");
+    assert_eq!(trace_many[4].0, "MAX");
+    assert_eq!(trace_many[4].1, "u32");
+    assert_eq!(trace_many[4].2, trace_many[3].2);
+    assert_eq!(
+        &trace_many[5..],
+        &[
+            ("MIN", "i32", 1, cart),
+            ("MIN", "i32", 1, cart),
+            ("ALLGATHER", "i64", size, cart),
+        ]
+    );
+
+    // `prepareMany` empty input on all ranks fails at 4-word MAX (LocalFailed).
+    take_wire_trace();
+    let empty_inputs: [PencilArrayView<'_, i64, 1, 1>; 0] = [];
+    assert_eq!(
+        map_reduce_many(comm, &empty_inputs, 0, |_| 0, reduce),
+        Err(CollectiveError::CollectivePreconditionFailed)
+    );
+    assert_eq!(
+        take_wire_trace(),
+        [("MAX", "u64", 10, cart), ("MAX", "u64", 4, cart)]
+    );
+
+    if size > 1 {
+        // `prepareMany`: rank 0 fails local shape broadcast while peers pass (LocalFailed vs PeerFailed).
+        let tall = storage(6, 3 * spatial);
+        let e31 = extra(&[3, 1]);
+        let bad_local = [view(&e21, &a), view(&e31, &tall)];
+        take_wire_trace();
+        assert_eq!(
+            map_reduce_many(
+                comm,
+                if rank0 { &bad_local } else { &ordered },
+                0,
+                |xs| *xs[0] + *xs[1],
+                reduce,
+            ),
+            Err(CollectiveError::CollectivePreconditionFailed)
+        );
+        assert_eq!(
+            take_wire_trace(),
+            [("MAX", "u64", 10, cart), ("MAX", "u64", 4, cart)]
+        );
+
+        // `prepareMany`: both ranks succeed locally with different descriptor lengths -> LengthMismatch.
+        let short_inputs = [view(&e2, &flat), view(&e2, &flat)];
+        take_wire_trace();
+        assert_eq!(
+            map_reduce_many(
+                comm,
+                if rank0 { &short_inputs } else { &ordered },
+                0,
+                |xs| *xs[0] + *xs[1],
+                reduce,
+            ),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(
+            take_wire_trace(),
+            [("MAX", "u64", 10, cart), ("MAX", "u64", 4, cart)]
+        );
+
+        // `prepareMany`: header mismatch (different input count) stops after 10-word MAX.
+        let single = [view(&e21, &a)];
+        take_wire_trace();
+        assert_eq!(
+            map_reduce_many(
+                comm,
+                if rank0 { &single } else { &ordered },
+                0,
+                |xs| *xs[0],
+                reduce,
+            ),
+            Err(CollectiveError::CollectiveDescriptorMismatch)
+        );
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+
+        // `map_reduce3`: same descriptor length with mismatched spatial rank N (2 vs 1) stops at header MAX.
+        let pencil2 = Pencil::<2, 1>::new(Arc::clone(pencil.topology()), [size, 2], [0]).unwrap();
+        let s2 = storage(7, pencil2.local_len());
+        let scalar = ExtraShape::scalar();
+        let v2 = PencilArrayView::new(&pencil2, &scalar, &s2).unwrap();
+        take_wire_trace();
+        let res_n = if rank0 {
+            map_reduce3(comm, &v2, &v2, &v2, 0, |x, y, z| *x + *y + *z, reduce)
+        } else {
+            map_reduce3(
+                comm,
+                &view(&e23, &c),
+                &view(&e23, &c),
+                &view(&e23, &c),
+                0,
+                |x, y, z| *x + *y + *z,
+                reduce,
+            )
+        };
+        assert_eq!(res_n, Err(CollectiveError::CollectiveDescriptorMismatch));
+        assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
+    }
+}

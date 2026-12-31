@@ -293,3 +293,67 @@ pub fn descriptor_total(neutral_bytes: usize, lengths: &[usize]) -> Option<usize
 pub fn global_count(extra_count: usize, global_len: usize) -> Option<usize> {
     extra_count.checked_mul(global_len)
 }
+
+/// True when `left` and `right` have the same length and equal `i32` lanes.
+#[inline]
+pub fn slices_equal_i32(left: &[i32], right: &[i32]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// True when `left` and `right` have the same length and equal `u32` lanes.
+#[inline]
+pub fn slices_equal_u32(left: &[u32], right: &[u32]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u32;
+    let mut i = 0;
+    while i < left.len() {
+        diff |= left[i] ^ right[i];
+        i += 1;
+    }
+    diff == 0
+}
+
+/// How `prepare_map_reduce_many` resolves its four-word `[ok, expected]` MAX reduction.
+pub enum ManyLengthOutcome {
+    Proceed,
+    LocalFailed,
+    PeerFailed,
+    LengthMismatch,
+}
+
+/// The `[ok, expected]` pair a rank sends to `prepare_map_reduce_many`'s four-word MAX.
+#[inline]
+pub fn many_length_words(expected: Option<usize>) -> [u64; 2] {
+    match expected {
+        Some(len) => [1, len as u64],
+        None => [0, 0],
+    }
+}
+
+/// Decides `prepare_map_reduce_many`'s combined success and descriptor-length reduction.
+#[inline]
+pub fn many_length_outcome(local_ok: bool, min: [u64; 2], max: [u64; 2]) -> ManyLengthOutcome {
+    if min[0] == 0 {
+        if local_ok {
+            ManyLengthOutcome::PeerFailed
+        } else {
+            ManyLengthOutcome::LocalFailed
+        }
+    } else if min[1] != max[1] {
+        ManyLengthOutcome::LengthMismatch
+    } else {
+        ManyLengthOutcome::Proceed
+    }
+}

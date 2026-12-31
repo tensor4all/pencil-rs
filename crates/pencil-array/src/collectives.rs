@@ -13,6 +13,7 @@
 use std::{
     any::{type_name, type_name_of_val},
     mem::{align_of, size_of},
+    slice,
 };
 
 use mpi::{
@@ -33,8 +34,11 @@ use crate::{
     checked::{checked_product, try_reserve_vec},
     error::ArrayError,
     layout_kernel::{self, LayoutKernelError},
-    preflight::{agree_header, agree_preflight, expand_for_max, split_min_max},
-    preflight_kernel, scalar_kernel,
+    preflight::{
+        agree_header, agree_preflight, all_gather, all_reduce, expand_for_max, split_min_max,
+    },
+    preflight_kernel::{self, ManyLengthOutcome},
+    scalar_kernel,
     transpose::collective_valid,
 };
 
@@ -1638,22 +1642,23 @@ where
         ))
     })();
     let expected = prepared.as_ref().ok().map(|p| p.1);
-    let local = [
-        u64::from(expected.is_some()),
-        expected.and_then(|v| u64::try_from(v).ok()).unwrap_or(0),
-    ];
+    let local = preflight_kernel::many_length_words(expected);
     let (mut paired, mut reduced) = ([0u64; 4], [0u64; 4]);
     expand_for_max(&local, &mut paired);
-    c.all_reduce_into(&paired[..], &mut reduced[..], SystemOperation::max());
+    all_reduce(c, &paired[..], &mut reduced[..], SystemOperation::max());
     let (mut min, mut max) = ([0u64; 2], [0u64; 2]);
     split_min_max(&reduced, &mut min, &mut max);
-    if min[0] == 0 {
-        return Err(prepared
-            .err()
-            .unwrap_or(CollectiveError::CollectivePreconditionFailed));
-    }
-    if min[1] != max[1] {
-        return Err(CollectiveError::CollectiveDescriptorMismatch);
+    match preflight_kernel::many_length_outcome(expected.is_some(), min, max) {
+        ManyLengthOutcome::Proceed => {}
+        ManyLengthOutcome::LocalFailed => {
+            return Err(prepared.expect_err("local preparation failed"));
+        }
+        ManyLengthOutcome::PeerFailed => {
+            return Err(CollectiveError::CollectivePreconditionFailed);
+        }
+        ManyLengthOutcome::LengthMismatch => {
+            return Err(CollectiveError::CollectiveDescriptorMismatch);
+        }
     }
     let (
         descriptor,
@@ -1816,7 +1821,7 @@ where
     R: FnMut(T, T) -> T,
     C: CommunicatorCollectives,
 {
-    communicator.all_gather_into(&local, &mut partials[..]);
+    all_gather(communicator, &local, &mut partials[..]);
     partials.into_iter().fold(neutral, reduce)
 }
 
@@ -2059,7 +2064,12 @@ fn finish_scaled_norm<R: NormOutput, C: CommunicatorCollectives>(
         return R::from_f64(f64::NAN);
     }
     let mut global_scale = 0.0_f64;
-    communicator.all_reduce_into(&local_scale, &mut global_scale, SystemOperation::max());
+    all_reduce(
+        communicator,
+        slice::from_ref(&local_scale),
+        slice::from_mut(&mut global_scale),
+        SystemOperation::max(),
+    );
     match array_control_kernel::norm_edge(
         flags,
         global_scale.is_infinite(),
@@ -2070,10 +2080,12 @@ fn finish_scaled_norm<R: NormOutput, C: CommunicatorCollectives>(
         NormEdgeOutcome::Zero => return R::from_f64(0.0),
         NormEdgeOutcome::Scaled => {}
     }
+    let local_ssq = local_scaled(global_scale);
     let mut global_ssq = 0.0_f64;
-    communicator.all_reduce_into(
-        &local_scaled(global_scale),
-        &mut global_ssq,
+    all_reduce(
+        communicator,
+        slice::from_ref(&local_ssq),
+        slice::from_mut(&mut global_ssq),
         SystemOperation::sum(),
     );
     R::from_f64(global_scale * global_ssq.sqrt())
@@ -2182,9 +2194,9 @@ fn collective_descriptor<C: CommunicatorCollectives>(
         buffers.ok_or(CollectiveError::PreparationFailed),
         CollectiveError::PreparationFailed,
     )?;
-    communicator.all_reduce_into(&words, &mut minimum, SystemOperation::min());
-    communicator.all_reduce_into(&words, &mut maximum, SystemOperation::max());
-    (minimum == maximum)
+    all_reduce(communicator, &words, &mut minimum, SystemOperation::min());
+    all_reduce(communicator, &words, &mut maximum, SystemOperation::max());
+    preflight_kernel::slices_equal_u32(&minimum, &maximum)
         .then_some(words)
         .ok_or(CollectiveError::CollectiveDescriptorMismatch)
 }
@@ -2215,7 +2227,12 @@ where
 
 fn collective_flags<C: CommunicatorCollectives>(communicator: &C, local: [u32; 6]) -> [u32; 6] {
     let mut global = [0u32; 6];
-    communicator.all_reduce_into(&local[..], &mut global[..], SystemOperation::max());
+    all_reduce(
+        communicator,
+        &local[..],
+        &mut global[..],
+        SystemOperation::max(),
+    );
     global
 }
 

@@ -38,8 +38,13 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   allreduceMin_lanes : ∀ (n : ℕ) (send : Fin k → List ℤ), (∀ s, (send s).length = n) →
     ∀ r, allreduceMin send r =
       List.ofFn fun i : Fin n => univ.inf' univ_nonempty fun s => (send s).getD i 0
+  /-- `MPI_Allgather`: every rank receives each rank's value in rank order. -/
+  allgather : ∀ {α : Type}, (Fin k → α) → Fin k → List α
+  /-- Every rank receives `List.ofFn send`. -/
+  allgather_eq : ∀ {α : Type} (send : Fin k → α) (r : Fin k),
+    allgather send r = List.ofFn send
 
-/-- The hypotheses are consistent: the lane-wise reductions satisfy them. -/
+/-- The hypotheses are consistent: the lane-wise reductions and `List.ofFn` satisfy them. -/
 example (k : ℕ) [NeZero k] : PencilSpec.Algorithm.MpiSemantics k where
   allreduceMax send _ := List.ofFn fun i : Fin (send 0).length =>
     univ.sup' univ_nonempty fun s => (send s).getD i 0
@@ -47,5 +52,7 @@ example (k : ℕ) [NeZero k] : PencilSpec.Algorithm.MpiSemantics k where
     univ.inf' univ_nonempty fun s => (send s).getD i 0
   allreduceMax_lanes n send h _ := by obtain rfl := h 0; rfl
   allreduceMin_lanes n send h _ := by obtain rfl := h 0; rfl
+  allgather send _ := List.ofFn send
+  allgather_eq _ _ := rfl
 
 end PencilSpec.Algorithm.MpiSemantics
