@@ -1031,3 +1031,50 @@ pub fn fold_len(dims: [usize; 3]) -> Result<usize, RouteKernelError> {
         None => Err(RouteKernelError::PreparationFailed),
     }
 }
+
+/// The kind discriminant (`tenferro_fft::R2rKind as usize`) a stage runs in a direction: the
+/// inverse swaps DCT-II with DCT-III and DST-II with DST-III (`R2rKind::inverse_kind`); every
+/// other kind is its own inverse.
+pub fn effective_kind(inverse: bool, kind: usize) -> usize {
+    if !inverse {
+        return kind;
+    }
+    match kind {
+        1 => 2,
+        2 => 1,
+        5 => 6,
+        6 => 5,
+        _ => kind,
+    }
+}
+
+/// Whether a stage accepts its line: `logical` is `None` for a Hartley stage, which has no length
+/// condition, and otherwise the R2R kind's checked logical DFT length of the line.
+pub fn op_accepts(logical: Option<Option<usize>>) -> bool {
+    match logical {
+        Some(len) => len.is_some(),
+        None => true,
+    }
+}
+
+/// The length loop of a warm-up over its stages in route order: the first stage whose line is
+/// rejected (`InvalidShape`) or whose fold length overflows (`PreparationFailed`) fails, in that
+/// order; otherwise the largest fold length. Requires `logical.len() == dims.len()`.
+pub fn stage_lengths(
+    logical: &[Option<Option<usize>>],
+    dims: &[[usize; 3]],
+) -> Result<usize, RouteKernelError> {
+    let mut required = 0usize;
+    let mut index = 0usize;
+    while index < dims.len() {
+        if !op_accepts(logical[index]) {
+            return Err(RouteKernelError::InvalidShape);
+        }
+        let len = fold_len(dims[index])?;
+        if len > required {
+            required = len;
+        }
+        index += 1;
+    }
+    Ok(required)
+}

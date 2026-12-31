@@ -85,7 +85,7 @@ lemma resolveAxesNoShape_ok {axes : List ℤ} {shape : Option (List ℕ)} {l : L
 def Request.plan (q : Request N) (nd : q.listed.Nodup) (ne : q.listed ≠ []) (extra : List ℕ) :
     Plan N := ⟨q.full, q.listed, nd, ne, q.transform, extra⟩
 
-/-- **An accepted request is valid**, once the R2R length check of `R2rStages::prepare` passed. -/
+/-- **An accepted request is valid**, once the R2R length check of `build_core` (`check_stage_lengths`) passed. -/
 theorem resolveRequest_valid (global : Coord N) (axes : List ℤ) (shape : Option (List ℕ))
     (family : Family) (extra : List ℕ) (q : Request N) (pos : ∀ a, 0 < global a)
     (ok : resolveRequest global axes shape family = .ok q) (ne : q.listed ≠ [])

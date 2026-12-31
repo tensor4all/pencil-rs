@@ -3,7 +3,9 @@ use std::sync::Arc;
 use mpi::datatype::Equivalence;
 use pencil_array::{ExtraShape, Pencil};
 use tenferro_cpu::CpuEngine;
-use tenferro_fft::{DhtOptions, DhtnOptions, R2rKind, R2rNorm, R2rOptions, R2rnOptions};
+use tenferro_fft::{
+    DhtOptions, DhtnOptions, FftExecutor, R2rKind, R2rNorm, R2rOptions, R2rnOptions,
+};
 use tenferro_tensor::{Dest, TensorScalar, TypedTensorView, TypedTensorViewMut, TypedTensorWrite};
 
 use super::same_type::StageBuffers;
@@ -20,11 +22,42 @@ pub(super) enum R2rOp {
     Dht,
 }
 
+/// The kinds by discriminant: `R2R_KINDS[kind as usize] == kind`.
+const R2R_KINDS: [R2rKind; 8] = [
+    R2rKind::DctI,
+    R2rKind::DctII,
+    R2rKind::DctIII,
+    R2rKind::DctIV,
+    R2rKind::DstI,
+    R2rKind::DstII,
+    R2rKind::DstIII,
+    R2rKind::DstIV,
+];
+
 impl R2rOp {
+    // Inlined into the stage loop, this dispatch made dhtn on finite 32^3 input about 6%
+    // slower than before the kernel existed; kept out of line it runs at base speed.
+    #[inline(never)]
     fn for_direction(self, direction: RunDirection) -> Self {
-        match (self, direction) {
-            (Self::R2r(kind), RunDirection::Inverse) => Self::R2r(kind.inverse_kind()),
-            _ => self,
+        match self {
+            // The kernel maps a discriminant below 8 to one below 8, so the mask changes no
+            // index; it only drops the bounds-check panic.
+            Self::R2r(kind) => Self::R2r(
+                R2R_KINDS[route_kernel::effective_kind(
+                    direction == RunDirection::Inverse,
+                    kind as usize,
+                ) & 7],
+            ),
+            Self::Dht => self,
+        }
+    }
+
+    /// The line length condition of this stage (`Request::logical_len`): the kind's checked
+    /// logical DFT length of the fold's line, or `None` for the Hartley transform.
+    pub(super) fn logical_len(self, fold: Fold) -> Option<Option<usize>> {
+        match self {
+            Self::R2r(kind) => Some(R2rKind::checked_logical_dft_len(kind, fold.dims[1])),
+            Self::Dht => None,
         }
     }
 
@@ -59,15 +92,19 @@ impl R2rOp {
             Self::R2r(kind) => {
                 let opts = R2rOptions::default().axis(1).kind(kind).norm(norm);
                 match src {
-                    Some(s) => fft.r2r_into(&s, &opts, engine, Dest::overwrite(write)),
-                    None => fft.r2r_in_place(write, &opts, engine),
+                    Some(s) => {
+                        FftExecutor::r2r_into(fft, &s, &opts, engine, Dest::overwrite(write))
+                    }
+                    None => FftExecutor::r2r_in_place(fft, write, &opts, engine),
                 }
             }
             Self::Dht => {
                 let opts = DhtOptions::default().axis(1).norm(norm);
                 match src {
-                    Some(s) => fft.dht_into(&s, &opts, engine, Dest::overwrite(write)),
-                    None => fft.dht_in_place(write, &opts, engine),
+                    Some(s) => {
+                        FftExecutor::dht_into(fft, &s, &opts, engine, Dest::overwrite(write))
+                    }
+                    None => FftExecutor::dht_in_place(fft, write, &opts, engine),
                 }
             }
         }
@@ -81,22 +118,19 @@ pub(super) struct R2rStages {
 }
 
 impl R2rStages {
+    /// Warms `stages` with a buffer of `required` elements, the largest fold length that
+    /// `build_core` checked (`check_stage_lengths`).
     pub(super) fn prepare<T: R2rScalar + TensorScalar>(
         exec: &mut LocalExec<'_>,
         stages: impl Iterator<Item = (Fold, R2rOp)> + Clone,
         norm: R2rNorm,
+        required: usize,
     ) -> Result<Self, MpiFftError> {
         let buffer = warm_stages(
             stages.clone(),
             T::zero(),
             true,
-            |&(fold, op)| {
-                if let R2rOp::R2r(kind) = op {
-                    kind.checked_logical_dft_len(fold.dims[1])
-                        .ok_or(MpiFftError::InvalidShape)?;
-                }
-                Ok(())
-            },
+            required,
             |&(fold, _)| fold,
             |_, &(fold, op), direction, buf| {
                 op.for_direction(direction)
@@ -263,7 +297,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
                 complex: T::IS_COMPLEX,
             })
         },
-        |request, parts, stages, _, exec| {
+        |request, parts, stages, _, required, exec| {
             let Request::RealSame { axes, norm, .. } = request else {
                 unreachable!("a real-to-real or Hartley constructor resolves its own family");
             };
@@ -273,7 +307,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
                     axes[route.axis].expect("the route contains only selected axes"),
                 )
             });
-            R2rStages::prepare::<T>(exec, operations, *norm)
+            R2rStages::prepare::<T>(exec, operations, *norm, required)
         },
     )?;
     Ok(

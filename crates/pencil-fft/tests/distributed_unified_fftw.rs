@@ -753,7 +753,7 @@ fn real_same_alloc<T: RealSameValue>(
 
 fn real_same_cases(world: &SimpleCommunicator) {
     use FftwPlanning::{Estimate, Measure};
-    use R2rKind::{DctII, DctIV, DstII, DstIII};
+    use R2rKind::{DctI, DctII, DctIV, DstI, DstII, DstIII, DstIV};
     use R2rNorm::{Inverse, None as Unnorm};
     use RealSame::{Dht, R2r};
     let (leading, strided) = (DistributedLayout::default(), strided_layout());
@@ -800,6 +800,24 @@ fn real_same_cases(world: &SimpleCommunicator) {
             columns,
             &tail,
             case(R2r(DstIII), &[1], Inverse, strided, Estimate),
+        ),
+        (
+            "DCT-I",
+            rows,
+            &scalar,
+            case(R2r(DctI), &[1], Unnorm, leading, Estimate),
+        ),
+        (
+            "strided DST-I tail",
+            columns,
+            &tail,
+            case(R2r(DstI), &[0], Inverse, strided, Estimate),
+        ),
+        (
+            "DST-IV",
+            rows,
+            &scalar,
+            case(R2r(DstIV), &[0], Unnorm, leading, Measure),
         ),
     ] {
         real_same_parity::<f64>(world, shape, extra, spec, label);

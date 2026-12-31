@@ -274,7 +274,8 @@ noncomputable def r2rError (full : Coord N) (axes : List (Fin N)) (shape : Optio
     (kinds : List R2rKind) : Option Error := by
   classical exact r2rErrorBody% axes shape kinds (fun pair => pair.2.ValidLen (full pair.1))
 
-/-- `R2rStages::prepare` also rejects a logical DFT length that does not fit `usize`. -/
+/-- The length check of `build_core` (`check_stage_lengths`) also rejects a logical DFT length that
+does not fit `usize`. -/
 noncomputable def r2rErrorBounded (usizeMax : ℕ) (full : Coord N) (axes : List (Fin N))
     (shape : Option (List ℕ)) (kinds : List R2rKind) : Option Error := by
   classical exact r2rErrorBody% axes shape kinds (fun pair =>

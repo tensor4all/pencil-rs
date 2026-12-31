@@ -43,7 +43,7 @@ def dhtRequestValidate (N : ℕ) (rawAxes : List ℤ) (shape : Option (List ℕ)
     | none => .error .invalidAxes
     | some listed => .ok fun a => decide (a ∈ listed)
 
-/-! ## Stage 2: `R2rStages::prepare` -/
+/-! ## Stage 2: the length loop of `build_core`'s local preparation -/
 
 /-- `R2rKind::checked_logical_dft_len` (`tenferro-fft@094f1b9b`, `spec.rs:136-162`). -/
 def checkedLogicalDftLen (usizeMax : ℕ) : R2rKind → ℕ → Option ℕ
@@ -83,7 +83,7 @@ def checkedFoldLen (usizeMax : ℕ) (d : ℕ × ℕ × ℕ) : Option ℕ :=
   if d.1 * d.2.1 ≤ usizeMax ∧ d.1 * d.2.1 * d.2.2 ≤ usizeMax then some (d.1 * d.2.1 * d.2.2)
   else none
 
-/-- The first failure of the length loop of `R2rStages::prepare`. -/
+/-- The first failure of the length loop (`check_stage_lengths`). -/
 inductive PrepareFailure where
   /-- `checked_logical_dft_len` rejects a line: `MpiFftError::InvalidShape`. -/
   | invalidShape
@@ -104,7 +104,7 @@ def opAccepts (usizeMax : ℕ) (op : Option R2rKind) (n : ℕ) : Bool :=
   | some k => (checkedLogicalDftLen usizeMax k n).isSome
   | none => true
 
-/-- The length loop of `R2rStages::prepare` over `(fold dims, operation)` in route order. -/
+/-- The length loop (`check_stage_lengths`) over `(fold dims, operation)` in route order. -/
 def r2rPrepareValidate (usizeMax : ℕ) :
     List ((ℕ × ℕ × ℕ) × Option R2rKind) → Option PrepareFailure
   | [] => none
