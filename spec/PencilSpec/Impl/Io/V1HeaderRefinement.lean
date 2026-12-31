@@ -242,7 +242,7 @@ theorem lengthOk_final (pfx : Array Std.U8 96#usize) (size : ℕ)
   · obtain ⟨fields', b, read', hb, hlenOk⟩ :=
       lengthOk_expected_final pfx size global extra grid perm catalog
     rw [read, ok.injEq] at read'
-    subst read' 
+    subst read'
     simp only [Bool.and_eq_true, decide_eq_true_eq] at h
     obtain ⟨len, hl, -, hiff⟩ := hlenOk (by
       rw [v1_ranks_valid_spec, ok.injEq] at hb; rw [← hb]; simpa using h.2)
@@ -390,6 +390,14 @@ theorem v1_arrays_check_eq (s g p : Bool) (e : Option Std.U64) (w b : Std.U64) :
       · have hn : ¬ (el.val * w.val ≤ wordMax ∧ el.val * w.val = b.val) := by omega
         simp [hn, hbe]
 
+/-- `validate_arrays` computes each verdict only once the preceding ones passed: the kernel
+rejects before it reads a later one. -/
+theorem v1_arrays_check_short (s g p : Bool) (e : Option Std.U64) (w b : Std.U64) :
+    v1_arrays_check s (s && g) (s && g && p) (if (s && g && p) then e else none) w b =
+      v1_arrays_check s g p e w b := by
+  rw [v1_arrays_check_eq, v1_arrays_check_eq]
+  cases s <;> cases g <;> cases p <;> rfl
+
 /-- `Result::is_ok`, which `validate_arrays` applies to the `check_writer_grid` result. -/
 def isOk {ε : Type} : core.result.Result Unit ε → Bool
   | .Ok () => true
@@ -407,16 +415,17 @@ structure HeaderOf (f : V1File) (global extra grid perm : Slice Std.U64) (width 
   payload : f.payloadBytes = payload.val
 
 /-- `Header::validate_arrays`: the `valid_shape`, `check_writer_grid` (accepted when `Ok`) and
-`is_permutation` verdicts of the stored arrays and the zero-first count of `global ++ extra`,
-passed to `v1_arrays_check` with the stored width and payload size, accept exactly when
-`V1File.arraysOk` holds. -/
+`is_permutation` verdicts of the stored arrays and the zero-first count of `global ++ extra`, each
+computed only once the preceding ones passed (`false`, or `None` for the count, otherwise), passed
+to `v1_arrays_check` with the stored width and payload size, accept exactly when `V1File.arraysOk`
+holds. -/
 theorem arraysOk_final (f : V1File) (global extra grid perm : Slice Std.U64) (width : Std.Usize)
     (payload : Std.U64) (h : HeaderOf f global extra grid perm width payload) :
     ∃ s g p e d, FormatKernel.valid_shape global = ok s ∧
       SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
       FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
       FormatKernel.element_count_u64_two global extra = ok e ∧
-      v1_arrays_check s (isOk g) p e
+      v1_arrays_check s (s && isOk g) (s && isOk g && p) (if (s && isOk g && p) then e else none)
         (UScalar.cast .U64 width) payload = ok d ∧
       (d = .Ok () ↔ f.arraysOk = true) := by
   obtain ⟨s, hs⟩ : ∃ s, FormatKernel.valid_shape global = ok s := by
@@ -427,7 +436,7 @@ theorem arraysOk_final (f : V1File) (global extra grid perm : Slice Std.U64) (wi
     SchemaKernelRefinement.check_writer_grid_refines_both_backends grid (Slice.len global)
   obtain ⟨-, e, he, hev, -⟩ := FormatKernelRefinement.element_count_u64_two_refines_spec global extra
   refine ⟨s, g, _, e, _, hs, hg, FormatKernelRefinement.is_permutation_refines_spec perm _, he,
-    v1_arrays_check_eq _ _ _ _ _ _, ?_⟩
+    (v1_arrays_check_short _ _ _ _ _ _).trans (v1_arrays_check_eq _ _ _ _ _ _), ?_⟩
   have hshape : s = (!f.global.isEmpty && (elementCountImpl wordMax f.global).isSome) := by
     have hz := elementCountImpl_refines_spec (cap := U64.max) u64_max_pos (global.val.map (·.val))
     unfold ZeroFirstCheckedProductSpec at hz
@@ -531,10 +540,28 @@ theorem v1_view_check_eq (sr r : Std.Usize) (sc c : Std.U64) (sw w : Std.Usize) 
       · rw [ite_taken hbe, ite_taken (c := el.val * w.val = b.val) (by omega)]
       · rw [ite_not_taken hbe, ite_not_taken (c := el.val * w.val = b.val) (by omega)]
 
+/-- `matches_view`'s first test, which it also uses to skip the later verdicts. -/
+def viewHead (sr r : Std.Usize) (sc c : Std.U64) (sw w : Std.Usize) : Bool :=
+  decide (sr.val = r.val ∧ sc.val = c.val ∧ sw.val = w.val)
+
+/-- `matches_view` computes each verdict only once the preceding checks passed. -/
+theorem v1_view_check_short (sr r : Std.Usize) (sc c : Std.U64) (sw w : Std.Usize) (es gs : Bool)
+    (e : Option Std.U64) (b : Std.U64) :
+    v1_view_check sr r sc c sw w (viewHead sr r sc c sw w && es)
+        (viewHead sr r sc c sw w && es && gs)
+        (if (viewHead sr r sc c sw w && es && gs) then e else none) b =
+      v1_view_check sr r sc c sw w es gs e b := by
+  rw [v1_view_check_eq, v1_view_check_eq]
+  unfold viewHead
+  by_cases h : sr.val = r.val ∧ sc.val = c.val ∧ sw.val = w.val
+  · rw [decide_eq_true h]; cases es <;> cases gs <;> simp [h]
+  · rw [decide_eq_false h]; simp [h]
+
 /-- `Header::matches_view` after `validate_arrays` accepted the header (the only call, in
 `read_mpi_inner`'s `and_then` chain, so `V1File.arraysOk` holds by `arraysOk_final`): the
 spatial rank, type code and width, then the `same_extents` verdicts of the extra and global
-shapes, passed to `v1_view_check` with the zero-first count of the stored `global ++ extra`,
+shapes, each computed only once the preceding checks passed, passed to `v1_view_check` with the
+zero-first count of the stored `global ++ extra`,
 accept exactly when `V1File.matchesView` holds; a rejection is one of the three
 `MetadataMismatch` fields, never the payload size or `SizeLimit`. -/
 theorem matchesView_final (f : V1File) (global extra grid perm : Slice Std.U64)
@@ -545,15 +572,19 @@ theorem matchesView_final (f : V1File) (global extra grid perm : Slice Std.U64)
     ∃ es gs e d, SchemaKernel.same_extents extra vextra = ok es ∧
       SchemaKernel.same_extents global vglobal = ok gs ∧
       FormatKernel.element_count_u64_two global extra = ok e ∧
-      v1_view_check (Slice.len global) (Slice.len vglobal) code vcode width vwidth es gs e payload =
-        ok d ∧
+      v1_view_check (Slice.len global) (Slice.len vglobal) code vcode width vwidth
+        (viewHead (Slice.len global) (Slice.len vglobal) code vcode width vwidth && es)
+        (viewHead (Slice.len global) (Slice.len vglobal) code vcode width vwidth && es && gs)
+        (if (viewHead (Slice.len global) (Slice.len vglobal) code vcode width vwidth && es && gs)
+          then e else none) payload = ok d ∧
       (d = .Ok () ↔ f.matchesView ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val,
         vwidth.val⟩ = true) ∧
       (d = .Ok () ∨ d = .Err .TypeOrRank ∨ d = .Err .ExtraShape ∨ d = .Err .GlobalShape) := by
   obtain ⟨hes, -⟩ := SchemaKernelRefinement.same_extents_iff extra vextra
   obtain ⟨hgs, -⟩ := SchemaKernelRefinement.same_extents_iff global vglobal
   obtain ⟨-, e, he, hev, -⟩ := FormatKernelRefinement.element_count_u64_two_refines_spec global extra
-  refine ⟨_, _, e, _, hes, hgs, he, v1_view_check_eq _ _ _ _ _ _ _ _ _ _, ?_⟩
+  refine ⟨_, _, e, _, hes, hgs, he,
+    (v1_view_check_short _ _ _ _ _ _ _ _ _ _).trans (v1_view_check_eq _ _ _ _ _ _ _ _ _ _), ?_⟩
   -- the payload part of `arraysOk`
   have hpay : ∃ count, elementCountImpl wordMax (f.global ++ f.extra) = some count ∧
       count * f.width ≤ wordMax ∧ count * f.width = f.payloadBytes := by
@@ -685,22 +716,29 @@ theorem arrays_check_not_retired (s g p : Bool) (e : Option Std.U64) (w b : Std.
     | none => simp
     | some el => simp only; split_ifs <;> simp
 
-/-- `read_mpi_inner` from the agreed file size to the payload, given the bytes that each native
-read returns, per rank (the local observation; the agreements are 11g's). `v1_prefix_in_file`
-first. Then `parse_prefix(.., false)` (`parsePrefix_final`); its result is the reader's result when
-it rejects. Once it accepts, `decode_inner`'s structural checks pass (header size, exact length,
-rank conversions, width conversion) and `v1_header_in_file` gates the complete header. In that
-continuation, for the arrays that `decode_inner` cuts from the complete header (premise: the
-complete header starts with the same prefix, and each reservation succeeds), `check_v1_reserved`,
-`v1_arrays_check` (`arraysOk_final`), `v1_view_check` (`matchesView_final`) and
-`check_payload_tail`, mapped by `header_error` and `matches_view`, are `V1File.read`. -/
-theorem read_local_final (fs : Std.U64) (pfx : Array Std.U8 96#usize)
-    (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) :
+/-- The `count` little-endian words of `bytes` from `start`: what `decode_inner`'s `read_vec` cuts
+from the complete header. -/
+def wordsAt (bytes : List Std.U8) (start count : ℕ) : List ℕ :=
+  (List.range count).map fun k => wordAt bytes (start + 8 * k)
+
+/-- `read_mpi_inner` from the agreed file size to the payload, per rank (the local observation;
+the agreements are 11g's). `v1_prefix_in_file` first; only when it passes is a prefix read. For the
+prefix read, `parse_prefix(.., false)` (`parsePrefix_final`); its result is the reader's result
+when it rejects. Once it accepts, `decode_inner`'s structural checks pass (header size, exact
+length, rank conversions, width conversion, payload offset = header length) and
+`v1_header_in_file` gates the complete header read. For a complete header read of
+`header_len` bytes that starts with the same prefix, `check_v1_reserved` rejects before any array
+is cut. For the arrays that `read_vec` then cuts (premise: each reservation succeeds),
+`v1_arrays_check` (`arraysOk_final`), then, once it accepts, `v1_view_check`
+(`matchesView_final`), then, once that accepts, `check_payload_tail`, mapped by `header_error` and
+`matches_view`, are `V1File.read`. -/
+theorem read_local_final (fs : Std.U64) (vglobal vextra : Slice Std.Usize) (vcode : Std.U64)
+    (vwidth : Std.Usize) :
     ∃ i, v1_prefix_in_file fs = ok i ∧
-      (i = false → ∀ G E GR P, (v1FileOf pfx fs.val G E GR P).read
+      (i = false → ∀ (pfx : Array Std.U8 96#usize) G E GR P, (v1FileOf pfx fs.val G E GR P).read
         ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
           .error (.failed .invalidFile)) ∧
-      (i = true → ∃ fields m w s a sw rw d,
+      (i = true → ∀ (pfx : Array Std.U8 96#usize), ∃ fields m w s a sw rw d,
         read_v1_prefix_fields pfx = ok fields ∧ check_v1_magic_and_version pfx = ok m ∧
         read_v1_commit_word pfx = ok w ∧ SchemaKernel.commit_state w = ok s ∧
         SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
@@ -716,38 +754,63 @@ theorem read_local_final (fs : Std.U64) (pfx : Array Std.U8 96#usize)
           fields.header_len.val = 96 + 8 * (fields.n.val + fields.extra_rank.val +
             fields.grid_rank.val + fields.n.val) ∧
           fields.n.val + fields.extra_rank.val ≤ 1024 ∧ fields.grid_rank.val ≤ fields.n.val ∧
-          fields.width.val ≤ Usize.max ∧
+          fields.width.val ≤ Usize.max ∧ fields.payload_offset = fields.header_len ∧
           ∃ hi, v1_header_in_file fields.header_len fs = ok hi ∧
           (hi = false → ∀ G E GR P, (v1FileOf pfx fs.val G E GR P).read
             ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
               .error (.failed .invalidFile)) ∧
-          (hi = true → ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
-            global.length = fields.n.val → extra.length = fields.extra_rank.val →
-            grid.length = fields.grid_rank.val → perm.length = fields.n.val →
-            width.val = fields.width.val →
-            ∃ r sh g p e ar es gs vw tl,
-              check_v1_reserved pfx = ok r ∧
-              FormatKernel.valid_shape global = ok sh ∧
-              SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
-              FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
-              FormatKernel.element_count_u64_two global extra = ok e ∧
-              v1_arrays_check sh (isOk g) p e (UScalar.cast .U64 width) fields.payload_bytes =
-                ok ar ∧
-              SchemaKernel.same_extents extra vextra = ok es ∧
-              SchemaKernel.same_extents global vglobal = ok gs ∧
-              v1_view_check (Slice.len global) (Slice.len vglobal) fields.type_code vcode width
-                vwidth es gs e fields.payload_bytes = ok vw ∧
-              check_payload_tail fields.payload_offset fields.payload_bytes fs = ok tl ∧
-              (ar = .Ok () → vw ≠ .Err .ExpectedPayload) ∧
-              (do
-                require r (.failed .invalidFile)
-                checkOf fields.type_code.val ar
-                viewOf vw
-                require tl (.failed .invalidFile) : Check) =
-                (v1FileOf pfx fs.val (global.val.map (·.val)) (extra.val.map (·.val))
-                  (grid.val.map (·.val)) (perm.val.map (·.val))).read
-                  ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩))) := by
-  refine ⟨_, v1_prefix_in_file_eq fs, fun h G E GR P => ?_, fun hin => ?_⟩
+          (hi = true → ∀ hdr : List Std.U8, hdr.length = fields.header_len.val →
+            hdr.take 96 = pfx.val →
+            ∃ r, check_v1_reserved pfx = ok r ∧
+            (r = false → ∀ G E GR P, (v1FileOf pfx fs.val G E GR P).read
+              ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
+                .error (.failed .invalidFile)) ∧
+            (r = true → ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
+              global.val.map (·.val) = wordsAt hdr 96 fields.n.val →
+              extra.val.map (·.val) = wordsAt hdr (96 + 8 * fields.n.val) fields.extra_rank.val →
+              grid.val.map (·.val) = wordsAt hdr (96 + 8 * (fields.n.val + fields.extra_rank.val))
+                fields.grid_rank.val →
+              perm.val.map (·.val) = wordsAt hdr
+                (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
+                fields.n.val →
+              width.val = fields.width.val →
+              ∃ sh g p e ar,
+                FormatKernel.valid_shape global = ok sh ∧
+                SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
+                FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
+                FormatKernel.element_count_u64_two global extra = ok e ∧
+                v1_arrays_check sh (sh && isOk g) (sh && isOk g && p)
+                  (if (sh && isOk g && p) then e else none) (UScalar.cast .U64 width)
+                  fields.payload_bytes = ok ar ∧
+                (ar ≠ .Ok () →
+                  (v1FileOf pfx fs.val (global.val.map (·.val)) (extra.val.map (·.val))
+                    (grid.val.map (·.val)) (perm.val.map (·.val))).read
+                    ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
+                    checkOf fields.type_code.val ar) ∧
+                (ar = .Ok () → ∃ es gs vw,
+                  SchemaKernel.same_extents extra vextra = ok es ∧
+                  SchemaKernel.same_extents global vglobal = ok gs ∧
+                  v1_view_check (Slice.len global) (Slice.len vglobal) fields.type_code vcode width
+                    vwidth
+                    (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width
+                      vwidth && es)
+                    (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width
+                      vwidth && es && gs)
+                    (if (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode
+                      width vwidth && es && gs) then e else none) fields.payload_bytes = ok vw ∧
+                  vw ≠ .Err .ExpectedPayload ∧
+                  (vw ≠ .Ok () →
+                    (v1FileOf pfx fs.val (global.val.map (·.val)) (extra.val.map (·.val))
+                      (grid.val.map (·.val)) (perm.val.map (·.val))).read
+                      ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
+                      viewOf vw) ∧
+                  (vw = .Ok () → ∃ tl,
+                    check_payload_tail fields.payload_offset fields.payload_bytes fs = ok tl ∧
+                    (v1FileOf pfx fs.val (global.val.map (·.val)) (extra.val.map (·.val))
+                      (grid.val.map (·.val)) (perm.val.map (·.val))).read
+                      ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
+                      require tl (.failed .invalidFile))))))) := by
+  refine ⟨_, v1_prefix_in_file_eq fs, fun h pfx G E GR P => ?_, fun hin pfx => ?_⟩
   · unfold V1File.read
     rw [show (v1FileOf pfx fs.val G E GR P).size = fs.val from rfl, h]
     rfl
@@ -797,7 +860,9 @@ theorem read_local_final (fs : Std.U64) (pfx : Array Std.U8 96#usize)
     cases sw with
     | none => simp [ScalarStatusRefinement.tableWidth]
     | some x => simpa [ScalarStatusRefinement.tableWidth] using usize_val_le_max x
-  refine ⟨by omega, by omega, by omega, by omega, by omega, hwmax, _,
+  have hoff' : fields.payload_offset = fields.header_len := by
+    rw [u64_eq_iff, ho, hlen]; exact hoff
+  refine ⟨by omega, by omega, by omega, by omega, by omega, hwmax, hoff', _,
     v1_header_in_file_eq fields.header_len fs, fun hh G E GR P => ?_, fun hh => ?_⟩
   · unfold V1File.read
     rw [show (v1FileOf pfx fs.val G E GR P).size = fs.val from rfl, decide_eq_true hin', hpp, hP,
@@ -805,7 +870,36 @@ theorem read_local_final (fs : Std.U64) (pfx : Array Std.U8 96#usize)
         simp only [v1FileOf, hlen]]
     rw [decide_eq_false (by simpa using hh)]
     rfl
-  intro global extra grid perm width hgl hel hgrl hpl hwd
+  -- after the complete header read: `V1File.read` from the reserved word on
+  have hrest : ∀ G E GR P, (v1FileOf pfx fs.val G E GR P).read
+      ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ = (do
+        require (decide (wordAt pfx.val 88 = 0)) (.failed .invalidFile)
+        require (v1FileOf pfx fs.val G E GR P).arraysOk (.failed .invalidFile)
+        require ((v1FileOf pfx fs.val G E GR P).matchesView
+          ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩)
+          (.failed .metadataMismatch)
+        require (decide (fields.payload_offset.val + fields.payload_bytes.val = fs.val))
+          (.failed .invalidFile) : Check) := by
+    intro G E GR P
+    unfold V1File.read
+    rw [show (v1FileOf pfx fs.val G E GR P).size = fs.val from rfl, decide_eq_true hin', hpp, hP,
+      show (v1FileOf pfx fs.val G E GR P).headerLen = fields.header_len.val by
+        simp only [v1FileOf, hlen], hh]
+    simp only [require_true]
+    rw [show (v1FileOf pfx fs.val G E GR P).payloadOffset = fields.payload_offset.val by
+        simp only [v1FileOf, ho],
+      show (v1FileOf pfx fs.val G E GR P).payloadBytes = fields.payload_bytes.val by
+        simp only [v1FileOf, hpb],
+      show (v1FileOf pfx fs.val G E GR P).reservedOk = decide (wordAt pfx.val 88 = 0) from rfl]
+    generalize decide (wordAt pfx.val 88 = 0) = R
+    generalize (v1FileOf pfx fs.val G E GR P).arraysOk = A
+    generalize (v1FileOf pfx fs.val G E GR P).matchesView _ = M
+    generalize decide (fields.payload_offset.val + fields.payload_bytes.val = fs.val) = T
+    cases R <;> cases A <;> cases M <;> cases T <;> rfl
+  intro hdr _ _
+  refine ⟨_, check_v1_reserved_spec pfx, fun hr G E GR P => ?_, fun hr => ?_⟩
+  · rw [hrest, hr]; rfl
+  intro global extra grid perm width _ _ _ _ hwd
   set f := v1FileOf pfx fs.val (global.val.map (·.val)) (extra.val.map (·.val))
     (grid.val.map (·.val)) (perm.val.map (·.val)) with hf
   have hH : HeaderOf f global extra grid perm width fields.payload_bytes :=
@@ -813,65 +907,30 @@ theorem read_local_final (fs : Std.U64) (pfx : Array Std.U8 96#usize)
       by simp only [hf, v1FileOf, hpb]⟩
   obtain ⟨sh, g, p, e, ar, hsh, hgr, hp, he', har, harr⟩ :=
     arraysOk_final f global extra grid perm width fields.payload_bytes hH
-  refine ⟨decide (wordAt pfx.val 88 = 0), sh, g, p, e, ar, ?_⟩
-  obtain ⟨es, gs, e2, vw, hes, hgs, he2, hvw, hkinds⟩ :
-      ∃ es gs e2 vw, SchemaKernel.same_extents extra vextra = ok es ∧
-        SchemaKernel.same_extents global vglobal = ok gs ∧
-        FormatKernel.element_count_u64_two global extra = ok e2 ∧
-        v1_view_check (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth
-          es gs e2 fields.payload_bytes = ok vw ∧
-        (f.arraysOk = true → (vw = .Ok () ↔ f.matchesView ⟨vglobal.val.map (·.val),
-          vextra.val.map (·.val), vcode.val, vwidth.val⟩ = true) ∧
-          (vw = .Ok () ∨ vw = .Err .TypeOrRank ∨ vw = .Err .ExtraShape ∨
-            vw = .Err .GlobalShape)) := by
-    obtain ⟨hes, -⟩ := SchemaKernelRefinement.same_extents_iff extra vextra
-    obtain ⟨hgs, -⟩ := SchemaKernelRefinement.same_extents_iff global vglobal
-    refine ⟨_, _, e, _, hes, hgs, he', v1_view_check_eq _ _ _ _ _ _ _ _ _ _, fun arrays => ?_⟩
-    obtain ⟨es', gs', e', d', hes', hgs', he'', hd', hiff, hk⟩ :=
-      matchesView_final f global extra grid perm width fields.payload_bytes fields.type_code
-        vglobal vextra vcode vwidth hH (by simp only [hf, v1FileOf, hcode]) arrays
-    rw [hes, ok.injEq] at hes'; rw [hgs, ok.injEq] at hgs'; rw [he', ok.injEq] at he''
-    subst hes' hgs' he''
-    rw [v1_view_check_eq, ok.injEq] at hd'
-    subst hd'
-    exact ⟨hiff, hk⟩
-  rw [he', ok.injEq] at he2; subst he2
-  refine ⟨es, gs, vw, _, check_v1_reserved_spec pfx, hsh, hgr, hp, he', har, hes, hgs, hvw,
-    check_payload_tail_spec _ _ _, fun hok' => ?_, ?_⟩
-  · rcases (hkinds ((harr).1 hok')).2 with h | h | h | h <;> rw [h] <;> simp
-  -- the composition
-  unfold V1File.read
-  rw [show f.size = fs.val from rfl, decide_eq_true hin', show f.parsePrefix = .ok () from hP,
-    show f.headerLen = fields.header_len.val by simp only [hf, v1FileOf, hlen], hh]
-  simp only [require_true]
-  rw [show f.reservedOk = decide (wordAt pfx.val 88 = 0) from rfl]
-  cases hr : decide (wordAt pfx.val 88 = 0)
-  · rfl
-  simp only [require_true]
-  by_cases hA : f.arraysOk = true
-  · have har' : ar = .Ok () := harr.2 hA
-    subst har'
-    simp only [hA, require_true, checkOf]
-    have hk := hkinds hA
-    by_cases hM : f.matchesView ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val,
-        vwidth.val⟩ = true
-    · rw [hk.1.2 hM, hM]
-      simp only [viewOf, require_true]
-      rw [show f.payloadOffset = fields.payload_offset.val by simp only [hf, v1FileOf, ho],
-        show f.payloadBytes = fields.payload_bytes.val by simp only [hf, v1FileOf, hpb]]
-      rfl
-    · have hvw' : vw ≠ .Ok () := fun h => hM (hk.1.1 h)
-      rw [Bool.eq_false_iff.2 hM]
-      cases vw with
-      | Ok u => cases u; exact absurd rfl hvw'
-      | Err x => rfl
-  · rw [Bool.eq_false_iff.2 hA]
-    have hne : ar ≠ .Ok () := fun h => hA (harr.1 h)
+  refine ⟨sh, g, p, e, ar, hsh, hgr, hp, he', har, fun hne => ?_, fun hok' => ?_⟩
+  · have hA : f.arraysOk = false := Bool.eq_false_iff.2 fun h => hne (harr.2 h)
+    rw [hrest, hr, hA]
     have hnr := arrays_check_not_retired _ _ _ _ _ _ _ har
     cases ar with
     | Ok u => cases u; exact absurd rfl hne
     | Err x =>
       cases x <;> first | exact absurd rfl hnr | rfl
+  have hA : f.arraysOk = true := harr.1 hok'
+  obtain ⟨es, gs, e2, vw, hes, hgs, he2, hvw, hiff, hk⟩ :=
+    matchesView_final f global extra grid perm width fields.payload_bytes fields.type_code
+      vglobal vextra vcode vwidth hH (by simp only [hf, v1FileOf, hcode]) hA
+  rw [he', ok.injEq] at he2; subst he2
+  refine ⟨es, gs, vw, hes, hgs, hvw, by rcases hk with h | h | h | h <;> rw [h] <;> simp,
+    fun hvne => ?_, fun hvok => ?_⟩
+  · have hM : f.matchesView ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val,
+        vwidth.val⟩ = false := Bool.eq_false_iff.2 fun h => hvne (hiff.2 h)
+    rw [hrest, hr, hA, hM]
+    cases vw with
+    | Ok u => cases u; exact absurd rfl hvne
+    | Err x => rfl
+  refine ⟨_, check_payload_tail_spec _ _ _, ?_⟩
+  rw [hrest, hr, hA, hiff.1 hvok]
+  rfl
 
 
 /-! ## `read_mpi_catalog` up to the metadata -/
@@ -956,6 +1015,15 @@ theorem v1_catalog_arrays_check_eq (gl : Std.Usize) (sh go gk p : Bool) (e : Opt
           cases p <;> cases gk <;> simp [payloadOk, hn, hbe]
 
 
+/-- `validate_catalog_arrays` computes the permutation verdict only once the shape and the grid
+passed. -/
+theorem v1_catalog_arrays_check_short (gl : Std.Usize) (sh go gk p : Bool) (e : Option Std.U64)
+    (w b : Std.U64) :
+    v1_catalog_arrays_check gl sh go gk (sh && gk && p) e w b =
+      v1_catalog_arrays_check gl sh go gk p e w b := by
+  rw [v1_catalog_arrays_check_eq, v1_catalog_arrays_check_eq]
+  cases sh <;> cases gk <;> cases p <;> simp
+
 /-- `catalog_header_defect` after `v1_check_defect`: the exact public catalog error of each
 decision defect. -/
 def catalogDefectOf (code : ℕ) : V1HeaderCheckError → HeaderError
@@ -995,7 +1063,8 @@ def catalogArrays (f : V1File) : Check :=
   else pure ()
 
 /-- `Header::validate_catalog_arrays`: the verdicts of `arraysOk_final`, with the writer-grid
-overflow apart and the spatial rank, passed to `v1_catalog_arrays_check` and mapped by
+overflow apart, the permutation verdict computed only once the shape and the grid passed, and the
+spatial rank, passed to `v1_catalog_arrays_check` and mapped by
 `catalog_header_defect`, are the array checks of `V1File.catalog` with their public errors and
 precedence. -/
 theorem catalog_arrays_eq (f : V1File) (global extra grid perm : Slice Std.U64)
@@ -1005,7 +1074,7 @@ theorem catalog_arrays_eq (f : V1File) (global extra grid perm : Slice Std.U64)
       SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
       FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
       FormatKernel.element_count_u64_two global extra = ok e ∧
-      v1_catalog_arrays_check (Slice.len global) sh (isOverflow g) (isOk g) p e
+      v1_catalog_arrays_check (Slice.len global) sh (isOverflow g) (isOk g) (sh && isOk g && p) e
         (UScalar.cast .U64 width) payload = ok ac ∧
       catalogCheckOf code ac = catalogArrays f := by
   obtain ⟨sh, hs⟩ : ∃ s, FormatKernel.valid_shape global = ok s := by
@@ -1016,7 +1085,8 @@ theorem catalog_arrays_eq (f : V1File) (global extra grid perm : Slice Std.U64)
     SchemaKernelRefinement.check_writer_grid_refines_both_backends grid (Slice.len global)
   obtain ⟨-, e, he, hev, -⟩ := FormatKernelRefinement.element_count_u64_two_refines_spec global extra
   refine ⟨sh, g, _, e, _, hs, hg, FormatKernelRefinement.is_permutation_refines_spec perm _, he,
-    v1_catalog_arrays_check_eq _ _ _ _ _ _ _ _, ?_⟩
+    (v1_catalog_arrays_check_short _ _ _ _ _ _ _ _).trans (v1_catalog_arrays_check_eq _ _ _ _ _ _ _ _),
+    ?_⟩
   have hwm : U64.max = wordMax := by rw [u64_max_eq]; rfl
   have hG := h.global; have hE := h.extra; have hGR := h.grid; have hP := h.perm
   have hW := h.width; have hB := h.payload
@@ -1230,25 +1300,42 @@ theorem catalogRest_eq (f : V1File) (n e g hl off bytes code w size : ℕ) (rs :
   · rw [decide_eq_false h1]
     rfl
 
-/-- `read_mpi_catalog` from the native file size to the metadata, given the bytes that each
-native read returns, per rank (the local observation; the agreements are 11g's). `v1_catalog_size`
-(premise: `MPI_File_get_size` reports a non-negative size), then `v1_prefix_in_file`, then
-`v1_header_len` (`catalog_identity_final` and `v1_declared_header_len`), then, for the complete
-header (premise: it starts with the same prefix, and each reservation succeeds),
-`decode_inner(.., Some(size))`: `parse_prefix(.., true)` (`v1_prefix_check` in catalog mode; its
-identity check repeats the accepted one), `check_v1_reserved` and `check_payload_tail`, then for
-the arrays it cuts, `validate_catalog_arrays` (`catalog_arrays_eq`). Mapped by
+/-- A supported status needs a table width: the scalar type `ScalarType::decode` finds. -/
+theorem scalar_status_supported_width (sw : Option Std.Usize) (ret w : Std.U64) (strict : Bool)
+    (h : scalar_status (widthU64 sw) ret w strict = ok .Supported) :
+    ∃ x, sw = some x ∧ w.val = x.val := by
+  have hw := scalar_status_supported _ _ _ _ h
+  cases sw with
+  | none =>
+    have h0 : widthU64 none = 0#u64 := by
+      rw [u64_eq_iff, ScalarStatusRefinement.widthU64_val]; rfl
+    rw [h0] at h
+    unfold scalar_status at h
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at h
+    split_ifs at h <;> simp only [ok.injEq, reduceCtorEq] at h
+  | some x =>
+    refine ⟨x, rfl, ?_⟩
+    rw [hw, ScalarStatusRefinement.widthU64_val]; rfl
+
+/-- `read_mpi_catalog` from the native file size to the metadata, per rank (the local
+observation; the agreements are 11g's). `v1_catalog_size` (premise: `MPI_File_get_size` reports a
+non-negative size), then `v1_prefix_in_file`; only when both pass is a prefix read. For the prefix
+read, `v1_header_len` (`catalog_identity_final` and `v1_declared_header_len`); once it accepts, its
+length `hl` is the declared header length, in bounds. For a complete header read of `hl` bytes that
+starts with the same prefix, `decode_inner(.., Some(size))`: `parse_prefix(.., true)`
+(`v1_prefix_check` in catalog mode; its identity check repeats the accepted one), then
+`check_v1_reserved` and `check_payload_tail`, then, for the arrays that `read_vec` cuts (premise:
+each reservation succeeds), `validate_catalog_arrays` (`catalog_arrays_eq`). Mapped by
 `catalog_header_defect`, every stage is `V1File.catalog` with its exact public error. -/
-theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
-    (pfx : Array Std.U8 96#usize) :
+theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val) :
     ∃ o, v1_catalog_size native = ok o ∧
-      (o = none → ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).catalog =
-        .error (.malformed .size)) ∧
+      (o = none → ∀ (pfx : Array Std.U8 96#usize) G E GR P,
+        (v1FileOf pfx native.val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
       (∀ sz, o = some sz → sz.val = native.val.toNat ∧
         ∃ i, v1_prefix_in_file (UScalar.cast .U64 sz) = ok i ∧
-        (i = false → ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).catalog =
-          .error (.malformed .header)) ∧
-        (i = true → ∃ fields m w s r,
+        (i = false → ∀ (pfx : Array Std.U8 96#usize) G E GR P,
+          (v1FileOf pfx native.val.toNat G E GR P).catalog = .error (.malformed .header)) ∧
+        (i = true → ∀ (pfx : Array Std.U8 96#usize), ∃ fields m w s r,
           read_v1_prefix_fields pfx = ok fields ∧ check_v1_magic_and_version pfx = ok m ∧
           read_v1_commit_word pfx = ok w ∧ SchemaKernel.commit_state w = ok s ∧
           v1_declared_header_len fields.header_len (UScalar.cast .U64 sz) = ok r ∧
@@ -1257,6 +1344,9 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
             ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).catalog =
               (catalogIdentityOf m s).bind (fun _ => declaredOf r)) ∧
           ((catalogIdentityOf m s).bind (fun _ => declaredOf r) = .ok () →
+            ∃ hl, r = .Ok hl ∧ hl.val = fields.header_len.val ∧ 96 ≤ hl.val ∧
+              hl.val ≤ 1024 * 1024 ∧ hl.val ≤ sz.val ∧
+            ∀ hdr : List Std.U8, hdr.length = hl.val → hdr.take 96 = pfx.val →
             ∃ a sw rw d, SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
               ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
               FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
@@ -1265,11 +1355,10 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
                 ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).catalog =
                   catalogCheckOf fields.type_code.val d) ∧
               (catalogCheckOf fields.type_code.val d = .ok () →
-                96 ≤ fields.header_len.val ∧ fields.header_len.val ≤ 1024 * 1024 ∧
-                fields.header_len.val = 96 + 8 * (fields.n.val + fields.extra_rank.val +
+                hl.val = 96 + 8 * (fields.n.val + fields.extra_rank.val +
                   fields.grid_rank.val + fields.n.val) ∧
                 fields.n.val + fields.extra_rank.val ≤ 1024 ∧ fields.grid_rank.val ≤ 1024 ∧
-                fields.width.val ≤ Usize.max ∧
+                (∃ x, sw = some x ∧ fields.width.val = x.val) ∧
                 ∃ rs tl, check_v1_reserved pfx = ok rs ∧
                   check_payload_tail fields.payload_offset fields.payload_bytes
                     (UScalar.cast .U64 sz) = ok tl ∧
@@ -1277,25 +1366,32 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
                     (v1FileOf pfx native.val.toNat G E GR P).catalog = .error (.malformed .tail)) ∧
                   ((rs && tl) = true → ∀ (global extra grid perm : Slice Std.U64)
                     (width : Std.Usize),
-                    global.length = fields.n.val → extra.length = fields.extra_rank.val →
-                    grid.length = fields.grid_rank.val → perm.length = fields.n.val →
+                    global.val.map (·.val) = wordsAt hdr 96 fields.n.val →
+                    extra.val.map (·.val) = wordsAt hdr (96 + 8 * fields.n.val)
+                      fields.extra_rank.val →
+                    grid.val.map (·.val) = wordsAt hdr
+                      (96 + 8 * (fields.n.val + fields.extra_rank.val)) fields.grid_rank.val →
+                    perm.val.map (·.val) = wordsAt hdr
+                      (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
+                      fields.n.val →
                     width.val = fields.width.val →
                     ∃ sh g p e ac, FormatKernel.valid_shape global = ok sh ∧
                       SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
                       FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
                       FormatKernel.element_count_u64_two global extra = ok e ∧
-                      v1_catalog_arrays_check (Slice.len global) sh (isOverflow g) (isOk g) p e
-                        (UScalar.cast .U64 width) fields.payload_bytes = ok ac ∧
+                      v1_catalog_arrays_check (Slice.len global) sh (isOverflow g) (isOk g)
+                        (sh && isOk g && p) e (UScalar.cast .U64 width) fields.payload_bytes =
+                        ok ac ∧
                       catalogCheckOf fields.type_code.val ac =
                         (v1FileOf pfx native.val.toNat (global.val.map (·.val))
                           (extra.val.map (·.val)) (grid.val.map (·.val))
                           (perm.val.map (·.val))).catalog))))) := by
   obtain ⟨o, ho, hov⟩ := v1_catalog_size_eq native hnat
-  have hsz : ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).size = native.val.toNat :=
-    fun _ _ _ _ => rfl
-  have hum : ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).usizeMax = Usize.max :=
-    fun _ _ _ _ => rfl
-  refine ⟨o, ho, fun hn G E GR P => ?_, fun sz hs => ?_⟩
+  have hsz : ∀ pfx G E GR P, (v1FileOf pfx native.val.toNat G E GR P).size = native.val.toNat :=
+    fun _ _ _ _ _ => rfl
+  have hum : ∀ pfx G E GR P, (v1FileOf pfx native.val.toNat G E GR P).usizeMax = Usize.max :=
+    fun _ _ _ _ _ => rfl
+  refine ⟨o, ho, fun hn pfx G E GR P => ?_, fun sz hs => ?_⟩
   · subst hn
     have hgt : ¬ native.val.toNat ≤ Usize.max := by
       intro h; simp [h] at hov
@@ -1307,7 +1403,7 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
     simp only [hm, ↓reduceIte, Option.map_some, Option.some.injEq] at hov; exact hov
   have hfit : native.val.toNat ≤ Usize.max := hszv ▸ usize_val_le_max sz
   have hcs : (UScalar.cast .U64 sz).val = native.val.toNat := by rw [cast_u64_val, hszv]
-  refine ⟨hszv, _, v1_prefix_in_file_eq _, fun hi G E GR P => ?_, fun hi => ?_⟩
+  refine ⟨hszv, _, v1_prefix_in_file_eq _, fun hi pfx G E GR P => ?_, fun hi pfx => ?_⟩
   · rw [hcs] at hi
     rw [catalog_eq, hsz, hum, decide_eq_true hfit, decide_eq_false (by simpa using hi)]; rfl
   rw [hcs] at hi
@@ -1371,13 +1467,13 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
     cases pc with
     | error x => rfl
     | ok u => cases u; exact absurd rfl hne
-  -- the declared length is in bounds
+  -- the declared length is in bounds, and it is the length `v1_declared_header_len` returns
   have hdecl : declaredOf r = .ok () := by
     cases hc : catalogIdentityOf m s with
     | error x => rw [hc] at hok; cases hok
     | ok u => rw [hc] at hok; exact hok
-  have hb : 96 ≤ fields.header_len.val ∧ fields.header_len.val ≤ 1024 * 1024 ∧
-      fields.header_len.val ≤ native.val.toNat := by
+  have hb : ∃ hl, r = .Ok hl ∧ hl.val = fields.header_len.val ∧ 96 ≤ fields.header_len.val ∧
+      fields.header_len.val ≤ 1024 * 1024 ∧ fields.header_len.val ≤ native.val.toNat := by
     split_ifs at hrv with h1 h2
     · cases r with
       | Ok _ => cases hrv
@@ -1385,7 +1481,13 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
     · cases r with
       | Ok _ => cases hrv
       | Err x => simp only [resultVal, core.result.Result.Err.injEq] at hrv; subst hrv; cases hdecl
-    · omega
+    · cases r with
+      | Err _ => cases hrv
+      | Ok hl =>
+        simp only [resultVal, core.result.Result.Ok.injEq] at hrv
+        exact ⟨hl, rfl, hrv, by omega⟩
+  obtain ⟨hl, hrl, hlv, hb⟩ := hb
+  refine ⟨hl, hrl, hlv, by omega, by omega, by omega, fun hdr _ _ => ?_⟩
   obtain ⟨sw, rw, st, hsw, hrw, hst, htype⟩ :=
     ScalarStatusRefinement.checkType_mpiV1_final fields.type_code fields.width
   have ha := (SchemaKernelRefinement.combined_rank_in_range_iff fields.n fields.extra_rank).2.1
@@ -1402,7 +1504,7 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
     fun G E GR P => catalogRest_eq _ _ _ _ _ _ _ _ _ _ _ st (by simp only [v1FileOf, hn])
       (by simp only [v1FileOf, he]) (by simp only [v1FileOf, hg]) (hFhl G E GR P)
       (by simp only [v1FileOf, hcode]) (by simp only [v1FileOf, hwidth])
-      (by simp only [v1FileOf, ho']) (by simp only [v1FileOf, hpb]) rfl (hsz G E GR P)
+      (by simp only [v1FileOf, ho']) (by simp only [v1FileOf, hpb]) rfl (hsz pfx G E GR P)
       htype.2 hb.2.1
   have hpost : ∀ G E GR P, (v1FileOf pfx native.val.toNat G E GR P).catalog =
       (catalogCheckOf fields.type_code.val (prefixCheckSpec fields.header_len.val fields.n.val
@@ -1457,18 +1559,13 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
     · rfl
     · simp only [Bool.true_eq_false, ↓reduceIte, typeCheckOf] at hpass; cases hpass
     · simp only [Bool.true_eq_false, ↓reduceIte, typeCheckOf] at hpass; cases hpass
-  have hwv : fields.width = widthU64 sw := scalar_status_supported _ _ _ _ (hsup ▸ hst)
-  have hwmax : fields.width.val ≤ Usize.max := by
-    rw [hwv, ScalarStatusRefinement.widthU64_val]
-    cases sw with
-    | none => simp [ScalarStatusRefinement.tableWidth]
-    | some x => simpa [ScalarStatusRefinement.tableWidth] using usize_val_le_max x
   have hpass' : catalogCheckOf fields.type_code.val (prefixCheckSpec fields.header_len.val
       fields.n.val fields.extra_rank.val fields.grid_rank.val fields.payload_offset.val
       (decide (fields.n.val + fields.extra_rank.val ≤ 1024)) st true) = .ok () := by
     rw [hpass]; rfl
-  refine ⟨hb.1, hb.2.1, hlenOk, hrk.1, hrk.2, hwmax, _, _, check_v1_reserved_spec pfx,
-    check_payload_tail_spec _ _ _, fun hrt G E GR P => ?_, fun hrt => ?_⟩
+  refine ⟨hlv.trans hlenOk, hrk.1, hrk.2, scalar_status_supported_width _ _ _ _ (hsup ▸ hst), _, _,
+    check_v1_reserved_spec pfx, check_payload_tail_spec _ _ _, fun hrt G E GR P => ?_,
+    fun hrt => ?_⟩
   · rw [hpost, hpass']
     simp only [hcs] at hrt
     generalize catalogArrays (v1FileOf pfx native.val.toNat G E GR P) = arr
@@ -1476,7 +1573,7 @@ theorem catalog_local_final (native : Std.I64) (hnat : 0 ≤ native.val)
     cases decide (wordAt pfx.val 88 = 0) <;>
       cases decide (fields.payload_offset.val + fields.payload_bytes.val = native.val.toNat) <;>
       intro hrt <;> first | rfl | cases hrt
-  intro global extra grid perm width hgl hel hgrl hpl hwd
+  intro global extra grid perm width _ _ _ _ hwd
   set f := v1FileOf pfx native.val.toNat (global.val.map (·.val)) (extra.val.map (·.val))
     (grid.val.map (·.val)) (perm.val.map (·.val)) with hf
   have hH : HeaderOf f global extra grid perm width fields.payload_bytes :=

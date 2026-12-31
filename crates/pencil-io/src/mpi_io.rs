@@ -1832,12 +1832,17 @@ impl Header {
 
     fn validate_catalog_arrays(&self) -> Result<(), V1HeaderDefect> {
         let grid = crate::schema_kernel::check_writer_grid(&self.writer_grid, self.global.len());
+        let shape_ok = crate::format_kernel::valid_shape(&self.global);
+        // The kernel reads the permutation verdict only once the shape and the grid passed.
+        let permutation_ok = shape_ok
+            && grid.is_ok()
+            && crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len());
         mpi_protocol_kernel::v1_catalog_arrays_check(
             self.global.len(),
-            crate::format_kernel::valid_shape(&self.global),
+            shape_ok,
             matches!(grid, Err(WriterGridError::Overflow)),
             grid.is_ok(),
-            crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len()),
+            permutation_ok,
             crate::format_kernel::element_count_u64_two(&self.global, &self.extra),
             self.width as u64,
             self.payload_bytes,
@@ -1846,11 +1851,24 @@ impl Header {
     }
 
     fn validate_arrays(&self) -> Result<(), V1HeaderDefect> {
+        // Each verdict is computed only when the preceding ones passed; the kernel rejects
+        // before it reads a later one.
+        let shape_ok = crate::format_kernel::valid_shape(&self.global);
+        let grid_ok = shape_ok
+            && crate::schema_kernel::check_writer_grid(&self.writer_grid, self.global.len())
+                .is_ok();
+        let permutation_ok = grid_ok
+            && crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len());
+        let elements = if permutation_ok {
+            crate::format_kernel::element_count_u64_two(&self.global, &self.extra)
+        } else {
+            None
+        };
         mpi_protocol_kernel::v1_arrays_check(
-            crate::format_kernel::valid_shape(&self.global),
-            crate::schema_kernel::check_writer_grid(&self.writer_grid, self.global.len()).is_ok(),
-            crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len()),
-            crate::format_kernel::element_count_u64_two(&self.global, &self.extra),
+            shape_ok,
+            grid_ok,
+            permutation_ok,
+            elements,
             self.width as u64,
             self.payload_bytes,
         )
@@ -1870,6 +1888,15 @@ impl Header {
         type_code: u64,
         width: usize,
     ) -> Result<(), IoError> {
+        // As in `validate_arrays`, a verdict is computed only when the preceding checks passed.
+        let head_ok = self.global.len() == N && self.type_code == type_code && self.width == width;
+        let extra_same = head_ok && same_extents(&self.extra, extra);
+        let global_same = extra_same && same_extents(&self.global, global);
+        let elements = if global_same {
+            crate::format_kernel::element_count_u64_two(&self.global, &self.extra)
+        } else {
+            None
+        };
         mpi_protocol_kernel::v1_view_check(
             self.global.len(),
             N,
@@ -1877,9 +1904,9 @@ impl Header {
             type_code,
             self.width,
             width,
-            same_extents(&self.extra, extra),
-            same_extents(&self.global, global),
-            crate::format_kernel::element_count_u64_two(&self.global, &self.extra),
+            extra_same,
+            global_same,
+            elements,
             self.payload_bytes,
         )
         .map_err(|e| match e {
