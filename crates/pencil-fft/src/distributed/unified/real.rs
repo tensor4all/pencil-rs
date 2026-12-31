@@ -124,7 +124,7 @@ where
         complex.is_empty(),
         source,
         destination,
-        |e, v, eng, w| e.rfft_into(v, &stage_options(norm), eng, w),
+        |e, v, eng, w| FftExecutor::rfft_into(e, v, &stage_options(norm), eng, w),
     )
 }
 
@@ -146,7 +146,9 @@ where
         complex.is_empty(),
         source,
         destination,
-        |e, v, eng, w| e.irfft_into(v, &stage_options(norm).n(Some(real.dims[1])), eng, w),
+        |e, v, eng, w| {
+            FftExecutor::irfft_into(e, v, &stage_options(norm).n(Some(real.dims[1])), eng, w)
+        },
     )
 }
 
@@ -157,13 +159,14 @@ fn warm_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
     stages: &[UnifiedStage<N, M>],
     real: Option<&RealBoundary<N, M>>,
     norm: FftNorm,
+    required: usize,
 ) -> Result<(), MpiFftError>
 where
     Complex<R>: TensorScalar,
 {
     let real = real.ok_or(FftError::PreparationFailed)?;
     let boundary = real.orientation.boundary(stages.len());
-    let mut buffer = warm_complex_stages::<R, N, M>(exec, stages, Some(boundary), norm)?;
+    let mut buffer = warm_complex_stages::<R, N, M>(exec, stages, Some(boundary), norm, required)?;
     let stage = &stages[boundary];
     if buffer.is_empty() || stage.fold.is_empty() {
         return Ok(());

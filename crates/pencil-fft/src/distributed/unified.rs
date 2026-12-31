@@ -600,6 +600,15 @@ impl<const N: usize> Request<N> {
             Self::RealSame { .. } => None,
         }
     }
+
+    /// The length condition of the stage on `axis`: an R2R kind's checked logical DFT length of
+    /// the fold's line, or `None` for the stages of the other families.
+    fn logical_len(&self, axis: usize, fold: Fold) -> Option<Option<usize>> {
+        match self {
+            Self::Fft { .. } => None,
+            Self::RealSame { axes, .. } => axes[axis].and_then(|op| op.logical_len(fold)),
+        }
+    }
 }
 
 fn reject_padded_shape() -> MpiFftError {
@@ -792,25 +801,48 @@ where
         .map_err(map_backend)?;
     let write = TypedTensorWrite::from_view(view).into_tensor_write();
     match direction {
-        RunDirection::Forward => exec.executor.fft_in_place(write, &options, exec.engine),
-        RunDirection::Inverse => exec.executor.ifft_in_place(write, &options, exec.engine),
+        RunDirection::Forward => {
+            FftExecutor::fft_in_place(exec.executor, write, &options, exec.engine)
+        }
+        RunDirection::Inverse => {
+            FftExecutor::ifft_in_place(exec.executor, write, &options, exec.engine)
+        }
     }
     .map_err(map_backend)
 }
 
+/// The length loop of a warm-up (`route_kernel::stage_lengths`) over each stage's fold and, for
+/// an R2R stage, its kind's checked logical DFT length (`None` for the other stages): the largest
+/// fold length, or the first failing stage's error. A route transforms each of its distinct axes
+/// once, so it has at most `N` stages.
+fn check_stage_lengths<const N: usize>(
+    stages: impl Iterator<Item = (Fold, Option<Option<usize>>)>,
+) -> Result<usize, MpiFftError> {
+    let mut dims = [[0; 3]; N];
+    let mut logical = [None; N];
+    let mut count = 0;
+    for (fold, len) in stages {
+        dims[count] = fold.dims;
+        logical[count] = len;
+        count += 1;
+    }
+    match route_kernel::stage_lengths(&logical[..count], &dims[..count]) {
+        Ok(required) => Ok(required),
+        Err(RouteKernelError::InvalidShape) => Err(MpiFftError::InvalidShape),
+        Err(_) => Err(FftError::PreparationFailed.into()),
+    }
+}
+
+/// Runs every stage in both directions on one zero buffer of `required` elements, the largest
+/// fold length (`check_stage_lengths`).
 fn warm_stages<T: Clone, S>(
     stages: impl IntoIterator<Item = S> + Clone,
     zero: T,
     stage_first: bool,
-    mut check: impl FnMut(&S) -> Result<(), MpiFftError>,
+    required: usize,
     fold_of: impl Fn(&S) -> Fold,
     mut run: impl FnMut(usize, &S, RunDirection, &mut [T]) -> Result<(), MpiFftError>,
 ) -> Result<Vec<T>, MpiFftError> {
-    let mut required = 0usize;
-    for stage in stages.clone() {
-        check(&stage)?;
-        required = required.max(fold_of(&stage).len()?);
-    }
     if required == 0 {
         return Ok(Vec::new());
     }
@@ -841,6 +873,7 @@ fn warm_complex_stages<R: FftReal, const N: usize, const M: usize>(
     stages: &[UnifiedStage<N, M>],
     boundary: Option<usize>,
     norm: FftNorm,
+    required: usize,
 ) -> Result<Vec<Complex<R>>, MpiFftError>
 where
     Complex<R>: TensorScalar,
@@ -849,7 +882,7 @@ where
         stages,
         zero_complex::<R>(),
         false,
-        |_| Ok(()),
+        required,
         |s| s.fold,
         |index, stage, direction, buf| {
             if boundary == Some(index) {
@@ -1162,6 +1195,7 @@ fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
         &[UnifiedStage<N, M>],
         Option<&RealBoundary<N, M>>,
         FftNorm,
+        usize,
     ) -> Result<(), MpiFftError>,
 ) -> Result<UnifiedCore<N, M>, MpiFftError> {
     build_core::<R, N, M, _>(
@@ -1170,7 +1204,7 @@ fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
         layout,
         engine,
         |shape| resolve_request(options, shape, orientation),
-        |_, _, stages, real, exec| warm(exec, stages, real, options.norm),
+        |_, _, stages, real, required, exec| warm(exec, stages, real, options.norm, required),
     )
     .map(|(core, ())| core)
 }
@@ -1180,6 +1214,9 @@ fn build_fft_core<R: FftReal, const N: usize, const M: usize>(
 /// The header is agreed first, then the resolved options, the full
 /// descriptor, the route, and the local preparation under its own operation
 /// word, so a rank-local rejection fails on every rank instead of hanging.
+/// The local preparation builds the stages and the real boundary, checks every
+/// stage's length (`check_stage_lengths`), then warms the stages with a buffer
+/// of the largest fold length.
 fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
     input: Arc<Pencil<N, M>>,
     extra: ExtraShape,
@@ -1191,6 +1228,7 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
         &RouteParts<N, M>,
         &[UnifiedStage<N, M>],
         Option<&RealBoundary<N, M>>,
+        usize,
         &mut LocalExec<'_>,
     ) -> Result<Local, MpiFftError>,
 ) -> Result<(UnifiedCore<N, M>, Local), MpiFftError> {
@@ -1255,10 +1293,21 @@ fn build_core<R: FftReal, const N: usize, const M: usize, Local>(
             )?),
             _ => None,
         };
+        let lengths = parts.route.stages.iter().zip(&stages);
+        let required = check_stage_lengths::<N>(
+            lengths.map(|(route, stage)| (stage.fold, request.logical_len(route.axis, stage.fold))),
+        )?;
         let mut executor = FftExecutor::default();
         let local = {
             let mut exec = LocalExec::new(&mut executor, engine);
-            prepare(&request, &parts, &stages, real.as_ref(), &mut exec)?
+            prepare(
+                &request,
+                &parts,
+                &stages,
+                real.as_ref(),
+                required,
+                &mut exec,
+            )?
         };
         Ok::<_, MpiFftError>((stages, real, executor, local))
     })();
@@ -1368,8 +1417,8 @@ where
             layout,
             None,
             engine,
-            |exec, stages, _, norm| {
-                warm_complex_stages::<R, N, M>(exec, stages, None, norm).map(|_| ())
+            |exec, stages, _, norm, required| {
+                warm_complex_stages::<R, N, M>(exec, stages, None, norm, required).map(|_| ())
             },
         )
         .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))

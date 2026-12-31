@@ -158,6 +158,33 @@ fn collections_are_single_payloads_and_atomic_reads() {
             ),
             "CM_COLLECTION_INCOMPATIBLE assertion failed: {result:?}"
         );
+
+        // Each comparison on its own: the layout (a permuted member of the same
+        // length), the extra shape (same length, and both empty) and the caller's
+        // communicator, which rejects member zero.
+        let extra = |dims: &[usize]| {
+            PencilArray::from_elem(pencil.clone(), ExtraShape::new(dims).unwrap(), 3).unwrap()
+        };
+        let (wide, tall, flat) = (extra(&[2, 1]), extra(&[1, 2]), extra(&[2]));
+        let (empty, other_empty) = (extra(&[0, 1]), extra(&[0, 2]));
+        let permuted = PencilArray::from_elem(reader.clone(), ExtraShape::scalar(), 1).unwrap();
+        let other = MpiTopology::<2>::new(&world, [world.size() as usize, 1]).unwrap();
+        for (comm, members, index) in [
+            (comm, vec![first.view(), permuted.view()], 1),
+            (comm, vec![wide.view(), wide.view(), tall.view()], 2),
+            (comm, vec![wide.view(), flat.view()], 1),
+            (comm, vec![empty.view(), other_empty.view()], 1),
+            (other.communicator(), vec![first.view()], 0),
+        ] {
+            let result = write_mpi_collection(&path, comm, &members);
+            assert!(
+                support::all_ranks(
+                    &world,
+                    matches!(result, Err(CollectionIoError::Incompatible { index: i }) if i == index)
+                ),
+                "CM_COLLECTION_INCOMPATIBLE assertion failed: member {index}: {result:?}"
+            );
+        }
     }
 
     // A zero extent after an overflowing prefix must still be an empty wire,

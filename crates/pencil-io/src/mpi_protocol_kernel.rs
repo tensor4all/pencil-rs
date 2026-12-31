@@ -88,7 +88,7 @@ pub fn scalar_status(
 
 /// An accepted named record: its payload bytes and scalar status.
 pub struct NamedRecordCheck {
-    pub payload_bytes: usize,
+    pub payload_bytes: u64,
     pub scalar: NamedRecordScalar,
 }
 
@@ -492,9 +492,9 @@ fn checked_product(start: usize, values: &[usize]) -> Option<usize> {
     Some(product)
 }
 
-/// Accepts a record with a valid layout and name, a checked left-to-right element product, a
-/// known scalar status and `elements * width` bytes. A `declared_payload` must equal those
-/// bytes; `None` derives it instead.
+/// Accepts a record with a valid layout and name, a checked left-to-right `u64` element product, a
+/// known scalar status and `elements * width` bytes in `u64` on every target. A
+/// `declared_payload` must equal those bytes; `None` derives it instead.
 // Pinned Aeneas does not model `?` on `Option`.
 #[allow(clippy::question_mark)]
 pub fn check_named_record(
@@ -509,11 +509,11 @@ pub fn check_named_record(
     if named_record_layout(global.len(), extra.len(), metadata_len).is_none() || !name_valid {
         return None;
     }
-    let elements = match checked_product(1, global) {
+    let elements = match checked_prefix_u64(1, global, u64::MAX) {
         Some(elements) => elements,
         None => return None,
     };
-    let elements = match checked_product(elements, extra) {
+    let elements = match checked_prefix_u64(elements, extra, u64::MAX) {
         Some(elements) => elements,
         None => return None,
     };
@@ -521,12 +521,12 @@ pub fn check_named_record(
         Some(scalar) => scalar,
         None => return None,
     };
-    let payload_bytes = match elements.checked_mul(width) {
+    let payload_bytes = match elements.checked_mul(width as u64) {
         Some(bytes) => bytes,
         None => return None,
     };
     let declared_matches = match declared_payload {
-        Some(declared) => declared == payload_bytes,
+        Some(declared) => declared as u64 == payload_bytes,
         None => true,
     };
     if !declared_matches {
@@ -1464,6 +1464,444 @@ pub fn first_incompatible<C: MemberCompatibility>(members: &C, count: usize) -> 
         index += 1;
     }
     u64::MAX
+}
+
+// Named MPI record keys, failure statuses and lookups (#445, 8b).
+
+fn utf8_continuation(byte: u8) -> bool {
+    byte & 0xc0 == 0x80
+}
+
+/// The length (1 to 4) of the well-formed UTF-8 sequence that starts at `bytes[at]`, or 0. Overlong
+/// forms, surrogates and scalars above U+10FFFF are rejected. Callers keep `at < bytes.len()`.
+// Pinned Aeneas does not model `RangeInclusive::contains`.
+#[allow(clippy::manual_range_contains)]
+fn utf8_sequence_len(bytes: &[u8], at: usize) -> usize {
+    let lead = bytes[at];
+    let left = bytes.len() - at;
+    if lead & 0x80 == 0 {
+        1
+    } else if lead & 0xe0 == 0xc0 {
+        if left > 1 && utf8_continuation(bytes[at + 1]) {
+            let scalar = (((lead & 0x1f) as u32) << 6) | ((bytes[at + 1] & 0x3f) as u32);
+            if scalar >= 0x80 { 2 } else { 0 }
+        } else {
+            0
+        }
+    } else if lead & 0xf0 == 0xe0 {
+        if left > 2 && utf8_continuation(bytes[at + 1]) && utf8_continuation(bytes[at + 2]) {
+            let scalar = (((lead & 0x0f) as u32) << 12)
+                | (((bytes[at + 1] & 0x3f) as u32) << 6)
+                | ((bytes[at + 2] & 0x3f) as u32);
+            if scalar >= 0x800 && (scalar < 0xd800 || scalar > 0xdfff) {
+                3
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else if lead & 0xf8 == 0xf0 {
+        if left > 3
+            && utf8_continuation(bytes[at + 1])
+            && utf8_continuation(bytes[at + 2])
+            && utf8_continuation(bytes[at + 3])
+        {
+            let scalar = (((lead & 0x07) as u32) << 18)
+                | (((bytes[at + 1] & 0x3f) as u32) << 12)
+                | (((bytes[at + 2] & 0x3f) as u32) << 6)
+                | ((bytes[at + 3] & 0x3f) as u32);
+            if scalar >= 0x10000 && scalar <= 0x10ffff {
+                4
+            } else {
+                0
+            }
+        } else {
+            0
+        }
+    } else {
+        0
+    }
+}
+
+/// Whether `bytes` is well-formed UTF-8, as `str::from_utf8` decides.
+pub fn valid_utf8(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = utf8_sequence_len(bytes, at);
+        if len == 0 {
+            return false;
+        }
+        at += len;
+    }
+    true
+}
+
+/// The status word of a committed record whose scalar `code` this version no longer reads.
+pub fn unsupported_scalar_status(code: u64) -> u64 {
+    STATUS_UNSUPPORTED_SCALAR | code
+}
+
+// #445 PR 8e1: the allgather total, the gathered-chunk comparison, the primary descriptor, the
+// descriptor operation of `write_mpi`/`read_mpi` and the collection member comparison.
+
+/// Why `allgather_total` rejects a per-rank length.
+pub enum AllgatherLimitError {
+    /// The total does not fit `u64`.
+    Overflow,
+    /// The total is above `MAX_ALLGATHER_BYTES`.
+    Limit,
+}
+
+pub const MAX_ALLGATHER_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The bytes an allgather of `len` bytes from each of `ranks` ranks receives.
+pub fn allgather_total(len: usize, ranks: u64) -> Result<usize, AllgatherLimitError> {
+    match (len as u64).checked_mul(ranks) {
+        Some(total) => {
+            if total <= MAX_ALLGATHER_BYTES {
+                Ok(total as usize)
+            } else {
+                Err(AllgatherLimitError::Limit)
+            }
+        }
+        None => Err(AllgatherLimitError::Overflow),
+    }
+}
+
+// Callers keep `at + bytes.len() <= gathered.len()`.
+fn chunk_equal(gathered: &[u8], at: usize, bytes: &[u8]) -> bool {
+    &gathered[at..at + bytes.len()] == bytes
+}
+
+/// `gathered.chunks_exact(bytes.len()).all(|chunk| chunk == bytes)`: every whole chunk equals the
+/// non-empty `bytes`; a partial last chunk is ignored.
+pub fn gathered_chunks_equal(gathered: &[u8], bytes: &[u8]) -> bool {
+    let count = gathered.len() / bytes.len();
+    let mut chunk = 0;
+    while chunk < count {
+        if !chunk_equal(gathered, chunk * bytes.len(), bytes) {
+            return false;
+        }
+        chunk += 1;
+    }
+    true
+}
+
+/// Why `write_primary_descriptor` rejects a call.
+pub enum PrimaryDescriptorError {
+    /// The descriptor does not fit the buffer.
+    SizeLimit,
+}
+
+/// `build_descriptor`'s path check before the descriptor buffer exists: whether the path has a NUL
+/// byte.
+pub fn primary_path_has_nul(path: &[u8]) -> bool {
+    path.contains(&0)
+}
+
+pub const IO_NAMESPACE: u64 = 0x494f_0000;
+
+/// `Descriptor::push_bytes`: appends `src` after the first `len` bytes of `out`, or `SizeLimit`
+/// when it does not fit.
+pub fn primary_descriptor_push(
+    out: &mut [u8],
+    len: usize,
+    src: &[u8],
+) -> Result<usize, PrimaryDescriptorError> {
+    match len.checked_add(src.len()) {
+        Some(end) => {
+            if end <= out.len() {
+                Ok(put_bytes(out, len, src))
+            } else {
+                Err(PrimaryDescriptorError::SizeLimit)
+            }
+        }
+        None => Err(PrimaryDescriptorError::SizeLimit),
+    }
+}
+
+fn primary_push_words(
+    out: &mut [u8],
+    len: usize,
+    values: &[u64],
+) -> Result<usize, PrimaryDescriptorError> {
+    let mut len = len;
+    let mut i = 0;
+    while i < values.len() {
+        len = primary_descriptor_push(out, len, &values[i].to_le_bytes())?;
+        i += 1;
+    }
+    Ok(len)
+}
+
+fn primary_push_usizes(
+    out: &mut [u8],
+    len: usize,
+    values: &[usize],
+) -> Result<usize, PrimaryDescriptorError> {
+    let mut len = len;
+    let mut i = 0;
+    while i < values.len() {
+        len = primary_descriptor_push(out, len, &(values[i] as u64).to_le_bytes())?;
+        i += 1;
+    }
+    Ok(len)
+}
+
+/// `build_descriptor` after `path_bytes` and `primary_path_has_nul`: writes from byte 0 of `out`
+/// the namespace, operation, format version, spatial rank, topology rank, type code, width and
+/// extra rank, then the shape, extra shape, process grid, decomposition and permutation, then the
+/// path length (each a little-endian `u64`), then the path. Returns the length, or `SizeLimit` at
+/// the first field that does not fit `out`.
+#[allow(clippy::too_many_arguments)]
+pub fn write_primary_descriptor(
+    out: &mut [u8],
+    path: &[u8],
+    operation: u64,
+    shape: &[usize],
+    extra: &[usize],
+    grid: &[usize],
+    decomposition: &[usize],
+    permutation: &[usize],
+    type_code: u64,
+    width: usize,
+) -> Result<usize, PrimaryDescriptorError> {
+    let header = [
+        IO_NAMESPACE,
+        operation,
+        FORMAT_VERSION,
+        shape.len() as u64,
+        grid.len() as u64,
+        type_code,
+        width as u64,
+        extra.len() as u64,
+    ];
+    let mut len = primary_push_words(out, 0, &header)?;
+    len = primary_push_usizes(out, len, shape)?;
+    len = primary_push_usizes(out, len, extra)?;
+    len = primary_push_usizes(out, len, grid)?;
+    len = primary_push_usizes(out, len, decomposition)?;
+    len = primary_push_usizes(out, len, permutation)?;
+    len = primary_descriptor_push(out, len, &(path.len() as u64).to_le_bytes())?;
+    primary_descriptor_push(out, len, path)
+}
+
+/// The descriptor operation of `write_mpi_inner` (`write`) and `read_mpi_inner`: 1 and 2, or 41
+/// and 42 with options.
+pub fn mpi_call_operation(write: bool, options: bool) -> u64 {
+    if write {
+        if options { 41 } else { 1 }
+    } else if options {
+        42
+    } else {
+        2
+    }
+}
+
+/// `prepare_metadata`'s comparison of one collection member with member zero: the caller's
+/// communicator handle (`same_communicator`), `Pencil::same_layout` (`same_layout`), the extra
+/// shape and the local length.
+pub fn member_compatible(
+    same_communicator: bool,
+    same_layout: bool,
+    first_extra: &[usize],
+    extra: &[usize],
+    first_len: usize,
+    len: usize,
+) -> bool {
+    same_communicator && same_layout && first_extra == extra && first_len == len
+}
+
+// ---------------------------------------------------------------------------
+// MPI v1 header decisions (#445, PR 8e2). The wrapper passes the results of the
+// kernels in other files (`schema_kernel`, `format_kernel`, scalar tables).
+// ---------------------------------------------------------------------------
+
+/// A defect found by one of the MPI v1 header decisions.
+pub enum V1HeaderCheckError {
+    RankBound,
+    HeaderDimensions,
+    HeaderLength,
+    PayloadOffset,
+    TypeDescriptor,
+    RetiredScalar,
+    HeaderMetadata,
+    PayloadElements,
+    PayloadBytes,
+    TypeOrRank,
+    ExtraShape,
+    GlobalShape,
+    ExpectedPayload,
+    PayloadSize,
+    GridOverflow,
+}
+
+/// `read_mpi_inner`'s first gate: the file holds a whole v1 prefix.
+pub fn v1_prefix_in_file(file_size: u64) -> bool {
+    file_size >= V1_PREFIX_BYTES
+}
+
+/// `read_mpi_inner`'s gate after the prefix: the declared header ends inside the file.
+pub fn v1_header_in_file(header_len: u64, file_size: u64) -> bool {
+    header_len <= file_size
+}
+
+/// `Header::parse_prefix` after the identity check: the ranks (with the caller's
+/// `combined_rank_in_range` result), the exact header length, then the payload offset and the
+/// scalar type (from the caller's scalar table widths), the type first for a catalog.
+pub fn v1_prefix_check(
+    f: &V1PrefixFields,
+    combined_rank_ok: bool,
+    supported_width: u64,
+    retired_width: u64,
+    catalog: bool,
+) -> Result<(), V1HeaderCheckError> {
+    if !combined_rank_ok || !v1_ranks_valid(f.n, f.extra_rank, f.grid_rank, catalog) {
+        return Err(V1HeaderCheckError::RankBound);
+    }
+    let expected = match v1_expected_header_len(f.n, f.extra_rank, f.grid_rank) {
+        Ok(len) => len,
+        Err(MpiProtocolKernelError::InvalidHeaderDimensions) => {
+            return Err(V1HeaderCheckError::HeaderDimensions);
+        }
+        Err(_) => return Err(V1HeaderCheckError::HeaderLength),
+    };
+    if f.header_len != expected || f.header_len > MAX_HEADER_BYTES {
+        return Err(V1HeaderCheckError::HeaderLength);
+    }
+    let offset_ok = f.payload_offset == f.header_len;
+    let status = scalar_status(supported_width, retired_width, f.width, false);
+    if !catalog && !offset_ok {
+        return Err(V1HeaderCheckError::PayloadOffset);
+    }
+    match status {
+        StoredScalarStatus::Supported => {}
+        StoredScalarStatus::Retired => return Err(V1HeaderCheckError::RetiredScalar),
+        StoredScalarStatus::Unknown => return Err(V1HeaderCheckError::TypeDescriptor),
+    }
+    if !offset_ok {
+        return Err(V1HeaderCheckError::PayloadOffset);
+    }
+    Ok(())
+}
+
+/// `Header::validate_arrays` from the `valid_shape`, `check_writer_grid` and `is_permutation`
+/// verdicts and the zero-first element count of `global ++ extra`: the array structure first,
+/// then the element count, then the payload size in bytes.
+pub fn v1_arrays_check(
+    shape_ok: bool,
+    grid_ok: bool,
+    permutation_ok: bool,
+    elements: Option<u64>,
+    width: u64,
+    payload_bytes: u64,
+) -> Result<(), V1HeaderCheckError> {
+    if !shape_ok || !grid_ok || !permutation_ok {
+        return Err(V1HeaderCheckError::HeaderMetadata);
+    }
+    match elements {
+        None => Err(V1HeaderCheckError::PayloadElements),
+        Some(elements) => match elements.checked_mul(width) {
+            Some(bytes) => {
+                if bytes == payload_bytes {
+                    Ok(())
+                } else {
+                    Err(V1HeaderCheckError::PayloadBytes)
+                }
+            }
+            None => Err(V1HeaderCheckError::PayloadBytes),
+        },
+    }
+}
+
+/// `Header::matches_view`: the spatial rank, type code and width, then the extra shape and the
+/// global shape (the caller's `same_extents` verdicts), then the payload size the view expects
+/// from the zero-first element count of the stored `global ++ extra`.
+#[allow(clippy::too_many_arguments)]
+pub fn v1_view_check(
+    stored_rank: usize,
+    rank: usize,
+    stored_code: u64,
+    code: u64,
+    stored_width: usize,
+    width: usize,
+    extra_same: bool,
+    global_same: bool,
+    elements: Option<u64>,
+    payload_bytes: u64,
+) -> Result<(), V1HeaderCheckError> {
+    if stored_rank != rank || stored_code != code || stored_width != width {
+        return Err(V1HeaderCheckError::TypeOrRank);
+    }
+    if !extra_same {
+        return Err(V1HeaderCheckError::ExtraShape);
+    }
+    if !global_same {
+        return Err(V1HeaderCheckError::GlobalShape);
+    }
+    let expected = match elements {
+        Some(elements) => elements.checked_mul(width as u64),
+        None => None,
+    };
+    match expected {
+        Some(expected) => {
+            if expected == payload_bytes {
+                Ok(())
+            } else {
+                Err(V1HeaderCheckError::PayloadSize)
+            }
+        }
+        None => Err(V1HeaderCheckError::ExpectedPayload),
+    }
+}
+
+/// `read_mpi_catalog`'s native file size as `usize`, or `None` when it is negative or does not
+/// fit `usize` (a 32-bit target).
+pub fn v1_catalog_size(native: i64) -> Option<usize> {
+    if native < 0 {
+        return None;
+    }
+    let size = native as u64;
+    if size > usize::MAX as u64 {
+        return None;
+    }
+    Some(size as usize)
+}
+
+/// `Header::validate_catalog_arrays` from the same verdicts as `v1_arrays_check`, with the
+/// writer-grid overflow apart and the spatial rank: writer-grid overflow first, then an
+/// element-count overflow of `global ++ extra` or of a non-empty `global`, then any other shape,
+/// permutation, writer-grid or payload-size defect.
+#[allow(clippy::too_many_arguments)]
+pub fn v1_catalog_arrays_check(
+    global_len: usize,
+    shape_ok: bool,
+    grid_overflow: bool,
+    grid_ok: bool,
+    permutation_ok: bool,
+    elements: Option<u64>,
+    width: u64,
+    payload_bytes: u64,
+) -> Result<(), V1HeaderCheckError> {
+    if grid_overflow {
+        return Err(V1HeaderCheckError::GridOverflow);
+    }
+    let elements = match elements {
+        Some(elements) => elements,
+        None => return Err(V1HeaderCheckError::PayloadElements),
+    };
+    if global_len != 0 && !shape_ok {
+        return Err(V1HeaderCheckError::PayloadElements);
+    }
+    let payload_ok = match elements.checked_mul(width) {
+        Some(bytes) => bytes == payload_bytes,
+        None => false,
+    };
+    if !shape_ok || !permutation_ok || !grid_ok || !payload_ok {
+        return Err(V1HeaderCheckError::HeaderMetadata);
+    }
+    Ok(())
 }
 
 // Chunked header table (#445, 8c). `chunked.rs::header` validates the layout with

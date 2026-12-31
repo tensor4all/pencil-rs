@@ -574,7 +574,7 @@ theorem toBytes_take (s : Slice Std.U8) (n : ℕ) :
     (toBytes s).take n = (s.val.take n).map fun b => UInt8.ofNat b.val := by
   simp [toBytes, List.map_take]
 
-private theorem fits_of_prefix (cur : Slice Std.U8) (o : ℕ) (P S T : Bytes)
+theorem fits_of_prefix (cur : Slice Std.U8) (o : ℕ) (P S T : Bytes)
     (hT : T.length = cur.length) (ho : o ≤ cur.length)
     (h : (toBytes cur).take o ++ (P ++ S) = T) : o + P.length ≤ cur.length := by
   have := congrArg List.length h
@@ -591,7 +591,7 @@ theorem take_setSlice {α : Type} (l s : List α) (i n : ℕ) (hn : s.length = n
   simp [List.take_of_length_le (show (l.take i).length ≤ i + s.length by omega)]
 
 /-- The checked subslice `out[o..e]` and its write-back. -/
-private theorem range_index_mut_ok (out : Slice Std.U8) (o e : Std.Usize) (h1 : o.val ≤ e.val)
+theorem range_index_mut_ok (out : Slice Std.U8) (o e : Std.Usize) (h1 : o.val ≤ e.val)
     (h2 : e.val ≤ out.length) :
     ∃ sub back, core.slice.index.Slice.index_mut
       (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) out { start := o, «end» := e } =
@@ -651,7 +651,7 @@ private theorem take_set_succ {α : Type} (l : List α) (k : ℕ) (x : α) (hk :
       have : j = k := by omega
       subst this; simp
 
-private theorem put_bytes_loop_spec (src dst : Slice Std.U8) (hl : dst.length = src.length) :
+theorem put_bytes_loop_spec (src dst : Slice Std.U8) (hl : dst.length = src.length) :
     put_bytes_loop src dst 0#usize ⦃ d => d.val = src.val ⦄ := by
   unfold put_bytes_loop
   apply loop.spec_decr_nat (fun st : Slice Std.U8 × Std.Usize => src.length - st.2.val)
@@ -676,7 +676,7 @@ private theorem put_bytes_loop_spec (src dst : Slice Std.U8) (hl : dst.length = 
       exact he
   · exact ⟨by simp, hl, by simp⟩
 
-private theorem put_bytes_prefix (cur : Slice Std.U8) (o : Std.Usize) (src : Slice Std.U8)
+theorem put_bytes_prefix (cur : Slice Std.U8) (o : Std.Usize) (src : Slice Std.U8)
     (S T : Bytes) (hT : T.length = cur.length) (ho : o.val ≤ cur.length)
     (h : (toBytes cur).take o.val ++ (toBytes src ++ S) = T) :
     ∃ o' cur', put_bytes cur o src = ok (o', cur') ∧ o'.val = o.val + src.length ∧

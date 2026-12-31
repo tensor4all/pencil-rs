@@ -252,9 +252,9 @@ noncomputable def agreeFault {n : ℕ} (fault : Fin n → Option Error) (r : Fin
     | some e => .error e
     | none => .ok ()) r
 
-/-- `prepare_stages` and `R2rStages::prepare` on one rank. `setup` holds the pre-validation
-faults and `warm` the post-validation warm-up faults; the R2R length and fold-length loop sits
-between them. -/
+/-- `build_core`'s local preparation on one rank. `setup` holds the faults of `prepare_stages` and
+`real::prepare_boundary` and `warm` the warm-up faults; the R2R length and fold-length loop
+(`check_stage_lengths`) sits between them. -/
 noncomputable def Call.prepare (c : Call N M) (q : Request N) (parts : RouteParts N M)
     (usizeMax : ℕ) (setup warm : Option Error) : Except Error Unit :=
   match setup with
@@ -806,7 +806,7 @@ lemma Call.prepare_ok_iff (c : Call N M) (q : Request N) (parts : RouteParts N M
     | some f => simp
     | none => cases warm <;> simp
 
-/-- The length check of `R2rStages::prepare` covers every listed axis. -/
+/-- The length check of `build_core` (`check_stage_lengths`) covers every listed axis. -/
 lemma prepare_lens [NeZero N] (c : Call N M) (q : Request N) (parts : RouteParts N M) (usizeMax : ℕ)
     (routeFault setup warm : Option Error) (geometry : geometryError (layoutOf c.input) = none)
     (nd : q.listed.Nodup) (full : q.full = c.input.globalShape)

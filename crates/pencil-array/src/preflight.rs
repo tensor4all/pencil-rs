@@ -1,12 +1,49 @@
 //! Small collective-preflight helpers for callers coordinating local work.
 
-use mpi::collective::{CommunicatorCollectives, SystemOperation};
+use mpi::{
+    collective::{CommunicatorCollectives, SystemOperation},
+    datatype::Equivalence,
+};
 
 use crate::{
     MpiTopology,
-    preflight_kernel::{self, PreflightOutcome},
+    preflight_kernel::{self, GateOutcome, PreflightOutcome},
     transpose::collective_valid,
 };
+
+#[cfg(test)]
+type WireCall = (&'static str, &'static str, usize, mpi::ffi::MPI_Comm);
+
+#[cfg(test)]
+thread_local! {
+    static WIRE_TRACE: std::cell::RefCell<Vec<WireCall>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Issues every `Allreduce` of this module; test builds record its operator, element type, count
+/// and communicator at the call itself.
+#[inline]
+fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
+    comm: &C,
+    send: &[T],
+    receive: &mut [T],
+    op: SystemOperation,
+) {
+    #[cfg(test)]
+    {
+        use mpi::raw::AsRaw;
+        let name = if op.as_raw() == SystemOperation::max().as_raw() {
+            "MAX"
+        } else if op.as_raw() == SystemOperation::min().as_raw() {
+            "MIN"
+        } else {
+            "other"
+        };
+        let call = (name, std::any::type_name::<T>(), send.len(), comm.as_raw());
+        WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
+    }
+    comm.all_reduce_into(send, receive, op);
+}
 
 /// Words in the fixed header agreed before any variable-length metadata.
 pub(crate) const HEADER_WORDS: usize = 5;
@@ -39,7 +76,12 @@ fn reduce_max_with_prefix<C: CommunicatorCollectives, const CAP: usize>(
     let mut wire = [0u64; CAP];
     wire[..prefix.len()].copy_from_slice(prefix);
     expand_for_max(values, &mut wire[prefix.len()..count]);
-    comm.all_reduce_into(&wire[..count], &mut result[..count], SystemOperation::max());
+    all_reduce(
+        comm,
+        &wire[..count],
+        &mut result[..count],
+        SystemOperation::max(),
+    );
     let Ok(agrees) =
         preflight_kernel::paired_max_agrees(&result[prefix.len()..count], values.len())
     else {
@@ -74,8 +116,18 @@ pub(crate) fn agree_words<C: CommunicatorCollectives, const CHUNK: usize>(
     for chunk in words.chunks(CHUNK) {
         let mut minimum = [0u64; CHUNK];
         let mut maximum = [0u64; CHUNK];
-        comm.all_reduce_into(chunk, &mut minimum[..chunk.len()], SystemOperation::min());
-        comm.all_reduce_into(chunk, &mut maximum[..chunk.len()], SystemOperation::max());
+        all_reduce(
+            comm,
+            chunk,
+            &mut minimum[..chunk.len()],
+            SystemOperation::min(),
+        );
+        all_reduce(
+            comm,
+            chunk,
+            &mut maximum[..chunk.len()],
+            SystemOperation::max(),
+        );
         equal &= minimum[..chunk.len()] == maximum[..chunk.len()];
     }
     equal
@@ -88,11 +140,19 @@ pub(crate) fn agree_preflight<C: CommunicatorCollectives, T, E>(
     local: Result<T, E>,
     peer_error: E,
 ) -> Result<T, E> {
-    if collective_valid(comm, local.is_ok()) {
-        local
-    } else {
-        Err(local.err().unwrap_or(peer_error))
+    match gate(comm, local.is_ok()) {
+        GateOutcome::PeerFailed => Err(peer_error),
+        GateOutcome::Proceed | GateOutcome::LocalFailed => local,
     }
+}
+
+/// One MIN all-reduce over every rank's `gate_word(local_ok)`.
+#[inline]
+pub(crate) fn gate<C: CommunicatorCollectives>(comm: &C, local_ok: bool) -> GateOutcome {
+    let word = [preflight_kernel::gate_word(local_ok)];
+    let mut reduced = [0i32];
+    all_reduce(comm, &word, &mut reduced, SystemOperation::min());
+    preflight_kernel::gate_outcome(local_ok, reduced[0])
 }
 
 /// Agrees `words` via one MAX over `[chunk, !chunk]` per [`WORD_CHUNK`] words.
@@ -217,6 +277,132 @@ mod tests {
         for index in 0..HEADER_WORDS {
             assert_eq!(minimum[index], left[index].min(right[index]));
             assert_eq!(maximum[index], left[index].max(right[index]));
+        }
+    }
+
+    const GATE: (&str, &str, usize) = ("MIN", "i32", 1);
+    const HEADER: (&str, &str, usize) = ("MAX", "u64", 2 * HEADER_WORDS);
+
+    fn take_trace() -> Vec<WireCall> {
+        WIRE_TRACE.with(|trace| trace.take())
+    }
+
+    fn on(call: (&'static str, &'static str, usize), comm: mpi::ffi::MPI_Comm) -> WireCall {
+        (call.0, call.1, call.2, comm)
+    }
+
+    /// The `CollectiveProtocol.Plan.header` / `Plan.gate` subsequence of a recorded trace.
+    fn header_and_gates(trace: Vec<WireCall>) -> Vec<WireCall> {
+        trace
+            .into_iter()
+            .filter(|&(op, dtype, count, _)| [GATE, HEADER].contains(&(op, dtype, count)))
+            .collect()
+    }
+
+    /// Production entries issue the header (`MAX`, `u64`, 10) and gate (`MIN`, `i32`, 1) calls of
+    /// `CollectiveProtocol.Plan`, recorded where `all_reduce` calls MPI: `SpatialRemapPlan::prepare`
+    /// and `global_sum` (`prepare_layout`) give the header/gate subsequence of `Plan.trace` for
+    /// `.prepare` and `.sum` (integer path) on the Cartesian communicator, and only the header when
+    /// it is rejected (`Plan.fails "header"`). `MpiTopology::collective_result` gates the
+    /// communicator its caller passes, and `agree_preflight` keeps a local error, reports a peer's
+    /// failure and passes when every rank passes.
+    #[test]
+    #[ignore = "run in an isolated MPI test process"]
+    fn header_and_gate_wire_calls_match_the_plan() {
+        use crate::{
+            CollectiveError, ExtraShape, Pencil, PencilArray, SpatialRemapError, SpatialRemapPlan,
+            TopologyError, global_max, global_sum,
+        };
+        use mpi::{raw::AsRaw, topology::Communicator};
+        use std::sync::Arc;
+
+        let source_text = include_str!("preflight.rs");
+        assert_eq!(
+            source_text.matches(concat!("all_reduce", "_into(")).count(),
+            1
+        );
+
+        let universe = mpi::initialize().unwrap();
+        let world = universe.world();
+        let size = usize::try_from(world.size()).unwrap();
+        let rank0 = world.rank() == 0;
+        let world_gate = on(GATE, world.as_raw());
+
+        take_trace();
+        let topology = MpiTopology::<2>::new(&world, [1, size]).unwrap();
+        let cart = topology.communicator().as_raw();
+        let (header, gate) = (on(HEADER, cart), on(GATE, cart));
+        assert_eq!(
+            take_trace(),
+            [world_gate, world_gate, gate, gate, gate, gate, gate]
+        );
+        let comm = topology.communicator();
+        assert_eq!(agree_preflight(comm, Ok::<u8, u8>(5), 9), Ok(5));
+        let local = if rank0 { Err(3) } else { Ok(5) };
+        let expected = if rank0 { Err(3) } else { Err(9) };
+        assert_eq!(agree_preflight(comm, local, 9), expected);
+        assert_eq!(take_trace(), [gate, gate]);
+        let grid = if rank0 { [0, size] } else { [1, size] };
+        let rejected = MpiTopology::<2>::new(&world, grid).map(|_| ());
+        let error = if rank0 {
+            TopologyError::ZeroExtent { axis: 0 }
+        } else {
+            TopologyError::CollectivePreconditionFailed
+        };
+        assert_eq!(rejected, Err(error));
+        assert_eq!(take_trace(), [world_gate]);
+
+        let pencil = || Pencil::<3, 2>::new(Arc::clone(&topology), [4, 5, 6], [1, 2]).unwrap();
+        let (source, destination) = (pencil(), pencil());
+        let flat = Pencil::<2, 2>::new(Arc::clone(&topology), [5, 7], [0, 1]).unwrap();
+        let ints = PencilArray::from_elem(Arc::clone(&flat), ExtraShape::scalar(), 1_i64).unwrap();
+        let prepare3 = || {
+            SpatialRemapPlan::<f64, 3, 2>::prepare(
+                Arc::clone(&source),
+                Arc::clone(&destination),
+                ExtraShape::scalar(),
+                [1; 3],
+                [0; 3],
+                0.0,
+            )
+        };
+        take_trace();
+
+        assert!(prepare3().is_ok());
+        let mut plan = vec![header];
+        plan.extend([gate; 16]);
+        assert_eq!(header_and_gates(take_trace()), plan);
+        assert_eq!(global_sum(&ints.view()), Ok(35));
+        assert_eq!(
+            header_and_gates(take_trace()),
+            [header, gate, gate, gate, gate]
+        );
+
+        if size > 1 {
+            if rank0 {
+                let prepared = SpatialRemapPlan::<f64, 2, 2>::prepare(
+                    Arc::clone(&flat),
+                    Arc::clone(&flat),
+                    ExtraShape::scalar(),
+                    [1; 2],
+                    [0; 2],
+                    0.0,
+                );
+                assert!(matches!(
+                    prepared,
+                    Err(SpatialRemapError::CollectiveDescriptorMismatch)
+                ));
+                let sum = global_sum(&ints.view());
+                assert_eq!(sum, Err(CollectiveError::CollectiveDescriptorMismatch));
+            } else {
+                assert!(matches!(
+                    prepare3(),
+                    Err(SpatialRemapError::CollectiveDescriptorMismatch)
+                ));
+                let max = global_max(&ints.view());
+                assert_eq!(max, Err(CollectiveError::CollectiveDescriptorMismatch));
+            }
+            assert_eq!(take_trace(), [header, header]);
         }
     }
 

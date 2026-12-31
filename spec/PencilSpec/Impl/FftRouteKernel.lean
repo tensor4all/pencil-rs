@@ -2102,4 +2102,88 @@ def fold_len
     | none => ok (core.result.Result.Err RouteKernelError.PreparationFailed)
     | some len => ok (core.result.Result.Ok len)
 
+/-- [fft_route_kernel::effective_kind]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1038:0-1049:1
+    Visibility: public -/
+def effective_kind (inverse : Bool) (kind : Std.Usize) : Result Std.Usize := do
+  if inverse
+  then
+    match kind.val with
+    | 1 => ok 2#usize
+    | 2 => ok 1#usize
+    | 5 => ok 6#usize
+    | 6 => ok 5#usize
+    | _ => ok kind
+  else ok kind
+
+/-- [fft_route_kernel::op_accepts]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1053:0-1058:1
+    Visibility: public -/
+def op_accepts (logical : Option (Option Std.Usize)) : Result Bool := do
+  match logical with
+  | none => ok true
+  | some len => ok (core.option.Option.is_some len)
+
+/-- [fft_route_kernel::stage_lengths]: loop body 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-1080:1
+    Visibility: public -/
+@[rust_loop_body]
+def stage_lengths_loop.body
+  (logical : Slice (Option (Option Std.Usize)))
+  (dims : Slice (Array Std.Usize 3#usize)) (required : Std.Usize)
+  (index : Std.Usize) :
+  Result (ControlFlow (Std.Usize × Std.Usize) (core.result.Result Std.Usize
+    RouteKernelError))
+  := do
+  let i := Slice.len dims
+  if index < i
+  then
+    let o ← Slice.index_usize logical index
+    let b ← op_accepts o
+    if b
+    then
+      let a ← Slice.index_usize dims index
+      let r ← fold_len a
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let required1 ← if val > required
+                          then ok val
+                          else ok required
+        let index1 ← index + 1#usize
+        ok (cont (required1, index1))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        let r1 ←
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            Std.Usize (core.convert.FromSame RouteKernelError) residual
+        ok (done r1)
+    else ok (done (core.result.Result.Err RouteKernelError.InvalidShape))
+  else ok (done (core.result.Result.Ok required))
+
+/-- [fft_route_kernel::stage_lengths]: loop 0:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1:0-1080:1
+    Visibility: public -/
+@[rust_loop]
+def stage_lengths_loop
+  (logical : Slice (Option (Option Std.Usize)))
+  (dims : Slice (Array Std.Usize 3#usize)) (required : Std.Usize)
+  (index : Std.Usize) :
+  Result (core.result.Result Std.Usize RouteKernelError)
+  := do
+  loop
+    (fun (required1, index1) => stage_lengths_loop.body logical dims required1
+      index1)
+    (required, index)
+
+/-- [fft_route_kernel::stage_lengths]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1063:0-1080:1
+    Visibility: public -/
+@[reducible]
+def stage_lengths
+  (logical : Slice (Option (Option Std.Usize)))
+  (dims : Slice (Array Std.Usize 3#usize)) :
+  Result (core.result.Result Std.Usize RouteKernelError)
+  := do
+  stage_lengths_loop logical dims 0#usize 0#usize
+
 end PencilSpec.Impl.FftRouteKernel

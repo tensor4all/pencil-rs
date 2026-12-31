@@ -377,6 +377,24 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
             "type descriptor",
         ),
         (&|b| patch_u64(b, 88, 1), "reserved field"),
+        (&|b| patch_u64(b, 16, 160), "header length"),
+        (&|b| patch_u64(b, 64, 160), "payload offset"),
+        (
+            &|b| {
+                patch_u64(b, 64, 160)?;
+                patch_u64(b, 40, 99)
+            },
+            "payload offset",
+        ),
+        (
+            &|b| {
+                b.truncate(100);
+                Ok(())
+            },
+            "truncated header",
+        ),
+        (&|b| patch_u64(b, 112, u64::MAX), "payload element count"),
+        (&|b| patch_u64(b, 136, 5), "header metadata"),
         (&|b| patch_u64(b, 120, 0), "header metadata"),
         (
             &|b| {
@@ -439,6 +457,15 @@ fn mpi_io_preserves_logical_order_and_rejects_bad_files() {
             "type or rank",
         ),
         (&|b| patch_u64(b, 40, 9), "type or rank"),
+        (
+            &|b| {
+                patch_u64(b, 112, 3)?;
+                patch_u64(b, 72, 4 * 5 * 3 * 4)?;
+                b.resize(152 + 4 * 5 * 3 * 4, 0);
+                Ok(())
+            },
+            "extra shape",
+        ),
     ] {
         check_case(mutate, &mismatch(field));
     }
