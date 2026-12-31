@@ -345,8 +345,6 @@ fn new_options_and_raw_contracts() {
     #[cfg(feature = "parallel-hdf5")]
     named_hdf5_mismatches(&world, &directory, &source);
 
-    all_raw_scalars(&world, &directory);
-
     // A descriptor mismatch must fail collectively, and an identical retry must recover.
     if world.size() > 1 {
         let axes = if world.rank() == 0 { [0, 1] } else { [1, 0] };
@@ -484,14 +482,16 @@ fn new_options_and_raw_contracts() {
     );
     assert_eq!(raw_destination.as_slice(), before.as_slice());
     root_write(&world, &raw, &bytes);
-    assert!(
-        read_mpi_raw(
-            &raw,
-            raw_destination.view_mut(),
-            RawReadOptions::default().byte_offset(u64::MAX)
-        )
-        .is_err()
-    );
+    // The payload end overflows `u64` first; a start past `i64::MAX` is the offset limit.
+    for (offset, limit) in [(u64::MAX, "raw payload end"), (1 << 63, "raw offset")] {
+        let options = RawReadOptions::default().byte_offset(offset);
+        let result = read_mpi_raw(&raw, raw_destination.view_mut(), options);
+        assert!(
+            matches!(result, Err(pencil_io::IoError::SizeLimit { what }) if what == limit),
+            "offset {offset}: {result:?}"
+        );
+    }
+    assert_eq!(raw_destination.as_slice(), before.as_slice());
 
     // Invalid hints, including duplicate keys, fail before native creation.
     for (key, value) in invalid_hints(true) {

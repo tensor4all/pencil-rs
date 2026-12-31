@@ -405,11 +405,49 @@ fn header_words(world: &mpi::topology::SimpleCommunicator, dir: &Path) {
         &[0, 2],
     );
 }
+/// Reads a pre-encoded `i32` file (code 5, width 4, the header of `expected_header` and
+/// `to_le_bytes` payloads), so its words do not come from the crate's scalar table.
+fn i32_fixture(world: &mpi::topology::SimpleCommunicator, dir: &Path) {
+    let t = MpiTopology::new(world, [world.size() as usize]).unwrap();
+    let c = t.communicator();
+    let pencil = Pencil::new(t.clone(), [7], [0]).unwrap();
+    let value = |e: usize, x: usize| (100 * e + x) as i32 - 50;
+    let mut words = expected_header(c, &[7], &[2], &[0], &[0], 5, 4);
+    let mut bytes: Vec<u8> = words.drain(..).flat_map(u64::to_le_bytes).collect();
+    for rank in 0..c.size() {
+        let x = c.rank_to_coordinates(rank)[0] as usize;
+        let r = partition_range(7, c.size() as usize, x).unwrap();
+        for e in 0..2 {
+            for x in r.clone() {
+                bytes.extend_from_slice(&value(e, x).to_le_bytes());
+            }
+        }
+    }
+    let path = dir.join("i32-fixture");
+    replace(c, &path, &bytes);
+    let opts = MpiIoOptions::default();
+    let catalog = read_mpi_chunked_catalog(&path, c, &opts);
+    let catalog_ok = catalog.as_ref().is_ok_and(|info| {
+        info.scalar_type().code() == 5 && info.global_shape() == [7u64].as_slice()
+    });
+    assert!(agreed(c, catalog_ok), "i32 fixture catalog: {catalog:?}");
+    let mut dst = PencilArray::from_elem(pencil, ExtraShape::new([2]).unwrap(), 0i32).unwrap();
+    let read = read_mpi_chunked(&path, dst.view_mut(), &opts);
+    let r = dst.pencil().local_ranges()[0].clone();
+    let values_ok = read.is_ok()
+        && (0..2).all(|e| {
+            r.clone()
+                .enumerate()
+                .all(|(i, x)| dst.view().get_local(&[e], [i]).copied() == Some(value(e, x)))
+        });
+    assert!(agreed(c, values_ok), "i32 fixture read: {read:?}");
+}
 #[test]
 fn chunked() {
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
     let dir = owned_temp_dir(&world, "chunked");
+    i32_fixture(&world, &dir);
     if let Some(wire) = total_rank_bound(&world, &dir) {
         cleanup_owned_temp_dir(&world, &dir);
         drop(universe);

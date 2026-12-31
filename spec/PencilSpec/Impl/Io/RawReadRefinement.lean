@@ -224,65 +224,125 @@ private theorem reverseChunks_map {cw : ℕ} (hcw : 0 < cw) (f : Std.U8 → UInt
     Option.map_some, List.getElem_map] at a b ⊢
   rw [a, b]
 
-/-- `raw.rs::read_raw_inner` on the destination, composed from its kernels on the branches where
-Rust reaches them: `raw_payload_bounds` accepts the bounds, `raw_file_size_sufficient` accepts the
-file size, the native read through the subarray view at the payload start fills `staging` with
-`Algorithm.Io.IoFormat.stage` (trusted MPI), `stage_raw_payload` swaps each component of a
-big-endian file, and `decode_run` (`PhysicalDecodePlan::decode_into`, run after the cleanup gate)
-publishes the staged bytes. Every owned element of the destination is then
-`Algorithm.Io.IoChunkedRaw.rawRead` of the file, with the element decoder of `decode_le`. -/
-theorem rawRead_final {T : Type} {N M : ℕ} (inst : LeDecode T) (decode : Bytes → T)
+/-- `read_raw_inner`'s writes to its destination, in Rust's order: the raw preparation agreement
+(holding `raw_payload_bounds`), the gate of the open, `file_get_size`, `raw_file_size_sufficient` and
+the staging reservation, the subarray view and native read into the staging, the decode plan and the
+cleanup gate each return before the only write, `plan.decode_into`, which publishes `decoded`. -/
+def readRawInto {E : Type} (bounds sized staged planned cleanup : Except E Unit)
+    (decoded : List α) : ExceptT E (StateM (List α)) Unit := do
+  ExceptT.mk (pure bounds)
+  ExceptT.mk (pure sized)
+  ExceptT.mk (pure staged)
+  ExceptT.mk (pure planned)
+  ExceptT.mk (pure cleanup)
+  ExceptT.lift (set decoded)
+
+theorem readRawInto_run {E : Type} (bounds sized staged planned cleanup : Except E Unit)
+    (decoded before : List α) :
+    ((readRawInto bounds sized staged planned cleanup decoded).run before).2 =
+      if bounds.isOk ∧ sized.isOk ∧ staged.isOk ∧ planned.isOk ∧ cleanup.isOk then decoded
+      else before := by
+  cases bounds <;> cases sized <;> cases staged <;> cases planned <;> cases cleanup <;>
+    simp [readRawInto, Except.isOk, Except.toBool] <;> rfl
+
+/-- `raw.rs::read_raw_inner` on the destination, staged as Rust runs it. `raw_payload_bounds` (in
+the raw preparation agreement, `u64`/`i64` arithmetic) is `rawPayloadBounds`, and its `Err` leaves
+the destination unchanged. On its `Ok`, a failing open, file size, staging reservation, native read,
+plan or cleanup gate leaves the destination unchanged; `raw_file_size_sufficient` on the file size is
+`rawFileSizeSufficient`, and only when it holds does the native read through the subarray view at
+the payload start fill `staging` with `Algorithm.Io.IoFormat.stage` (trusted MPI);
+`stage_raw_payload` then succeeds and swaps each component of a big-endian file. On the plan of the
+view's pencil, after the cleanup gate, `decode_run` (`PhysicalDecodePlan::decode_into`) publishes
+the staged bytes: every owned element of the destination is `Algorithm.Io.IoChunkedRaw.rawRead` of
+the file, with the element decoder of `decode_le`. -/
+theorem rawRead_final {T E : Type} {N M : ℕ} (inst : LeDecode T) (decode : Bytes → T)
     (P : PencilDist N M) (perm : Equiv.Perm (Fin N)) (extra : List ℕ) (c : Fin M → ℕ)
     (global_elements extra_elements width : Std.Usize) (byte_offset : Std.U64)
-    (file_size : Std.I64) (code : Std.U64) (big : Bool) (file : List UInt8)
-    (physical_dims logical_dims memory_to_logical physical_indices logical_spatial :
-      Slice Std.Usize)
+    (code : Std.U64) (big : Bool) (destination : Slice T)
     (hcodec : DecodeValid inst decode width.val ∨
       (∃ _ : T = Std.I32, HEq inst (LeDecode.mk decode_i32_le) ∧ HEq decode decodeI32 ∧
         width.val = 4) ∨
       (∃ _ : T = Std.I64, HEq inst (LeDecode.mk decode_i64_le) ∧ HEq decode decodeI64 ∧
         width.val = 8))
     (hge : global_elements.val = (List.ofFn P.globalShape).prod)
-    (hee : extra_elements.val = extra.prod) (hsize : file_size.val = file.length)
+    (hee : extra_elements.val = extra.prod)
     (hw : 0 < width.val) (hc : code.val = 11 ∨ code.val = 12 → 2 ∣ width.val)
-    (hplan : PlanSlices (localPlan P perm extra c) physical_dims logical_dims memory_to_logical)
-    (hprod : (localPlan P perm extra c).logical.prod ≤ Usize.max)
-    (hpi : physical_indices.length = physical_dims.length) (hls : logical_spatial.length = N) :
+    (hdst : destination.length = (localPlan P perm extra c).physical.prod) :
     ∃ r, raw_payload_bounds global_elements extra_elements width byte_offset = ok r ∧
+      resultVal (fun b => (b.offset.val, b.end.val)) r =
+        (match rawPayloadBounds global_elements.val extra_elements.val width.val
+            byte_offset.val with
+        | .ok payloadEnd => .Ok ((byte_offset.val : ℤ), payloadEnd)
+        | .error limit => .Err (RawMpiRefinement.rawLimitError limit)) ∧
+      (∀ e, r = .Err e → ∀ (err : E) (sized staged planned cleanup : Except E Unit)
+        (decoded : List T),
+        ((readRawInto (.error err) sized staged planned cleanup decoded).run
+          destination.val).2 = destination.val) ∧
       ∀ b, r = .Ok b →
-        ∃ s, raw_file_size_sufficient file_size b.end = ok s ∧ (s = true →
-          ∀ staging : Slice Std.U8, toBytes staging =
-              stage P perm extra c width.val (fun k => file[b.offset.val.toNat + k]!) →
-            ∃ staged, stage_raw_payload staging big code width = ok (.Ok (), staged) ∧
-              ∀ destination : Slice T,
-                destination.length = (localPlan P perm extra c).physical.prod →
-                ∃ pi' ls' dst', decode_run inst physical_dims logical_dims memory_to_logical
-                    physical_indices logical_spatial width staged 0#usize destination =
-                      ok (.Ok (), pi', ls', dst') ∧
-                  ∀ (g : Fin N → ℕ) (own : P.Owns c g) (e : List ℕ) (he : ValidExtra extra e),
-                    dst'.val[(localPlan P perm extra c).slot (relative P perm c g) e]? =
-                      some (rawRead (List.ofFn P.globalShape) extra byte_offset.val
-                        (if big then .big else .little) code.val width.val
-                        (decodeLEOf decode code.val width.val) file
-                        ⟨List.ofFn g ++ e, bounds_append (spatial_bounds own.2.1) he⟩)) := by
+      (∀ (err : E) (staged planned cleanup : Except E Unit) (decoded : List T),
+        ((readRawInto (.ok ()) (.error err) staged planned cleanup decoded).run
+          destination.val).2 = destination.val) ∧
+      ∀ file_size : Std.I64,
+        raw_file_size_sufficient file_size b.end =
+          ok (rawFileSizeSufficient file_size.val b.end.val) ∧
+        (rawFileSizeSufficient file_size.val b.end.val = true →
+        ∀ file : List UInt8, file_size.val = file.length →
+        (∀ (err : E) (planned cleanup : Except E Unit) (decoded : List T),
+          ((readRawInto (.ok ()) (.ok ()) (.error err) planned cleanup decoded).run
+            destination.val).2 = destination.val) ∧
+        ∀ staging : Slice Std.U8, toBytes staging =
+            stage P perm extra c width.val (fun k => file[b.offset.val.toNat + k]!) →
+        ∃ staged, stage_raw_payload staging big code width = ok (.Ok (), staged) ∧
+        (∀ (err : E) (cleanup : Except E Unit) (decoded : List T),
+          ((readRawInto (.ok ()) (.ok ()) (.ok ()) (.error err) cleanup decoded).run
+            destination.val).2 = destination.val) ∧
+        ∀ (physical_dims logical_dims memory_to_logical physical_indices logical_spatial :
+            Slice Std.Usize),
+          PlanSlices (localPlan P perm extra c) physical_dims logical_dims memory_to_logical →
+          (localPlan P perm extra c).logical.prod ≤ Usize.max →
+          physical_indices.length = physical_dims.length → logical_spatial.length = N →
+        (∀ (err : E) (decoded : List T),
+          ((readRawInto (.ok ()) (.ok ()) (.ok ()) (.ok ()) (.error err) decoded).run
+            destination.val).2 = destination.val) ∧
+        ∃ pi' ls' dst', decode_run inst physical_dims logical_dims memory_to_logical
+            physical_indices logical_spatial width staged 0#usize destination =
+              ok (.Ok (), pi', ls', dst') ∧
+          ((readRawInto (E := E) (.ok ()) (.ok ()) (.ok ()) (.ok ()) (.ok ()) dst'.val).run
+            destination.val).2 = dst'.val ∧
+          ∀ (g : Fin N → ℕ) (own : P.Owns c g) (e : List ℕ) (he : ValidExtra extra e),
+            dst'.val[(localPlan P perm extra c).slot (relative P perm c g) e]? =
+              some (rawRead (List.ofFn P.globalShape) extra byte_offset.val
+                (if big then .big else .little) code.val width.val
+                (decodeLEOf decode code.val width.val) file
+                ⟨List.ofFn g ++ e, bounds_append (spatial_bounds own.2.1) he⟩)) := by
   set lp := localPlan P perm extra c
   set cw := rawComponentWidth code.val width.val
   set order : ByteOrder := if big then .big else .little
   have hkw : rawComponents code.val * cw = width.val := components_mul code.val width.val hc
   have hcw : 0 < cw := Nat.pos_of_ne_zero fun h => by rw [h, mul_zero] at hkw; omega
   have hdw : cw ∣ width.val := ⟨rawComponents code.val, by rw [mul_comm]; exact hkw.symm⟩
-  obtain ⟨r, hr, -⟩ := RawMpiRefinement.raw_payload_bounds_refines_spec global_elements
+  have hfail : ∀ (bounds sized staged planned cleanup : Except E Unit) (decoded : List T),
+      ¬ (bounds.isOk ∧ sized.isOk ∧ staged.isOk ∧ planned.isOk ∧ cleanup.isOk) →
+      ((readRawInto bounds sized staged planned cleanup decoded).run destination.val).2 =
+        destination.val := by
+    intro bounds sized staged planned cleanup decoded h
+    rw [readRawInto_run, if_neg h]
+  obtain ⟨r, hr, hrv⟩ := RawMpiRefinement.raw_payload_bounds_refines_spec global_elements
     extra_elements width byte_offset
-  refine ⟨r, hr, fun b hb => ?_⟩
+  refine ⟨r, hr, hrv, fun _ _ err _ _ _ _ _ => hfail _ _ _ _ _ _ (by simp [Except.isOk,
+    Except.toBool]), fun b hb => ?_⟩
   subst hb
   obtain ⟨hoff, hend, -⟩ := RawMpiRefinement.raw_payload_bounds_ok _ _ _ _ b hr
-  refine ⟨_, RawMpiRefinement.raw_file_size_sufficient_spec file_size b.end, fun hs => ?_⟩
+  refine ⟨fun err _ _ _ _ => hfail _ _ _ _ _ _ (by simp [Except.isOk, Except.toBool]),
+    fun file_size => ⟨RawMpiRefinement.raw_file_size_sufficient_spec file_size b.end,
+      fun hs file hsize => ?_⟩⟩
+  refine ⟨fun err _ _ _ => hfail _ _ _ _ _ _ (by simp [Except.isOk, Except.toBool]),
+    fun staging hst => ?_⟩
   simp only [rawFileSizeSufficient, decide_eq_true_eq] at hs
   have hto : b.offset.val.toNat = byte_offset.val := by rw [hoff]; simp
   have hfile : byte_offset.val + (List.ofFn P.globalShape ++ extra).prod * width.val ≤
       file.length := by
     rw [List.prod_append, ← hge, ← hee, ← hend]; rw [hsize] at hs; omega
-  intro staging hst
   rw [hto] at hst
   have hstl : staging.length = width.val * lp.logical.prod := by
     rw [← toBytes_length, hst]; simp [stage, lp]
@@ -303,7 +363,9 @@ theorem rawRead_final {T : Type} {N M : ℕ} (inst : LeDecode T) (decode : Bytes
       simpa [order] using hout
   obtain ⟨hrs', hout'⟩ := hstaged
   subst hrs'
-  refine ⟨out, hrs, fun destination hdst => ?_⟩
+  refine ⟨out, hrs, fun err _ _ => hfail _ _ _ _ _ _ (by simp [Except.isOk, Except.toBool]),
+    fun physical_dims logical_dims memory_to_logical physical_indices logical_spatial hplan hprod
+      hpi hls => ⟨fun err _ => hfail _ _ _ _ _ _ (by simp [Except.isOk, Except.toBool]), ?_⟩⟩
   have hbytes : toBytes out = rawStage order cw (toBytes staging) := by
     rw [toBytes, hout', toBytes]
     cases order with
@@ -315,7 +377,8 @@ theorem rawRead_final {T : Type} {N M : ℕ} (inst : LeDecode T) (decode : Bytes
   obtain ⟨pi', ls', dst', hrun, hdst'⟩ := decodeInto_final inst decode width physical_dims
     logical_dims memory_to_logical physical_indices logical_spatial out hcodec lp hplan hprod hpi
     hls houtl destination hdst
-  refine ⟨pi', ls', dst', hrun, fun g own e he => ?_⟩
+  refine ⟨pi', ls', dst', hrun, by rw [readRawInto_run]; simp [Except.isOk, Except.toBool],
+    fun g own e he => ?_⟩
   rw [hdst', decodeInto_slot lp decode _ _ (fun a => (relative_spec P perm own a).1) he, hbytes, hst,
     staged_slice P perm extra c order hcw hdw file byte_offset.val hfile own he,
     rawRead_decodeLEOf _ _ _ _ _ _ _ _ hw hc hfile, extraEquiv_val,

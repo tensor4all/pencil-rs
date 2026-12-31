@@ -383,15 +383,9 @@ theorem identWords_headerWords (code width : ℕ) (global extra grid decomp perm
         (by rw [hdl]; omega),
       recordWords, List.append_assoc, get_append_left (by rw [hdl, hcs]; exact hi), hdl]
 
-/-- `chunked_header_table` as `chunked.rs::header` calls it, on every input that reaches the call:
-after `chunked_header_geometry` accepted the layout and `bytes` holds its `header_len` bytes, with
-each rank's coordinates (`coords`, rank-major) and the `pencil_array::partition_range` bounds of
-its grid axes (`parts`). The kernel succeeds exactly when the payload of the rank counts
-`chunkedRankCount` ends at the geometry's `end` (`chunkedFinalOffset`); it then fills `counts` and
-`offsets` with `chunkedRankCount` and `chunkedRankOffsets` and writes the header words, whose axis
-ranges have length `chunkedAxisLen` and whose identifying words are `chunkedLayoutWords` of the
-layout with commit word 1. -/
-theorem chunked_header_table_final (bytes : Slice Std.U8) (type_code : Std.U64)
+/-- `chunked_header_table` on the slices `chunked.rs::header` passes once the geometry is accepted
+and the buffers are reserved. -/
+private theorem chunked_header_table_ok (bytes : Slice Std.U8) (type_code : Std.U64)
     (width : Std.Usize) (global extra grid decomp perm coords parts : Slice Std.Usize)
     (counts offsets : Slice Std.Usize) (g : ChunkedHeaderGeometry)
     (hgeom : chunked_header_geometry global extra grid decomp perm (Slice.len counts) width =
@@ -546,5 +540,64 @@ theorem chunked_header_table_final (bytes : Slice Std.U8) (type_code : Std.U64)
   congr
   rw [show (List.ofFn fun r => List.ofFn (L.rankCoord r)) = List.ofFn fun r : Fin counts.length =>
     coordsOf r from congrArg List.ofFn (funext hc), ofFn_eq_map_range]
+
+/-- `chunked.rs::header` from `chunked_header_geometry` on: the geometry kernel's result is
+`ChunkedRefinement.headerGeometrySpec` (its `Err` is returned as `invalid()`), and only on its `Ok`
+does Rust reserve `bytes` (its `header_len`), the `counts`, `offsets`, `coords` and `parts` table
+and fill `coords` and `parts` with each rank's coordinates (rank-major) and the
+`pencil_array::partition_range` bounds of its grid axes. `chunked_header_table` then succeeds
+exactly when the payload of the rank counts `chunkedRankCount` ends at the geometry's `end`
+(`chunkedFinalOffset`); it fills `counts` and `offsets` with `chunkedRankCount` and
+`chunkedRankOffsets` and writes the header words, whose axis ranges have length `chunkedAxisLen`
+and whose identifying words are `chunkedLayoutWords` of the layout with commit word 1. -/
+theorem chunked_header_table_final (type_code : Std.U64) (width ranks : Std.Usize)
+    (global extra grid decomp perm : Slice Std.Usize) :
+    ∃ gr, chunked_header_geometry global extra grid decomp perm ranks width = ok gr ∧
+      resultVal (fun g => (g.header_len.val, g.end.val)) gr =
+        ChunkedRefinement.toResult (ChunkedRefinement.headerGeometrySpec (vals global)
+          (vals extra) (vals grid) (vals decomp) (vals perm) ranks.val width.val) ∧
+      ∀ g, gr = .Ok g →
+      ∀ (bytes : Slice Std.U8) (counts offsets coords parts : Slice Std.Usize),
+        bytes.length = g.header_len.val → counts.length = ranks.val →
+        offsets.length = ranks.val → coords.length = ranks.val * grid.length →
+        parts.length = 2 * coords.length →
+        (∀ r < ranks.val, ∀ j < grid.length,
+          (vals coords)[r * grid.length + j]! < (vals grid)[j]! ∧
+          (vals parts)[2 * (r * grid.length + j)]! = partStart (vals global)[(vals decomp)[j]!]!
+            (vals grid)[j]! (vals coords)[r * grid.length + j]! ∧
+          (vals parts)[2 * (r * grid.length + j) + 1]! = partEnd (vals global)[(vals decomp)[j]!]!
+            (vals grid)[j]! (vals coords)[r * grid.length + j]!) →
+        let coordsOf := fun r => ((vals coords).drop (r * grid.length)).take grid.length
+        let cnts := (List.range counts.length).map fun r =>
+          chunkedRankCount (vals global) (vals extra) (vals grid) (vals decomp) (coordsOf r)
+        let W := headerWords type_code.val width.val (vals global) (vals extra) (vals grid)
+          (vals decomp) (vals perm) (vals coords) (vals parts) counts.length g.header_len.val
+          g.end.val cnts
+        ∃ res b' c' o', chunked_header_table bytes type_code width global extra grid decomp perm
+            coords parts g.end counts offsets = ok (res, b', c', o') ∧
+          (res = .Ok () ↔ chunkedFinalOffset g.header_len.val width.val cnts = g.end.val) ∧
+          (res = .Ok () → toBytes b' = (W.map le64).flatten ∧ vals c' = cnts ∧
+            vals o' = chunkedRankOffsets g.header_len.val width.val cnts) ∧
+          (∀ r < counts.length, ∀ a < global.length,
+            axisRange (vals global) (vals decomp) (vals parts) (2 * r * grid.length) a =
+              (axisStart (vals global) (vals grid) (vals decomp) (coordsOf r) a,
+                axisStart (vals global) (vals grid) (vals decomp) (coordsOf r) a +
+                  chunkedAxisLen (vals global) (vals grid) (vals decomp) (coordsOf r) a)) ∧
+          (∀ L : ChunkedLayout global.length grid.length counts.length,
+            List.ofFn L.globalShape = vals global → L.extra = vals extra →
+            List.ofFn L.grid = vals grid → List.ofFn (fun t => (L.decomp t : ℕ)) = vals decomp →
+            List.ofFn (fun i => (L.perm i : ℕ)) = vals perm →
+            (∀ r : Fin counts.length, List.ofFn (L.rankCoord r) = coordsOf r) →
+            identWords W global.length extra.length grid.length counts.length =
+              chunkedLayoutWords L 1) := by
+  obtain ⟨gr, hgr, hv⟩ := ChunkedRefinement.chunked_header_geometry_refines_algorithm global extra
+    grid decomp perm ranks width
+  refine ⟨gr, hgr, hv, ?_⟩
+  rintro g rfl bytes counts offsets coords parts hlen hcn hol hcl hpa hpart
+  have hr : Slice.len counts = ranks := UScalar.eq_of_val_eq (by simp [hcn])
+  rw [← hr] at hgr
+  rw [← hcn] at hol hcl hpart
+  exact chunked_header_table_ok bytes type_code width global extra grid decomp perm coords parts
+    counts offsets g hgr hlen hcl hpa hol hpart
 
 end PencilSpec.Impl.Io.ChunkedHeaderRefinement
