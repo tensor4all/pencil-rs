@@ -560,4 +560,13 @@ theorem is_permutation_final (values : Slice Std.U64) (n : Std.Usize) :
           checkAxes n.val [] (values.val.map (·.val))) :=
   ⟨is_permutation_refines_spec values n, rfl⟩
 
+/-- On the inputs `valid_writer_provenance` receives (the permutation is read with expected length
+`n`, and `n ≤ 1024`), `is_permutation` returns exactly `checkAxes n [] values` (#445 final). -/
+theorem checkAxes_final (values : Slice Std.U64) (n : Std.Usize) (len : values.length = n.val)
+    (bound : n.val ≤ 1024) :
+    is_permutation values n = ok (checkAxes n.val [] (values.val.map (·.val))) := by
+  rw [is_permutation_refines_spec, isPermutationImpl]
+  have hl : (values.val.map (·.val)).length = n.val := by simpa [Slice.length] using len
+  simp [hl, bound]
+
 end PencilSpec.Impl.Io.FormatKernelRefinement

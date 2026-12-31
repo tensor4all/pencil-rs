@@ -181,3 +181,5 @@ import PencilSpec.Impl.Io.MpiSubarrayRefinement
 import PencilSpec.Impl.Io.NamedRecordRefinement
 import PencilSpec.Impl.Io.AgreementLocalRefinement
 import PencilSpec.Impl.Io.OpenFlagsGlue
+import PencilSpec.Impl.Io.SerialHdf5Refinement
+import PencilSpec.Impl.Io.Hdf5NamedRefinement

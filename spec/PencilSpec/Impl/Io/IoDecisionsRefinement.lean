@@ -70,7 +70,7 @@ theorem acceptCommit_v1_final (pfx : Array Std.U8 96#usize) :
 
 /-! ## HDF5 retired scalars -/
 
-private theorem check_retired_scalar_eq (version : Slice Std.U64) (retired : Bool) :
+theorem check_retired_scalar_eq (version : Slice Std.U64) (retired : Bool) :
     SerialLayoutKernel.check_retired_scalar version retired = ok (match version.val with
       | [v] => if v.val = 4 ∧ retired = true then .Err .RetiredScalar else .Ok (v.val == 4)
       | _ => .Ok false) := by
