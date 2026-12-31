@@ -2189,3 +2189,689 @@ pub fn catalog_fixed_header(operation: u64) -> [u64; 5] {
 pub fn valid_catalog_path(path: &[u8]) -> bool {
     !path.is_empty() && path.len() <= MAX_CATALOG_PATH_BYTES && !path.contains(&0)
 }
+
+// #445 PR 8b2: named MPI catalog encoding/decoding, root container scan, and name lookup.
+
+/// The fields of a container's committed records for catalog sizing and encoding.
+pub trait CatalogRecords {
+    fn name(&self, index: usize) -> &[u8];
+    fn typ(&self, index: usize) -> u64;
+    fn width(&self, index: usize) -> usize;
+    fn global(&self, index: usize) -> &[usize];
+    fn extra(&self, index: usize) -> &[usize];
+    fn payload_offset(&self, index: usize) -> usize;
+}
+
+/// The total byte length of `count` encoded catalog records, checked against `u64` and `usize`.
+#[allow(clippy::question_mark)]
+pub fn named_catalog_len<R: CatalogRecords>(
+    records: &R,
+    count: usize,
+) -> Result<usize, MpiProtocolKernelError> {
+    let mut total = 0u64;
+    let mut index = 0;
+    while index < count {
+        total = match named_catalog_add_entry_len(
+            total,
+            records.name(index).len(),
+            records.global(index).len(),
+            records.extra(index).len(),
+        ) {
+            Ok(next) => next,
+            Err(e) => return Err(e),
+        };
+        index += 1;
+    }
+    checked_catalog_len_usize(total)
+}
+
+/// Writes one little-endian `u64` word at `at` and returns `at + 8`. Callers keep `at + 8 <= out.len()`.
+pub fn catalog_put_u64(out: &mut [u8], at: usize, value: u64) -> usize {
+    put_word_at(out, at, value);
+    at + 8
+}
+
+/// Writes `values` as little-endian `u64` words starting at `at`. Callers keep `at + 8 * values.len() <= out.len()`.
+pub fn catalog_put_usizes(out: &mut [u8], at: usize, values: &[usize]) -> usize {
+    let mut at = at;
+    let mut i = 0;
+    while i < values.len() {
+        at = catalog_put_u64(out, at, values[i] as u64);
+        i += 1;
+    }
+    at
+}
+
+/// Writes the six fixed little-endian `u64` header words of one catalog entry at `at`.
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_put_header(
+    out: &mut [u8],
+    at: usize,
+    name_len: usize,
+    typ: u64,
+    width: usize,
+    global_len: usize,
+    extra_len: usize,
+    payload_offset: usize,
+) -> usize {
+    let at = catalog_put_u64(out, at, name_len as u64);
+    let at = catalog_put_u64(out, at, typ);
+    let at = catalog_put_u64(out, at, width as u64);
+    let at = catalog_put_u64(out, at, global_len as u64);
+    let at = catalog_put_u64(out, at, extra_len as u64);
+    catalog_put_u64(out, at, payload_offset as u64)
+}
+
+/// Writes one catalog entry (six header words, name bytes, global dims, extra dims) at `at`.
+#[allow(clippy::too_many_arguments)]
+pub fn catalog_put_entry(
+    out: &mut [u8],
+    at: usize,
+    name: &[u8],
+    typ: u64,
+    width: usize,
+    global: &[usize],
+    extra: &[usize],
+    payload_offset: usize,
+) -> usize {
+    let at = catalog_put_header(
+        out,
+        at,
+        name.len(),
+        typ,
+        width,
+        global.len(),
+        extra.len(),
+        payload_offset,
+    );
+    let at = put_bytes(out, at, name);
+    let at = catalog_put_usizes(out, at, global);
+    catalog_put_usizes(out, at, extra)
+}
+
+/// Encodes `count` catalog records into `out` (whose length is `named_catalog_len`).
+pub fn write_named_catalog<R: CatalogRecords>(out: &mut [u8], records: &R, count: usize) -> usize {
+    let mut at = 0;
+    let mut index = 0;
+    while index < count {
+        at = catalog_put_entry(
+            out,
+            at,
+            records.name(index),
+            records.typ(index),
+            records.width(index),
+            records.global(index),
+            records.extra(index),
+            records.payload_offset(index),
+        );
+        index += 1;
+    }
+    at
+}
+
+/// The parsed header fields and byte positions of one catalog entry.
+pub struct CatalogEntryHeader {
+    pub name_start: usize,
+    pub name_len: usize,
+    pub typ: u64,
+    pub width: usize,
+    pub spatial: usize,
+    pub extra_rank: usize,
+    pub metadata_len: usize,
+    pub payload_offset: usize,
+    pub next_at: usize,
+}
+
+/// Reads one little-endian `u64` word at `at` and returns `(word, at + 8)`.
+#[inline]
+pub fn catalog_get_u64(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
+    if bytes.len() < 8 || at > bytes.len() - 8 {
+        return None;
+    }
+    let last = bytes[at + 7];
+    let word = u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        last,
+    ]);
+    Some((word, at + 8))
+}
+
+#[allow(clippy::question_mark)]
+fn catalog_get_usize(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
+    let (word, next) = match catalog_get_u64(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if word > usize::MAX as u64 {
+        return None;
+    }
+    Some((word as usize, next))
+}
+
+/// Reads `dst.len()` little-endian `u64` words from `bytes` starting at `at` into `dst`, returning
+/// the byte offset after the last word, or `None` if fewer bytes remain or any word exceeds
+/// `usize::MAX`.
+#[allow(clippy::question_mark)]
+pub fn catalog_read_usizes(bytes: &[u8], at: usize, dst: &mut [usize]) -> Option<usize> {
+    let mut pos = at;
+    let mut i = 0;
+    while i < dst.len() {
+        let (word, next) = match catalog_get_u64(bytes, pos) {
+            Some(pair) => pair,
+            None => return None,
+        };
+        if word <= usize::MAX as u64 {
+            dst[i] = word as usize;
+            pos = next;
+            i += 1;
+        } else {
+            return None;
+        }
+    }
+    Some(pos)
+}
+
+/// Reads one structurally valid catalog entry at `at`, filling `dims[..spatial + extra_rank]` with
+/// its global and extra dimensions.
+#[allow(clippy::question_mark)]
+pub fn catalog_read_entry(
+    bytes: &[u8],
+    at: usize,
+    dims: &mut [usize],
+) -> Option<CatalogEntryHeader> {
+    let (name_len, at) = match catalog_get_usize(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    if name_len == 0 || (name_len as u64) > MAX_NAME {
+        return None;
+    }
+    let (typ, at) = match catalog_get_u64(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let (width, at) = match catalog_get_usize(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let (spatial, at) = match catalog_get_usize(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let (extra_rank, at) = match catalog_get_usize(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let (payload_offset, at) = match catalog_get_usize(bytes, at) {
+        Some(pair) => pair,
+        None => return None,
+    };
+    let rank_sum = match spatial.checked_add(extra_rank) {
+        Some(n) => n,
+        None => return None,
+    };
+    let rank_bytes = match rank_sum.checked_mul(8) {
+        Some(n) => n,
+        None => return None,
+    };
+    let metadata_len = match 16usize.checked_add(rank_bytes) {
+        Some(n) => n,
+        None => return None,
+    };
+    let rank = match named_record_layout(spatial, extra_rank, metadata_len) {
+        Some(rank) => rank,
+        None => return None,
+    };
+    if rank > dims.len() {
+        return None;
+    }
+    if bytes.len() - at < name_len {
+        return None;
+    }
+    let name_start = at;
+    let dims_start = at + name_len;
+    let next_at = match catalog_read_usizes(bytes, dims_start, &mut dims[..rank]) {
+        Some(next) => next,
+        None => return None,
+    };
+    Some(CatalogEntryHeader {
+        name_start,
+        name_len,
+        typ,
+        width,
+        spatial,
+        extra_rank,
+        metadata_len,
+        payload_offset,
+        next_at,
+    })
+}
+
+/// Checks a decoded catalog entry's `payload_offset` against `start` and returns the next record
+/// offset (`payload_offset + payload + 8`) when it fits `size` and `i64`.
+#[allow(clippy::question_mark)]
+pub fn catalog_next_offset(
+    size: usize,
+    start: usize,
+    name_len: usize,
+    metadata_len: usize,
+    payload_offset: usize,
+    payload: u64,
+) -> Option<usize> {
+    let header_len = match (NAMED_RECORD_HEADER_BYTES as usize).checked_add(name_len) {
+        Some(n) => match n.checked_add(metadata_len) {
+            Some(n) => n,
+            None => return None,
+        },
+        None => return None,
+    };
+    match payload_offset.checked_sub(header_len) {
+        Some(expected) => {
+            if expected != start {
+                return None;
+            }
+        }
+        None => return None,
+    }
+    if payload > usize::MAX as u64 {
+        return None;
+    }
+    let end = match payload_offset.checked_add(payload as usize) {
+        Some(n) => match n.checked_add(8) {
+            Some(n) => n,
+            None => return None,
+        },
+        None => return None,
+    };
+    if end <= size && (end as u64) <= i64::MAX as u64 {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+/// Host callbacks for `decode_named_catalog_from`: record validation (`named_mpi::accept_record`)
+/// and storage of each accepted entry.
+pub trait CatalogDecodeSink {
+    fn accept_record(
+        &self,
+        name: &[u8],
+        typ: u64,
+        width: usize,
+        metadata_len: usize,
+        global: &[usize],
+        extra: &[usize],
+    ) -> Option<u64>;
+
+    fn push_record(
+        &mut self,
+        name: &[u8],
+        typ: u64,
+        width: usize,
+        global: &[usize],
+        extra: &[usize],
+        payload_offset: usize,
+    ) -> bool;
+}
+
+/// Decodes `count` catalog entries from `bytes` starting at byte offset `at` and container offset
+/// `start`, requiring the final byte offset to equal `bytes.len()` and the final container offset
+/// to equal `tail`.
+pub fn decode_named_catalog_from<S: CatalogDecodeSink>(
+    bytes: &[u8],
+    count: usize,
+    at: usize,
+    start: usize,
+    tail: usize,
+    size: usize,
+    sink: &mut S,
+) -> bool {
+    let mut at = at;
+    let mut start = start;
+    let mut remaining = count;
+    let mut dims = [0usize; MAX_PROTOCOL_RANK];
+    while remaining > 0 {
+        let entry = match catalog_read_entry(bytes, at, &mut dims) {
+            Some(entry) => entry,
+            None => return false,
+        };
+        let name = &bytes[entry.name_start..entry.name_start + entry.name_len];
+        let global = &dims[..entry.spatial];
+        let extra = &dims[entry.spatial..entry.spatial + entry.extra_rank];
+        let payload = match sink.accept_record(
+            name,
+            entry.typ,
+            entry.width,
+            entry.metadata_len,
+            global,
+            extra,
+        ) {
+            Some(payload) => payload,
+            None => return false,
+        };
+        let next_start = match catalog_next_offset(
+            size,
+            start,
+            entry.name_len,
+            entry.metadata_len,
+            entry.payload_offset,
+            payload,
+        ) {
+            Some(next) => next,
+            None => return false,
+        };
+        if !sink.push_record(
+            name,
+            entry.typ,
+            entry.width,
+            global,
+            extra,
+            entry.payload_offset,
+        ) {
+            return false;
+        }
+        at = entry.next_at;
+        start = next_start;
+        remaining -= 1;
+    }
+    at == bytes.len() && start == tail
+}
+
+/// Decodes a broadcast named catalog from byte 0 starting at `NAMED_CONTAINER_BYTES` (32).
+pub fn decode_named_catalog<S: CatalogDecodeSink>(
+    bytes: &[u8],
+    count: usize,
+    tail: usize,
+    size: usize,
+    sink: &mut S,
+) -> bool {
+    decode_named_catalog_from(
+        bytes,
+        count,
+        0,
+        NAMED_CONTAINER_BYTES as usize,
+        tail,
+        size,
+        sink,
+    )
+}
+
+/// Outcome of inspecting one candidate record at offset `p` during `scan_root`.
+pub enum ScanInspectOutcome {
+    Stop,
+    Fail(u64),
+    Advance {
+        name_len: usize,
+        typ: u64,
+        width: usize,
+        spatial: usize,
+        extra_rank: usize,
+        payload_offset: usize,
+        next_offset: usize,
+    },
+}
+
+/// Host callbacks for `named_scan_root`: independent reads, duplicate-name tracking, record
+/// validation (`named_mpi::check_record`), and index storage.
+pub trait NamedScanHost {
+    fn read_container_header(&mut self, buf: &mut [u8; 32]) -> bool;
+    fn read_record_header(&mut self, offset: usize, buf: &mut [u8; 72]) -> bool;
+    /// Allocates and reads `body_len` bytes at `offset`. Returns `0` on success,
+    /// `STATUS_ALLOCATION` on allocation failure, or `STATUS_METADATA_READ` on read failure.
+    fn read_record_body(&mut self, offset: usize, body_len: usize) -> u64;
+    fn record_body(&self) -> &[u8];
+    fn seen_name(&self, name_len: usize) -> bool;
+    fn prepare_dims(&mut self, rank: usize) -> bool;
+    #[allow(clippy::too_many_arguments)]
+    fn check_record(
+        &self,
+        name_len: usize,
+        typ: u64,
+        width: usize,
+        metadata_len: usize,
+        payload: usize,
+        global: &[usize],
+        extra: &[usize],
+    ) -> Option<NamedRecordScalar>;
+    fn read_commit_marker(&mut self, offset: usize, buf: &mut [u8; 8]) -> bool;
+    fn push_record(
+        &mut self,
+        name_len: usize,
+        typ: u64,
+        width: usize,
+        global: &[usize],
+        extra: &[usize],
+        payload_offset: usize,
+    ) -> bool;
+}
+
+#[allow(clippy::question_mark, clippy::collapsible_match)]
+fn parse_named_record_ranks(body: &[u8], nl: usize, ml: usize) -> Option<(usize, usize, usize)> {
+    if nl > body.len() {
+        return None;
+    }
+    let meta = &body[nl..];
+    let nr = match read_u64_le(meta, 0) {
+        Some(x) => {
+            if x > 0 && x <= MAX_PROTOCOL_RANK as u64 {
+                x as usize
+            } else {
+                return None;
+            }
+        }
+        None => return None,
+    };
+    let er = match read_u64_le(meta, 8) {
+        Some(x) => {
+            if x <= MAX_PROTOCOL_RANK as u64 {
+                x as usize
+            } else {
+                return None;
+            }
+        }
+        None => return None,
+    };
+    let rank = match named_record_layout(nr, er, ml) {
+        Some(rank) => rank,
+        None => return None,
+    };
+    Some((nr, er, rank))
+}
+
+/// Inspects one candidate record at offset `p` in a container of `size` bytes.
+#[allow(clippy::collapsible_match)]
+pub fn named_scan_inspect<H: NamedScanHost>(
+    host: &mut H,
+    size: usize,
+    p: usize,
+    commit_marker: u64,
+    dims: &mut [usize],
+) -> ScanInspectOutcome {
+    if p > size || size - p < NAMED_RECORD_HEADER_BYTES as usize {
+        return ScanInspectOutcome::Stop;
+    }
+    let mut rh = [0u8; 72];
+    if !host.read_record_header(p, &mut rh) {
+        return ScanInspectOutcome::Fail(STATUS_METADATA_READ);
+    }
+    let record_header = match parse_named_record_header(&rh, p, size) {
+        Some(h) => h,
+        None => return ScanInspectOutcome::Stop,
+    };
+    let nl = record_header.name_len;
+    let ml = record_header.metadata_len;
+    let payload = record_header.payload_len;
+    let end = record_header.end_offset;
+    let body_len = record_header.body_len;
+    let body_status = host.read_record_body(p + NAMED_RECORD_HEADER_BYTES as usize, body_len);
+    if body_status != 0 {
+        return ScanInspectOutcome::Fail(body_status);
+    }
+    if host.record_body().len() != body_len {
+        return ScanInspectOutcome::Fail(STATUS_METADATA_READ);
+    }
+    if host.seen_name(nl) {
+        return ScanInspectOutcome::Stop;
+    }
+    let (nr, er, rank) = match parse_named_record_ranks(host.record_body(), nl, ml) {
+        Some(ranks) => ranks,
+        None => return ScanInspectOutcome::Stop,
+    };
+    if rank > dims.len() {
+        return ScanInspectOutcome::Stop;
+    }
+    if !host.prepare_dims(rank) {
+        return ScanInspectOutcome::Fail(STATUS_DIMENSIONS_ALLOCATION);
+    }
+    if catalog_read_usizes(&host.record_body()[nl..], 16, &mut dims[..rank]).is_none() {
+        return ScanInspectOutcome::Stop;
+    }
+    let typ = match read_u64_le(&rh, 48) {
+        Some(x) => x,
+        None => return ScanInspectOutcome::Stop,
+    };
+    let width = match read_u64_le(&rh, 56) {
+        Some(x) => {
+            if x <= usize::MAX as u64 {
+                x as usize
+            } else {
+                return ScanInspectOutcome::Stop;
+            }
+        }
+        None => return ScanInspectOutcome::Stop,
+    };
+    let scalar = match host.check_record(nl, typ, width, ml, payload, &dims[..nr], &dims[nr..rank])
+    {
+        Some(scalar) => scalar,
+        None => return ScanInspectOutcome::Stop,
+    };
+    let mut marker = [0u8; 8];
+    if !host.read_commit_marker(end - 8, &mut marker) {
+        return ScanInspectOutcome::Fail(STATUS_METADATA_READ);
+    }
+    if u64::from_le_bytes(marker) != commit_marker {
+        return ScanInspectOutcome::Stop;
+    }
+    match scalar {
+        NamedRecordScalar::Retired => {
+            return ScanInspectOutcome::Fail(unsupported_scalar_status(typ));
+        }
+        NamedRecordScalar::Supported => {}
+    }
+    ScanInspectOutcome::Advance {
+        name_len: nl,
+        typ,
+        width,
+        spatial: nr,
+        extra_rank: er,
+        payload_offset: p + NAMED_RECORD_HEADER_BYTES as usize + nl + ml,
+        next_offset: end,
+    }
+}
+
+/// Runs one step of `scan_root`: inspects `p`, and on `Advance` pushes the record to `host` and
+/// returns `Ok(Some(next_offset))`.
+pub fn named_scan_step<H: NamedScanHost>(
+    host: &mut H,
+    size: usize,
+    p: usize,
+    commit_marker: u64,
+    dims: &mut [usize],
+) -> Result<Option<usize>, u64> {
+    match named_scan_inspect(host, size, p, commit_marker, dims) {
+        ScanInspectOutcome::Stop => Ok(None),
+        ScanInspectOutcome::Fail(status) => Err(status),
+        ScanInspectOutcome::Advance {
+            name_len,
+            typ,
+            width,
+            spatial,
+            extra_rank,
+            payload_offset,
+            next_offset,
+        } => {
+            if !host.push_record(
+                name_len,
+                typ,
+                width,
+                &dims[..spatial],
+                &dims[spatial..spatial + extra_rank],
+                payload_offset,
+            ) {
+                return Err(STATUS_INDEX_ALLOCATION);
+            }
+            Ok(Some(next_offset))
+        }
+    }
+}
+
+/// Scans committed records from `start_p` up to `max_records`, returning the committed tail offset.
+pub fn named_scan_loop<H: NamedScanHost>(
+    host: &mut H,
+    size: usize,
+    max_records: usize,
+    start_p: usize,
+    commit_marker: u64,
+) -> Result<usize, u64> {
+    let mut p = start_p;
+    let mut remaining = max_records;
+    let mut dims = [0usize; MAX_PROTOCOL_RANK];
+    while p < size {
+        if remaining == 0 {
+            return Err(STATUS_RECORD_LIMIT);
+        }
+        match named_scan_step(host, size, p, commit_marker, &mut dims) {
+            Ok(Some(next)) => {
+                p = next;
+                remaining -= 1;
+            }
+            Ok(None) => return Ok(p),
+            Err(status) => return Err(status),
+        }
+    }
+    Ok(p)
+}
+
+/// Validates the container header and runs `named_scan_loop` from `NAMED_CONTAINER_BYTES` (32).
+pub fn named_scan_root<H: NamedScanHost>(
+    host: &mut H,
+    size: usize,
+    max_records: usize,
+    commit_marker: u64,
+) -> Result<usize, u64> {
+    if size < NAMED_CONTAINER_BYTES as usize {
+        return Err(STATUS_CONTAINER_HEADER);
+    }
+    let mut header = [0u8; 32];
+    if !host.read_container_header(&mut header) {
+        return Err(STATUS_METADATA_READ);
+    }
+    if !valid_named_container_header(&header) {
+        return Err(STATUS_CONTAINER_HEADER);
+    }
+    named_scan_loop(
+        host,
+        size,
+        max_records,
+        NAMED_CONTAINER_BYTES as usize,
+        commit_marker,
+    )
+}
+
+/// The first index in `0..records` whose name matches, or `None`.
+pub fn find_record_by_name<N: RecordNames>(names: &N, records: usize) -> Option<usize> {
+    let mut index = 0;
+    while index < records {
+        if names.matches(index) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}

@@ -3052,3 +3052,167 @@ fn catalog_header_mismatch_skips_path_as_ref() {
         });
     }
 }
+
+// #445 8b2: direct contract checks for `named_mpi::{encode_catalog, decode_catalog}`:
+// exact wire encoding (header words, name bytes, global and extra words), round-trip
+// decoding, and rejection of truncated, oversized, misaligned, invalid-layout,
+// retired-scalar, or non-exact-tail catalog buffers.
+#[test]
+fn named_catalog_codec_encodes_and_decodes_records() {
+    use crate::named_mpi::{Rec, decode_catalog, encode_catalog};
+
+    let empty = encode_catalog(&[]).unwrap();
+    assert!(empty.is_empty());
+    let decoded_empty = decode_catalog(&empty, 0, 32, 32).unwrap();
+    assert!(decoded_empty.is_empty());
+    assert!(decode_catalog(&empty, 0, 33, 33).is_none());
+    assert!(decode_catalog(&empty, 1, 32, 32).is_none());
+    assert!(decode_catalog(&[0u8], 0, 32, 32).is_none());
+
+    // Record 0 ("u", f64 code 10 width 8, global [4, 5], extra [2, 3]):
+    // meta = 16 + 4*8 = 48, payload_offset = 32 + 72 + 1 + 48 = 153,
+    // payload = 4*5*2*3*8 = 960, next start = 153 + 960 + 8 = 1121.
+    // Record 1 ("vel", i32 code 5 width 4, global [6], extra []):
+    // meta = 16 + 1*8 = 24, payload_offset = 1121 + 72 + 3 + 24 = 1220,
+    // payload = 6*4 = 24, tail = 1220 + 24 + 8 = 1252.
+    let r0 = Rec {
+        name: b"u".to_vec(),
+        typ: 10,
+        width: 8,
+        global: vec![4, 5],
+        extra: vec![2, 3],
+        payload_offset: 153,
+    };
+    let r1 = Rec {
+        name: b"vel".to_vec(),
+        typ: 5,
+        width: 4,
+        global: vec![6],
+        extra: vec![],
+        payload_offset: 1220,
+    };
+    let encoded = encode_catalog(&[
+        Rec {
+            name: r0.name.clone(),
+            typ: r0.typ,
+            width: r0.width,
+            global: r0.global.clone(),
+            extra: r0.extra.clone(),
+            payload_offset: r0.payload_offset,
+        },
+        Rec {
+            name: r1.name.clone(),
+            typ: r1.typ,
+            width: r1.width,
+            global: r1.global.clone(),
+            extra: r1.extra.clone(),
+            payload_offset: r1.payload_offset,
+        },
+    ])
+    .unwrap();
+
+    let mut expected = Vec::new();
+    for w in [1u64, 10, 8, 2, 2, 153] {
+        expected.extend_from_slice(&w.to_le_bytes());
+    }
+    expected.extend_from_slice(b"u");
+    for w in [4u64, 5, 2, 3] {
+        expected.extend_from_slice(&w.to_le_bytes());
+    }
+    for w in [3u64, 5, 4, 1, 0, 1220] {
+        expected.extend_from_slice(&w.to_le_bytes());
+    }
+    expected.extend_from_slice(b"vel");
+    expected.extend_from_slice(&6u64.to_le_bytes());
+    assert_eq!(encoded, expected);
+
+    let decoded = decode_catalog(&encoded, 2, 1252, 1252).unwrap();
+    assert_eq!(decoded.len(), 2);
+    assert_eq!(decoded[0].name, r0.name);
+    assert_eq!(decoded[0].typ, r0.typ);
+    assert_eq!(decoded[0].width, r0.width);
+    assert_eq!(decoded[0].global, r0.global);
+    assert_eq!(decoded[0].extra, r0.extra);
+    assert_eq!(decoded[0].payload_offset, r0.payload_offset);
+    assert_eq!(decoded[1].name, r1.name);
+    assert_eq!(decoded[1].typ, r1.typ);
+    assert_eq!(decoded[1].width, r1.width);
+    assert_eq!(decoded[1].global, r1.global);
+    assert_eq!(decoded[1].extra, r1.extra);
+    assert_eq!(decoded[1].payload_offset, r1.payload_offset);
+    // Size larger than tail (uncommitted trailing bytes) is still valid.
+    assert!(decode_catalog(&encoded, 2, 1252, 1300).is_some());
+    // Size smaller than tail fails nextOffset.
+    assert!(decode_catalog(&encoded, 2, 1252, 1251).is_none());
+    // Wrong tail or wrong count or trailing bytes fail.
+    assert!(decode_catalog(&encoded, 2, 1253, 1300).is_none());
+    assert!(decode_catalog(&encoded, 1, 1121, 1300).is_none());
+    assert!(decode_catalog(&encoded, 3, 1252, 1300).is_none());
+    let mut with_extra = encoded.clone();
+    with_extra.push(0);
+    assert!(decode_catalog(&with_extra, 2, 1252, 1300).is_none());
+    // Truncating at any prefix fails.
+    for cut in [0, 7, 8, 47, 48, 49, 80, encoded.len() - 1] {
+        assert!(decode_catalog(&encoded[..cut], 2, 1252, 1300).is_none());
+    }
+    // Mutating individual header words fails: zero name_len, oversized name_len,
+    // retired scalar, zero spatial rank, rank > 1024, bad payload_offset.
+    for (word_idx, bad) in [
+        (0usize, 0u64),
+        (0, 1025),
+        (1, 1), // retired i8 code with width 8 -> unknown/rejected
+        (3, 0),
+        (3, 1025),
+        (4, 1023), // 2 + 1023 > 1024
+        (5, 154),  // misaligned payload_offset
+    ] {
+        let mut bad_buf = encoded.clone();
+        bad_buf[word_idx * 8..(word_idx + 1) * 8].copy_from_slice(&bad.to_le_bytes());
+        assert!(decode_catalog(&bad_buf, 2, 1252, 1300).is_none());
+    }
+    // Retired scalar with matching historical width (i8: code 1, width 1) is rejected by accept_record.
+    let mut retired_buf = Vec::new();
+    for w in [1u64, 1, 1, 1, 0, 129] {
+        retired_buf.extend_from_slice(&w.to_le_bytes());
+    }
+    retired_buf.extend_from_slice(b"x");
+    retired_buf.extend_from_slice(&4u64.to_le_bytes());
+    assert!(decode_catalog(&retired_buf, 1, 141, 141).is_none());
+}
+
+// #445 8b2: direct contract check for `named_mpi::find_record` (`MpiFile.find`).
+#[test]
+fn find_record_matches_first_name_or_returns_not_found() {
+    use crate::named_mpi::{Rec, find_record};
+
+    let make = |name: &[u8], payload_offset: usize| Rec {
+        name: name.to_vec(),
+        typ: 10,
+        width: 8,
+        global: vec![4],
+        extra: vec![],
+        payload_offset,
+    };
+    assert!(matches!(find_record(&[], "u"), Err(NamedIoError::NotFound)));
+    let records = [
+        make(b"alpha", 100),
+        make(b"beta", 200),
+        make(b"alpha", 300),
+        make(b"omega", 400),
+    ];
+    assert_eq!(find_record(&records, "alpha").unwrap().payload_offset, 100);
+    assert_eq!(find_record(&records, "beta").unwrap().payload_offset, 200);
+    assert_eq!(find_record(&records, "omega").unwrap().payload_offset, 400);
+    assert!(matches!(
+        find_record(&records, "gamma"),
+        Err(NamedIoError::NotFound)
+    ));
+    assert!(matches!(
+        find_record(&records, "alph"),
+        Err(NamedIoError::NotFound)
+    ));
+    assert!(matches!(
+        find_record(&records, "alpha2"),
+        Err(NamedIoError::NotFound)
+    ));
+}
