@@ -337,7 +337,7 @@ const _: () = assert!(MAX_NAME as u64 == mpi_protocol_kernel::MAX_NAME);
 
 #[cfg(feature = "mpi")]
 pub(crate) fn valid_name_bytes(bytes: &[u8]) -> bool {
-    mpi_protocol_kernel::valid_named_key_structure(bytes) && std::str::from_utf8(bytes).is_ok()
+    mpi_protocol_kernel::valid_named_key_structure(bytes) && mpi_protocol_kernel::valid_utf8(bytes)
 }
 
 #[cfg(feature = "mpi")]

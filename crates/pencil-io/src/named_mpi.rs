@@ -29,8 +29,8 @@ use crate::mpi_protocol_kernel::{
     NamedRecordCheck, NamedRecordScalar, RECORD_MAGIC, RecordCommitOutcome, RecordNames,
     STATUS_ALLOCATION, STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER,
     STATUS_CONTAINER_SIZE, STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION,
-    STATUS_METADATA_READ, STATUS_RECORD_LIMIT, STATUS_UNSUPPORTED_SCALAR, StoredScalarStatus,
-    decode_named_report, encode_named_report, named_record_layout, read_u64_le,
+    STATUS_METADATA_READ, STATUS_RECORD_LIMIT, StoredScalarStatus, decode_named_report,
+    encode_named_report, named_record_layout, read_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -295,16 +295,16 @@ fn root_read(file: ffi::MPI_File, offset: usize, bytes: &mut [u8]) -> Result<(),
 /// broadcast catalog. The two paths read bytes differently, but one rule
 /// decides whether a record is accepted, so a record rank zero accepted cannot
 /// be rejected by the ranks that decode the broadcast catalog.
-struct RecordFields<'a> {
-    name: &'a [u8],
-    typ: u64,
-    width: usize,
-    metadata_len: usize,
+pub(crate) struct RecordFields<'a> {
+    pub(crate) name: &'a [u8],
+    pub(crate) typ: u64,
+    pub(crate) width: usize,
+    pub(crate) metadata_len: usize,
     /// The declared payload byte count, when the container states it. The
     /// broadcast catalog derives it from the next record offset instead.
-    payload: Option<usize>,
-    global: &'a [usize],
-    extra: &'a [usize],
+    pub(crate) payload: Option<usize>,
+    pub(crate) global: &'a [usize],
+    pub(crate) extra: &'a [usize],
 }
 
 /// Returns the payload byte count of an accepted record, or `None` when the
@@ -314,7 +314,7 @@ struct RecordFields<'a> {
 /// their sum, the metadata length implied by that rank, the checked element
 /// product, the scalar code/width pair, and a declared `payload` equal to
 /// `elements * width`.
-fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
+pub(crate) fn accept_record(fields: RecordFields<'_>) -> Option<u64> {
     let check = check_record(fields)?;
     matches!(check.scalar, NamedRecordScalar::Supported).then_some(check.payload_bytes)
 }
@@ -322,7 +322,7 @@ fn accept_record(fields: RecordFields<'_>) -> Option<usize> {
 /// Checks a structurally valid record and whether this version reads its
 /// scalar. A retired scalar must keep its historical width, so a retired code
 /// never hides other damage.
-fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck> {
+pub(crate) fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck> {
     let RecordFields {
         name,
         typ,
@@ -458,7 +458,7 @@ fn scan_root(
         // A committed, otherwise valid record whose scalar this version no
         // longer reads is a named failure, not a broken tail.
         if matches!(scalar, NamedRecordScalar::Retired) {
-            return Err(STATUS_UNSUPPORTED_SCALAR | typ);
+            return Err(mpi_protocol_kernel::unsupported_scalar_status(typ));
         }
         let mut extra = Vec::new();
         let mut key = Vec::new();
@@ -590,7 +590,7 @@ pub(crate) fn decode_catalog(
             Some(v)
         };
         let (global, extra) = (read_dims(spatial)?, read_dims(extra_rank)?);
-        let payload = accept_record(RecordFields {
+        let payload = usize::try_from(accept_record(RecordFields {
             name,
             typ,
             width,
@@ -598,7 +598,8 @@ pub(crate) fn decode_catalog(
             payload: None,
             global: &global,
             extra: &extra,
-        })?;
+        })?)
+        .ok()?;
         start = payload_offset
             .checked_add(payload)?
             .checked_add(8)
