@@ -38,7 +38,7 @@ theorem chunked_rank_step_spec (offset count width : Std.Usize) :
 /-- `b"PNCHUNK4"`. -/
 def chunkedMagic : List ℕ := [80, 78, 67, 72, 85, 78, 75, 52]
 
-private theorem chunked_magic_val :
+theorem chunked_magic_val :
     (core.num.U64.from_le_bytes CHUNKED_MAGIC).val = leValue chunkedMagic := by
   rw [from_le_bytes_val]; unfold CHUNKED_MAGIC; rfl
 
@@ -49,10 +49,10 @@ def toResult {α : Type} : Option α → core.result.Result α MpiProtocolKernel
 private theorem chunked_prefix_eq : CHUNKED_PREFIX_BYTES = 96#usize := by
   unfold CHUNKED_PREFIX_BYTES; rfl
 
-private theorem chunked_version_eq : CHUNKED_VERSION = 4#u64 := by
+theorem chunked_version_eq : CHUNKED_VERSION = 4#u64 := by
   unfold CHUNKED_VERSION; rfl
 
-private theorem magic_lift :
+theorem magic_lift :
     lift (core.num.U64.from_le_bytes CHUNKED_MAGIC) = ok (core.num.U64.from_le_bytes CHUNKED_MAGIC) :=
   rfl
 
@@ -199,7 +199,7 @@ private theorem checkedPrefixProduct_one (l : List ℕ) (h : 0 ∉ l) :
     checkedPrefixProduct Usize.max 1 l = if l.prod ≤ Usize.max then some l.prod else none := by
   rw [checkedPrefix_eq (by have := usize_max_ge; omega) h, one_mul]
 
-private theorem elementCount_eq (l : List ℕ) :
+theorem elementCount_eq (l : List ℕ) :
     elementCountImpl Usize.max l =
       if 0 ∈ l then some 0 else if l.prod ≤ Usize.max then some l.prod else none := by
   unfold elementCountImpl
@@ -209,7 +209,7 @@ private theorem elementCount_eq (l : List ℕ) :
     exact checkedPrefixProduct_one l h
 
 @[local step]
-private theorem product_zero_first_spec (values : Slice Std.Usize) :
+theorem product_zero_first_spec (values : Slice Std.Usize) :
     product_zero_first_usize values ⦃ r =>
       r.map (·.val) = elementCountImpl Usize.max (values.val.map (·.val)) ⦄ := by
   unfold product_zero_first_usize elementCountImpl
@@ -408,7 +408,7 @@ private theorem opt_some {o : Option Std.Usize} {x : Std.Usize} {P : Prop} [Deci
     exact ⟨h, hp⟩
   · cases h
 
-private theorem elem_some {o : Option Std.Usize} {x : Std.Usize} {l : List ℕ}
+theorem elem_some {o : Option Std.Usize} {x : Std.Usize} {l : List ℕ}
     (h : o.map (·.val) = elementCountImpl Usize.max l) (ho : o = some x) :
     x.val = l.prod ∧ (0 ∈ l ∨ l.prod ≤ Usize.max) := by
   rw [elementCount_eq] at h
@@ -505,7 +505,7 @@ theorem chunked_header_geometry_refines_algorithm (global extra grid decomp perm
   · simp only [hv, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     rw [ite_eq_right (fun h => hv (hb.2 h.1))]; rfl
 
-private theorem chunked_header_geometry_ok_iff (global extra grid decomp perm : Slice Std.Usize)
+theorem chunked_header_geometry_ok_iff (global extra grid decomp perm : Slice Std.Usize)
     (ranks width : Std.Usize) (g : ChunkedHeaderGeometry)
     (h : chunked_header_geometry global extra grid decomp perm ranks width = ok (.Ok g)) :
     layoutValidSpec (global.val.map (·.val)) (extra.val.map (·.val)) (grid.val.map (·.val))
