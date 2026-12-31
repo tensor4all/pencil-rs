@@ -15,9 +15,43 @@ use crate::{
 pub(crate) type WireCall = (&'static str, &'static str, usize, mpi::ffi::MPI_Comm);
 
 #[cfg(test)]
+pub(crate) type ProtocolWireCall = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<usize>,
+    mpi::ffi::MPI_Comm,
+);
+
+#[cfg(test)]
 thread_local! {
     static WIRE_TRACE: std::cell::RefCell<Vec<WireCall>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static PROTOCOL_WIRE_TRACE: std::cell::RefCell<Vec<ProtocolWireCall>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static HEADER_KEYS: std::cell::RefCell<Vec<(u64, u64, mpi::ffi::MPI_Comm)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn record_protocol_wire_call(
+    kind: &'static str,
+    op: &'static str,
+    dtype: &'static str,
+    count: Option<usize>,
+    comm: mpi::ffi::MPI_Comm,
+) {
+    PROTOCOL_WIRE_TRACE.with(|trace| trace.borrow_mut().push((kind, op, dtype, count, comm)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_protocol_wire_trace() -> Vec<ProtocolWireCall> {
+    PROTOCOL_WIRE_TRACE.with(|trace| trace.take())
+}
+
+#[cfg(test)]
+pub(crate) fn take_header_keys() -> Vec<(u64, u64, mpi::ffi::MPI_Comm)> {
+    HEADER_KEYS.with(|keys| keys.take())
 }
 
 #[cfg(test)]
@@ -46,8 +80,10 @@ pub(crate) fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
         } else {
             "other"
         };
-        let call = (name, std::any::type_name::<T>(), send.len(), comm.as_raw());
+        let dtype = std::any::type_name::<T>();
+        let call = (name, dtype, send.len(), comm.as_raw());
         WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
+        record_protocol_wire_call("Allreduce", name, dtype, Some(send.len()), comm.as_raw());
     }
     comm.all_reduce_into(send, receive, op);
 }
@@ -128,6 +164,13 @@ pub(crate) fn agree_header<C: CommunicatorCollectives>(
     comm: &C,
     header: [u64; HEADER_WORDS],
 ) -> bool {
+    #[cfg(test)]
+    {
+        HEADER_KEYS.with(|keys| {
+            keys.borrow_mut()
+                .push((header[0], header[1], comm.as_raw()))
+        });
+    }
     reduce_max_with_prefix(comm, &[], &header, &mut [0u64; 2 * HEADER_WORDS])
 }
 
@@ -142,7 +185,11 @@ pub(crate) fn agree_words<C: CommunicatorCollectives, const CHUNK: usize>(
 ) -> bool {
     debug_assert!(CHUNK > 0);
     let mut equal = true;
-    for chunk in words.chunks(CHUNK) {
+    let chunks = preflight_kernel::word_chunk_count(words.len(), CHUNK);
+    let mut chunk_index = 0;
+    while chunk_index < chunks {
+        let (start, end) = preflight_kernel::word_chunk_bounds(words.len(), CHUNK, chunk_index);
+        let chunk = &words[start..end];
         let mut minimum = [0u64; CHUNK];
         let mut maximum = [0u64; CHUNK];
         all_reduce(
@@ -157,7 +204,8 @@ pub(crate) fn agree_words<C: CommunicatorCollectives, const CHUNK: usize>(
             &mut maximum[..chunk.len()],
             SystemOperation::max(),
         );
-        equal &= minimum[..chunk.len()] == maximum[..chunk.len()];
+        equal &= preflight_kernel::words_equal(&minimum[..chunk.len()], &maximum[..chunk.len()]);
+        chunk_index += 1;
     }
     equal
 }

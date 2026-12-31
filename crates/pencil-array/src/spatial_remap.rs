@@ -242,7 +242,7 @@ where
             communicator,
             filled_vec(communicator_size, 0, "request receive counts"),
         )?;
-        communicator.all_to_all_into(&routes.counts[..], &mut receive_counts[..]);
+        all_to_all_counts(communicator, &routes.counts[..], &mut receive_counts[..]);
 
         let receive_layout = agree_stage(
             communicator,
@@ -263,7 +263,7 @@ where
             receive_counts.as_slice(),
             receive_layout.displacements.as_slice(),
         );
-        communicator.all_to_all_varcount_into(&send_partition, &mut receive_partition);
+        all_to_all_varcount_requests(communicator, &send_partition, &mut receive_partition);
 
         let source_offsets = agree_stage(
             communicator,
@@ -398,10 +398,11 @@ where
                     &self.datatype,
                 )
             };
-            self.source
-                .topology()
-                .communicator()
-                .all_to_all_varcount_into(&send_partition, &mut receive_partition);
+            all_to_all_varcount_payload(
+                self.source.topology().communicator(),
+                &send_partition,
+                &mut receive_partition,
+            );
         }
         spatial_remap_kernel::unpack_payload(
             extra_count,
@@ -441,6 +442,47 @@ where
     C: CommunicatorCollectives,
 {
     agree_preflight(comm, local, SpatialRemapError::CollectivePreconditionFailed)
+}
+
+#[inline]
+fn all_to_all_counts<C: CommunicatorCollectives>(comm: &C, send: &[Count], receive: &mut [Count]) {
+    #[cfg(test)]
+    {
+        crate::preflight::record_protocol_wire_call(
+            "Alltoall",
+            "-",
+            "Count",
+            Some(1),
+            comm.as_raw(),
+        );
+    }
+    comm.all_to_all_into(send, receive);
+}
+
+#[inline]
+fn all_to_all_varcount_requests<C: CommunicatorCollectives>(
+    comm: &C,
+    send: &CheckedPartition<'_, u64>,
+    receive: &mut CheckedPartitionMut<'_, u64>,
+) {
+    #[cfg(test)]
+    {
+        crate::preflight::record_protocol_wire_call("Alltoallv", "-", "u64", None, comm.as_raw());
+    }
+    comm.all_to_all_varcount_into(send, receive);
+}
+
+#[inline]
+fn all_to_all_varcount_payload<C: CommunicatorCollectives, T: Equivalence>(
+    comm: &C,
+    send: &DatatypePartition<'_, T>,
+    receive: &mut DatatypePartitionMut<'_, T>,
+) {
+    #[cfg(test)]
+    {
+        crate::preflight::record_protocol_wire_call("Alltoallv", "-", "T", None, comm.as_raw());
+    }
+    comm.all_to_all_varcount_into(send, receive);
 }
 
 fn agree_or<C: CommunicatorCollectives, const CHUNK: usize>(
