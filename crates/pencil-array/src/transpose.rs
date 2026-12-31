@@ -1134,8 +1134,6 @@ fn build_peer_metadata<const N: usize, const M: usize>(
     peers
         .regions
         .resize(region_count, [AxisRange { start: 0, end: 0 }; N]);
-    let mut send_displacement = 0usize;
-    let mut receive_displacement = 0usize;
     let local_coords = *source.topology().local_coords();
     let mut one_axis_coordinate = [0i32; 1];
 
@@ -1154,27 +1152,27 @@ fn build_peer_metadata<const N: usize, const M: usize>(
         let destination_peer_ranges = destination
             .ranges_at(peer_coords)
             .map_err(|_| TransposeError::PreparationFailed)?;
-        let send_region = intersect_ranges(source.local_ranges(), &destination_peer_ranges);
-        let receive_region = intersect_ranges(&source_peer_ranges, destination.local_ranges());
-        let send_spatial_len = region_spatial_len(&send_region)?;
-        let receive_spatial_len = region_spatial_len(&receive_region)?;
+        peers.regions[peer_index] =
+            intersect_ranges(source.local_ranges(), &destination_peer_ranges);
+        peers.regions[peer_count + peer_index] =
+            intersect_ranges(&source_peer_ranges, destination.local_ranges());
         peers.segments.push(PeerSegment {
-            rank: peer_index,
+            rank: 0,
             coordinate: peer_coordinate,
-            send_len: send_spatial_len,
-            receive_len: receive_spatial_len,
-            send_displacement,
-            receive_displacement,
+            send_len: 0,
+            receive_len: 0,
+            send_displacement: 0,
+            receive_displacement: 0,
         });
-        peers.regions[peer_index] = send_region;
-        peers.regions[peer_count + peer_index] = receive_region;
-        send_displacement = send_displacement
-            .checked_add(send_spatial_len)
-            .ok_or(TransposeError::PreparationFailed)?;
-        receive_displacement = receive_displacement
-            .checked_add(receive_spatial_len)
-            .ok_or(TransposeError::PreparationFailed)?;
     }
+    let (send_regions, receive_regions) = peers.regions.split_at(peer_count);
+    transpose_kernel::fill_peer_segments(
+        send_regions.as_flattened(),
+        receive_regions.as_flattened(),
+        N,
+        &mut peers.segments,
+    )
+    .map_err(kernel_error)?;
     Ok(peers)
 }
 

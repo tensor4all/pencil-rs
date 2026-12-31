@@ -286,6 +286,75 @@ fn region_product(region: &[AxisRange]) -> Result<usize, TransposeKernelError> {
     Ok(product)
 }
 
+/// Fills the peer table of a plan: peer `i` gets rank `i`, the spatial lengths of its send region
+/// `send_regions[i * n..(i + 1) * n]` and receive region (the same slice of `receive_regions`),
+/// and the running sums of the earlier peers' lengths as displacements. Its coordinate is kept.
+pub fn fill_peer_segments(
+    send_regions: &[AxisRange],
+    receive_regions: &[AxisRange],
+    n: usize,
+    segments: &mut [PeerSegment],
+) -> Result<(), TransposeKernelError> {
+    let axes = match segments.len().checked_mul(n) {
+        Some(axes) => axes,
+        None => return Err(TransposeKernelError::LengthMismatch),
+    };
+    if send_regions.len() != axes || receive_regions.len() != axes {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    let mut send_displacement = 0usize;
+    let mut receive_displacement = 0usize;
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < segments.len() {
+        let next = at + n;
+        let (segment, next_send, next_receive) = peer_segment(
+            &send_regions[at..next],
+            &receive_regions[at..next],
+            i,
+            segments[i].coordinate,
+            send_displacement,
+            receive_displacement,
+        )?;
+        segments[i] = segment;
+        send_displacement = next_send;
+        receive_displacement = next_receive;
+        at = next;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// One peer of [`fill_peer_segments`]: its segment and the displacements after it.
+fn peer_segment(
+    send_region: &[AxisRange],
+    receive_region: &[AxisRange],
+    rank: usize,
+    coordinate: usize,
+    send_displacement: usize,
+    receive_displacement: usize,
+) -> Result<(PeerSegment, usize, usize), TransposeKernelError> {
+    let send_len = region_spatial_len(send_region)?;
+    let receive_len = region_spatial_len(receive_region)?;
+    let next_send = match send_displacement.checked_add(send_len) {
+        Some(value) => value,
+        None => return Err(TransposeKernelError::PreparationFailed),
+    };
+    let next_receive = match receive_displacement.checked_add(receive_len) {
+        Some(value) => value,
+        None => return Err(TransposeKernelError::PreparationFailed),
+    };
+    let segment = PeerSegment {
+        rank,
+        coordinate,
+        send_len,
+        receive_len,
+        send_displacement,
+        receive_displacement,
+    };
+    Ok((segment, next_send, next_receive))
+}
+
 /// Scales a peer's spatial lengths and displacements by the batch size.
 pub fn peer_scaled(
     send_spatial_len: usize,
