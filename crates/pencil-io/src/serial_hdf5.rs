@@ -52,9 +52,7 @@ pub fn write_hdf5_serial<P: AsRef<Path>, T: IoElement>(
 ) -> Result<(), IoError> {
     let (shape, bytes) = layout::<T>(global_shape, extra_shape, values.len())?;
     let mut packed = try_vec_cap(bytes)?;
-    for &value in values {
-        value.encode_le(&mut packed);
-    }
+    serial_layout_kernel::serial_pack(values, &mut packed);
     hdf5_metno::sync::sync(|| {
         let datatype = datatype::<T>()?;
         let space = native(Dataspace::try_new(shape), "HDF5 serial dataspace")?;
@@ -208,10 +206,7 @@ pub fn read_hdf5_serial<P: AsRef<Path>, T: IoElement>(
         result.and(closed)
     })?;
     // IoElement is sealed: decoding exact-width chunks cannot fail or allocate.
-    let width = T::WIDTH;
-    for (value, bytes) in destination.iter_mut().zip(packed.chunks_exact(width)) {
-        *value = T::decode_le(bytes);
-    }
+    serial_layout_kernel::serial_unpack(&packed, T::WIDTH, destination);
     Ok(())
 }
 

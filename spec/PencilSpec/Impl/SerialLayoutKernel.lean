@@ -47,8 +47,155 @@ inductive NativeAxisSlot where
 | Spatial : Std.Usize → NativeAxisSlot
 | Extra : Std.Usize → NativeAxisSlot
 
+/-- Trait declaration: [serial_layout_kernel::LeEncode]
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 23:0-25:1
+    Visibility: public -/
+structure LeEncode (Self : Type _) where
+  encode_le : Self → alloc.vec.Vec Std.U8 → Result (alloc.vec.Vec Std.U8)
+
+/-- Trait declaration: [serial_layout_kernel::LeDecode]
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 29:0-31:1
+    Visibility: public -/
+structure LeDecode (Self : Type _) where
+  decode_le : Slice Std.U8 → Result Self
+
+/-- [serial_layout_kernel::serial_pack]: loop body 0:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 36:4-39:5
+    Visibility: public -/
+@[rust_loop_body]
+def serial_pack_loop.body
+  {T : Type _} (LeEncodeInst : LeEncode T) (values : Slice T)
+  (out : alloc.vec.Vec Std.U8) (index : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i := Slice.len values
+  if index < i
+  then
+    let t ← Slice.index_usize values index
+    let out1 ← LeEncodeInst.encode_le t out
+    let index1 ← index + 1#usize
+    ok (cont (out1, index1))
+  else ok (done out)
+
+/-- [serial_layout_kernel::serial_pack]: loop 0:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 36:4-39:5
+    Visibility: public -/
+@[rust_loop]
+def serial_pack_loop
+  {T : Type _} (LeEncodeInst : LeEncode T) (values : Slice T)
+  (out : alloc.vec.Vec Std.U8) (index : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, index1) => serial_pack_loop.body LeEncodeInst values out1
+      index1)
+    (out, index)
+
+/-- [serial_layout_kernel::serial_pack]:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 34:0-40:1
+    Visibility: public -/
+@[reducible]
+def serial_pack
+  {T : Type _} (LeEncodeInst : LeEncode T) (coremarkerCopyInst :
+  core.marker.Copy T) (values : Slice T) (out : alloc.vec.Vec Std.U8) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  serial_pack_loop LeEncodeInst values out 0#usize
+
+/-- [serial_layout_kernel::serial_unpack]: loop body 0:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 46:4-50:5
+    Visibility: public -/
+@[rust_loop_body]
+def serial_unpack_loop.body
+  {T : Type _} (LeDecodeInst : LeDecode T) (packed : Slice Std.U8)
+  (width : Std.Usize) (destination : Slice T) (index : Std.Usize) :
+  Result (ControlFlow ((Slice T) × Std.Usize) (Slice T))
+  := do
+  let i := Slice.len destination
+  if index < i
+  then
+    let start ← index * width
+    let i1 ← start + width
+    let s ←
+      core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
+        Std.U8) packed { start, «end» := i1 }
+    let t ← LeDecodeInst.decode_le s
+    let (t1, index_mut_back) ← Slice.index_mut_usize destination index
+    let destination1 := index_mut_back t1
+    let s1 ← Slice.update destination1 index t
+    let index1 ← index + 1#usize
+    ok (cont (s1, index1))
+  else ok (done destination)
+
+/-- [serial_layout_kernel::serial_unpack]: loop 0:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 46:4-50:5
+    Visibility: public -/
+@[rust_loop]
+def serial_unpack_loop
+  {T : Type _} (LeDecodeInst : LeDecode T) (packed : Slice Std.U8)
+  (width : Std.Usize) (destination : Slice T) (index : Std.Usize) :
+  Result (Slice T)
+  := do
+  loop
+    (fun (destination1, index1) => serial_unpack_loop.body LeDecodeInst packed
+      width destination1 index1)
+    (destination, index)
+
+/-- [serial_layout_kernel::serial_unpack]:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 44:0-51:1
+    Visibility: public -/
+@[reducible]
+def serial_unpack
+  {T : Type _} (LeDecodeInst : LeDecode T) (packed : Slice Std.U8)
+  (width : Std.Usize) (destination : Slice T) :
+  Result (Slice T)
+  := do
+  serial_unpack_loop LeDecodeInst packed width destination 0#usize
+
+/-- [serial_layout_kernel::scalar_matches]:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 54:0-56:1
+    Visibility: public -/
+def scalar_matches
+  (read : Slice Std.U64) (expected : Std.U64) : Result Bool := do
+  let i := Slice.len read
+  if i = 1#usize
+  then let i1 ← Slice.index_usize read 0#usize
+       ok (i1 = expected)
+  else ok false
+
+/-- [serial_layout_kernel::shape_bytes_fit]:
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 60:0-73:1
+    Visibility: public -/
+def shape_bytes_fit
+  (elements : Option Std.U64) (bytes_rule : Bool) (width : Std.U64) :
+  Result Bool
+  := do
+  if bytes_rule
+  then
+    if width = 0#u64
+    then ok true
+    else
+      match elements with
+      | none => ok false
+      | some elements1 =>
+        if bytes_rule
+        then
+          let o ← lift (U64.checked_mul elements1 width)
+          ok (core.option.Option.is_some o)
+        else ok true
+  else
+    match elements with
+    | none => ok false
+    | some elements1 =>
+      if bytes_rule
+      then
+        let o ← lift (U64.checked_mul elements1 width)
+        ok (core.option.Option.is_some o)
+      else ok true
+
 /-- [serial_layout_kernel::check_retired_scalar]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 23:0-32:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 77:0-86:1
     Visibility: public -/
 def check_retired_scalar
   (version : Slice Std.U64) (retired : Bool) :
@@ -70,7 +217,7 @@ def check_retired_scalar
   else ok (core.result.Result.Ok version_ok)
 
 /-- [serial_layout_kernel::validate_serial_rank]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 35:0-47:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 89:0-101:1
     Visibility: public -/
 def validate_serial_rank
   (global_rank : Std.Usize) (extra_rank : Std.Usize) :
@@ -88,7 +235,7 @@ def validate_serial_rank
   else ok (core.result.Result.Err SerialLayoutKernelError.InvalidRank)
 
 /-- [serial_layout_kernel::checked_combined_elements]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 49:0-56:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 103:0-110:1
     Visibility: public -/
 def checked_combined_elements
   (global_elements : Std.Usize) (extra_elements : Std.Usize) :
@@ -98,7 +245,7 @@ def checked_combined_elements
   core.option.Option.ok_or o SerialLayoutKernelError.GlobalElementLimit
 
 /-- [serial_layout_kernel::validate_serial_payload_bytes]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 59:0-77:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 113:0-131:1
     Visibility: public -/
 def validate_serial_payload_bytes
   (elements : Std.Usize) (len : Std.Usize) (width : Std.Usize) :
@@ -119,7 +266,7 @@ def validate_serial_payload_bytes
         ok (core.result.Result.Err SerialLayoutKernelError.SerialPayloadBytes)
 
 /-- [serial_layout_kernel::native_axis_slot]:
-    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 84:0-104:1
+    Source: 'crates/pencil-io/src/serial_layout_kernel.rs', lines 138:0-158:1
     Visibility: public -/
 def native_axis_slot
   (spatial_rank : Std.Usize) (extra_rank : Std.Usize) (native_pos : Std.Usize)

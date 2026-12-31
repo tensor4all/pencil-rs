@@ -442,3 +442,58 @@ fn hdf5_acceptance_distinguishes_a_global_zero_from_an_extra_zero() {
         "an extra zero must not rescue an overflowing global shape"
     );
 }
+
+/// The catalog leaf rule: version-only expectations, `ShapeRule::Bytes` at the scalar width and
+/// the spatial rank of the stored global shape.
+#[cfg(feature = "hdf5")]
+#[test]
+fn hdf5_catalog_acceptance_checks_payload_bytes_shape_and_writer_provenance() {
+    use crate::hdf5_schema::{Metadata, ShapeMetadata, ShapeRule, metadata_acceptance};
+
+    let expected = Metadata::version_only();
+    let accepts = |global: &[u64], extra: &[u64], grid: &[u64], permutation: &[u64], width| {
+        metadata_acceptance(
+            &expected,
+            ShapeMetadata {
+                extra,
+                global,
+                grid,
+                permutation,
+                spatial_rank: global.len(),
+                width,
+                rule: ShapeRule::Bytes,
+            },
+        )
+        .is_ok()
+    };
+    assert!(accepts(&[4, 5], &[3], &[2, 1], &[1, 0], 8));
+    assert!(
+        accepts(&[0, 5], &[], &[1], &[0, 1], 16),
+        "an empty payload fits"
+    );
+    assert!(accepts(&[1 << 30, 1 << 30], &[1], &[1], &[0, 1], 8));
+    assert!(
+        !accepts(&[1 << 30, 1 << 30], &[2], &[1], &[0, 1], 8),
+        "payload bytes"
+    );
+    assert!(
+        !accepts(&[1 << 32, 1 << 32], &[], &[1], &[0, 1], 8),
+        "element count"
+    );
+    assert!(!accepts(&[], &[2], &[1], &[], 8), "empty global shape");
+    assert!(!accepts(&[4, 5], &[], &[], &[0, 1], 8), "empty writer grid");
+    assert!(
+        !accepts(&[4, 5], &[], &[1, 1, 1], &[0, 1], 8),
+        "writer grid rank"
+    );
+    assert!(!accepts(&[4, 5], &[], &[0], &[0, 1], 8), "zero writer grid");
+    assert!(
+        !accepts(&[4, 5], &[], &[u64::MAX, 2], &[0, 1], 8),
+        "writer grid product"
+    );
+    assert!(!accepts(&[4, 5], &[], &[1], &[0, 0], 8), "repeated axis");
+    assert!(
+        !accepts(&[4, 5], &[], &[1], &[0, 2], 8),
+        "axis out of range"
+    );
+}

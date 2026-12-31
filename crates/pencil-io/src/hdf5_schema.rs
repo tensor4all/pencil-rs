@@ -144,7 +144,7 @@ impl<'a> Metadata<'a> {
         }
     }
 
-    #[cfg(feature = "parallel-hdf5")]
+    #[cfg(any(test, feature = "parallel-hdf5"))]
     pub(crate) fn version_only() -> Self {
         let mut slots = [Slot::None; 10];
         slots[Attribute::Version as usize] = Slot::Scalar(FORMAT_VERSION);
@@ -164,7 +164,7 @@ impl<'a> Metadata<'a> {
     pub(crate) fn matches(&self, attribute: Attribute, read: &[u64]) -> bool {
         match &self.slots[attribute as usize] {
             Slot::None => true,
-            Slot::Scalar(expected) => read.iter().copied().eq(std::iter::once(*expected)),
+            Slot::Scalar(expected) => crate::serial_layout_kernel::scalar_matches(read, *expected),
             Slot::Values(expected) => read.iter().copied().eq(expected.iter().copied()),
             Slot::Shape(expected) => crate::schema_kernel::same_extents(read, expected),
         }
@@ -380,11 +380,11 @@ pub(crate) fn metadata_acceptance(
     expected: &Metadata<'_>,
     shape: ShapeMetadata<'_>,
 ) -> Result<(), IoError> {
-    let width = matches!(shape.rule, ShapeRule::Bytes).then_some(shape.width);
-    let bytes_ok = width == Some(0)
-        || crate::format_kernel::element_count_u64_two(shape.global, shape.extra)
-            .and_then(|elements| width.map_or(Some(elements), |w| elements.checked_mul(w)))
-            .is_some();
+    let bytes_ok = crate::serial_layout_kernel::shape_bytes_fit(
+        crate::format_kernel::element_count_u64_two(shape.global, shape.extra),
+        matches!(shape.rule, ShapeRule::Bytes),
+        shape.width,
+    );
     let rank_ok = !matches!(shape.rule, ShapeRule::Bytes)
         || crate::schema_kernel::combined_rank_in_range(
             shape.global.len() as u64,
