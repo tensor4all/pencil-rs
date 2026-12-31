@@ -4,6 +4,7 @@ use crate::mpi_io::{
     decode_v1_catalog, duplicate_comm, finish_resources, open_guarded, path_bytes,
     root_read_broadcast, v1_header_len,
 };
+use crate::mpi_protocol_kernel;
 use crate::named_mpi::scan_file_bounded;
 use crate::{FORMAT_VERSION, IoError, MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, ffi};
 use mpi::collective::{CommunicatorCollectives, SystemOperation};
@@ -253,19 +254,19 @@ pub fn read_mpi_catalog<P: AsRef<Path>>(
     with_catalog_file(p, c, MPI_CATALOG_OP, |raw| {
         let native_size = ffi::file_get_size(raw);
         agree(c, native_size.is_ok(), "MPI_File_get_size")?;
-        let size = usize::try_from(native_size.map_err(|x| IoError::Mpi {
+        let size = mpi_protocol_kernel::v1_catalog_size(native_size.map_err(|x| IoError::Mpi {
             operation: "MPI_File_get_size",
             code: x,
         })?)
-        .map_err(|_| CatalogError::Malformed("size"))?;
-        agree_bytes(c, &(size as u64).to_le_bytes())?;
-        if size < HEADER_PREFIX_BYTES {
+        .ok_or(CatalogError::Malformed("size"))?;
+        let file_size = size as u64;
+        agree_bytes(c, &file_size.to_le_bytes())?;
+        if !mpi_protocol_kernel::v1_prefix_in_file(file_size) {
             return Err(CatalogError::Malformed("header"));
         }
         let pre: [u8; HEADER_PREFIX_BYTES] = read_at(c, raw, 0, HEADER_PREFIX_BYTES)?
             .try_into()
             .expect("catalog reads the complete v1 prefix");
-        let file_size = u64::try_from(size).map_err(|_| CatalogError::Malformed("size"))?;
         let hl = v1_header_len(&pre, file_size).map_err(catalog_header_defect)?;
         let h = read_at(c, raw, 0, hl)?;
         decode_v1_catalog(&h, file_size)

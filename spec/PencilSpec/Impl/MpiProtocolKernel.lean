@@ -2586,4 +2586,275 @@ def first_incompatible
   := do
   first_incompatible_loop MemberCompatibilityInst members count 0#usize
 
+/-- [mpi_protocol_kernel::V1HeaderCheckError]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1475:0-1491:1
+    Visibility: public -/
+@[discriminant isize]
+inductive V1HeaderCheckError where
+| RankBound : V1HeaderCheckError
+| HeaderDimensions : V1HeaderCheckError
+| HeaderLength : V1HeaderCheckError
+| PayloadOffset : V1HeaderCheckError
+| TypeDescriptor : V1HeaderCheckError
+| RetiredScalar : V1HeaderCheckError
+| HeaderMetadata : V1HeaderCheckError
+| PayloadElements : V1HeaderCheckError
+| PayloadBytes : V1HeaderCheckError
+| TypeOrRank : V1HeaderCheckError
+| ExtraShape : V1HeaderCheckError
+| GlobalShape : V1HeaderCheckError
+| ExpectedPayload : V1HeaderCheckError
+| PayloadSize : V1HeaderCheckError
+| GridOverflow : V1HeaderCheckError
+
+/-- [mpi_protocol_kernel::v1_prefix_in_file]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1494:0-1496:1
+    Visibility: public -/
+def v1_prefix_in_file (file_size : Std.U64) : Result Bool := do
+  ok (file_size >= V1_PREFIX_BYTES)
+
+/-- [mpi_protocol_kernel::v1_header_in_file]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1499:0-1501:1
+    Visibility: public -/
+def v1_header_in_file
+  (header_len : Std.U64) (file_size : Std.U64) : Result Bool := do
+  ok (header_len <= file_size)
+
+/-- [mpi_protocol_kernel::v1_prefix_check]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1506:0-1540:1
+    Visibility: public -/
+def v1_prefix_check
+  (f : V1PrefixFields) (combined_rank_ok : Bool) (supported_width : Std.U64)
+  (retired_width : Std.U64) (catalog : Bool) :
+  Result (core.result.Result Unit V1HeaderCheckError)
+  := do
+  if combined_rank_ok
+  then
+    let b ← v1_ranks_valid f.n f.extra_rank f.grid_rank catalog
+    if b
+    then
+      let r ← v1_expected_header_len f.n f.extra_rank f.grid_rank
+      match r with
+      | core.result.Result.Ok len =>
+        if f.header_len != len
+        then ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        else
+          let i ← MAX_HEADER_BYTES
+          if f.header_len > i
+          then ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+          else
+            let status ←
+              scalar_status supported_width retired_width f.width false
+            if catalog
+            then
+              match status with
+              | StoredScalarStatus.Supported =>
+                if f.payload_offset = f.header_len
+                then ok (core.result.Result.Ok ())
+                else
+                  ok (core.result.Result.Err V1HeaderCheckError.PayloadOffset)
+              | StoredScalarStatus.Retired =>
+                ok (core.result.Result.Err V1HeaderCheckError.RetiredScalar)
+              | StoredScalarStatus.Unknown =>
+                ok (core.result.Result.Err V1HeaderCheckError.TypeDescriptor)
+            else
+              if f.payload_offset = f.header_len
+              then
+                match status with
+                | StoredScalarStatus.Supported =>
+                  if f.payload_offset = f.header_len
+                  then ok (core.result.Result.Ok ())
+                  else
+                    ok (core.result.Result.Err
+                      V1HeaderCheckError.PayloadOffset)
+                | StoredScalarStatus.Retired =>
+                  ok (core.result.Result.Err V1HeaderCheckError.RetiredScalar)
+                | StoredScalarStatus.Unknown =>
+                  ok (core.result.Result.Err V1HeaderCheckError.TypeDescriptor)
+              else ok (core.result.Result.Err V1HeaderCheckError.PayloadOffset)
+      | core.result.Result.Err mpke =>
+        match mpke with
+        | MpiProtocolKernelError.InvalidMagic =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.InvalidVersion =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.InvalidHeaderDimensions =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderDimensions)
+        | MpiProtocolKernelError.InvalidHeaderLength =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.InvalidHeader =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.RankLimit =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.LocalByteLimit =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.IntOverflow =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.GlobalElementLimit =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.GlobalPayloadLimit =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.OutOfBounds =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.InvalidChunkedMetadata =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.RawGlobalPayload =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.RawPayloadEnd =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.RawOffset =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.InvalidComponentWidth =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.LengthNotMultiple =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.DescriptorSizeLimit =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+        | MpiProtocolKernelError.CatalogBytesLimit =>
+          ok (core.result.Result.Err V1HeaderCheckError.HeaderLength)
+    else ok (core.result.Result.Err V1HeaderCheckError.RankBound)
+  else ok (core.result.Result.Err V1HeaderCheckError.RankBound)
+
+/-- [mpi_protocol_kernel::v1_arrays_check]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1545:0-1569:1
+    Visibility: public -/
+def v1_arrays_check
+  (shape_ok : Bool) (grid_ok : Bool) (permutation_ok : Bool)
+  (elements : Option Std.U64) (width : Std.U64) (payload_bytes : Std.U64) :
+  Result (core.result.Result Unit V1HeaderCheckError)
+  := do
+  if shape_ok
+  then
+    if grid_ok
+    then
+      if permutation_ok
+      then
+        match elements with
+        | none =>
+          ok (core.result.Result.Err V1HeaderCheckError.PayloadElements)
+        | some elements1 =>
+          let o ← lift (U64.checked_mul elements1 width)
+          match o with
+          | none => ok (core.result.Result.Err V1HeaderCheckError.PayloadBytes)
+          | some bytes =>
+            if bytes = payload_bytes
+            then ok (core.result.Result.Ok ())
+            else ok (core.result.Result.Err V1HeaderCheckError.PayloadBytes)
+      else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+    else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+  else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+
+/-- [mpi_protocol_kernel::v1_view_check]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1575:0-1610:1
+    Visibility: public -/
+def v1_view_check
+  (stored_rank : Std.Usize) (rank : Std.Usize) (stored_code : Std.U64)
+  (code : Std.U64) (stored_width : Std.Usize) (width : Std.Usize)
+  (extra_same : Bool) (global_same : Bool) (elements : Option Std.U64)
+  (payload_bytes : Std.U64) :
+  Result (core.result.Result Unit V1HeaderCheckError)
+  := do
+  if stored_rank != rank
+  then ok (core.result.Result.Err V1HeaderCheckError.TypeOrRank)
+  else
+    if stored_code != code
+    then ok (core.result.Result.Err V1HeaderCheckError.TypeOrRank)
+    else
+      if stored_width != width
+      then ok (core.result.Result.Err V1HeaderCheckError.TypeOrRank)
+      else
+        if extra_same
+        then
+          if global_same
+          then
+            let expected ←
+              match elements with
+              | none => ok none
+              | some elements1 =>
+                do
+                let i ← lift (UScalar.cast .U64 width)
+                ok (U64.checked_mul elements1 i)
+            match expected with
+            | none =>
+              ok (core.result.Result.Err V1HeaderCheckError.ExpectedPayload)
+            | some expected1 =>
+              if expected1 = payload_bytes
+              then ok (core.result.Result.Ok ())
+              else ok (core.result.Result.Err V1HeaderCheckError.PayloadSize)
+          else ok (core.result.Result.Err V1HeaderCheckError.GlobalShape)
+        else ok (core.result.Result.Err V1HeaderCheckError.ExtraShape)
+
+/-- [mpi_protocol_kernel::v1_catalog_size]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1614:0-1623:1
+    Visibility: public -/
+def v1_catalog_size (native : Std.I64) : Result (Option Std.Usize) := do
+  if native < 0#i64
+  then ok none
+  else
+    let size ← lift (IScalar.hcast .U64 native)
+    let i ← lift (UScalar.cast .U64 core.num.Usize.MAX)
+    if size > i
+    then ok none
+    else let i1 ← lift (UScalar.cast .Usize size)
+         ok (some i1)
+
+/-- [mpi_protocol_kernel::v1_catalog_arrays_check]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1630:0-1658:1
+    Visibility: public -/
+def v1_catalog_arrays_check
+  (global_len : Std.Usize) (shape_ok : Bool) (grid_overflow : Bool)
+  (grid_ok : Bool) (permutation_ok : Bool) (elements : Option Std.U64)
+  (width : Std.U64) (payload_bytes : Std.U64) :
+  Result (core.result.Result Unit V1HeaderCheckError)
+  := do
+  if grid_overflow
+  then ok (core.result.Result.Err V1HeaderCheckError.GridOverflow)
+  else
+    match elements with
+    | none => ok (core.result.Result.Err V1HeaderCheckError.PayloadElements)
+    | some elements1 =>
+      if global_len != 0#usize
+      then
+        if shape_ok
+        then
+          let o ← lift (U64.checked_mul elements1 width)
+          let payload_ok ←
+            match o with
+            | none => ok false
+            | some bytes => ok (bytes = payload_bytes)
+          if shape_ok
+          then
+            if permutation_ok
+            then
+              if grid_ok
+              then
+                if payload_ok
+                then ok (core.result.Result.Ok ())
+                else
+                  ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+              else
+                ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+            else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+          else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+        else ok (core.result.Result.Err V1HeaderCheckError.PayloadElements)
+      else
+        let o ← lift (U64.checked_mul elements1 width)
+        let payload_ok ←
+          match o with
+          | none => ok false
+          | some bytes => ok (bytes = payload_bytes)
+        if shape_ok
+        then
+          if permutation_ok
+          then
+            if grid_ok
+            then
+              if payload_ok
+              then ok (core.result.Result.Ok ())
+              else
+                ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+            else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+          else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+        else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
+
 end PencilSpec.Impl.MpiProtocolKernel

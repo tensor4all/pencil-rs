@@ -11,7 +11,7 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
 use crate::mpi_protocol_kernel::{
-    self, MpiProtocolKernelError, StoredScalarStatus, V1PrefixFields, write_u64_le,
+    self, MpiProtocolKernelError, V1HeaderCheckError, V1PrefixFields, write_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
@@ -514,7 +514,7 @@ where
     .run(info, |scope| {
         let (raw, dup_raw) = (scope.file(), scope.comm_raw());
         let file_size = agreed_u64_file_size(comm, raw, "MPI-IO file size")?;
-        if file_size < HEADER_PREFIX_BYTES as u64 {
+        if !mpi_protocol_kernel::v1_prefix_in_file(file_size) {
             return Err(IoError::InvalidFile {
                 reason: "short header",
             });
@@ -539,13 +539,13 @@ where
             Header::parse_prefix(&prefix, false).map_err(header_error),
             "header prefix validation",
         )?;
-        let header_len =
-            usize::try_from(prefix_fields.header_len).expect("validated header length fits usize");
-        if u64::try_from(header_len).unwrap_or(u64::MAX) > file_size {
+        if !mpi_protocol_kernel::v1_header_in_file(prefix_fields.header_len, file_size) {
             return Err(IoError::InvalidFile {
                 reason: "truncated header",
             });
         }
+        let header_len =
+            usize::try_from(prefix_fields.header_len).expect("validated header length fits usize");
         let mut full_header = Vec::new();
         reserve_agreed(comm, &mut full_header, header_len, "header allocation")?;
         root_read_broadcast(
@@ -1765,44 +1765,15 @@ impl Header {
     ) -> Result<V1PrefixFields, V1HeaderDefect> {
         let f = mpi_protocol_kernel::read_v1_prefix_fields(bytes);
         v1_check_identity(bytes)?;
-        if !crate::schema_kernel::combined_rank_in_range(f.n, f.extra_rank)
-            || !mpi_protocol_kernel::v1_ranks_valid(f.n, f.extra_rank, f.grid_rank, catalog)
-        {
-            return Err(Invalid("rank bound"));
-        }
-        let expected = mpi_protocol_kernel::v1_expected_header_len(f.n, f.extra_rank, f.grid_rank)
-            .map_err(|e| {
-                Invalid(
-                    if matches!(e, MpiProtocolKernelError::InvalidHeaderDimensions) {
-                        "header dimensions"
-                    } else {
-                        "header length"
-                    },
-                )
-            })?;
-        if f.header_len != expected || f.header_len > MAX_HEADER_BYTES as u64 {
-            return Err(Invalid("header length"));
-        }
-        let check_type = || {
-            let (supported, retired) = crate::format::scalar_table_widths(f.type_code);
-            match mpi_protocol_kernel::scalar_status(supported, retired, f.width, false) {
-                StoredScalarStatus::Supported => Ok(()),
-                StoredScalarStatus::Retired => Err(UnsupportedScalar(f.type_code)),
-                StoredScalarStatus::Unknown => Err(Invalid("type descriptor")),
-            }
-        };
-        let check_off = || {
-            (f.payload_offset == f.header_len)
-                .then_some(())
-                .ok_or(Invalid("payload offset"))
-        };
-        if catalog {
-            check_type()?;
-            check_off()?;
-        } else {
-            check_off()?;
-            check_type()?;
-        }
+        let (supported, retired) = crate::format::scalar_table_widths(f.type_code);
+        mpi_protocol_kernel::v1_prefix_check(
+            &f,
+            crate::schema_kernel::combined_rank_in_range(f.n, f.extra_rank),
+            supported,
+            retired,
+            catalog,
+        )
+        .map_err(|e| v1_check_defect(e, f.type_code))?;
         Ok(f)
     }
 
@@ -1860,46 +1831,30 @@ impl Header {
     }
 
     fn validate_catalog_arrays(&self) -> Result<(), V1HeaderDefect> {
-        let grid = check_writer_grid(&self.writer_grid, self.global.len());
-        let payload = check_payload(
-            &self.global,
-            &self.extra,
-            self.width as u64,
-            self.payload_bytes,
-        );
-        if matches!(grid, Err(WriterGridOverflow)) {
-            return Err(WriterGridOverflow);
-        }
-        let global_overflow = !self.global.is_empty()
-            && !self.global.contains(&0)
-            && !crate::format_kernel::valid_shape(&self.global);
-        if matches!(payload, Err(PayloadElements)) || global_overflow {
-            return Err(PayloadElements);
-        }
-        if !crate::format_kernel::valid_shape(&self.global)
-            || !crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len())
-            || grid.is_err()
-            || payload.is_err()
-        {
-            return Err(Invalid("header metadata"));
-        }
-        Ok(())
-    }
-
-    fn validate_arrays(&self) -> Result<(), V1HeaderDefect> {
-        if !crate::format_kernel::valid_shape(&self.global) {
-            return Err(Invalid("header metadata"));
-        }
-        check_writer_grid(&self.writer_grid, self.global.len())?;
-        if !crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len()) {
-            return Err(Invalid("header metadata"));
-        }
-        check_payload(
-            &self.global,
-            &self.extra,
+        let grid = crate::schema_kernel::check_writer_grid(&self.writer_grid, self.global.len());
+        mpi_protocol_kernel::v1_catalog_arrays_check(
+            self.global.len(),
+            crate::format_kernel::valid_shape(&self.global),
+            matches!(grid, Err(WriterGridError::Overflow)),
+            grid.is_ok(),
+            crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len()),
+            crate::format_kernel::element_count_u64_two(&self.global, &self.extra),
             self.width as u64,
             self.payload_bytes,
         )
+        .map_err(|e| v1_check_defect(e, self.type_code))
+    }
+
+    fn validate_arrays(&self) -> Result<(), V1HeaderDefect> {
+        mpi_protocol_kernel::v1_arrays_check(
+            crate::format_kernel::valid_shape(&self.global),
+            crate::schema_kernel::check_writer_grid(&self.writer_grid, self.global.len()).is_ok(),
+            crate::format_kernel::is_permutation(&self.writer_permutation, self.global.len()),
+            crate::format_kernel::element_count_u64_two(&self.global, &self.extra),
+            self.width as u64,
+            self.payload_bytes,
+        )
+        .map_err(|e| v1_check_defect(e, self.type_code))
     }
 
     fn check_payload_extent(&self, file_size: u64) -> Result<(), V1HeaderDefect> {
@@ -1915,49 +1870,36 @@ impl Header {
         type_code: u64,
         width: usize,
     ) -> Result<(), IoError> {
-        for (ok, field) in [
-            (
-                self.global.len() == N && self.type_code == type_code && self.width == width,
-                "type or rank",
-            ),
-            (same_extents(&self.extra, extra), "extra shape"),
-            (same_extents(&self.global, global), "global shape"),
-        ] {
-            if !ok {
-                return Err(IoError::MetadataMismatch { field });
-            }
-        }
-        let expected = crate::format_kernel::element_count_u64_two(&self.global, &self.extra)
-            .and_then(|e| e.checked_mul(width as u64))
-            .ok_or(IoError::SizeLimit {
+        mpi_protocol_kernel::v1_view_check(
+            self.global.len(),
+            N,
+            self.type_code,
+            type_code,
+            self.width,
+            width,
+            same_extents(&self.extra, extra),
+            same_extents(&self.global, global),
+            crate::format_kernel::element_count_u64_two(&self.global, &self.extra),
+            self.payload_bytes,
+        )
+        .map_err(|e| match e {
+            V1HeaderCheckError::ExpectedPayload => IoError::SizeLimit {
                 what: "expected payload",
-            })?;
-        (expected == self.payload_bytes)
-            .then_some(())
-            .ok_or(IoError::MetadataMismatch {
+            },
+            V1HeaderCheckError::TypeOrRank => IoError::MetadataMismatch {
+                field: "type or rank",
+            },
+            V1HeaderCheckError::ExtraShape => IoError::MetadataMismatch {
+                field: "extra shape",
+            },
+            V1HeaderCheckError::GlobalShape => IoError::MetadataMismatch {
+                field: "global shape",
+            },
+            _ => IoError::MetadataMismatch {
                 field: "payload size",
-            })
+            },
+        })
     }
-}
-
-fn check_writer_grid(writer_grid: &[u64], global_len: usize) -> Result<(), V1HeaderDefect> {
-    crate::schema_kernel::check_writer_grid(writer_grid, global_len).map_err(|err| match err {
-        WriterGridError::Overflow => WriterGridOverflow,
-        WriterGridError::Invalid => Invalid("header metadata"),
-    })
-}
-
-fn check_payload(
-    global: &[u64],
-    extra: &[u64],
-    width: u64,
-    len: u64,
-) -> Result<(), V1HeaderDefect> {
-    let elements =
-        crate::format_kernel::element_count_u64_two(global, extra).ok_or(PayloadElements)?;
-    (elements.checked_mul(width) == Some(len))
-        .then_some(())
-        .ok_or(Invalid("payload bytes"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1978,6 +1920,23 @@ use V1HeaderDefect::{
     Allocation, Incomplete, Invalid, PayloadElements, PayloadTail, UnsupportedScalar,
     WriterGridOverflow,
 };
+
+fn v1_check_defect(error: V1HeaderCheckError, type_code: u64) -> V1HeaderDefect {
+    match error {
+        V1HeaderCheckError::RetiredScalar => UnsupportedScalar(type_code),
+        V1HeaderCheckError::PayloadElements => PayloadElements,
+        V1HeaderCheckError::GridOverflow => WriterGridOverflow,
+        other => Invalid(match other {
+            V1HeaderCheckError::RankBound => "rank bound",
+            V1HeaderCheckError::HeaderDimensions => "header dimensions",
+            V1HeaderCheckError::HeaderLength => "header length",
+            V1HeaderCheckError::PayloadOffset => "payload offset",
+            V1HeaderCheckError::TypeDescriptor => "type descriptor",
+            V1HeaderCheckError::PayloadBytes => "payload bytes",
+            _ => "header metadata",
+        }),
+    }
+}
 
 fn header_error(defect: V1HeaderDefect) -> IoError {
     match defect {
