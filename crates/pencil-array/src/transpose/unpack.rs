@@ -1,4 +1,5 @@
 use super::{RegionWalk, copy_region_between, copy_region_payload};
+use crate::transpose_kernel;
 use std::sync::Mutex;
 use threadteam::Exec;
 
@@ -77,21 +78,25 @@ impl<T: Copy + Send + Sync> Unpack<T> for Exec<'_> {
                 region.blocks(first, part);
             });
         }
-        let Some(axis) = (0..N).max_by_key(|&i| walk.stride[i]) else {
+        let Some(split) =
+            (match transpose_kernel::select_slab_split(&walk.extent, &walk.stride, walk.start) {
+                Ok(split) => split,
+                Err(_) => unreachable!("region walk extent and stride have equal length"),
+            })
+        else {
             return region.blocks(0, dst);
         };
-        // ponytail: keep scattered writes serial when no outer slabs can be split.
-        if walk.extent[axis] < 2 {
-            return region.blocks(0, dst);
-        }
-        let slab = walk.stride[axis];
-        let start = walk.start / slab * slab;
-        let dst = &mut dst[start..start + walk.extent[axis] * slab];
+        let dst = &mut dst[split.dst_start..split.dst_start + split.dst_len];
         let source = region.src_walk.copied().unwrap_or_else(|| walk.packed());
-        for_each_slab(self.reborrow(), dst, slab, |first, part| {
-            let count = part.len() / slab;
-            let src_walk = source.slab(axis, first, count, 0);
-            let dst_walk = walk.slab(axis, first, count, start + first * slab);
+        for_each_slab(self.reborrow(), dst, split.slab, |first, part| {
+            let count = part.len() / split.slab;
+            let src_walk = source.slab(split.axis, first, count, 0);
+            let dst_walk = walk.slab(
+                split.axis,
+                first,
+                count,
+                split.dst_start + first * split.slab,
+            );
             copy_region_between(&src_walk, &dst_walk, region.src, part);
         });
     }
@@ -99,31 +104,46 @@ impl<T: Copy + Send + Sync> Unpack<T> for Exec<'_> {
 
 impl<const N: usize> RegionWalk<N> {
     fn packed(&self) -> Self {
-        let mut len = 1;
-        let stride = self.extent.map(|extent| {
-            let stride = len;
-            len *= extent;
-            stride
-        });
+        let mut stride = [0usize; N];
+        let max_offset = match transpose_kernel::packed_walk_strides(&self.extent, &mut stride) {
+            Ok(max_offset) => max_offset,
+            Err(_) => unreachable!("region walk preflight bounds packed strides"),
+        };
         Self {
             start: 0,
             stride,
             run_stride: 1,
-            max_offset: len - 1,
+            max_offset,
             ..*self
         }
     }
 
     fn slab(&self, axis: usize, first: usize, count: usize, base: usize) -> Self {
-        let mut walk = *self;
-        walk.start = self.start + first * self.stride[axis] - base;
-        walk.max_offset -= (self.extent[axis] - first - count) * self.stride[axis] + base;
-        walk.extent[axis] = count;
-        if axis == 0 {
-            walk.run_len = count;
-        } else {
-            walk.outer_len = self.outer_len / self.extent[axis] * count;
+        let mut extent = self.extent;
+        let summary = match transpose_kernel::slab_walk(
+            &mut extent,
+            &self.stride,
+            self.start,
+            self.outer_len,
+            self.run_len,
+            self.run_stride,
+            self.max_offset,
+            axis,
+            first,
+            count,
+            base,
+        ) {
+            Ok(summary) => summary,
+            Err(_) => unreachable!("slab walk indices are in bounds"),
+        };
+        Self {
+            start: summary.start,
+            extent,
+            stride: self.stride,
+            outer_len: summary.outer_len,
+            run_len: summary.run_len,
+            run_stride: summary.run_stride,
+            max_offset: summary.max_offset,
         }
-        walk
     }
 }
