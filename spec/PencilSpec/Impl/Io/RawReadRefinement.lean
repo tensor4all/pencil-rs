@@ -225,30 +225,34 @@ private theorem reverseChunks_map {cw : ℕ} (hcw : 0 < cw) (f : Std.U8 → UInt
   rw [a, b]
 
 /-- `read_raw_inner`'s writes to its destination, in Rust's order: the raw preparation agreement
-(holding `raw_payload_bounds`), the gate of the open, `file_get_size`, `raw_file_size_sufficient` and
-the staging reservation, the subarray view and native read into the staging, the decode plan and the
-cleanup gate each return before the only write, `plan.decode_into`, which publishes `decoded`. -/
-def readRawInto {E : Type} (bounds sized staged planned cleanup : Except E Unit)
+`agree_prepared` (whose closure ends with `raw_payload_bounds`), the gate of the open,
+`file_get_size`, `raw_file_size_sufficient` and the staging reservation, the subarray view and
+native read into the staging, the decode plan and the cleanup gate each return before the only
+write, `plan.decode_into`, which publishes `decoded`. -/
+def readRawInto {E : Type} (agreed sized staged planned cleanup : Except E Unit)
     (decoded : List α) : ExceptT E (StateM (List α)) Unit := do
-  ExceptT.mk (pure bounds)
+  ExceptT.mk (pure agreed)
   ExceptT.mk (pure sized)
   ExceptT.mk (pure staged)
   ExceptT.mk (pure planned)
   ExceptT.mk (pure cleanup)
   ExceptT.lift (set decoded)
 
-theorem readRawInto_run {E : Type} (bounds sized staged planned cleanup : Except E Unit)
+theorem readRawInto_run {E : Type} (agreed sized staged planned cleanup : Except E Unit)
     (decoded before : List α) :
-    ((readRawInto bounds sized staged planned cleanup decoded).run before).2 =
-      if bounds.isOk ∧ sized.isOk ∧ staged.isOk ∧ planned.isOk ∧ cleanup.isOk then decoded
+    ((readRawInto agreed sized staged planned cleanup decoded).run before).2 =
+      if agreed.isOk ∧ sized.isOk ∧ staged.isOk ∧ planned.isOk ∧ cleanup.isOk then decoded
       else before := by
-  cases bounds <;> cases sized <;> cases staged <;> cases planned <;> cases cleanup <;>
+  cases agreed <;> cases sized <;> cases staged <;> cases planned <;> cases cleanup <;>
     simp [readRawInto, Except.isOk, Except.toBool] <;> rfl
 
-/-- `raw.rs::read_raw_inner` on the destination, staged as Rust runs it. `raw_payload_bounds` (in
-the raw preparation agreement, `u64`/`i64` arithmetic) is `rawPayloadBounds`, and its `Err` leaves
-the destination unchanged. On its `Ok`, a failing open, file size, staging reservation, native read,
-plan or cleanup gate leaves the destination unchanged; `raw_file_size_sufficient` on the file size is
+/-- `raw.rs::read_raw_inner` on the destination, staged as Rust runs it. `raw_payload_bounds` (the
+last step of the raw preparation closure, `u64`/`i64` arithmetic) is `rawPayloadBounds`, on both
+outcomes. Any `Err` of the preparation agreement `agree_prepared` (including a step before
+`raw_payload_bounds`, or another rank's failure) leaves the destination unchanged. The agreement's
+`Ok` implies this rank's `raw_payload_bounds` returned `Ok b`; on it, a failing open, file size,
+staging reservation, native read, plan or cleanup gate leaves the destination unchanged;
+`raw_file_size_sufficient` on the file size is
 `rawFileSizeSufficient`, and only when it holds does the native read through the subarray view at
 the payload start fill `staging` with `Algorithm.Io.IoFormat.stage` (trusted MPI);
 `stage_raw_payload` then succeeds and swaps each component of a big-endian file. On the plan of the
@@ -274,8 +278,7 @@ theorem rawRead_final {T E : Type} {N M : ℕ} (inst : LeDecode T) (decode : Byt
             byte_offset.val with
         | .ok payloadEnd => .Ok ((byte_offset.val : ℤ), payloadEnd)
         | .error limit => .Err (RawMpiRefinement.rawLimitError limit)) ∧
-      (∀ e, r = .Err e → ∀ (err : E) (sized staged planned cleanup : Except E Unit)
-        (decoded : List T),
+      (∀ (err : E) (sized staged planned cleanup : Except E Unit) (decoded : List T),
         ((readRawInto (.error err) sized staged planned cleanup decoded).run
           destination.val).2 = destination.val) ∧
       ∀ b, r = .Ok b →
@@ -321,15 +324,15 @@ theorem rawRead_final {T E : Type} {N M : ℕ} (inst : LeDecode T) (decode : Byt
   have hkw : rawComponents code.val * cw = width.val := components_mul code.val width.val hc
   have hcw : 0 < cw := Nat.pos_of_ne_zero fun h => by rw [h, mul_zero] at hkw; omega
   have hdw : cw ∣ width.val := ⟨rawComponents code.val, by rw [mul_comm]; exact hkw.symm⟩
-  have hfail : ∀ (bounds sized staged planned cleanup : Except E Unit) (decoded : List T),
-      ¬ (bounds.isOk ∧ sized.isOk ∧ staged.isOk ∧ planned.isOk ∧ cleanup.isOk) →
-      ((readRawInto bounds sized staged planned cleanup decoded).run destination.val).2 =
+  have hfail : ∀ (agreed sized staged planned cleanup : Except E Unit) (decoded : List T),
+      ¬ (agreed.isOk ∧ sized.isOk ∧ staged.isOk ∧ planned.isOk ∧ cleanup.isOk) →
+      ((readRawInto agreed sized staged planned cleanup decoded).run destination.val).2 =
         destination.val := by
-    intro bounds sized staged planned cleanup decoded h
+    intro agreed sized staged planned cleanup decoded h
     rw [readRawInto_run, if_neg h]
   obtain ⟨r, hr, hrv⟩ := RawMpiRefinement.raw_payload_bounds_refines_spec global_elements
     extra_elements width byte_offset
-  refine ⟨r, hr, hrv, fun _ _ err _ _ _ _ _ => hfail _ _ _ _ _ _ (by simp [Except.isOk,
+  refine ⟨r, hr, hrv, fun err _ _ _ _ _ => hfail _ _ _ _ _ _ (by simp [Except.isOk,
     Except.toBool]), fun b hb => ?_⟩
   subst hb
   obtain ⟨hoff, hend, -⟩ := RawMpiRefinement.raw_payload_bounds_ok _ _ _ _ b hr

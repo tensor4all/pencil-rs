@@ -46,19 +46,11 @@ fn entry(c: &CartesianCommunicator, op: u64) -> Result<(), IoError> {
 
 struct Header {
     bytes: Vec<u8>,
-    // `chunked_header_table`'s counts, offsets, coords and parts in one reservation.
-    table: Vec<usize>,
-    ranks: usize,
+    // The calling rank's payload count and offset; the full table stays in `header()`.
+    count: usize,
+    offset: usize,
     end: usize,
     info: DatasetInfo,
-}
-impl Header {
-    fn count(&self, rank: usize) -> usize {
-        self.table[rank]
-    }
-    fn offset(&self, rank: usize) -> usize {
-        self.table[self.ranks + rank]
-    }
 }
 // Reconstructing the unique canonical table validates *every* rank, including
 // empty ranks. Exact offsets imply header exclusion, no gaps/overlap and coverage.
@@ -122,10 +114,11 @@ fn header(
     .map_err(|_| invalid())?;
     let mut provenance = Vec::with_capacity(8 * (m + perm.len()));
     put_all(&mut provenance, grid.iter().chain(perm).copied());
+    let rank = c.rank() as usize;
     Ok(Header {
         bytes: b,
-        table,
-        ranks,
+        count: table[rank],
+        offset: table[ranks + rank],
         end,
         info: DatasetInfo {
             name: None,
@@ -242,7 +235,7 @@ fn view_header<T: IoElement, const N: usize, const M: usize>(
                 &pencil.decomposition().map(|a| a.index()),
                 &pencil.permutation().axes().map(|a| a.index()),
             )?;
-            if local_elements != h.count(c.rank() as usize) {
+            if local_elements != h.count {
                 return Err(invalid());
             }
             Ok((h, bytes))
@@ -270,7 +263,6 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
         view.extra_shape().dimensions(),
         view.len(),
     )?;
-    let rank = c.rank() as usize;
     let payload = prepared(
         c,
         (|| {
@@ -287,7 +279,7 @@ pub fn write_mpi_chunked<P: AsRef<Path>, T: IoElement, const N: usize, const M: 
         write_root_bytes(c, f, 0, b, "chunked header write").map_err(|(agreement, _)| agreement)?;
         agree_phase(
             c,
-            matches!(ffi::file_write_at(f,h.offset(rank) as i64,&payload,options.mode==MpiIoMode::Collective),Ok(n) if n==payload.len()),
+            matches!(ffi::file_write_at(f,h.offset as i64,&payload,options.mode==MpiIoMode::Collective),Ok(n) if n==payload.len()),
             "chunked payload write",
         )?;
         sync_agreed(c, f, "chunked payload sync")?;
@@ -333,14 +325,13 @@ fn read_inner<T: IoElement, const N: usize, const M: usize>(
         view.extra_shape().dimensions(),
         view.len(),
     )?;
-    let rank = c.rank() as usize;
     let packed = with_file(c, path, options, false, inject, |f| {
         let found = scan(c, f)?;
         agree_phase(c, found.bytes == h.bytes, "chunked writer layout")?;
         let mut b = prepared(c, try_vec_zeroed(n))?;
         agree_phase(
             c,
-            matches!(ffi::file_read_at(f,h.offset(rank) as i64,&mut b,options.mode==MpiIoMode::Collective),Ok(n) if n==b.len()),
+            matches!(ffi::file_read_at(f,h.offset as i64,&mut b,options.mode==MpiIoMode::Collective),Ok(n) if n==b.len()),
             "chunked payload read",
         )?;
         Ok(b)
