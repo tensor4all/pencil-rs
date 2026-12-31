@@ -293,112 +293,168 @@ private lemma planPeers_sums {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : F
 
 /-! ## Coverage finals (#445, 6b2a) -/
 
-/-- `build_peer_metadata`'s two `intersect_ranges` calls for the peer at coordinate `k`: this
-rank's source box with the peer's destination box is `TransposeDistributed.sendRegion`, and the
-peer's source box with this rank's destination box is `recvRegion`. -/
+/-- The two reservations of `build_peer_metadata`, each with `?`: `try_with_capacity(peer_count)`
+for the segments, then `try_with_capacity(2 * peer_count)` for the regions. `allocation` glue:
+`allocSegments` and `allocRegions` say whether each `try_reserve_exact` succeeds; `error-mapping`:
+`try_with_capacity` maps its error to `PreparationFailed`. A failed reservation returns before any
+kernel runs and before any segment or region exists. -/
+def reservePeers (allocSegments allocRegions : Bool) :
+    core.result.Result Unit TransposeKernelError :=
+  if !allocSegments then .Err .PreparationFailed
+  else if !allocRegions then .Err .PreparationFailed
+  else .Ok ()
+
+/-- The staged outcome of `build_peer_metadata`: a failed reservation is `PreparationFailed`;
+`P`, which states the kernels on the reserved table, is required only after both succeed. -/
+lemma reservePeers_staged (allocSegments allocRegions : Bool) {P : Prop}
+    (hp : allocSegments = true → allocRegions = true → P) :
+    (allocSegments = false ∨ allocRegions = false →
+      reservePeers allocSegments allocRegions = .Err .PreparationFailed) ∧
+    (allocSegments = true → allocRegions = true →
+      reservePeers allocSegments allocRegions = .Ok () ∧ P) := by
+  refine ⟨fun h => ?_, fun ha hb => ⟨by simp [reservePeers, ha, hb], hp ha hb⟩⟩
+  rcases h with h | h <;> simp [reservePeers, h]
+
+/-- `build_peer_metadata`'s two `intersect_ranges` calls for the peer at coordinate `k`. A failed
+reservation returns `PreparationFailed` before them. After both reservations, with the peer's
+boxes and the peer's two `N`-entry entries of the reserved regions vector, this rank's source box
+with the peer's destination box is `TransposeDistributed.sendRegion`, and the peer's source box
+with this rank's destination box is `recvRegion`. -/
 theorem peer_regions_final {N M : ℕ} (PS PD : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (k : ℕ)
-    (sourceLocal destinationLocal sourcePeer destinationPeer sendOut recvOut : Slice AxisRange)
+    (sourceLocal destinationLocal : Slice AxisRange)
     (hsl : starts sourceLocal = List.ofFn (PS.box c).lo)
     (hsh : ends sourceLocal = List.ofFn (PS.box c).hi)
     (hdl : starts destinationLocal = List.ofFn (PD.box c).lo)
     (hdh : ends destinationLocal = List.ofFn (PD.box c).hi)
-    (hsp : starts sourcePeer = List.ofFn (PS.box (Function.update c t k)).lo)
-    (hsq : ends sourcePeer = List.ofFn (PS.box (Function.update c t k)).hi)
-    (hdp : starts destinationPeer = List.ofFn (PD.box (Function.update c t k)).lo)
-    (hdq : ends destinationPeer = List.ofFn (PD.box (Function.update c t k)).hi)
-    (hso : sendOut.length = N) (hro : recvOut.length = N) :
-    (∃ out, intersect_ranges sourceLocal destinationPeer sendOut = ok (.Ok (), out) ∧
-      starts out = List.ofFn (sendRegion PS PD t c k).lo ∧
-      ends out = List.ofFn (sendRegion PS PD t c k).hi) ∧
-    (∃ out, intersect_ranges sourcePeer destinationLocal recvOut = ok (.Ok (), out) ∧
-      starts out = List.ofFn (recvRegion PS PD t c k).lo ∧
-      ends out = List.ofFn (recvRegion PS PD t c k).hi) :=
-  ⟨intersect_ranges_final sourceLocal destinationPeer sendOut _ _ hsl hsh hdp hdq hso,
-    intersect_ranges_final sourcePeer destinationLocal recvOut _ _ hsp hsq hdl hdh hro⟩
+    (allocSegments allocRegions : Bool) :
+    (allocSegments = false ∨ allocRegions = false →
+      reservePeers allocSegments allocRegions = .Err .PreparationFailed) ∧
+    (allocSegments = true → allocRegions = true →
+      reservePeers allocSegments allocRegions = .Ok () ∧
+      ∀ sourcePeer destinationPeer sendOut recvOut : Slice AxisRange,
+        starts sourcePeer = List.ofFn (PS.box (Function.update c t k)).lo →
+        ends sourcePeer = List.ofFn (PS.box (Function.update c t k)).hi →
+        starts destinationPeer = List.ofFn (PD.box (Function.update c t k)).lo →
+        ends destinationPeer = List.ofFn (PD.box (Function.update c t k)).hi →
+        sendOut.length = N → recvOut.length = N →
+        (∃ out, intersect_ranges sourceLocal destinationPeer sendOut = ok (.Ok (), out) ∧
+          starts out = List.ofFn (sendRegion PS PD t c k).lo ∧
+          ends out = List.ofFn (sendRegion PS PD t c k).hi) ∧
+        (∃ out, intersect_ranges sourcePeer destinationLocal recvOut = ok (.Ok (), out) ∧
+          starts out = List.ofFn (recvRegion PS PD t c k).lo ∧
+          ends out = List.ofFn (recvRegion PS PD t c k).hi)) :=
+  reservePeers_staged allocSegments allocRegions fun _ _ _ _ sendOut recvOut hsp hsq hdp hdq hso
+    hro =>
+    ⟨intersect_ranges_final sourceLocal _ sendOut _ _ hsl hsh hdp hdq hso,
+      intersect_ranges_final _ destinationLocal recvOut _ _ hsp hsq hdl hdh hro⟩
 
-/-- `fill_peer_segments` on the regions `build_peer_metadata` wrote: peer `j`'s spatial lengths
-are `sendSize`/`recvSize` and its displacements `sendDisp`/`recvDisp` of its coordinate
+/-- `fill_peer_segments` on the regions `build_peer_metadata` wrote. A failed reservation returns
+`PreparationFailed` before it. After both reservations, on the reserved segments (peer `j` with
+coordinate `lookup j`) and the two halves of the reserved regions vector, peer `j`'s spatial
+lengths are `sendSize`/`recvSize` and its displacements `sendDisp`/`recvDisp` of its coordinate
 `lookup j`, in coordinate order by `RankIsCoord`. -/
 theorem peer_segments_final {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c)
     (lookup : Fin (PS.parts t) → ℕ) (rankIsCoord : RankIsCoord lookup)
-    (send recv : Slice AxisRange) (n : Std.Usize) (segs : Slice PeerSegment) (hn : n.val = N)
-    (hcoord : segs.val.map (·.coordinate.val) = List.ofFn lookup)
-    (hsl : send.length = PS.parts t * N) (hrl : recv.length = PS.parts t * N)
-    (hs : ∀ j : Fin (PS.parts t),
-      starts (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).lo ∧
-      ends (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).hi)
-    (hr : ∀ j : Fin (PS.parts t),
-      starts (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).lo ∧
-      ends (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).hi)
-    (hsrc : (PS.layout c).localLen ≤ Usize.max) (hdst : (PD.layout c).localLen ≤ Usize.max) :
-    ∃ out, fill_peer_segments send recv n segs = ok (.Ok (), out) ∧
-      out.length = PS.parts t ∧
-      ∀ i (hi : i < out.val.length), ∃ hp : i < PS.parts t,
-        (out.val[i]).send_len.val = sendSize PS PD t c (lookup ⟨i, hp⟩) ∧
-        (out.val[i]).receive_len.val = recvSize PS PD t c (lookup ⟨i, hp⟩) ∧
-        (out.val[i]).send_displacement.val = sendDisp PS PD t c (lookup ⟨i, hp⟩) ∧
-        (out.val[i]).receive_displacement.val = recvDisp PS PD t c (lookup ⟨i, hp⟩) := by
-  obtain ⟨out, hrun, hlen, hseg⟩ := fill_peer_table_spec PS PD t h c hc lookup rankIsCoord send
-    recv n segs hn hcoord hsl hrl hs hr hsrc hdst
-  refine ⟨out, hrun, hlen, fun i hi => ?_⟩
-  obtain ⟨hp, -, -, h1, h2, h3, h4⟩ := hseg i hi
-  exact ⟨hp, h1, h2, h3, h4⟩
+    (n : Std.Usize) (hn : n.val = N)
+    (hsrc : (PS.layout c).localLen ≤ Usize.max) (hdst : (PD.layout c).localLen ≤ Usize.max)
+    (allocSegments allocRegions : Bool) :
+    (allocSegments = false ∨ allocRegions = false →
+      reservePeers allocSegments allocRegions = .Err .PreparationFailed) ∧
+    (allocSegments = true → allocRegions = true →
+      reservePeers allocSegments allocRegions = .Ok () ∧
+      ∀ (send recv : Slice AxisRange) (segs : Slice PeerSegment),
+        segs.val.map (·.coordinate.val) = List.ofFn lookup →
+        send.length = PS.parts t * N → recv.length = PS.parts t * N →
+        (∀ j : Fin (PS.parts t),
+          starts (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).lo ∧
+          ends (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).hi) →
+        (∀ j : Fin (PS.parts t),
+          starts (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).lo ∧
+          ends (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).hi) →
+        ∃ out, fill_peer_segments send recv n segs = ok (.Ok (), out) ∧
+          out.length = PS.parts t ∧
+          ∀ i (hi : i < out.val.length), ∃ hp : i < PS.parts t,
+            (out.val[i]).send_len.val = sendSize PS PD t c (lookup ⟨i, hp⟩) ∧
+            (out.val[i]).receive_len.val = recvSize PS PD t c (lookup ⟨i, hp⟩) ∧
+            (out.val[i]).send_displacement.val = sendDisp PS PD t c (lookup ⟨i, hp⟩) ∧
+            (out.val[i]).receive_displacement.val = recvDisp PS PD t c (lookup ⟨i, hp⟩)) :=
+  reservePeers_staged allocSegments allocRegions fun _ _ send recv segs hcoord hsl hrl hs hr => by
+    obtain ⟨out, hrun, hlen, hseg⟩ := fill_peer_table_spec PS PD t h c hc lookup rankIsCoord send
+      recv n segs hn hcoord hsl hrl hs hr hsrc hdst
+    refine ⟨out, hrun, hlen, fun i hi => ?_⟩
+    obtain ⟨hp, -, -, h1, h2, h3, h4⟩ := hseg i hi
+    exact ⟨hp, h1, h2, h3, h4⟩
 
-/-- `fill_peer_segments` on the regions `build_peer_metadata` wrote gives the ranks, coordinates
-and segments of `TransposeExecution.planPeers` (its `regionBoundsOk` is the region check that
-`prepare_full` runs, not part of the table). -/
+/-- `fill_peer_segments` on the regions `build_peer_metadata` wrote. A failed reservation returns
+`PreparationFailed` before it. After both reservations, the table gives the ranks, coordinates and
+segments of `TransposeExecution.planPeers`. `regionBoundsOk` is outside this construction-time
+final: the table has no such field, and `prepare_full` derives the verdict later from each
+execution's key (`check_peer_regions`), so this final does not establish it. -/
 theorem plan_peers_final {N M : ℕ} (PS PD : Pencil N M) (t : Fin M)
     (h : DecompChange PS PD t) (c : Fin M → ℕ) (hc : PD.Valid c)
     (lookup : Fin (PS.parts t) → ℕ) (rankIsCoord : RankIsCoord lookup)
-    (send recv : Slice AxisRange) (n : Std.Usize) (segs : Slice PeerSegment) (hn : n.val = N)
-    (hcoord : segs.val.map (·.coordinate.val) = List.ofFn lookup)
-    (hsl : send.length = PS.parts t * N) (hrl : recv.length = PS.parts t * N)
-    (hs : ∀ j : Fin (PS.parts t),
-      starts (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).lo ∧
-      ends (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).hi)
-    (hr : ∀ j : Fin (PS.parts t),
-      starts (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).lo ∧
-      ends (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).hi)
-    (hsrc : (PS.layout c).localLen ≤ Usize.max) (hdst : (PD.layout c).localLen ≤ Usize.max) :
-    ∃ out, fill_peer_segments send recv n segs = ok (.Ok (), out) ∧
-      out.val.map (fun s => (s.rank.val, s.coordinate.val, segModel s)) =
-        (planPeers PS PD t c lookup).map (fun p => (p.peerRank, p.peerCoord, p.seg)) := by
-  obtain ⟨out, hrun, hlen, hseg⟩ := fill_peer_table_spec PS PD t h c hc lookup rankIsCoord send
-    recv n segs hn hcoord hsl hrl hs hr hsrc hdst
-  refine ⟨out, hrun, ?_⟩
-  have hl : out.val.length = PS.parts t := by simpa [Slice.length] using hlen
-  apply List.ext_getElem (by simp [planPeers, hl])
-  intro i h1 h2
-  have hi : i < out.val.length := by simpa using h1
-  obtain ⟨hp, h0, h1', h2', h3, h4, h5⟩ := hseg i hi
-  simp only [List.getElem_map, planPeers, List.getElem_ofFn, segModel, h0, h1', h2', h3, h4, h5]
+    (n : Std.Usize) (hn : n.val = N)
+    (hsrc : (PS.layout c).localLen ≤ Usize.max) (hdst : (PD.layout c).localLen ≤ Usize.max)
+    (allocSegments allocRegions : Bool) :
+    (allocSegments = false ∨ allocRegions = false →
+      reservePeers allocSegments allocRegions = .Err .PreparationFailed) ∧
+    (allocSegments = true → allocRegions = true →
+      reservePeers allocSegments allocRegions = .Ok () ∧
+      ∀ (send recv : Slice AxisRange) (segs : Slice PeerSegment),
+        segs.val.map (·.coordinate.val) = List.ofFn lookup →
+        send.length = PS.parts t * N → recv.length = PS.parts t * N →
+        (∀ j : Fin (PS.parts t),
+          starts (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).lo ∧
+          ends (sub send (j * N) (j * N + N)) = List.ofFn (sendRegion PS PD t c (lookup j)).hi) →
+        (∀ j : Fin (PS.parts t),
+          starts (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).lo ∧
+          ends (sub recv (j * N) (j * N + N)) = List.ofFn (recvRegion PS PD t c (lookup j)).hi) →
+        ∃ out, fill_peer_segments send recv n segs = ok (.Ok (), out) ∧
+          out.val.map (fun s => (s.rank.val, s.coordinate.val, segModel s)) =
+            (planPeers PS PD t c lookup).map (fun p => (p.peerRank, p.peerCoord, p.seg))) :=
+  reservePeers_staged allocSegments allocRegions fun _ _ send recv segs hcoord hsl hrl hs hr => by
+    obtain ⟨out, hrun, hlen, hseg⟩ := fill_peer_table_spec PS PD t h c hc lookup rankIsCoord send
+      recv n segs hn hcoord hsl hrl hs hr hsrc hdst
+    refine ⟨out, hrun, ?_⟩
+    have hl : out.val.length = PS.parts t := by simpa [Slice.length] using hlen
+    apply List.ext_getElem (by simp [planPeers, hl])
+    intro i h1 h2
+    have hi : i < out.val.length := by simpa using h1
+    obtain ⟨hp, h0, h1', h2', h3, h4, h5⟩ := hseg i hi
+    simp only [List.getElem_map, planPeers, List.getElem_ofFn, segModel, h0, h1', h2', h3, h4, h5]
 
 /-- `TransposeExecution.Setting.peers` of rank `r` is the table `build_peer_metadata` builds there
-(`plan_peers_final` on the setting's pencils, changed axis, coordinates and lookup). -/
+after both reservations (`plan_peers_final` on the setting's pencils, changed axis, coordinates and
+lookup); a failed reservation returns `PreparationFailed`. As in `plan_peers_final`,
+`regionBoundsOk` is outside this final. -/
 theorem setting_peers_final {N M k : ℕ} (T : Setting N M k) (r : Fin k)
-    (rankIsCoord : RankIsCoord T.lookup)
-    (send recv : Slice AxisRange) (n : Std.Usize) (segs : Slice PeerSegment) (hn : n.val = N)
-    (hcoord : segs.val.map (·.coordinate.val) = List.ofFn T.lookup)
-    (hsl : send.length = T.source.parts T.axis * N)
-    (hrl : recv.length = T.source.parts T.axis * N)
-    (hs : ∀ j : Fin (T.source.parts T.axis),
-      starts (sub send (j * N) (j * N + N)) =
-          List.ofFn (sendRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).lo ∧
-        ends (sub send (j * N) (j * N + N)) =
-          List.ofFn (sendRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).hi)
-    (hr : ∀ j : Fin (T.source.parts T.axis),
-      starts (sub recv (j * N) (j * N + N)) =
-          List.ofFn (recvRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).lo ∧
-        ends (sub recv (j * N) (j * N + N)) =
-          List.ofFn (recvRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).hi)
+    (rankIsCoord : RankIsCoord T.lookup) (n : Std.Usize) (hn : n.val = N)
     (hsrc : (T.source.layout (T.coords r)).localLen ≤ Usize.max)
-    (hdst : (T.destination.layout (T.coords r)).localLen ≤ Usize.max) :
-    ∃ out, fill_peer_segments send recv n segs = ok (.Ok (), out) ∧
-      out.val.map (fun s => (s.rank.val, s.coordinate.val, segModel s)) =
-        (T.peers r).map (fun p => (p.peerRank, p.peerCoord, p.seg)) :=
+    (hdst : (T.destination.layout (T.coords r)).localLen ≤ Usize.max)
+    (allocSegments allocRegions : Bool) :
+    (allocSegments = false ∨ allocRegions = false →
+      reservePeers allocSegments allocRegions = .Err .PreparationFailed) ∧
+    (allocSegments = true → allocRegions = true →
+      reservePeers allocSegments allocRegions = .Ok () ∧
+      ∀ (send recv : Slice AxisRange) (segs : Slice PeerSegment),
+        segs.val.map (·.coordinate.val) = List.ofFn T.lookup →
+        send.length = T.source.parts T.axis * N → recv.length = T.source.parts T.axis * N →
+        (∀ j : Fin (T.source.parts T.axis),
+          starts (sub send (j * N) (j * N + N)) =
+              List.ofFn (sendRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).lo ∧
+            ends (sub send (j * N) (j * N + N)) =
+              List.ofFn (sendRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).hi) →
+        (∀ j : Fin (T.source.parts T.axis),
+          starts (sub recv (j * N) (j * N + N)) =
+              List.ofFn (recvRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).lo ∧
+            ends (sub recv (j * N) (j * N + N)) =
+              List.ofFn (recvRegion T.source T.destination T.axis (T.coords r) (T.lookup j)).hi) →
+        ∃ out, fill_peer_segments send recv n segs = ok (.Ok (), out) ∧
+          out.val.map (fun s => (s.rank.val, s.coordinate.val, segModel s)) =
+            (T.peers r).map (fun p => (p.peerRank, p.peerCoord, p.seg))) :=
   plan_peers_final T.source T.destination T.axis T.change (T.coords r) (T.valid r) T.lookup
-    rankIsCoord send recv n segs hn hcoord hsl hrl hs hr hsrc hdst
+    rankIsCoord n hn hsrc hdst allocSegments allocRegions
 
 /-- `workspace_requirements` on the plan's table (`plan_peers_final`) is
 `TransposePreflight.requirements` of the `planPeers` segments, `CountOverflow` for `none`, and a
