@@ -11,8 +11,8 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
 use crate::mpi_protocol_kernel::{
-    self, AllgatherLimitError, MpiProtocolKernelError, PrimaryDescriptorError, StoredScalarStatus,
-    V1HeaderCheckError, V1PrefixFields, write_u64_le,
+    self, AllgatherLimitError, MpiProtocolKernelError, PrimaryDescriptorError, V1HeaderCheckError,
+    V1PrefixFields, write_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
