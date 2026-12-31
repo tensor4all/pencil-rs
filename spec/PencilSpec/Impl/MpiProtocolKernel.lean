@@ -3401,4 +3401,117 @@ def v1_catalog_arrays_check
           else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
         else ok (core.result.Result.Err V1HeaderCheckError.HeaderMetadata)
 
+/-- [mpi_protocol_kernel::AGREEMENT_CHUNK_BYTES]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1911:0-1911:45
+    Visibility: public -/
+@[global_simps, irreducible] def AGREEMENT_CHUNK_BYTES : Std.Usize := 512#usize
+
+/-- [mpi_protocol_kernel::CATALOG_NAMESPACE]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1912:0-1912:52
+    Visibility: public -/
+@[global_simps, irreducible]
+def CATALOG_NAMESPACE : Std.U64 := 80603651244035#u64
+
+/-- [mpi_protocol_kernel::MAX_CATALOG_PATH_BYTES]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1913:0-1913:52
+    Visibility: public -/
+@[global_simps, irreducible]
+def MAX_CATALOG_PATH_BYTES : Result Std.Usize := 64#usize * 1024#usize
+
+/-- [mpi_protocol_kernel::phase_word]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1917:0-1919:1
+    Visibility: public -/
+def phase_word (local_ok : Bool) : Result Std.I32 := do
+  ok (core.convert.num.FromI32Bool.from local_ok)
+
+/-- [mpi_protocol_kernel::phase_passed]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1922:0-1924:1
+    Visibility: public -/
+def phase_passed (reduced : Std.I32) : Result Bool := do
+  ok (reduced = 1#i32)
+
+/-- [mpi_protocol_kernel::values_equal_u64]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1927:0-1929:1
+    Visibility: public -/
+def values_equal_u64
+  (minimum : Slice Std.U64) (maximum : Slice Std.U64) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU64 minimum maximum
+
+/-- [mpi_protocol_kernel::bytes_equal_u8]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1932:0-1934:1
+    Visibility: public -/
+def bytes_equal_u8
+  (minimum : Slice Std.U8) (maximum : Slice Std.U8) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 minimum maximum
+
+/-- [mpi_protocol_kernel::agreement_chunk_count]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1937:0-1943:1
+    Visibility: public -/
+def agreement_chunk_count (len : Std.Usize) : Result Std.Usize := do
+  if len = 0#usize
+  then ok 0#usize
+  else
+    let i ← len - 1#usize
+    let i1 ← i / AGREEMENT_CHUNK_BYTES
+    i1 + 1#usize
+
+/-- [mpi_protocol_kernel::agreement_chunk_bounds]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1947:0-1956:1
+    Visibility: public -/
+def agreement_chunk_bounds
+  (len : Std.Usize) (chunk : Std.Usize) : Result (Std.Usize × Std.Usize) := do
+  let start ← chunk * AGREEMENT_CHUNK_BYTES
+  let rem ← len - start
+  let chunk_len ←
+    if rem < AGREEMENT_CHUNK_BYTES
+    then ok rem
+    else ok AGREEMENT_CHUNK_BYTES
+  let i ← start + chunk_len
+  ok (start, i)
+
+/-- [mpi_protocol_kernel::primary_fixed_header]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1959:0-1967:1
+    Visibility: public -/
+def primary_fixed_header
+  (operation : Std.U64) (local_len : Std.Usize) (local_valid : Bool) :
+  Result (Array Std.U64 5#usize)
+  := do
+  let i ← lift (UScalar.cast .U64 local_len)
+  if local_valid
+  then
+    ok
+      (Array.make 5#usize [
+        IO_NAMESPACE, operation, FORMAT_VERSION, i, 1#u64
+        ])
+  else
+    ok
+      (Array.make 5#usize [
+        IO_NAMESPACE, operation, FORMAT_VERSION, i, 0#u64
+        ])
+
+/-- [mpi_protocol_kernel::catalog_fixed_header]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1970:0-1972:1
+    Visibility: public -/
+def catalog_fixed_header
+  (operation : Std.U64) : Result (Array Std.U64 5#usize) := do
+  ok
+    (Array.make 5#usize [
+      CATALOG_NAMESPACE, operation, FORMAT_VERSION, 0#u64, 0#u64
+      ])
+
+/-- [mpi_protocol_kernel::valid_catalog_path]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1975:0-1977:1
+    Visibility: public -/
+def valid_catalog_path (path : Slice Std.U8) : Result Bool := do
+  let b ← core.slice.Slice.is_empty path
+  if b
+  then ok false
+  else
+    let i := Slice.len path
+    let i1 ← MAX_CATALOG_PATH_BYTES
+    if i <= i1
+    then let b1 ← contains_nul_u8 path
+         ok (¬ b1)
+    else ok false
+
 end PencilSpec.Impl.MpiProtocolKernel

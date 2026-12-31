@@ -180,4 +180,5 @@ import PencilSpec.Impl.Io.IntegerCodecRefinement
 import PencilSpec.Impl.Io.MpiSubarrayRefinement
 import PencilSpec.Impl.Io.NamedRecordRefinement
 import PencilSpec.Impl.Io.AgreementLocalRefinement
+import PencilSpec.Impl.Io.AgreementProtocolRefinement
 import PencilSpec.Impl.Io.OpenFlagsGlue
