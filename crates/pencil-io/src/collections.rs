@@ -3,7 +3,7 @@ use crate::mpi_io::{
     MPI_LOCAL_BYTE_LIMIT_WHAT, agree_local, agree_prepared, build_layout, checked_local_byte_count,
     descriptor_agreement,
 };
-use crate::mpi_protocol_kernel::{MemberCompatibility, first_incompatible};
+use crate::mpi_protocol_kernel::{MemberCompatibility, first_incompatible, member_compatible};
 use crate::named_mpi::agree_name;
 use crate::options::MpiIoOptions;
 use crate::{FORMAT_VERSION, IO_NAMESPACE, IoElement, IoError, NamedIoError};
@@ -122,10 +122,14 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
     let bad = first_incompatible(
         &MemberFlags(|index| {
             let (p, e, d) = member(index);
-            comm.as_raw() == p.topology().communicator().as_raw()
-                && first.same_layout(p)
-                && extra == e
-                && data.len() == d.len()
+            member_compatible(
+                comm.as_raw() == p.topology().communicator().as_raw(),
+                first.same_layout(p),
+                extra.dimensions(),
+                e.dimensions(),
+                data.len(),
+                d.len(),
+            )
         }),
         count,
     );

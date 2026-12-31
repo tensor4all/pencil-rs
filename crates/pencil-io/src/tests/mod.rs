@@ -2021,3 +2021,153 @@ fn agree_controls_sizes_validates_and_encodes_the_descriptor() {
         agree(collective, &[hint("a", "x"), hint("b", "y")], &[1, 2]).unwrap();
     }
 }
+
+// #445 8e1: `build_descriptor`, the primary descriptor of `descriptor_agreement`:
+// eight header words, the shape, extra shape, grid, decomposition and
+// permutation words, the path length and the path, at most 64 KiB.
+#[cfg(unix)]
+#[test]
+fn build_descriptor_encodes_fields_and_rejects_nul_and_oversized_paths() {
+    use crate::mpi_io::build_descriptor;
+    use pencil_array::SpatialAxis;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    let axis = |index| SpatialAxis::new::<3>(index).unwrap();
+    let build = |path: &[u8]| {
+        build_descriptor(
+            Path::new(OsStr::from_bytes(path)),
+            7,
+            &[4, 5, 6],
+            &[2, 3],
+            &[3, 1],
+            &[axis(1), axis(2)],
+            &[axis(2), axis(0), axis(1)],
+            9,
+            8,
+        )
+    };
+    let words = [
+        0x494f_0000u64,
+        7,
+        4,
+        3,
+        2,
+        9,
+        8,
+        2,
+        4,
+        5,
+        6,
+        2,
+        3,
+        3,
+        1,
+        1,
+        2,
+        2,
+        0,
+        1,
+    ];
+    let mut expected: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let fixed = expected.len() + 8;
+    expected.extend_from_slice(&12u64.to_le_bytes());
+    expected.extend_from_slice(b"dir/file.pio");
+    let descriptor = build(b"dir/file.pio").unwrap();
+    assert_eq!(&descriptor.bytes[..descriptor.len], &expected[..]);
+
+    assert!(matches!(build(b"dir/\0file"), Err(IoError::InvalidPath)));
+    let longest = vec![b'p'; 64 * 1024 - fixed];
+    let descriptor = build(&longest).unwrap();
+    assert_eq!(descriptor.len, 64 * 1024);
+    assert_eq!(
+        &descriptor.bytes[fixed - 8..fixed],
+        &(longest.len() as u64).to_le_bytes()
+    );
+    assert_eq!(&descriptor.bytes[fixed..], &longest[..]);
+    assert!(matches!(
+        build(&vec![b'p'; longest.len() + 1]),
+        Err(IoError::SizeLimit { what: "descriptor" })
+    ));
+}
+
+// #445 8e1: `check_allgather_limit` (at most 64 MiB gathered) and the chunk
+// comparison of `gather_agreed`.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn allgather_limit_and_gathered_chunks() {
+    use crate::mpi_io::{check_allgather_limit, gather_agreed};
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let ranks = world.size() as usize;
+    let limit = |len| check_allgather_limit(&world, len, "product", "total");
+    let total = 64 * 1024 * 1024;
+    assert_eq!(limit(0).unwrap(), 0);
+    assert_eq!(limit(total / ranks).unwrap(), total / ranks * ranks);
+    assert!(matches!(
+        limit(total / ranks + 1),
+        Err(IoError::SizeLimit { what: "total" })
+    ));
+    let overflow = if ranks > 1 && usize::BITS == 64 {
+        "product"
+    } else {
+        "total"
+    };
+    assert!(matches!(limit(usize::MAX), Err(IoError::SizeLimit { what }) if what == overflow));
+
+    gather_agreed(&world, &[1, 2, 3], "gather", "allocation").unwrap();
+    if ranks > 1 {
+        let last = world.rank() as usize == ranks - 1;
+        for (at, rank_differs) in [(0, world.rank() == 0), (2, last), (1, last)] {
+            let mut bytes = [1u8, 2, 3];
+            bytes[at] += u8::from(rank_differs);
+            let result = gather_agreed(&world, &bytes, "gather", "allocation");
+            every_rank(&world, || {
+                matches!(result, Err(IoError::CollectiveDescriptorMismatch))
+            });
+        }
+    }
+}
+
+// #445 8e1: the descriptor operation of `write_mpi`/`read_mpi` (1 and 2, 41
+// and 42 with options). With no local byte allowed, a call whose descriptor
+// agrees fails at path preparation on every rank, before any file is opened;
+// ranks that make different calls fail at the descriptor.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn descriptor_operation_separates_reads_writes_and_options() {
+    use crate::mpi_io::LocalByteLimitGuard;
+    use std::path::Path;
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let pencil = Pencil::<1, 1>::new(topology, [size * 2], [0]).unwrap();
+    let source = PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), 1.0f64).unwrap();
+    let mut target = PencilArray::from_elem(pencil, ExtraShape::scalar(), 0.0f64).unwrap();
+    let options = super::MpiIoOptions::default();
+    let path = Path::new("pencil-io-descriptor-operation-never-created.pio");
+    let _limit = LocalByteLimitGuard::new(0);
+    let mut call = |kind: usize| match kind {
+        0 => write_mpi(path, source.view()),
+        1 => super::write_mpi_with_options(path, source.view(), &options),
+        2 => read_mpi(path, target.view_mut()),
+        _ => super::read_mpi_with_options(path, target.view_mut(), &options),
+    };
+    for kind in 0..4 {
+        let result = call(kind);
+        every_rank(&world, || matches!(result, Err(IoError::SizeLimit { .. })));
+    }
+    if size > 1 {
+        for first in 0..4 {
+            for other in first + 1..4 {
+                let result = call(if world.rank() == 0 { first } else { other });
+                every_rank(&world, || {
+                    matches!(result, Err(IoError::CollectiveDescriptorMismatch))
+                });
+            }
+        }
+    }
+    assert!(!path.exists());
+}
