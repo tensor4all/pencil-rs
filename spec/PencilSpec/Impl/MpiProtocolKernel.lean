@@ -2688,20 +2688,25 @@ def gathered_chunks_equal
   gathered_chunks_equal_loop gathered bytes count 0#usize
 
 /-- [mpi_protocol_kernel::PrimaryDescriptorError]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1516:0-1521:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1516:0-1519:1
     Visibility: public -/
 @[discriminant isize]
 inductive PrimaryDescriptorError where
-| InvalidPath : PrimaryDescriptorError
 | SizeLimit : PrimaryDescriptorError
 
+/-- [mpi_protocol_kernel::primary_path_has_nul]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1523:0-1525:1
+    Visibility: public -/
+def primary_path_has_nul (path : Slice Std.U8) : Result Bool := do
+  core.slice.Slice.contains core.cmp.PartialEqU8 path 0#u8
+
 /-- [mpi_protocol_kernel::IO_NAMESPACE]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1523:0-1523:42
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1527:0-1527:42
     Visibility: public -/
 @[global_simps, irreducible] def IO_NAMESPACE : Std.U64 := 1229914112#u64
 
 /-- [mpi_protocol_kernel::primary_descriptor_push]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1527:0-1542:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1531:0-1546:1
     Visibility: public -/
 def primary_descriptor_push
   (out : Slice Std.U8) (len : Std.Usize) (src : Slice Std.U8) :
@@ -2721,7 +2726,7 @@ def primary_descriptor_push
     else ok (core.result.Result.Err PrimaryDescriptorError.SizeLimit, out)
 
 /-- [mpi_protocol_kernel::primary_push_words]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1551:4-1556:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1555:4-1560:1 -/
 @[rust_loop_body]
 def primary_push_words_loop.body
   (values : Slice Std.U64) (out : Slice Std.U8) (len : Std.Usize)
@@ -2749,7 +2754,7 @@ def primary_push_words_loop.body
   else ok (done (core.result.Result.Ok len, out))
 
 /-- [mpi_protocol_kernel::primary_push_words]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1551:4-1556:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1555:4-1560:1 -/
 @[rust_loop]
 def primary_push_words_loop
   (out : Slice Std.U8) (values : Slice Std.U64) (len : Std.Usize)
@@ -2762,7 +2767,7 @@ def primary_push_words_loop
     (out, len, i)
 
 /-- [mpi_protocol_kernel::primary_push_words]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1544:0-1556:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1548:0-1560:1 -/
 @[reducible]
 def primary_push_words
   (out : Slice Std.U8) (len : Std.Usize) (values : Slice Std.U64) :
@@ -2772,7 +2777,7 @@ def primary_push_words
   primary_push_words_loop out values len 0#usize
 
 /-- [mpi_protocol_kernel::primary_push_usizes]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1565:4-1570:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1569:4-1574:1 -/
 @[rust_loop_body]
 def primary_push_usizes_loop.body
   (values : Slice Std.Usize) (out : Slice Std.U8) (len : Std.Usize)
@@ -2801,7 +2806,7 @@ def primary_push_usizes_loop.body
   else ok (done (core.result.Result.Ok len, out))
 
 /-- [mpi_protocol_kernel::primary_push_usizes]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1565:4-1570:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1569:4-1574:1 -/
 @[rust_loop]
 def primary_push_usizes_loop
   (out : Slice Std.U8) (values : Slice Std.Usize) (len : Std.Usize)
@@ -2814,7 +2819,7 @@ def primary_push_usizes_loop
     (out, len, i)
 
 /-- [mpi_protocol_kernel::primary_push_usizes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1558:0-1570:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1562:0-1574:1 -/
 @[reducible]
 def primary_push_usizes
   (out : Slice Std.U8) (len : Std.Usize) (values : Slice Std.Usize) :
@@ -2824,7 +2829,7 @@ def primary_push_usizes
   primary_push_usizes_loop out values len 0#usize
 
 /-- [mpi_protocol_kernel::write_primary_descriptor]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1578:0-1611:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1582:0-1612:1
     Visibility: public -/
 def write_primary_descriptor
   (out : Slice Std.U8) (path : Slice Std.U8) (operation : Std.U64)
@@ -2834,97 +2839,92 @@ def write_primary_descriptor
   Result ((core.result.Result Std.Usize PrimaryDescriptorError) × (Slice
     Std.U8))
   := do
-  let b ← contains_nul_u8 path
-  if b
-  then ok (core.result.Result.Err PrimaryDescriptorError.InvalidPath, out)
-  else
-    let i := Slice.len shape
-    let i1 ← lift (UScalar.cast .U64 i)
-    let i2 := Slice.len grid
-    let i3 ← lift (UScalar.cast .U64 i2)
-    let i4 ← lift (UScalar.cast .U64 width)
-    let i5 := Slice.len extra
-    let i6 ← lift (UScalar.cast .U64 i5)
-    let s ←
-      lift (Array.to_slice
-        (Array.make 8#usize [
-          IO_NAMESPACE, operation, FORMAT_VERSION, i1, i3, type_code, i4, i6
-          ]))
-    let (r, out1) ← primary_push_words out 0#usize s
-    let cf ← core.result.Result.Insts.CoreOpsTry.branch r
-    match cf with
-    | core.ops.control_flow.ControlFlow.Continue val =>
-      let (r1, out2) ← primary_push_usizes out1 val shape
-      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
-      match cf1 with
-      | core.ops.control_flow.ControlFlow.Continue val1 =>
-        let (r2, out3) ← primary_push_usizes out2 val1 extra
-        let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
-        match cf2 with
-        | core.ops.control_flow.ControlFlow.Continue val2 =>
-          let (r3, out4) ← primary_push_usizes out3 val2 grid
-          let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
-          match cf3 with
-          | core.ops.control_flow.ControlFlow.Continue val3 =>
-            let (r4, out5) ← primary_push_usizes out4 val3 decomposition
-            let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
-            match cf4 with
-            | core.ops.control_flow.ControlFlow.Continue val4 =>
-              let (r5, out6) ← primary_push_usizes out5 val4 permutation
-              let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
-              match cf5 with
-              | core.ops.control_flow.ControlFlow.Continue val5 =>
-                let i7 := Slice.len path
-                let i8 ← lift (UScalar.cast .U64 i7)
-                let a ← lift (core.num.U64.to_le_bytes i8)
-                let s1 ← lift (Array.to_slice a)
-                let (r6, out7) ← primary_descriptor_push out6 val5 s1
-                let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
-                match cf6 with
-                | core.ops.control_flow.ControlFlow.Continue val6 =>
-                  primary_descriptor_push out7 val6 path
-                | core.ops.control_flow.ControlFlow.Break residual =>
-                  let r7 ←
-                    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
-                      Std.Usize (core.convert.FromSame PrimaryDescriptorError)
-                      residual
-                  ok (r7, out7)
+  let i := Slice.len shape
+  let i1 ← lift (UScalar.cast .U64 i)
+  let i2 := Slice.len grid
+  let i3 ← lift (UScalar.cast .U64 i2)
+  let i4 ← lift (UScalar.cast .U64 width)
+  let i5 := Slice.len extra
+  let i6 ← lift (UScalar.cast .U64 i5)
+  let s ←
+    lift (Array.to_slice
+      (Array.make 8#usize [
+        IO_NAMESPACE, operation, FORMAT_VERSION, i1, i3, type_code, i4, i6
+        ]))
+  let (r, out1) ← primary_push_words out 0#usize s
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    let (r1, out2) ← primary_push_usizes out1 val shape
+    let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+    match cf1 with
+    | core.ops.control_flow.ControlFlow.Continue val1 =>
+      let (r2, out3) ← primary_push_usizes out2 val1 extra
+      let cf2 ← core.result.Result.Insts.CoreOpsTry.branch r2
+      match cf2 with
+      | core.ops.control_flow.ControlFlow.Continue val2 =>
+        let (r3, out4) ← primary_push_usizes out3 val2 grid
+        let cf3 ← core.result.Result.Insts.CoreOpsTry.branch r3
+        match cf3 with
+        | core.ops.control_flow.ControlFlow.Continue val3 =>
+          let (r4, out5) ← primary_push_usizes out4 val3 decomposition
+          let cf4 ← core.result.Result.Insts.CoreOpsTry.branch r4
+          match cf4 with
+          | core.ops.control_flow.ControlFlow.Continue val4 =>
+            let (r5, out6) ← primary_push_usizes out5 val4 permutation
+            let cf5 ← core.result.Result.Insts.CoreOpsTry.branch r5
+            match cf5 with
+            | core.ops.control_flow.ControlFlow.Continue val5 =>
+              let i7 := Slice.len path
+              let i8 ← lift (UScalar.cast .U64 i7)
+              let a ← lift (core.num.U64.to_le_bytes i8)
+              let s1 ← lift (Array.to_slice a)
+              let (r6, out7) ← primary_descriptor_push out6 val5 s1
+              let cf6 ← core.result.Result.Insts.CoreOpsTry.branch r6
+              match cf6 with
+              | core.ops.control_flow.ControlFlow.Continue val6 =>
+                primary_descriptor_push out7 val6 path
               | core.ops.control_flow.ControlFlow.Break residual =>
-                let r6 ←
+                let r7 ←
                   core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                     Std.Usize (core.convert.FromSame PrimaryDescriptorError)
                     residual
-                ok (r6, out6)
+                ok (r7, out7)
             | core.ops.control_flow.ControlFlow.Break residual =>
-              let r5 ←
+              let r6 ←
                 core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                   Std.Usize (core.convert.FromSame PrimaryDescriptorError)
                   residual
-              ok (r5, out5)
+              ok (r6, out6)
           | core.ops.control_flow.ControlFlow.Break residual =>
-            let r4 ←
+            let r5 ←
               core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
                 Std.Usize (core.convert.FromSame PrimaryDescriptorError)
                 residual
-            ok (r4, out4)
+            ok (r5, out5)
         | core.ops.control_flow.ControlFlow.Break residual =>
-          let r3 ←
+          let r4 ←
             core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
               Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
-          ok (r3, out3)
+          ok (r4, out4)
       | core.ops.control_flow.ControlFlow.Break residual =>
-        let r2 ←
+        let r3 ←
           core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
             Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
-        ok (r2, out2)
+        ok (r3, out3)
     | core.ops.control_flow.ControlFlow.Break residual =>
-      let r1 ←
+      let r2 ←
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
-      ok (r1, out1)
+      ok (r2, out2)
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    let r1 ←
+      core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+        Std.Usize (core.convert.FromSame PrimaryDescriptorError) residual
+    ok (r1, out1)
 
 /-- [mpi_protocol_kernel::mpi_call_operation]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1615:0-1623:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1616:0-1624:1
     Visibility: public -/
 def mpi_call_operation (write : Bool) (options : Bool) : Result Std.U64 := do
   if write
@@ -2936,7 +2936,7 @@ def mpi_call_operation (write : Bool) (options : Bool) : Result Std.U64 := do
        else ok 2#u64
 
 /-- [mpi_protocol_kernel::member_compatible]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1628:0-1637:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1629:0-1638:1
     Visibility: public -/
 def member_compatible
   (same_communicator : Bool) (same_layout : Bool)

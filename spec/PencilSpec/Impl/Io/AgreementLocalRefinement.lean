@@ -16,12 +16,14 @@ their agreements, for both `usize` widths:
 - `allgather_total_withinLimit_final` (`check_allgather_limit`): `Agreement.withinLimit`.
 - `gathered_chunks_equal_final` (`gather_agreed`): `Agreement.chunksExact` against the own bytes.
 - `primary_descriptor_push_final` (`Descriptor::push_bytes`), `write_primary_descriptor_fields_final`
-  and `build_descriptor_build_final` (`build_descriptor`): `Agreement.Primary.{push, fields, build}`.
+  and `build_descriptor_build_final` (`build_descriptor`, with its `primary_path_has_nul` check
+  before the descriptor buffer exists): `Agreement.Primary.{push, fields, build}`.
 - `mpi_call_operation_final` (`write_mpi_inner`, `read_mpi_inner`): `AgreementEntry.Call.operation`.
 - `member_compatible_final` (`prepare_metadata`): `Collections.Call.compatible`.
 
 Slice comparisons are Rust's `==` on slices (`memcmp`), refined through Aeneas's
-`PartialEqSlice.eq_homo_spec`.
+`PartialEqSlice.eq_homo_spec`; the path's NUL search is `path.contains(&0)` (`memchr`), Aeneas's
+`Slice.contains`.
 -/
 
 namespace PencilSpec.Impl.Io.AgreementLocalRefinement
@@ -405,28 +407,27 @@ theorem fold_single (x B : Bytes) :
   simp only [List.foldlM_cons, List.foldlM_nil]
   cases Agreement.Primary.push B x <;> rfl
 
-/-- A push result of the fold over `fs` from the empty buffer: the whole of `fs` up to 64 KiB, else
-`SizeLimit`. -/
-theorem pushed_fold (fs : List Bytes) (r : core.result.Result Std.Usize PrimaryDescriptorError)
-    (o : Slice Std.U8) (h : Pushed (r, o) (fs.foldlM Agreement.Primary.push [])) :
-    (∀ len, r = .Ok len → len.val = fs.flatten.length ∧ (toBytes o).take len.val = fs.flatten) ∧
-      r ≠ .Err .InvalidPath ∧ (r = .Err .SizeLimit → 64 * 1024 < fs.flatten.length) := by
-  obtain ⟨whole, large⟩ := Agreement.Primary.push_all fs [] (Nat.zero_le _)
-  simp only [List.length_nil, Nat.zero_add, List.nil_append] at whole large
-  by_cases hfit : fs.flatten.length ≤ 64 * 1024
-  · rw [whole hfit] at h
-    obtain ⟨-, e, he1, he, ht⟩ := pushed_some h
-    subst he1
-    refine ⟨fun len hl => ?_, by simp, by simp⟩
-    cases hl
-    exact ⟨he, ht⟩
-  · rw [large (by omega)] at h
-    obtain ⟨-, he1⟩ := pushed_none h
-    subst he1
-    exact ⟨by simp, by simp, fun _ => by omega⟩
+/-- `primary_path_has_nul` (`path.contains(&0)`, Aeneas's `Slice.contains`) is the model's
+`contains 0` of the path bytes. -/
+theorem primary_path_has_nul_spec (path : Slice Std.U8) :
+    primary_path_has_nul path = ok ((toBytes path).contains 0) := by
+  unfold primary_path_has_nul core.slice.Slice.contains toBytes
+  induction path.val with
+  | nil => rfl
+  | cons b l ih =>
+    have heq : core.cmp.PartialEqU8.eq 0#u8 b = ok (decide (0#u8 = b)) := by
+      simp [liftFun2]
+    rw [List.anyM_cons, heq]
+    by_cases hb : b = 0#u8
+    · subst hb; simp; rfl
+    · have h0 : (0 == UInt8.ofNat b.val) = false :=
+        beq_eq_false_iff_ne.2 fun h => hb ((ofNat_eq_zero b).1 h.symm)
+      simp only [List.map_cons, List.contains_cons, h0, Bool.false_or,
+        decide_eq_false (Ne.symm hb)]
+      simpa using ih
 
-/-- `write_primary_descriptor` on the arguments of `c`: `InvalidPath` for a path with NUL, else
-the fold of `Primary.push` over `c.fields` from the empty buffer. -/
+/-- `write_primary_descriptor` on the arguments of `c`: the fold of `Primary.push` over `c.fields`
+from the empty buffer. -/
 theorem write_fields_spec (c : Agreement.Primary) (out path : Slice Std.U8) (operation : Std.U64)
     (shape extra grid decomposition permutation : Slice Std.Usize) (type_code : Std.U64)
     (width : Std.Usize) (hout : out.length = 64 * 1024) (hop : c.operation = operation.val)
@@ -434,8 +435,7 @@ theorem write_fields_spec (c : Agreement.Primary) (out path : Slice Std.U8) (ope
     (hdecomp : c.decomp = vals decomposition) (hperm : c.perm = vals permutation)
     (htype : c.typeCode = type_code.val) (hwidth : c.width = width.val) :
     write_primary_descriptor out path operation shape extra grid decomposition permutation type_code
-      width ⦃ p => if (toBytes path).contains 0 then p.1 = .Err .InvalidPath
-        else Pushed p ((c.fields (toBytes path)).foldlM Agreement.Primary.push []) ⦄ := by
+      width ⦃ p => Pushed p ((c.fields (toBytes path)).foldlM Agreement.Primary.push []) ⦄ := by
   have hf : c.fields (toBytes path) =
       ([0x494f0000, operation.val, 4, (vals shape).length, (vals grid).length, type_code.val,
         width.val, (vals extra).length].map le64) ++ ((vals shape).map le64 ++
@@ -444,31 +444,27 @@ theorem write_fields_spec (c : Agreement.Primary) (out path : Slice Std.U8) (ope
     simp only [Agreement.Primary.fields, hop, hshape, hextra, hgrid, hdecomp, hperm, htype, hwidth,
       List.map_append, List.append_assoc, List.cons_append, List.nil_append]
   unfold write_primary_descriptor
-  rw [options_contains_nul_spec, bind_ok]
-  cases hnul : (toBytes path).contains 0
-  · simp only [Bool.false_eq_true, ↓reduceIte, lift, bind_ok]
-    rw [hf]
-    simp only [fold_append, fold_single]
-    refine chain_step (m := ([0x494f0000, operation.val, 4, (vals shape).length, (vals grid).length,
-        type_code.val, width.val, (vals extra).length].map le64).foldlM Agreement.Primary.push [])
-      ?_ (fun B1 e1 o1 hl1 h1 => ?_)
-    · have := push_words_spec out 0#usize (Array.to_slice (Array.make 8#usize [IO_NAMESPACE,
-        operation, FORMAT_VERSION, UScalar.cast .U64 shape.len, UScalar.cast .U64 grid.len,
-        type_code, UScalar.cast .U64 width, UScalar.cast .U64 extra.len])) [] hout ⟨rfl, by simp⟩
-      convert this using 4
-      simp [Array.to_slice, Slice.from_val, io_namespace_val, format_version_val, vals]
-    refine chain_step (push_usizes_spec o1 e1 shape B1 hl1 h1) (fun B2 e2 o2 hl2 h2 => ?_)
-    refine chain_step (push_usizes_spec o2 e2 extra B2 hl2 h2) (fun B3 e3 o3 hl3 h3 => ?_)
-    refine chain_step (push_usizes_spec o3 e3 grid B3 hl3 h3) (fun B4 e4 o4 hl4 h4 => ?_)
-    refine chain_step (push_usizes_spec o4 e4 decomposition B4 hl4 h4) (fun B5 e5 o5 hl5 h5 => ?_)
-    refine chain_step (push_usizes_spec o5 e5 permutation B5 hl5 h5) (fun B6 e6 o6 hl6 h6 => ?_)
-    refine chain_step ?_ (fun B7 e7 o7 hl7 h7 => ?_)
-    · have := push_spec o6 e6 (Array.to_slice (core.num.U64.to_le_bytes
-        (UScalar.cast .U64 path.len))) B6 hl6 h6
-      rwa [toBytes_le_bytes, cast_u64_val, Slice.len_val, ← toBytes_length] at this
-    · exact push_spec o7 e7 path B7 hl7 h7
-  · simp only [↓reduceIte]
-    exact (WP.spec_ok _).2 rfl
+  simp only [lift, bind_ok]
+  rw [hf]
+  simp only [fold_append, fold_single]
+  refine chain_step (m := ([0x494f0000, operation.val, 4, (vals shape).length, (vals grid).length,
+      type_code.val, width.val, (vals extra).length].map le64).foldlM Agreement.Primary.push [])
+    ?_ (fun B1 e1 o1 hl1 h1 => ?_)
+  · have := push_words_spec out 0#usize (Array.to_slice (Array.make 8#usize [IO_NAMESPACE,
+      operation, FORMAT_VERSION, UScalar.cast .U64 shape.len, UScalar.cast .U64 grid.len,
+      type_code, UScalar.cast .U64 width, UScalar.cast .U64 extra.len])) [] hout ⟨rfl, by simp⟩
+    convert this using 4
+    simp [Array.to_slice, Slice.from_val, io_namespace_val, format_version_val, vals]
+  refine chain_step (push_usizes_spec o1 e1 shape B1 hl1 h1) (fun B2 e2 o2 hl2 h2 => ?_)
+  refine chain_step (push_usizes_spec o2 e2 extra B2 hl2 h2) (fun B3 e3 o3 hl3 h3 => ?_)
+  refine chain_step (push_usizes_spec o3 e3 grid B3 hl3 h3) (fun B4 e4 o4 hl4 h4 => ?_)
+  refine chain_step (push_usizes_spec o4 e4 decomposition B4 hl4 h4) (fun B5 e5 o5 hl5 h5 => ?_)
+  refine chain_step (push_usizes_spec o5 e5 permutation B5 hl5 h5) (fun B6 e6 o6 hl6 h6 => ?_)
+  refine chain_step ?_ (fun B7 e7 o7 hl7 h7 => ?_)
+  · have := push_spec o6 e6 (Array.to_slice (core.num.U64.to_le_bytes
+      (UScalar.cast .U64 path.len))) B6 hl6 h6
+    rwa [toBytes_le_bytes, cast_u64_val, Slice.len_val, ← toBytes_length] at this
+  · exact push_spec o7 e7 path B7 hl7 h7
 
 /-- **`Agreement.Primary.push`**: `primary_descriptor_push` (`Descriptor::push_bytes`) on the
 64 KiB descriptor buffer whose first `len` bytes are written appends `src` where `Primary.push` of
@@ -490,48 +486,73 @@ theorem primary_descriptor_push_final (out : Slice Std.U8) (len : Std.Usize) (sr
     obtain ⟨hl, e, he, hl', ht⟩ := hp
     exact ⟨by rw [hl, hout], e, he, hl', ht⟩
 
-/-- **`Agreement.Primary.fields`**: `write_primary_descriptor`, called by `build_descriptor` on the
-64 KiB descriptor buffer with the path bytes, the operation and type code, the global shape, the
-extra shape, the process grid, the decomposition and permutation indices and the element width
-(`c`'s fields), writes `(c.fields path).flatten` and returns its length when the path has no NUL
-and the fields fit 64 KiB; otherwise `InvalidPath` for a NUL and `SizeLimit` above 64 KiB. -/
-theorem write_primary_descriptor_fields_final (c : Agreement.Primary) (out path : Slice Std.U8)
-    (operation : Std.U64) (shape extra grid decomposition permutation : Slice Std.Usize)
-    (type_code : Std.U64) (width : Std.Usize) (hout : out.length = 64 * 1024)
-    (hop : c.operation = operation.val) (hshape : c.shape = vals shape)
+/-- The fold of `Primary.push` over `fs` from the empty buffer: all of `fs` when it fits 64 KiB. -/
+theorem fold_eq_ite (fs : List Bytes) : fs.foldlM Agreement.Primary.push [] =
+    if fs.flatten.length ≤ 64 * 1024 then some fs.flatten else none := by
+  obtain ⟨whole, large⟩ := Agreement.Primary.push_all fs [] (Nat.zero_le _)
+  simp only [List.length_nil, Nat.zero_add, List.nil_append] at whole large
+  split_ifs with hfit
+  · exact whole hfit
+  · exact large (by omega)
+
+/-- A push result of the fold over `fs` from the empty buffer: the buffer keeps 64 KiB, and the
+result is `Ok` with the whole of `fs` exactly when it fits, else `SizeLimit`. -/
+theorem pushed_fold (fs : List Bytes)
+    (p : core.result.Result Std.Usize PrimaryDescriptorError × Slice Std.U8)
+    (h : Pushed p (fs.foldlM Agreement.Primary.push [])) :
+    p.2.length = 64 * 1024 ∧ if fs.flatten.length ≤ 64 * 1024 then
+      ∃ len, p.1 = .Ok len ∧ len.val = fs.flatten.length ∧ (toBytes p.2).take len.val = fs.flatten
+    else p.1 = .Err .SizeLimit := by
+  rw [fold_eq_ite] at h
+  split_ifs at h ⊢
+  · exact pushed_some h
+  · exact pushed_none h
+
+/-- **`Agreement.Primary.fields`**: `build_descriptor` on the call `c`. `path_bytes` failing (only
+off Unix, `c.path = none`) returns `InvalidPath` before any check or buffer exists. Otherwise
+`primary_path_has_nul` on the path bytes is their `contains 0`, and only for a path without NUL
+does `build_descriptor` create the 64 KiB descriptor buffer and call `write_primary_descriptor` with
+the path bytes, the operation and type code, the global shape, the extra shape, the process grid,
+the decomposition and permutation indices and the element width (`c`'s fields). It keeps the
+buffer's length and returns `Ok` with the length of `(c.fields path).flatten`, written at the
+start of the buffer, exactly when that fits 64 KiB, and `SizeLimit` otherwise. -/
+theorem write_primary_descriptor_fields_final (c : Agreement.Primary) (operation : Std.U64)
+    (shape extra grid decomposition permutation : Slice Std.Usize) (type_code : Std.U64)
+    (width : Std.Usize) (hop : c.operation = operation.val) (hshape : c.shape = vals shape)
     (hextra : c.extra = vals extra) (hgrid : c.grid = vals grid)
     (hdecomp : c.decomp = vals decomposition) (hperm : c.perm = vals permutation)
     (htype : c.typeCode = type_code.val) (hwidth : c.width = width.val) :
-    ∃ r out', write_primary_descriptor out path operation shape extra grid decomposition permutation
-        type_code width = ok (r, out') ∧
-      match r with
-      | .Ok len => len.val = (c.fields (toBytes path)).flatten.length ∧
-          (toBytes out').take len.val = (c.fields (toBytes path)).flatten
-      | .Err .InvalidPath => (toBytes path).contains 0 = true
-      | .Err .SizeLimit => (toBytes path).contains 0 = false ∧
-          64 * 1024 < (c.fields (toBytes path)).flatten.length := by
-  obtain ⟨⟨r, out'⟩, hr, hp⟩ := wp_spec_to_exists (write_fields_spec c out path operation shape
-    extra grid decomposition permutation type_code width hout hop hshape hextra hgrid hdecomp hperm
-    htype hwidth)
-  refine ⟨r, out', hr, ?_⟩
-  cases hnul : (toBytes path).contains 0
-  · simp only [hnul, Bool.false_eq_true, ↓reduceIte] at hp
-    obtain ⟨hok, hinv, hsize⟩ := pushed_fold _ r out' hp
-    cases r with
-    | Ok len => exact hok len rfl
-    | Err e =>
-      cases e with
-      | InvalidPath => exact absurd rfl hinv
-      | SizeLimit => exact ⟨rfl, hsize rfl⟩
-  · simp only [hnul, ↓reduceIte] at hp
-    subst hp
-    rfl
+    match c.path with
+    | none => c.build = .error .invalidPath
+    | some bytes => ∀ path : Slice Std.U8, toBytes path = bytes →
+        primary_path_has_nul path = ok (bytes.contains 0) ∧
+        (bytes.contains 0 = false → ∀ out : Slice Std.U8, out.length = 64 * 1024 →
+          ∃ r out', write_primary_descriptor out path operation shape extra grid decomposition
+              permutation type_code width = ok (r, out') ∧ out'.length = out.length ∧
+            if (c.fields bytes).flatten.length ≤ 64 * 1024 then
+              ∃ len, r = .Ok len ∧ len.val = (c.fields bytes).flatten.length ∧
+                (toBytes out').take len.val = (c.fields bytes).flatten
+            else r = .Err .SizeLimit) := by
+  cases hp : c.path with
+  | none => simp [Agreement.Primary.build, hp]
+  | some bytes =>
+    intro path hpath
+    subst hpath
+    refine ⟨primary_path_has_nul_spec path, fun _ out hout => ?_⟩
+    obtain ⟨⟨r, out'⟩, hr, hw⟩ := wp_spec_to_exists (write_fields_spec c out path operation shape
+      extra grid decomposition permutation type_code width hout hop hshape hextra hgrid hdecomp
+      hperm htype hwidth)
+    refine ⟨r, out', hr, ?_⟩
+    obtain ⟨hl, h⟩ := pushed_fold _ _ hw
+    exact ⟨hl.trans hout.symm, h⟩
 
 /-- **`Agreement.Primary.build`**: `build_descriptor` on the call `c`. `path_bytes` failing (only
-off Unix, `c.path = none`) returns `InvalidPath` before any buffer exists, which is `build`'s
-`none` branch. Otherwise `write_primary_descriptor`, called on the 64 KiB descriptor buffer with the
-path bytes and `c`'s fields, gives `build`: its `Ok` length selects the descriptor bytes, and
-`InvalidPath` and `SizeLimit` are `build`'s `invalidPath` and `sizeLimit`. -/
+off Unix, `c.path = none`) returns `InvalidPath` before any check or buffer exists, which is
+`build`'s `none` branch. Otherwise `primary_path_has_nul` on the path bytes is their `contains 0`,
+and a NUL returns `InvalidPath` before the descriptor buffer exists, `build`'s `invalidPath`. Only
+past that check `write_primary_descriptor`, called on the 64 KiB descriptor buffer with the path
+bytes and `c`'s fields, gives `build`: it keeps the buffer's length, its `Ok` length is at most that
+length and selects the descriptor bytes, and `SizeLimit` is `build`'s `sizeLimit`. -/
 theorem build_descriptor_build_final (c : Agreement.Primary) (operation : Std.U64)
     (shape extra grid decomposition permutation : Slice Std.Usize) (type_code : Std.U64)
     (width : Std.Usize) (hop : c.operation = operation.val) (hshape : c.shape = vals shape)
@@ -540,40 +561,47 @@ theorem build_descriptor_build_final (c : Agreement.Primary) (operation : Std.U6
     (htype : c.typeCode = type_code.val) (hwidth : c.width = width.val) :
     match c.path with
     | none => c.build = .error .invalidPath
-    | some bytes => ∀ path out : Slice Std.U8, toBytes path = bytes → out.length = 64 * 1024 →
-        ∃ r out', write_primary_descriptor out path operation shape extra grid decomposition
-            permutation type_code width = ok (r, out') ∧
-          c.build = match r with
-            | .Ok len => .ok ((toBytes out').take len.val)
-            | .Err .InvalidPath => .error .invalidPath
-            | .Err .SizeLimit => .error .sizeLimit := by
+    | some bytes => ∀ path : Slice Std.U8, toBytes path = bytes →
+        primary_path_has_nul path = ok (bytes.contains 0) ∧
+        (bytes.contains 0 = true → c.build = .error .invalidPath) ∧
+        (bytes.contains 0 = false → ∀ out : Slice Std.U8, out.length = 64 * 1024 →
+          ∃ r out', write_primary_descriptor out path operation shape extra grid decomposition
+              permutation type_code width = ok (r, out') ∧ out'.length = out.length ∧
+            (∀ len, r = .Ok len → len.val ≤ out'.length) ∧
+            c.build = match r with
+              | .Ok len => .ok ((toBytes out').take len.val)
+              | .Err .SizeLimit => .error .sizeLimit) := by
   cases hp : c.path with
   | none => simp [Agreement.Primary.build, hp]
   | some bytes =>
-    intro path out hpath hout
+    intro path hpath
+    subst hpath
+    refine ⟨primary_path_has_nul_spec path,
+      fun hnul => by simp only [Agreement.Primary.build, hp, hnul, ↓reduceIte],
+      fun hnul out hout => ?_⟩
     obtain ⟨⟨r, out'⟩, hr, hw⟩ := wp_spec_to_exists (write_fields_spec c out path operation shape
       extra grid decomposition permutation type_code width hout hop hshape hextra hgrid hdecomp
       hperm htype hwidth)
     refine ⟨r, out', hr, ?_⟩
-    subst hpath
-    unfold Agreement.Primary.build
-    rw [hp]
-    dsimp only
-    cases hnul : (toBytes path).contains 0
-    · simp only [hnul, Bool.false_eq_true, ↓reduceIte] at hw ⊢
-      cases hf : (c.fields (toBytes path)).foldlM Agreement.Primary.push [] with
-      | none =>
-        rw [hf] at hw
-        obtain ⟨-, he1⟩ := pushed_none hw
-        subst he1
-        rfl
-      | some B =>
-        rw [hf] at hw
-        obtain ⟨-, e, he1, he, ht⟩ := pushed_some hw
-        subst he1
-        exact congrArg Except.ok ht.symm
-    · simp only [hnul, ↓reduceIte] at hw ⊢
-      subst hw
-      rfl
+    obtain ⟨hl, h⟩ := pushed_fold _ _ hw
+    have hb : c.build = if (c.fields (toBytes path)).flatten.length ≤ 64 * 1024 then
+        .ok (c.fields (toBytes path)).flatten else .error .sizeLimit := by
+      unfold Agreement.Primary.build
+      rw [hp]
+      simp only [hnul, Bool.false_eq_true, ↓reduceIte]
+      rw [fold_eq_ite]
+      split_ifs <;> rfl
+    rw [hb]
+    refine ⟨hl.trans hout.symm, ?_⟩
+    split_ifs at h ⊢ with hfit
+    · obtain ⟨e, he1, he, ht⟩ := h
+      dsimp only at he1 ht hl
+      subst he1
+      have hlen := congrArg List.length ht
+      simp only [List.length_take, toBytes_length] at hlen
+      exact ⟨fun len h => by cases h; omega, congrArg Except.ok ht.symm⟩
+    · dsimp only at h
+      subst h
+      exact ⟨fun _ h => (nomatch h), rfl⟩
 
 end PencilSpec.Impl.Io.AgreementLocalRefinement

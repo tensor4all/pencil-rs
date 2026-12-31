@@ -1514,10 +1514,14 @@ pub fn gathered_chunks_equal(gathered: &[u8], bytes: &[u8]) -> bool {
 
 /// Why `write_primary_descriptor` rejects a call.
 pub enum PrimaryDescriptorError {
-    /// The path contains a NUL byte.
-    InvalidPath,
     /// The descriptor does not fit the buffer.
     SizeLimit,
+}
+
+/// `build_descriptor`'s path check before the descriptor buffer exists: whether the path has a NUL
+/// byte.
+pub fn primary_path_has_nul(path: &[u8]) -> bool {
+    path.contains(&0)
 }
 
 pub const IO_NAMESPACE: u64 = 0x494f_0000;
@@ -1569,11 +1573,11 @@ fn primary_push_usizes(
     Ok(len)
 }
 
-/// `build_descriptor` after `path_bytes`: writes from byte 0 of `out` the namespace, operation,
-/// format version, spatial rank, topology rank, type code, width and extra rank, then the shape,
-/// extra shape, process grid, decomposition and permutation, then the path length (each a
-/// little-endian `u64`), then the path. Returns the length; `InvalidPath` for a path with a NUL
-/// byte, `SizeLimit` at the first field that does not fit `out`.
+/// `build_descriptor` after `path_bytes` and `primary_path_has_nul`: writes from byte 0 of `out`
+/// the namespace, operation, format version, spatial rank, topology rank, type code, width and
+/// extra rank, then the shape, extra shape, process grid, decomposition and permutation, then the
+/// path length (each a little-endian `u64`), then the path. Returns the length, or `SizeLimit` at
+/// the first field that does not fit `out`.
 #[allow(clippy::too_many_arguments)]
 pub fn write_primary_descriptor(
     out: &mut [u8],
@@ -1587,9 +1591,6 @@ pub fn write_primary_descriptor(
     type_code: u64,
     width: usize,
 ) -> Result<usize, PrimaryDescriptorError> {
-    if contains_nul_u8(path) {
-        return Err(PrimaryDescriptorError::InvalidPath);
-    }
     let header = [
         IO_NAMESPACE,
         operation,

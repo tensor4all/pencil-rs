@@ -62,7 +62,7 @@ private theorem options_ofNat_lt (a b : Std.U8) :
     UInt8.ofNat a.val < UInt8.ofNat b.val ↔ a.val < b.val := by
   rw [UInt8.lt_iff_toNat_lt, options_ofNat_val, options_ofNat_val]
 
-theorem options_contains_nul_spec (bytes : Slice Std.U8) :
+private theorem options_contains_nul_spec (bytes : Slice Std.U8) :
     MpiProtocolKernel.contains_nul_u8 bytes = ok ((toBytes bytes).contains 0) := by
   have h : MpiProtocolKernel.contains_nul_u8 bytes = Hdf5ControlKernel.contains_nul_u8 bytes := by
     unfold MpiProtocolKernel.contains_nul_u8 MpiProtocolKernel.contains_nul_u8_loop

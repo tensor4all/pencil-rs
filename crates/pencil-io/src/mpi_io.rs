@@ -1607,6 +1607,9 @@ pub(crate) fn build_descriptor<const N: usize, const M: usize>(
     width: usize,
 ) -> Result<Descriptor, IoError> {
     let path = path_bytes(path)?;
+    if mpi_protocol_kernel::primary_path_has_nul(path) {
+        return Err(IoError::InvalidPath);
+    }
     let mut descriptor = Descriptor {
         bytes: [0; MAX_DESCRIPTOR_BYTES],
         len: 0,
@@ -1623,10 +1626,7 @@ pub(crate) fn build_descriptor<const N: usize, const M: usize>(
         type_code,
         width,
     )
-    .map_err(|error| match error {
-        PrimaryDescriptorError::InvalidPath => IoError::InvalidPath,
-        PrimaryDescriptorError::SizeLimit => IoError::SizeLimit { what: "descriptor" },
-    })?;
+    .map_err(|PrimaryDescriptorError::SizeLimit| IoError::SizeLimit { what: "descriptor" })?;
     Ok(descriptor)
 }
 
