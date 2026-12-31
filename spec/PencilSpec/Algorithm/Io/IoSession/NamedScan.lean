@@ -85,7 +85,10 @@ private theorem checkedPrefixProduct_mono {cap cap' acc n : ℕ} {ds : List ℕ}
     split_ifs at h with hd
     · rw [ite_eq_left (hd.trans hle)]; exact ih h
 
-/-- The writer on a target whose `usize::MAX` is `cap` accepts the record `f` at `offset`. -/
+/-- An abstraction of the writer's acceptance of the record `f` at `offset` on a target whose
+`usize::MAX` is `cap`: the name, layout, scalar and payload-product checks and the `i64` file bound.
+It omits the native end bound (`named_mpi::record` also needs `offset + total` to fit `usize`) and
+the allocation checks, so on a 32-bit target `record` can reject a record this predicate accepts. -/
 def writerAccepts (cap : ℕ) (f : Fields) (offset : ℕ) : Prop :=
   validName f.name = true ∧ recordLayout f.global.length f.extra.length f.meta = true ∧
   scalarStatusImpl .namedMpi f.typ f.width = .supported ∧

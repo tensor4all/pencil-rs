@@ -175,3 +175,4 @@ import PencilSpec.Impl.Io.IndexDecodeRefinement
 import PencilSpec.Impl.Io.IndexPackRefinement
 import PencilSpec.Impl.Io.IntegerCodecRefinement
 import PencilSpec.Impl.Io.MpiSubarrayRefinement
+import PencilSpec.Impl.Io.NamedRecordRefinement

@@ -544,6 +544,17 @@ fn post_cleanup_errors_preserve_destination_and_valid_commits() {
             0i32,
         )
         .unwrap();
+        if dims[0] == usize::MAX {
+            // `record` checks the end offset before the wire-order prefix, so a record failing
+            // both reports `record`.
+            let near_end = usize::try_from(i64::MAX).unwrap_or(usize::MAX) - 2;
+            for (offset, limit) in [(32, "global element count"), (near_end, "record")] {
+                assert!(matches!(
+                    crate::named_mpi::record(&world, "field", &empty.view(), offset, "record"),
+                    Err(NamedIoError::Io(IoError::SizeLimit { what })) if what == limit
+                ));
+            }
+        }
         let mut view = empty.view_mut();
         let plan = crate::format::prepare_physical_decode(&view, &[]).unwrap();
         plan.decode_into(&[], view.as_mut_slice());
@@ -1480,6 +1491,269 @@ fn ensure_complete_tail_accepts_only_a_tail_at_the_file_size() {
         ensure_complete_tail(32, 40),
         Err(NamedIoError::InvalidTail)
     ));
+}
+
+/// Names that are well-formed UTF-8 at each sequence length and boundary, up to 1024 bytes.
+fn utf8_boundary_names() -> Vec<String> {
+    let mut names: Vec<String> = [
+        "a",
+        "\u{7f}",
+        "\u{80}",
+        "\u{7ff}",
+        "\u{800}",
+        "\u{d7ff}",
+        "\u{e000}",
+        "\u{ffff}",
+        "\u{10000}",
+        "\u{10ffff}",
+        "日本",
+        "é/𝄞",
+    ]
+    .map(String::from)
+    .into();
+    names.push("é".repeat(512));
+    names
+}
+
+/// `mpi_protocol_kernel::valid_utf8` decides as `str::from_utf8` on every sequence of up to three
+/// bytes, on four-byte sequences around each boundary and on pseudo-random sequences.
+#[test]
+fn valid_utf8_agrees_with_std() {
+    use crate::mpi_protocol_kernel::valid_utf8;
+
+    let agree = |bytes: &[u8]| {
+        assert_eq!(
+            valid_utf8(bytes),
+            std::str::from_utf8(bytes).is_ok(),
+            "{bytes:x?}"
+        );
+    };
+    agree(&[]);
+    for x in 0..=0xff_ffffu32 {
+        let [a, b, c, _] = x.to_le_bytes();
+        agree(&[a]);
+        agree(&[a, b]);
+        agree(&[a, b, c]);
+    }
+    let edges = [0x00, 0x7f, 0x80, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0, 0xff];
+    for lead in 0xf0..=0xffu8 {
+        for second in 0..=0xffu8 {
+            for third in edges {
+                for fourth in edges {
+                    agree(&[lead, second, third, fourth]);
+                }
+            }
+        }
+    }
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..1_000_000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bytes = state.to_le_bytes();
+        let len = 4 + (bytes[0] & 3) as usize;
+        // Bias the bytes toward lead and continuation bytes.
+        let mut seq = [0u8; 8];
+        for (i, byte) in seq.iter_mut().enumerate().take(len) {
+            *byte = bytes[(i + 1) % 8] | if i == 0 { 0xc0 } else { 0x80 };
+        }
+        agree(&seq[..len]);
+    }
+}
+
+/// Raw record names that are not accepted: overlong forms, surrogates, scalars above U+10FFFF,
+/// stray continuation bytes and truncated sequences are not UTF-8; an empty name, a NUL and 1025
+/// bytes break the structure rule.
+fn invalid_record_names() -> Vec<Vec<u8>> {
+    let mut names: Vec<Vec<u8>> = [
+        &[0xff][..],
+        &[0xc0, 0x80],
+        &[0xc1, 0xbf],
+        &[0xe0, 0x9f, 0xbf],
+        &[0xed, 0xa0, 0x80],
+        &[0xed, 0xbf, 0xbf],
+        &[0xf0, 0x8f, 0xbf, 0xbf],
+        &[0xf4, 0x90, 0x80, 0x80],
+        &[0xf5, 0x80, 0x80, 0x80],
+        &[0x80],
+        &[b'a', 0xbf],
+        &[0xe6, 0x97],
+        &[0xf0, 0x9d, 0x84],
+        &[0xc3, b'a'],
+        &[],
+        &[b'a', 0, b'b'],
+    ]
+    .map(<[u8]>::to_vec)
+    .into();
+    names.push(vec![b'a'; 1025]);
+    names
+}
+
+/// A record of `[4, 5]` spatial and `[2]` extra dims (40 elements).
+fn record_fields(
+    name: &[u8],
+    typ: u64,
+    width: usize,
+    payload: Option<usize>,
+) -> crate::named_mpi::RecordFields<'_> {
+    crate::named_mpi::RecordFields {
+        name,
+        typ,
+        width,
+        metadata_len: 16 + 3 * 8,
+        payload,
+        global: &[4, 5],
+        extra: &[2],
+    }
+}
+
+/// `check_record`, the rule `scan_root` applies to each record read from the file: the name
+/// (structure and UTF-8), the layout, the `u64` element product, the scalar status and the declared
+/// payload.
+#[test]
+fn check_record_decides_names_layout_scalars_and_declared_payload() {
+    use crate::format::IoElement;
+    use crate::mpi_protocol_kernel::NamedRecordScalar;
+    use crate::named_mpi::{RecordFields, check_record};
+
+    let (code, width) = (<i32 as IoElement>::CODE, <i32 as IoElement>::WIDTH);
+    let check = |f: RecordFields<'_>| {
+        check_record(f).map(|c| {
+            (
+                c.payload_bytes,
+                matches!(c.scalar, NamedRecordScalar::Supported),
+            )
+        })
+    };
+    for name in utf8_boundary_names() {
+        let fields = record_fields(name.as_bytes(), code, width, Some(160));
+        assert_eq!(check(fields), Some((160, true)), "{name:?}");
+    }
+    for name in invalid_record_names() {
+        let fields = record_fields(&name, code, width, Some(160));
+        assert_eq!(check(fields), None, "{name:x?}");
+    }
+    // The declared payload must be the checked byte count; the layout must match the ranks.
+    assert_eq!(check(record_fields(b"x", code, width, Some(159))), None);
+    let mut bad_layout = record_fields(b"x", code, width, None);
+    bad_layout.metadata_len += 8;
+    assert_eq!(check(bad_layout), None);
+    // A retired code at its historical width is checked as retired; at another width, or for an
+    // unknown code, the record is rejected.
+    assert_eq!(
+        check(record_fields(b"x", 2, 1, Some(40))),
+        Some((40, false))
+    );
+    assert_eq!(check(record_fields(b"x", 2, 4, Some(160))), None);
+    assert_eq!(check(record_fields(b"x", code, width + 1, None)), None);
+    assert_eq!(check(record_fields(b"x", u64::MAX, width, None)), None);
+    // The products are `u64` on every target: a prefix above `u32::MAX` followed by a zero extent
+    // is accepted, but a declared payload equal to a product whose prefix overflows `u64` is still
+    // rejected. The factors fit a 32-bit `usize`.
+    const BIG: usize = 1 << 31;
+    let zero_after = |global: &'static [usize]| RecordFields {
+        name: b"x",
+        typ: code,
+        width,
+        metadata_len: 16 + (global.len() + 1) * 8,
+        payload: Some(0),
+        global,
+        extra: &[0],
+    };
+    assert_eq!(check(zero_after(&[BIG, 4])), Some((0, true)));
+    assert_eq!(check(zero_after(&[BIG, BIG, 4])), None);
+}
+
+/// `accept_record`, the rule `decode_catalog` applies to each broadcast catalog entry: the
+/// `check_record` rule without a declared payload, keeping only supported scalars.
+#[test]
+fn accept_record_decides_names_products_and_supported_scalars() {
+    use crate::format::IoElement;
+    use crate::named_mpi::{RecordFields, accept_record};
+
+    let (code, width) = (<i32 as IoElement>::CODE, <i32 as IoElement>::WIDTH);
+    for name in utf8_boundary_names() {
+        let fields = record_fields(name.as_bytes(), code, width, None);
+        assert_eq!(accept_record(fields), Some(160), "{name:?}");
+    }
+    for name in invalid_record_names() {
+        let fields = record_fields(&name, code, width, None);
+        assert_eq!(accept_record(fields), None, "{name:x?}");
+    }
+    let mut bad_layout = record_fields(b"x", code, width, None);
+    bad_layout.metadata_len += 8;
+    assert_eq!(accept_record(bad_layout), None);
+    // A retired code is checked but not accepted; an unknown code or width is rejected.
+    assert_eq!(accept_record(record_fields(b"x", 2, 1, None)), None);
+    assert_eq!(
+        accept_record(record_fields(b"x", code, width + 1, None)),
+        None
+    );
+    assert_eq!(
+        accept_record(record_fields(b"x", u64::MAX, width, None)),
+        None
+    );
+    // The left-to-right product rejects an overflowing prefix even before a zero extent; a
+    // product that fits but whose bytes do not is rejected too.
+    let product = |global: &'static [usize], extra: &'static [usize]| {
+        accept_record(RecordFields {
+            name: b"x",
+            typ: code,
+            width,
+            metadata_len: 16 + (global.len() + extra.len()) * 8,
+            payload: None,
+            global,
+            extra,
+        })
+    };
+    // The factors fit a 32-bit `usize`; the products are `u64` on every target.
+    const BIG: usize = 1 << 31;
+    assert_eq!(product(&[BIG, BIG, 4], &[0]), None);
+    assert_eq!(product(&[BIG, 4], &[0]), Some(0));
+    assert_eq!(product(&[0, usize::MAX], &[2]), Some(0));
+    assert_eq!(product(&[usize::MAX / 4], &[]), Some(usize::MAX as u64 - 3));
+    assert_eq!(product(&[BIG, 4], &[]), Some(1 << 35));
+    assert_eq!(product(&[BIG, BIG], &[]), None);
+}
+
+/// Every site of `valid_name_bytes` on a `str` key: the multibyte and boundary names pass and the
+/// structure rule rejects an empty name, a NUL and 1025 bytes. Each site is checked on every name
+/// and the failures are reported per site.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn named_key_sites_take_utf8_names_and_reject_bad_structure() {
+    use crate::named_mpi::{agree_name, record};
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = usize::try_from(world.size()).unwrap();
+    let topology = MpiTopology::<2>::new(&world, [size, 1]).unwrap();
+    let pencil = Pencil::<2, 2>::new(topology, [4, 5], [0, 1]).unwrap();
+    let source = PencilArray::from_elem(pencil, ExtraShape::scalar(), 0i32).unwrap();
+    let long = "a".repeat(1025);
+    let (valid, invalid) = (utf8_boundary_names(), ["", "a\0b", long.as_str()]);
+    let mut wrong: Vec<(&str, String)> = Vec::new();
+    let mut site = |label: &'static str, decide: &dyn Fn(&str) -> Result<(), NamedIoError>| {
+        for name in &valid {
+            if let Err(error) = decide(name) {
+                wrong.push((label, format!("rejected {name:?}: {error:?}")));
+            }
+        }
+        for name in invalid {
+            if !matches!(decide(name), Err(NamedIoError::InvalidName)) {
+                wrong.push((label, format!("did not reject {name:?}")));
+            }
+        }
+    };
+    site("agree_name", &|name| agree_name(&world, name));
+    site("record", &|name| {
+        record(&world, name, &source.view(), 32, "record").map(|_| ())
+    });
+    #[cfg(feature = "parallel-hdf5")]
+    site("named_link_component", &|name| {
+        crate::hdf5_io::named_link_component(&world, name).map(|_| ())
+    });
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 #[test]
