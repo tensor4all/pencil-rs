@@ -39,6 +39,31 @@ pub fn preflight_outcome(
     }
 }
 
+/// How one rank leaves a MIN gate: the gate passes on every rank or fails on every rank, and a
+/// failing rank reports either its own error or its peer's.
+pub enum GateOutcome {
+    Proceed,
+    LocalFailed,
+    PeerFailed,
+}
+
+/// The `i32` word a rank contributes to a MIN gate: `1` when its local check passed.
+pub fn gate_word(local_ok: bool) -> i32 {
+    local_ok as i32
+}
+
+/// Decides a MIN gate from this rank's local check and the reduced word: a zero minimum means
+/// some rank failed, which this rank reports as its own failure or as its peer's.
+pub fn gate_outcome(local_ok: bool, reduced: i32) -> GateOutcome {
+    if reduced != 0 {
+        GateOutcome::Proceed
+    } else if local_ok {
+        GateOutcome::PeerFailed
+    } else {
+        GateOutcome::LocalFailed
+    }
+}
+
 /// Writes `[values, !values]` into `paired`, which must hold exactly `2 * values.len()` words.
 pub fn expand_for_max(values: &[u64], paired: &mut [u64]) -> Result<(), PreflightKernelError> {
     let len = values.len();

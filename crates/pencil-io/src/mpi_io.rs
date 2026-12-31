@@ -11,13 +11,14 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
 use crate::mpi_protocol_kernel::{
-    self, MpiProtocolKernelError, V1HeaderCheckError, V1PrefixFields, write_u64_le,
+    self, AllgatherLimitError, MpiProtocolKernelError, PrimaryDescriptorError, StoredScalarStatus,
+    V1HeaderCheckError, V1PrefixFields, write_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
 use crate::{
     COMMIT_MARKER, DatasetInfo, FORMAT_VERSION, INCOMPLETE_MARKER, IO_NAMESPACE, IoError,
-    MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, OP_READ_MPI, OP_WRITE_MPI, ScalarType,
+    MAX_DESCRIPTOR_BYTES, MAX_HEADER_BYTES, ScalarType,
 };
 
 pub(crate) const HEADER_PREFIX_BYTES: usize = mpi_protocol_kernel::V1_PREFIX_BYTES as usize;
@@ -282,7 +283,7 @@ where
         descriptor_agreement(
             comm,
             path.as_ref(),
-            if options.is_some() { 41 } else { OP_WRITE_MPI },
+            mpi_protocol_kernel::mpi_call_operation(true, options.is_some()),
             view.pencil(),
             extra,
             T::CODE,
@@ -470,7 +471,7 @@ where
         descriptor_agreement(
             comm,
             path.as_ref(),
-            if options.is_some() { 42 } else { OP_READ_MPI },
+            mpi_protocol_kernel::mpi_call_operation(false, options.is_some()),
             target.pencil(),
             extra,
             T::CODE,
@@ -1562,16 +1563,12 @@ pub(crate) fn check_allgather_limit<C: CommunicatorCollectives>(
     cap_what: &'static str,
 ) -> Result<usize, IoError> {
     let ranks = size_limit(u64::try_from(comm.size()).ok(), "MPI ranks")?;
-    let total = size_limit(
-        u64::try_from(len).ok().and_then(|n| n.checked_mul(ranks)),
-        mul_what,
-    )?;
-    size_limit(
-        (total <= 64 * 1024 * 1024)
-            .then(|| usize::try_from(total).ok())
-            .flatten(),
-        cap_what,
-    )
+    mpi_protocol_kernel::allgather_total(len, ranks).map_err(|error| IoError::SizeLimit {
+        what: match error {
+            AllgatherLimitError::Overflow => mul_what,
+            AllgatherLimitError::Limit => cap_what,
+        },
+    })
 }
 
 pub(crate) fn gather_agreed<C: CommunicatorCollectives>(
@@ -1584,10 +1581,7 @@ pub(crate) fn gather_agreed<C: CommunicatorCollectives>(
     let mut gathered: Vec<u8> = Vec::new();
     reserve_agreed(comm, &mut gathered, total, phase)?;
     comm.all_gather_into(bytes, &mut gathered);
-    if gathered
-        .chunks_exact(bytes.len())
-        .all(|chunk| chunk == bytes)
-    {
+    if mpi_protocol_kernel::gathered_chunks_equal(&gathered, bytes) {
         Ok(())
     } else {
         Err(IoError::CollectiveDescriptorMismatch)
@@ -1595,13 +1589,13 @@ pub(crate) fn gather_agreed<C: CommunicatorCollectives>(
 }
 
 #[derive(Clone, Copy)]
-struct Descriptor {
-    bytes: [u8; MAX_DESCRIPTOR_BYTES],
-    len: usize,
+pub(crate) struct Descriptor {
+    pub(crate) bytes: [u8; MAX_DESCRIPTOR_BYTES],
+    pub(crate) len: usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn build_descriptor<const N: usize, const M: usize>(
+pub(crate) fn build_descriptor<const N: usize, const M: usize>(
     path: &Path,
     operation: u64,
     global: &[usize; N],
@@ -1613,64 +1607,27 @@ fn build_descriptor<const N: usize, const M: usize>(
     width: usize,
 ) -> Result<Descriptor, IoError> {
     let path = path_bytes(path)?;
-    if path.contains(&0) {
+    if mpi_protocol_kernel::primary_path_has_nul(path) {
         return Err(IoError::InvalidPath);
     }
     let mut descriptor = Descriptor {
         bytes: [0; MAX_DESCRIPTOR_BYTES],
         len: 0,
     };
-    for value in [IO_NAMESPACE, operation, FORMAT_VERSION] {
-        descriptor.push_u64(value)?;
-    }
-    for (value, what) in [(N, "rank"), (M, "topology rank")] {
-        descriptor.push_usize(value, what)?;
-    }
-    descriptor.push_u64(type_code)?;
-    for (value, what) in [(width, "type width"), (extra.len(), "extra rank")] {
-        descriptor.push_usize(value, what)?;
-    }
-    descriptor.push_usizes(global.iter().copied(), "shape")?;
-    descriptor.push_usizes(extra.iter().copied(), "extra shape")?;
-    descriptor.push_usizes(grid.iter().copied(), "process grid")?;
-    descriptor.push_usizes(decomposition.iter().map(|a| a.index()), "decomposition")?;
-    descriptor.push_usizes(permutation.iter().map(|a| a.index()), "permutation")?;
-    descriptor.push_usize(path.len(), "path")?;
-    descriptor.push_bytes(path)?;
+    descriptor.len = mpi_protocol_kernel::write_primary_descriptor(
+        &mut descriptor.bytes,
+        path,
+        operation,
+        global,
+        extra,
+        grid,
+        &decomposition.map(|a| a.index()),
+        &permutation.map(|a| a.index()),
+        type_code,
+        width,
+    )
+    .map_err(|PrimaryDescriptorError::SizeLimit| IoError::SizeLimit { what: "descriptor" })?;
     Ok(descriptor)
-}
-
-impl Descriptor {
-    fn push_usizes(
-        &mut self,
-        values: impl IntoIterator<Item = usize>,
-        what: &'static str,
-    ) -> Result<(), IoError> {
-        for value in values {
-            self.push_usize(value, what)?;
-        }
-        Ok(())
-    }
-
-    fn push_usize(&mut self, value: usize, what: &'static str) -> Result<(), IoError> {
-        self.push_u64(size_limit(u64::try_from(value).ok(), what)?)
-    }
-
-    fn push_u64(&mut self, value: u64) -> Result<(), IoError> {
-        self.push_bytes(&value.to_le_bytes())
-    }
-
-    fn push_bytes(&mut self, bytes: &[u8]) -> Result<(), IoError> {
-        let end = size_limit(
-            self.len
-                .checked_add(bytes.len())
-                .filter(|&end| end <= self.bytes.len()),
-            "descriptor",
-        )?;
-        self.bytes[self.len..end].copy_from_slice(bytes);
-        self.len = end;
-        Ok(())
-    }
 }
 
 struct Header {

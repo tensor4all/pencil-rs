@@ -324,6 +324,8 @@ pub(crate) use format_kernel::MAX_PROTOCOL_RANK;
 const _: () = assert!(MAX_PROTOCOL_RANK == schema_kernel::MAX_PROTOCOL_RANK);
 #[cfg(feature = "mpi")]
 const _: () = assert!(MAX_PROTOCOL_RANK == index_decode_kernel::MAX_LOGICAL_RANK);
+#[cfg(feature = "mpi")]
+const _: () = assert!(IO_NAMESPACE == mpi_protocol_kernel::IO_NAMESPACE);
 #[cfg(feature = "hdf5")]
 const _: () = assert!(FORMAT_VERSION == serial_layout_kernel::FORMAT_VERSION);
 
@@ -335,13 +337,9 @@ const _: () = assert!(MAX_NAME as u64 == mpi_protocol_kernel::MAX_NAME);
 
 #[cfg(feature = "mpi")]
 pub(crate) fn valid_name_bytes(bytes: &[u8]) -> bool {
-    mpi_protocol_kernel::valid_named_key_structure(bytes) && std::str::from_utf8(bytes).is_ok()
+    mpi_protocol_kernel::valid_named_key_structure(bytes) && mpi_protocol_kernel::valid_utf8(bytes)
 }
 
-#[cfg(feature = "mpi")]
-const OP_WRITE_MPI: u64 = 1;
-#[cfg(feature = "mpi")]
-const OP_READ_MPI: u64 = 2;
 #[cfg(feature = "mpi")]
 const OP_READ_RAW_MPI: u64 = 8;
 #[cfg(feature = "parallel-hdf5")]

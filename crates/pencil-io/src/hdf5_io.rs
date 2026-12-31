@@ -120,7 +120,7 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 /// Builds the hex link after the caller agreed the name. The small allocation
 /// is still agreed collectively so a local failure cannot desynchronize ranks.
-fn named_link_component<C: CommunicatorCollectives>(
+pub(crate) fn named_link_component<C: CommunicatorCollectives>(
     comm: &C,
     name: &str,
 ) -> Result<CString, NamedIoError> {
