@@ -4521,4 +4521,213 @@ def fused_copy
       fused_copy_loop corecloneCloneInst local_len rank extents src_strides
         dst_strides src_unit_axis counter src dst required 0#usize
 
+/-- [transpose_kernel::PeerTransferSlice]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2505:0-2510:1
+    Visibility: public -/
+structure PeerTransferSlice where
+  use_send_source : Bool
+  spatial_len : Std.Usize
+  segment_start : Std.Usize
+  segment_end : Std.Usize
+
+/-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::PeerTransferSlice}::clone]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2504:9-2504:14
+    Visibility: public -/
+def PeerTransferSlice.Insts.CoreCloneClone.clone
+  (self : PeerTransferSlice) : Result PeerTransferSlice := do
+  ok self
+
+/-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::PeerTransferSlice}]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2504:9-2504:14 -/
+@[reducible]
+impl_def PeerTransferSlice.Insts.CoreCloneClone : core.clone.Clone
+  PeerTransferSlice := {
+  clone := PeerTransferSlice.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    PeerTransferSlice.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::PeerTransferSlice}]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2504:16-2504:20 -/
+@[reducible]
+def PeerTransferSlice.Insts.CoreMarkerCopy : core.marker.Copy PeerTransferSlice
+  := {
+  cloneInst := PeerTransferSlice.Insts.CoreCloneClone
+}
+
+/-- [transpose_kernel::peer_transfer_slice]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2517:0-2567:1
+    Visibility: public -/
+def peer_transfer_slice
+  (peer : PeerSegment) (is_pack : Bool) (skip_coord : Option Std.Usize)
+  (packed_self_coord : Option Std.Usize) (extra_count : Std.Usize) :
+  Result (core.result.Result (Option PeerTransferSlice) TransposeKernelError)
+  := do
+  if extra_count = 0#usize
+  then ok (core.result.Result.Ok none)
+  else
+    let spatial_len ←
+      if is_pack
+      then ok peer.send_len
+      else ok peer.receive_len
+    if spatial_len = 0#usize
+    then ok (core.result.Result.Ok none)
+    else
+      match skip_coord with
+      | none =>
+        let use_send_source ←
+          match packed_self_coord with
+          | none => ok false
+          | some coord =>
+            if is_pack
+            then ok false
+            else ok (coord = peer.coordinate)
+        let displacement ←
+          if is_pack
+          then ok peer.send_displacement
+          else
+            if use_send_source
+            then ok peer.send_displacement
+            else ok peer.receive_displacement
+        let o ← lift (Usize.checked_mul displacement extra_count)
+        match o with
+        | none =>
+          ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+        | some v =>
+          let o1 ← lift (Usize.checked_mul spatial_len extra_count)
+          match o1 with
+          | none =>
+            ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+          | some v1 =>
+            let o2 ← lift (Usize.checked_add v v1)
+            match o2 with
+            | none =>
+              ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+            | some v2 =>
+              ok (core.result.Result.Ok (some
+                {
+                  use_send_source,
+                  spatial_len,
+                  segment_start := v,
+                  segment_end := v2
+                }))
+      | some skip =>
+        if skip = peer.coordinate
+        then ok (core.result.Result.Ok none)
+        else
+          let use_send_source ←
+            match packed_self_coord with
+            | none => ok false
+            | some coord =>
+              if is_pack
+              then ok false
+              else ok (coord = peer.coordinate)
+          let displacement ←
+            if is_pack
+            then ok peer.send_displacement
+            else
+              if use_send_source
+              then ok peer.send_displacement
+              else ok peer.receive_displacement
+          let o ← lift (Usize.checked_mul displacement extra_count)
+          match o with
+          | none =>
+            ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+          | some v =>
+            let o1 ← lift (Usize.checked_mul spatial_len extra_count)
+            match o1 with
+            | none =>
+              ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+            | some v1 =>
+              let o2 ← lift (Usize.checked_add v v1)
+              match o2 with
+              | none =>
+                ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+              | some v2 =>
+                ok (core.result.Result.Ok (some
+                  {
+                    use_send_source,
+                    spatial_len,
+                    segment_start := v,
+                    segment_end := v2
+                  }))
+
+/-- [transpose_kernel::BatchBlockBounds]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2572:0-2577:1
+    Visibility: public -/
+structure BatchBlockBounds where
+  src_start : Std.Usize
+  src_end : Std.Usize
+  dst_start : Std.Usize
+  dst_end : Std.Usize
+
+/-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::BatchBlockBounds}::clone]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2571:9-2571:14
+    Visibility: public -/
+def BatchBlockBounds.Insts.CoreCloneClone.clone
+  (self : BatchBlockBounds) : Result BatchBlockBounds := do
+  ok self
+
+/-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::BatchBlockBounds}]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2571:9-2571:14 -/
+@[reducible]
+impl_def BatchBlockBounds.Insts.CoreCloneClone : core.clone.Clone
+  BatchBlockBounds := {
+  clone := BatchBlockBounds.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    BatchBlockBounds.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::BatchBlockBounds}]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2571:16-2571:20 -/
+@[reducible]
+def BatchBlockBounds.Insts.CoreMarkerCopy : core.marker.Copy BatchBlockBounds
+  := {
+  cloneInst := BatchBlockBounds.Insts.CoreCloneClone
+}
+
+/-- [transpose_kernel::batch_block_bounds]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2583:0-2621:1
+    Visibility: public -/
+def batch_block_bounds
+  (src_batch : Std.Usize) (src_segment_start : Std.Usize)
+  (src_block : Std.Usize) (dst_batch : Std.Usize)
+  (dst_segment_start : Std.Usize) (dst_block : Std.Usize) :
+  Result (core.result.Result BatchBlockBounds TransposeKernelError)
+  := do
+  let o ← lift (Usize.checked_mul src_batch src_block)
+  match o with
+  | none => ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+  | some v =>
+    let o1 ← lift (Usize.checked_add src_segment_start v)
+    match o1 with
+    | none => ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+    | some v1 =>
+      let o2 ← lift (Usize.checked_add v1 src_block)
+      match o2 with
+      | none => ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+      | some v2 =>
+        let o3 ← lift (Usize.checked_mul dst_batch dst_block)
+        match o3 with
+        | none =>
+          ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+        | some v3 =>
+          let o4 ← lift (Usize.checked_add dst_segment_start v3)
+          match o4 with
+          | none =>
+            ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+          | some v4 =>
+            let o5 ← lift (Usize.checked_add v4 dst_block)
+            match o5 with
+            | none =>
+              ok (core.result.Result.Err TransposeKernelError.CountOverflow)
+            | some v5 =>
+              ok (core.result.Result.Ok
+                {
+                  src_start := v1,
+                  src_end := v2,
+                  dst_start := v4,
+                  dst_end := v5
+                })
+
 end PencilSpec.Impl.TransposeKernel

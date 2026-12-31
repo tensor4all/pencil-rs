@@ -442,3 +442,102 @@ fn hdf5_acceptance_distinguishes_a_global_zero_from_an_extra_zero() {
         "an extra zero must not rescue an overflowing global shape"
     );
 }
+
+/// The catalog leaf rule: version-only expectations, `ShapeRule::Bytes` at the scalar width and
+/// the spatial rank of the stored global shape.
+#[cfg(feature = "hdf5")]
+#[test]
+fn hdf5_catalog_acceptance_checks_payload_bytes_shape_and_writer_provenance() {
+    use crate::hdf5_schema::{Metadata, ShapeMetadata, ShapeRule, metadata_acceptance};
+
+    let expected = Metadata::version_only();
+    let accepts = |global: &[u64], extra: &[u64], grid: &[u64], permutation: &[u64], width| {
+        metadata_acceptance(
+            &expected,
+            ShapeMetadata {
+                extra,
+                global,
+                grid,
+                permutation,
+                spatial_rank: global.len(),
+                width,
+                rule: ShapeRule::Bytes,
+            },
+        )
+        .is_ok()
+    };
+    assert!(accepts(&[4, 5], &[3], &[2, 1], &[1, 0], 8));
+    assert!(
+        accepts(&[0, 5], &[], &[1], &[0, 1], 16),
+        "an empty payload fits"
+    );
+    assert!(accepts(&[1 << 30, 1 << 30], &[1], &[1], &[0, 1], 8));
+    assert!(
+        !accepts(&[1 << 30, 1 << 30], &[2], &[1], &[0, 1], 8),
+        "payload bytes"
+    );
+    assert!(
+        !accepts(&[1 << 32, 1 << 32], &[], &[1], &[0, 1], 8),
+        "element count"
+    );
+    assert!(!accepts(&[], &[2], &[1], &[], 8), "empty global shape");
+    assert!(!accepts(&[4, 5], &[], &[], &[0, 1], 8), "empty writer grid");
+    assert!(
+        !accepts(&[4, 5], &[], &[1, 1, 1], &[0, 1], 8),
+        "writer grid rank"
+    );
+    assert!(!accepts(&[4, 5], &[], &[0], &[0, 1], 8), "zero writer grid");
+    assert!(
+        !accepts(&[4, 5], &[], &[u64::MAX, 2], &[0, 1], 8),
+        "writer grid product"
+    );
+    assert!(!accepts(&[4, 5], &[], &[1], &[0, 0], 8), "repeated axis");
+    assert!(
+        !accepts(&[4, 5], &[], &[1], &[0, 2], 8),
+        "axis out of range"
+    );
+    let rank_513 = vec![1u64; 513];
+    let rank_512 = vec![1u64; 512];
+    let perm_513: Vec<u64> = (0..513).collect();
+    assert!(
+        !accepts(&rank_513, &rank_512, &[1], &perm_513, 8),
+        "combined rank over 1024"
+    );
+}
+
+#[cfg(feature = "parallel-hdf5")]
+#[test]
+fn hdf5_metadata_matches_view_checks_all_five_scalars() {
+    use crate::hdf5_schema::Metadata;
+
+    let expected = Metadata::expected(2, 10, 8, 1, &[3], &[4, 5]);
+    assert!(expected.matches_view(&[4], &[2], &[10], &[8], &[1]));
+    assert!(
+        !expected.matches_view(&[3], &[2], &[10], &[8], &[1]),
+        "version"
+    );
+    assert!(
+        !expected.matches_view(&[4, 4], &[2], &[10], &[8], &[1]),
+        "version length"
+    );
+    assert!(
+        !expected.matches_view(&[], &[2], &[10], &[8], &[1]),
+        "empty version"
+    );
+    assert!(
+        !expected.matches_view(&[4], &[3], &[10], &[8], &[1]),
+        "rank"
+    );
+    assert!(
+        !expected.matches_view(&[4], &[2], &[7], &[8], &[1]),
+        "type code"
+    );
+    assert!(
+        !expected.matches_view(&[4], &[2], &[10], &[4], &[1]),
+        "width"
+    );
+    assert!(
+        !expected.matches_view(&[4], &[2], &[10], &[8], &[0]),
+        "extra rank"
+    );
+}

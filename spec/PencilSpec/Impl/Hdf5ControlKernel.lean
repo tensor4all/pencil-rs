@@ -170,8 +170,61 @@ def valid_component
     else ok false
   else ok false
 
+/-- [hdf5_control_kernel::hex_digit]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 54:0-60:1 -/
+def hex_digit (nibble : Std.U8) : Result Std.U8 := do
+  if nibble < 10#u8
+  then 48#u8 + nibble
+  else let i ← 97#u8 - 10#u8
+       i + nibble
+
+/-- [hdf5_control_kernel::push_hex_link]: loop body 0:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 66:4-70:5
+    Visibility: public -/
+@[rust_loop_body]
+def push_hex_link_loop.body
+  («name» : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (index : Std.Usize) :
+  Result (ControlFlow ((alloc.vec.Vec Std.U8) × Std.Usize) (alloc.vec.Vec
+    Std.U8))
+  := do
+  let i := Slice.len «name»
+  if index < i
+  then
+    let i1 ← Slice.index_usize «name» index
+    let i2 ← i1 >>> 4#i32
+    let i3 ← hex_digit i2
+    let out1 ← alloc.vec.Vec.push out i3
+    let i4 ← lift (i1 &&& 15#u8)
+    let i5 ← hex_digit i4
+    let out2 ← alloc.vec.Vec.push out1 i5
+    let index1 ← index + 1#usize
+    ok (cont (out2, index1))
+  else ok (done out)
+
+/-- [hdf5_control_kernel::push_hex_link]: loop 0:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 66:4-70:5
+    Visibility: public -/
+@[rust_loop]
+def push_hex_link_loop
+  («name» : Slice Std.U8) (out : alloc.vec.Vec Std.U8) (index : Std.Usize) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  loop
+    (fun (out1, index1) => push_hex_link_loop.body «name» out1 index1)
+    (out, index)
+
+/-- [hdf5_control_kernel::push_hex_link]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 64:0-71:1
+    Visibility: public -/
+@[reducible]
+def push_hex_link
+  («name» : Slice Std.U8) (out : alloc.vec.Vec Std.U8) :
+  Result (alloc.vec.Vec Std.U8)
+  := do
+  push_hex_link_loop «name» out 0#usize
+
 /-- [hdf5_control_kernel::valid_hdf5_components]: loop body 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 58:4-69:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 78:4-89:1 -/
 @[rust_loop_body]
 def valid_hdf5_components_loop.body
   (path : Slice Std.U8) (components : Std.Usize) (start : Std.Usize)
@@ -204,7 +257,7 @@ def valid_hdf5_components_loop.body
     ok (done b)
 
 /-- [hdf5_control_kernel::valid_hdf5_components]: loop 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 58:4-69:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 78:4-89:1 -/
 @[rust_loop]
 def valid_hdf5_components_loop
   (path : Slice Std.U8) (components : Std.Usize) (start : Std.Usize)
@@ -217,13 +270,13 @@ def valid_hdf5_components_loop
     (components, start, i)
 
 /-- [hdf5_control_kernel::valid_hdf5_components]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 54:0-69:1 -/
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 74:0-89:1 -/
 @[reducible]
 def valid_hdf5_components (path : Slice Std.U8) : Result Bool := do
   valid_hdf5_components_loop path 1#usize 0#usize 0#usize
 
 /-- [hdf5_control_kernel::validate_hdf5_controls]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 73:0-96:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 93:0-116:1
     Visibility: public -/
 def validate_hdf5_controls
   (has_chunks : Bool) (chunks : Slice Std.Usize) (rank : Std.Usize)
@@ -343,7 +396,7 @@ def validate_hdf5_controls
         ok (¬ has_chunks1)
 
 /-- [hdf5_control_kernel::encode_hdf5_control_words]: loop body 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 123:4-126:5
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 143:4-146:5
     Visibility: public -/
 @[rust_loop_body]
 def encode_hdf5_control_words_loop.body
@@ -362,7 +415,7 @@ def encode_hdf5_control_words_loop.body
   else ok (done out)
 
 /-- [hdf5_control_kernel::encode_hdf5_control_words]: loop 0:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 123:4-126:5
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 143:4-146:5
     Visibility: public -/
 @[rust_loop]
 def encode_hdf5_control_words_loop
@@ -375,7 +428,7 @@ def encode_hdf5_control_words_loop
     (out, axis)
 
 /-- [hdf5_control_kernel::encode_hdf5_control_words]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 100:0-128:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 120:0-148:1
     Visibility: public -/
 def encode_hdf5_control_words
   (chunks : Slice Std.Usize) (shuffle : Bool) (has_deflate : Bool)
@@ -412,7 +465,7 @@ def encode_hdf5_control_words
       ok (core.result.Result.Ok len, out4)
 
 /-- [hdf5_control_kernel::valid_hdf5_path_bytes]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 132:0-137:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 152:0-157:1
     Visibility: public -/
 def valid_hdf5_path_bytes (path : Slice Std.U8) : Result Bool := do
   let b ← core.slice.Slice.is_empty path

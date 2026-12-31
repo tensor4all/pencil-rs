@@ -50,6 +50,26 @@ fn valid_component(bytes: &[u8], start: usize, len: usize) -> bool {
     len != 0 && len <= MAX_HDF5_COMPONENT && !is_dot_or_dotdot(bytes, start, len)
 }
 
+/// The lowercase hexadecimal digit of a nibble below 16.
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        b'0' + nibble
+    } else {
+        b'a' - 10 + nibble
+    }
+}
+
+/// Appends the two lowercase hexadecimal digits of every byte of `name`, high nibble first: the
+/// HDF5 link component of a named dataset. Callers reserve `2 * name.len()` more bytes first.
+pub fn push_hex_link(name: &[u8], out: &mut Vec<u8>) {
+    let mut index = 0;
+    while index < name.len() {
+        out.push(hex_digit(name[index] >> 4));
+        out.push(hex_digit(name[index] & 15));
+        index += 1;
+    }
+}
+
 /// Splits at every `/` byte; UTF-8 never encodes `/` inside another character.
 fn valid_hdf5_components(path: &[u8]) -> bool {
     let mut components = 1;
