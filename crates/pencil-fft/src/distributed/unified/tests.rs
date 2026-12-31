@@ -520,6 +520,16 @@ fn fft_constructors_resolve_the_request_before_the_engine() {
     on_world(|_, topology| fft_constructors_order_request_rejections(topology));
 }
 
+/// `build_core`'s length loop (`check_stage_lengths`, `route_kernel::{stage_lengths,
+/// op_accepts}`) through `r2rn`, `dhtn` and `fftn`: the first rejected R2R line is `InvalidShape`
+/// on every rank, a Hartley or Fourier line has no length condition, and the warm-up after the
+/// loop runs every stage.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn preparation_checks_every_stage_length() {
+    on_world(|world, topology| preparation_follows_stage_lengths(topology, world.rank()));
+}
+
 fn ordered_routes_follow_route_plan(
     world: &mpi::topology::SimpleCommunicator,
     topology: &Arc<MpiTopology<1>>,
@@ -744,6 +754,56 @@ fn folds_follow_fold_new(topology: &Arc<MpiTopology<1>>) {
             Err(MpiFftError::InvalidAxes { axis: 0 })
         ) == (m2 > 1)
     );
+}
+
+fn preparation_follows_stage_lengths(topology: &Arc<MpiTopology<1>>, rank: i32) {
+    let ranks = topology.process_grid()[0];
+    let shape = [4, 1, 2 * ranks];
+    let mut engine = CpuEngine::serial();
+    let r2rn = |options: &R2rnOptions, engine: &mut CpuEngine| {
+        MpiFftPlan::<f64, f64, 3, 1>::r2rn(
+            Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+            ExtraShape::scalar(),
+            options,
+            DistributedLayout::default(),
+            Ok(engine),
+        )
+        .map(|_| ())
+    };
+    // DCT-I needs two points; the one-point axis is rejected whichever axis comes first.
+    for axes in [vec![1], vec![0, 1], vec![1, 2]] {
+        let kinds = vec![R2rKind::DctI; axes.len()];
+        assert!(matches!(
+            r2rn(&R2rnOptions::default().axes(axes).kinds(kinds), &mut engine),
+            Err(MpiFftError::InvalidShape)
+        ));
+    }
+    r2rn(
+        &R2rnOptions::default()
+            .axes(vec![0, 1])
+            .kinds(vec![R2rKind::DctI, R2rKind::DctII]),
+        &mut engine,
+    )
+    .expect("DCT-II takes one point");
+    MpiFftPlan::<f64, f64, 3, 1>::dhtn(
+        Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+        ExtraShape::scalar(),
+        &DhtnOptions::default().axes(vec![1, 0]),
+        DistributedLayout::default(),
+        Ok(&mut engine),
+    )
+    .expect("a Hartley line has no length condition");
+    // The warm-up runs each stage, so a stage failure injected on rank 0 fails construction.
+    inject_stage_and_expect(rank, "fftn warm-up", || {
+        MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+            Pencil::new_default(Arc::clone(topology), shape).expect("pencil"),
+            ExtraShape::scalar(),
+            &FftnOptions::default(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+        )
+        .map(|_| ())
+    });
 }
 
 fn fft_constructors_order_request_rejections(topology: &Arc<MpiTopology<1>>) {
