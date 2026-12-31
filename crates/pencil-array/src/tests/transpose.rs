@@ -417,6 +417,67 @@ fn pack_and_unpack_match_elementwise_reference() {
     }
 }
 
+/// Four axes have no tiled form, so a storage layout whose axis 0 is not
+/// contiguous packs and unpacks strided runs.
+#[test]
+fn strided_runs_pack_and_unpack_match_reference() {
+    let local_ranges: [Range<usize>; 4] = [1..4, 0..3, 2..4, 1..3];
+    let shape: [usize; 4] =
+        std::array::from_fn(|axis| local_ranges[axis].end - local_ranges[axis].start);
+    let local_len: usize = shape.iter().product();
+    let regions = [[1..4, 0..2, 2..4, 1..3], [2..4, 2..3, 3..4, 1..2]];
+    let peers = TestPeers::from_regions(regions.iter().map(|r| (r.clone(), r.clone())));
+    let payload_len: usize = peers.segments.iter().map(|peer| peer.send_len).sum();
+    let source: Vec<usize> = (1..=local_len).collect();
+    for axes in [[1, 0, 2, 3], [3, 2, 1, 0], [2, 3, 0, 1]] {
+        let permutation = AxisPermutation::new(axes).unwrap();
+        let layout = LocalLayout {
+            local_ranges: &local_ranges,
+            shape_memory: permutation.permute(shape),
+            permutation: &permutation,
+            local_len,
+        };
+        let mut expected_packed = vec![0usize; payload_len];
+        let mut expected_storage = vec![0usize; local_len];
+        for (peer, region) in peers.segments.iter().zip(&regions) {
+            let offsets =
+                reference_region_offsets(&local_ranges, &layout.shape_memory, &permutation, region);
+            for (linear, &offset) in offsets.iter().enumerate() {
+                expected_packed[peer.send_displacement + linear] = source[offset];
+                expected_storage[offset] = source[offset];
+            }
+        }
+        let mut packed = vec![0usize; payload_len];
+        let mut storage = vec![0usize; local_len];
+        transfer_region_regions::<_, 4, true>(
+            &peers.segments,
+            &peers.send,
+            None,
+            None,
+            &layout,
+            &[0, 1, 2, 3],
+            1,
+            &source,
+            &mut packed,
+            &mut Serial,
+        );
+        transfer_region_regions::<_, 4, false>(
+            &peers.segments,
+            &peers.receive,
+            None,
+            None,
+            &layout,
+            &[0, 1, 2, 3],
+            1,
+            &packed,
+            &mut storage,
+            &mut Serial,
+        );
+        assert_eq!(packed, expected_packed, "{axes:?}");
+        assert_eq!(storage, expected_storage, "{axes:?}");
+    }
+}
+
 #[test]
 fn clipped_strips_preserve_neighbors_batches_and_skipped_slots() {
     let local = [2..13, 3..8, 1..14];
@@ -1185,7 +1246,8 @@ fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
             permutation: p_src,
             local_len: src_len,
         };
-        let w_src_logical = region_walk(&src_layout, &axis_ranges(&region)).unwrap();
+        let src_offsets =
+            reference_region_offsets(&src_ranges, &src_layout.shape_memory, p_src, &region);
         for p_dst in &perms {
             let dst_layout = LocalLayout {
                 local_ranges: &dst_ranges,
@@ -1193,9 +1255,12 @@ fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
                 permutation: p_dst,
                 local_len: dst_len,
             };
-            let w_dst_logical = region_walk(&dst_layout, &axis_ranges(&region)).unwrap();
+            let dst_offsets =
+                reference_region_offsets(&dst_ranges, &dst_layout.shape_memory, p_dst, &region);
             let mut expected = vec![0usize; dst_len];
-            copy_region_between(&w_src_logical, &w_dst_logical, &src_data, &mut expected);
+            for (&so, &doff) in src_offsets.iter().zip(&dst_offsets) {
+                expected[doff] = src_data[so];
+            }
 
             let wire_perm = choose_wire_permutation(p_src, p_dst);
             let w_src =
@@ -1208,10 +1273,33 @@ fn permuted_wire_order_matches_logical_transfer_across_all_3d_pairs() {
                 p_src.axes(),
                 p_dst.axes()
             );
+            let peers = TestPeers::from_regions([(region.clone(), region.clone())]);
             let mut payload = vec![usize::MAX; payload_len];
             let mut actual = vec![0usize; dst_len];
-            copy_region_payload::<_, 3, true>(&w_src, &src_data, &mut payload);
-            copy_region_payload::<_, 3, false>(&w_dst, &payload, &mut actual);
+            transfer_region_regions::<_, 3, true>(
+                &peers.segments,
+                &peers.send,
+                None,
+                None,
+                &src_layout,
+                &wire_perm,
+                1,
+                &src_data,
+                &mut payload,
+                &mut Serial,
+            );
+            transfer_region_regions::<_, 3, false>(
+                &peers.segments,
+                &peers.receive,
+                None,
+                None,
+                &dst_layout,
+                &wire_perm,
+                1,
+                &payload,
+                &mut actual,
+                &mut Serial,
+            );
             assert_eq!(
                 actual,
                 expected,

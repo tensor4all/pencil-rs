@@ -1219,6 +1219,555 @@ fn walk_summary(
     })
 }
 
+/// Re-indexes a walk's inputs by the wire axis order `wire_perm` (wire axis `k` is logical axis
+/// `wire_perm[k]`, a permutation of `0..n`): `ranges_out[k] = local_ranges[wire_perm[k]]`,
+/// `region_out[k] = region[wire_perm[k]]`, and memory position `m` holds wire axis
+/// `wire_inv[perm_axes[m]]`, where `wire_inv` receives the inverse of `wire_perm`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn permute_walk_axes(
+    local_ranges: &[AxisRange],
+    region: &[AxisRange],
+    perm_axes: &[usize],
+    wire_perm: &[usize],
+    wire_inv: &mut [usize],
+    ranges_out: &mut [AxisRange],
+    region_out: &mut [AxisRange],
+    perm_out: &mut [usize],
+) -> Result<(), TransposeKernelError> {
+    let n = wire_perm.len();
+    if local_ranges.len() != n
+        || region.len() != n
+        || perm_axes.len() != n
+        || wire_inv.len() != n
+        || ranges_out.len() != n
+        || region_out.len() != n
+        || perm_out.len() != n
+    {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    write_inverse(wire_perm, wire_inv);
+    gather_ranges(local_ranges, wire_perm, ranges_out);
+    gather_ranges(region, wire_perm, region_out);
+    let mut pos = 0usize;
+    while pos < n {
+        perm_out[pos] = wire_inv[perm_axes[pos]];
+        pos += 1;
+    }
+    Ok(())
+}
+
+#[inline(always)]
+fn gather_ranges(ranges: &[AxisRange], axes: &[usize], out: &mut [AxisRange]) {
+    let mut k = 0usize;
+    while k < axes.len() {
+        out[k] = ranges[axes[k]];
+        k += 1;
+    }
+}
+
+/// Copies a region between two walks over the same `extent` (`outer_len` runs of `extent[0]`
+/// elements): `dst[d] = src[s]` for every position of the region, where a side's offsets come from
+/// its `start` and `stride` (`run_stride` is `stride[0]`) and, when `packed`, from consecutive
+/// payload order instead (the side's strides are then unused). Runs whose side strides are not both one use the cache-oblivious 2D tiles of
+/// `copy_region_tiles` when the region has two or three axes and two unit-stride axes exist;
+/// otherwise `copy_region_runs` copies run by run. A region dense on both sides (`dense_side`) is
+/// one contiguous copy. Both counters must be zero on axes `1..`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub fn copy_region<T: Copy>(
+    extent: &[usize],
+    outer_len: usize,
+    src_packed: bool,
+    src_start: usize,
+    src_run_stride: usize,
+    src_stride: &[usize],
+    src_counter: &mut [usize],
+    dst_packed: bool,
+    dst_start: usize,
+    dst_run_stride: usize,
+    dst_stride: &[usize],
+    dst_counter: &mut [usize],
+    src: &[T],
+    dst: &mut [T],
+) -> Result<(), TransposeKernelError> {
+    let n = extent.len();
+    if n == 0
+        || src_stride.len() != n
+        || dst_stride.len() != n
+        || src_counter.len() != n
+        || dst_counter.len() != n
+    {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    let run_len = extent[0];
+    if run_len == 0 {
+        return Ok(());
+    }
+    let src_run = if src_packed { 1 } else { src_run_stride };
+    let dst_run = if dst_packed { 1 } else { dst_run_stride };
+    let unit_runs = (src_run == 1) & (dst_run == 1);
+    if dense_region(
+        unit_runs, src_packed, src_stride, dst_packed, dst_stride, extent,
+    ) {
+        let src_off = if src_packed { 0 } else { src_start };
+        let dst_off = if dst_packed { 0 } else { dst_start };
+        let chunk = if run_len < DENSE_CHUNK {
+            DENSE_CHUNK
+        } else {
+            run_len
+        };
+        assign_chunks(src, dst, src_off, dst_off, outer_len * run_len, chunk);
+        return Ok(());
+    }
+    if ((n == 2) | (n == 3))
+        && !unit_runs
+        && copy_region_tiles(
+            extent, src_packed, src_start, src_stride, dst_packed, dst_start, dst_stride, src, dst,
+        )
+    {
+        return Ok(());
+    }
+    copy_region_runs(
+        extent,
+        outer_len,
+        src_packed,
+        src_start,
+        src_stride,
+        src_counter,
+        dst_packed,
+        dst_start,
+        dst_stride,
+        dst_counter,
+        src_run,
+        dst_run,
+        src,
+        dst,
+    )
+}
+
+/// Smallest piece of a dense copy; pieces are never shorter than a run, so a dense copy makes no
+/// more `assign_contiguous` calls than the run loop. Measured on the distributed transpose: one
+/// large copy (taking memcpy's string-store path) left the in-place unpack that reads it back up
+/// to 3% slower than run-sized copies.
+const DENSE_CHUNK: usize = 512;
+
+/// `assign_contiguous` of `len` elements in pieces of at most `chunk` (positive).
+#[inline(always)]
+fn assign_chunks<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_off: usize,
+    dst_off: usize,
+    len: usize,
+    chunk: usize,
+) {
+    let mut done = 0usize;
+    while done < len {
+        let rest = len - done;
+        let step = if rest < chunk { rest } else { chunk };
+        assign_contiguous(src, dst, src_off + done, dst_off + done, step);
+        done += step;
+    }
+}
+
+/// Whether both sides of a copy with unit run strides are one contiguous range (`dense_side`).
+#[inline(always)]
+fn dense_region(
+    unit_runs: bool,
+    src_packed: bool,
+    src_stride: &[usize],
+    dst_packed: bool,
+    dst_stride: &[usize],
+    extent: &[usize],
+) -> bool {
+    unit_runs
+        && dense_side(src_packed, src_stride, extent)
+        && dense_side(dst_packed, dst_stride, extent)
+}
+
+/// Whether a side's region is one contiguous range in run order: always when packed, else when
+/// each walk stride is the product of the extents before it.
+#[inline(always)]
+fn dense_side(packed: bool, stride: &[usize], extent: &[usize]) -> bool {
+    if packed {
+        return true;
+    }
+    let mut span = 1usize;
+    let mut axis = 0usize;
+    while axis < extent.len() {
+        if stride[axis] != span {
+            return false;
+        }
+        if axis + 1 < extent.len() {
+            span *= extent[axis];
+        }
+        axis += 1;
+    }
+    true
+}
+
+/// The run loop of `copy_region`: run `p` starts at payload offset `p * extent[0]` on a packed side
+/// and at the walk's odometer offset (`advance_region_outer`) otherwise.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn copy_region_runs<T: Copy>(
+    extent: &[usize],
+    outer_len: usize,
+    src_packed: bool,
+    src_start: usize,
+    src_stride: &[usize],
+    src_counter: &mut [usize],
+    dst_packed: bool,
+    dst_start: usize,
+    dst_stride: &[usize],
+    dst_counter: &mut [usize],
+    src_run: usize,
+    dst_run: usize,
+    src: &[T],
+    dst: &mut [T],
+) -> Result<(), TransposeKernelError> {
+    if outer_len == 0 {
+        return Ok(());
+    }
+    let run_len = extent[0];
+    let mut src_off = if src_packed { 0 } else { src_start };
+    let mut dst_off = if dst_packed { 0 } else { dst_start };
+    let mut position = 0usize;
+    loop {
+        assign_run(src, dst, src_off, src_run, dst_off, dst_run, run_len);
+        position += 1;
+        if position == outer_len {
+            break;
+        }
+        let (next_src, next_dst) = advance_offsets(
+            extent,
+            src_packed,
+            src_stride,
+            src_counter,
+            src_off,
+            dst_packed,
+            dst_stride,
+            dst_counter,
+            dst_off,
+        )?;
+        src_off = next_src;
+        dst_off = next_dst;
+    }
+    Ok(())
+}
+
+/// Both sides' offsets of the next run: `+ extent[0]` on a packed side, `advance_region_outer`
+/// otherwise.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn advance_offsets(
+    extent: &[usize],
+    src_packed: bool,
+    src_stride: &[usize],
+    src_counter: &mut [usize],
+    src_off: usize,
+    dst_packed: bool,
+    dst_stride: &[usize],
+    dst_counter: &mut [usize],
+    dst_off: usize,
+) -> Result<(usize, usize), TransposeKernelError> {
+    let next_src = if src_packed {
+        src_off + extent[0]
+    } else {
+        advance_region_outer(extent, src_stride, src_counter, src_off)?
+    };
+    let next_dst = if dst_packed {
+        dst_off + extent[0]
+    } else {
+        advance_region_outer(extent, dst_stride, dst_counter, dst_off)?
+    };
+    Ok((next_src, next_dst))
+}
+
+/// Copies `len` elements `dst[dst_off + i * dst_stride] = src[src_off + i * src_stride]`, as one
+/// contiguous run when both strides are one.
+#[inline(always)]
+fn assign_run<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_off: usize,
+    src_stride: usize,
+    dst_off: usize,
+    dst_stride: usize,
+    len: usize,
+) {
+    if (src_stride == 1) & (dst_stride == 1) {
+        assign_contiguous(src, dst, src_off, dst_off, len);
+    } else {
+        assign_strided(src, dst, src_off, src_stride, dst_off, dst_stride, len);
+    }
+}
+
+#[inline(always)]
+fn assign_contiguous<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_off: usize,
+    dst_off: usize,
+    len: usize,
+) {
+    let src = &src[src_off..src_off + len];
+    let dst = &mut dst[dst_off..dst_off + len];
+    let mut i = 0usize;
+    while i < len {
+        dst[i] = src[i];
+        i += 1;
+    }
+}
+
+#[inline(always)]
+fn assign_strided<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_off: usize,
+    src_stride: usize,
+    dst_off: usize,
+    dst_stride: usize,
+    len: usize,
+) {
+    let mut i = 0usize;
+    while i < len {
+        dst[dst_off + i * dst_stride] = src[src_off + i * src_stride];
+        i += 1;
+    }
+}
+
+/// The strides of the three tile axes of a side: the payload strides `1, extent[0], extent[0] *
+/// extent[1]` when packed, else the walk strides; axis `2` is `0` for a two-axis region.
+#[inline(always)]
+fn tile_strides(packed: bool, stride: &[usize], extent: &[usize]) -> [usize; 3] {
+    let three = extent.len() == 3;
+    if packed {
+        [1, extent[0], if three { extent[0] * extent[1] } else { 0 }]
+    } else {
+        [stride[0], stride[1], if three { stride[2] } else { 0 }]
+    }
+}
+
+/// The first pair `(s, d)` of distinct axes, in the order `(0, 1), (1, 0), (0, 2), (2, 0), (1, 2),
+/// (2, 1)`, with source stride `s3[s] = 1` and destination stride `d3[d] = 1`.
+#[inline(always)]
+fn unit_pair(s3: &[usize; 3], d3: &[usize; 3]) -> Option<(usize, usize)> {
+    if (s3[0] == 1) & (d3[1] == 1) {
+        Some((0, 1))
+    } else if (s3[1] == 1) & (d3[0] == 1) {
+        Some((1, 0))
+    } else if (s3[0] == 1) & (d3[2] == 1) {
+        Some((0, 2))
+    } else if (s3[2] == 1) & (d3[0] == 1) {
+        Some((2, 0))
+    } else if (s3[1] == 1) & (d3[2] == 1) {
+        Some((1, 2))
+    } else if (s3[2] == 1) & (d3[1] == 1) {
+        Some((2, 1))
+    } else {
+        None
+    }
+}
+
+/// The tiled form of `copy_region` for a two- or three-axis region: rows along a source unit-stride
+/// axis `s`, columns along a destination unit-stride axis `d` (`unit_pair`), one `assign_tile` per
+/// position of the remaining axis. `false`, with nothing copied, when no such pair exists.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn copy_region_tiles<T: Copy>(
+    extent: &[usize],
+    src_packed: bool,
+    src_start: usize,
+    src_stride: &[usize],
+    dst_packed: bool,
+    dst_start: usize,
+    dst_stride: &[usize],
+    src: &[T],
+    dst: &mut [T],
+) -> bool {
+    let s3 = tile_strides(src_packed, src_stride, extent);
+    let d3 = tile_strides(dst_packed, dst_stride, extent);
+    let (s, d) = match unit_pair(&s3, &d3) {
+        Some(pair) => pair,
+        None => return false,
+    };
+    let ext = [
+        extent[0],
+        extent[1],
+        if extent.len() == 3 { extent[2] } else { 1 },
+    ];
+    let o = 3 - s - d;
+    let src_base = if src_packed { 0 } else { src_start };
+    let dst_base = if dst_packed { 0 } else { dst_start };
+    if ext[d] > OBLIVIOUS_LEAF {
+        let mut stack = [0usize; OBLIVIOUS_STACK_WORDS];
+        assign_tiles(
+            src, dst, src_base, s3[o], s3[d], dst_base, d3[o], d3[s], ext[s], ext[d], ext[o],
+            &mut stack,
+        );
+    } else {
+        let mut no_stack = [0usize; 0];
+        assign_tiles(
+            src,
+            dst,
+            src_base,
+            s3[o],
+            s3[d],
+            dst_base,
+            d3[o],
+            d3[s],
+            ext[s],
+            ext[d],
+            ext[o],
+            &mut no_stack,
+        );
+    }
+    true
+}
+
+/// `assign_tile` of the `rows x cols` tile at every position `idx < count` of the outer tile axis.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn assign_tiles<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    src_outer_stride: usize,
+    src_col_stride: usize,
+    dst_base: usize,
+    dst_outer_stride: usize,
+    dst_row_stride: usize,
+    rows: usize,
+    cols: usize,
+    count: usize,
+    stack: &mut [usize],
+) {
+    let mut idx = 0usize;
+    while idx < count {
+        assign_tile(
+            src,
+            dst,
+            src_base + idx * src_outer_stride,
+            dst_base + idx * dst_outer_stride,
+            src_col_stride,
+            dst_row_stride,
+            rows,
+            cols,
+            stack,
+        );
+        idx += 1;
+    }
+}
+
+/// `copy_tile` with `Copy` assignment instead of `Clone::clone_from`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn assign_tile<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    dst_base: usize,
+    src_col_stride: usize,
+    dst_row_stride: usize,
+    rows: usize,
+    cols: usize,
+    stack: &mut [usize],
+) {
+    if cols <= OBLIVIOUS_LEAF {
+        assign_leaf(
+            src,
+            dst,
+            src_base,
+            dst_base,
+            src_col_stride,
+            dst_row_stride,
+            0,
+            rows,
+            0,
+            cols,
+        );
+    } else {
+        assign_oblivious(
+            src,
+            dst,
+            src_base,
+            dst_base,
+            src_col_stride,
+            dst_row_stride,
+            rows,
+            cols,
+            stack,
+        );
+    }
+}
+
+/// `copy_oblivious` with `Copy` assignment.
+#[allow(clippy::too_many_arguments)]
+fn assign_oblivious<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    dst_base: usize,
+    src_col_stride: usize,
+    dst_row_stride: usize,
+    rows: usize,
+    cols: usize,
+    stack: &mut [usize],
+) {
+    stack[0] = 0;
+    stack[1] = rows;
+    stack[2] = 0;
+    stack[3] = cols;
+    let mut top = 1usize;
+    while top > 0 {
+        let (next_top, r0, dr, c0, dc) = next_oblivious_tile(stack, top);
+        top = next_top;
+        assign_leaf(
+            src,
+            dst,
+            src_base,
+            dst_base,
+            src_col_stride,
+            dst_row_stride,
+            r0,
+            dr,
+            c0,
+            dc,
+        );
+    }
+}
+
+/// `copy_leaf` with `Copy` assignment.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn assign_leaf<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    src_base: usize,
+    dst_base: usize,
+    src_col_stride: usize,
+    dst_row_stride: usize,
+    r0: usize,
+    dr: usize,
+    c0: usize,
+    dc: usize,
+) {
+    let mut r = r0;
+    while r < r0 + dr {
+        let dst_start = dst_base + r * dst_row_stride + c0;
+        let dst_row = &mut dst[dst_start..dst_start + dc];
+        let src_start = src_base + r + c0 * src_col_stride;
+        let mut k = 0usize;
+        while k < dc {
+            dst_row[k] = src[src_start + k * src_col_stride];
+            k += 1;
+        }
+        r += 1;
+    }
+}
+
 /// Advances the odometer over axes `1..` and returns the next run's storage offset. A wrapping
 /// axis first gives back `counter * stride` and only then carries, so a length-1 axis whose
 /// stride exceeds the remaining range cannot overflow. Every outer axis wrapping returns
