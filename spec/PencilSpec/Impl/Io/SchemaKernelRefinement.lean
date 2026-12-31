@@ -3,11 +3,12 @@ import PencilSpec.Spec.Io.IoPersistence
 import PencilSpec.Algorithm.Io.IoFormat
 import PencilSpec.Algorithm.Io.HeaderDecisions
 import PencilSpec.Impl.SchemaKernel
+import PencilSpec.Impl.SerialLayoutKernel
 import PencilSpec.Impl.RefinementCommon
 
 /-!
 # Rust-to-Algorithm-to-Spec refinement for `crates/pencil-io/src/schema_kernel.rs`
-Connects `Impl.SchemaKernel` (32/64-bit `usize`, panic/overflow-free `ok`) to
+Connects `Impl.SchemaKernel` (and `Impl.SerialLayoutKernel.native_axis_slot`) (32/64-bit `usize`, panic/overflow-free `ok`) to
 `Algorithm.Io.IoFormat` and `Spec.Io.IoPersistence`.
 -/
 
@@ -16,6 +17,7 @@ namespace PencilSpec.Impl.Io.SchemaKernelRefinement
 open Aeneas Aeneas.Std Result ControlFlow
 open PencilSpec.Spec.Io.IoPersistence PencilSpec.Algorithm.Io.IoFormat
 open PencilSpec.Impl.SchemaKernel
+open PencilSpec.Impl.SerialLayoutKernel (NativeAxisSlot native_axis_slot)
 open PencilSpec.Impl.RefinementCommon
 
 /-! ## Commit marker -/

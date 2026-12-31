@@ -573,24 +573,6 @@ theorem checked_mpi_count_refines_scaledSegmentValid (count displacement countMa
   · rw [ite_eq_right (mt hOv.mp (not_not.mpr hv)), ite_eq_left hv]
   · rw [ite_eq_left (hOv.mpr hv), ite_eq_right hv]
 
-theorem checked_partition_count_refines_scaledSegmentValid
-    (count displacement total countMax : Std.Usize)
-    (mode : PencilSpec.Spec.Array.Transpose.TransportMode) :
-    checked_partition_count count displacement total (mode = .allToAllv) countMax =
-      ok (if PencilSpec.Spec.Array.Transpose.scaledSegmentValid Usize.max countMax.val mode
-          count.val displacement.val 1 then
-          if count.val + displacement.val ≤ total.val then .Ok count else .Err .PreparationFailed
-        else .Err .CountOverflow) := by
-  rw [checked_partition_count_spec]
-  have hOv := scaledSegmentValid_overflow_iff count displacement countMax mode
-  by_cases hv : PencilSpec.Spec.Array.Transpose.scaledSegmentValid Usize.max countMax.val mode
-      count.val displacement.val 1 = true
-  · rw [ite_eq_right (mt hOv.mp (not_not.mpr hv)), ite_eq_left hv]
-    by_cases ht : count.val + displacement.val ≤ total.val
-    · rw [ite_eq_right (Nat.not_lt.mpr ht), ite_eq_left ht]
-    · rw [ite_eq_left (Nat.lt_of_not_le ht), ite_eq_right ht]
-  · rw [ite_eq_left (hOv.mpr hv), ite_eq_right hv]
-
 theorem peer_scaled_refines_scaledSegmentValid
     (sendLen recvLen sendDisp recvDisp batch countMax : Std.Usize)
     (mode : PencilSpec.Spec.Array.Transpose.TransportMode) :
@@ -618,59 +600,6 @@ theorem peer_scaled_refines_scaledSegmentValid
   have hs := scaledSegmentValid_products hSend; have hr := scaledSegmentValid_products hRecv
   obtain ⟨⟨sc, rc, sd, rd⟩, hscaled⟩ := hok.mpr ⟨hs.1, hr.1, hs.2, hr.2⟩
   exact ⟨sc, rc, sd, rd, hscaled, hvalues sc rc sd rd hscaled⟩
-
-theorem checked_partition_count_refines_prefixConsistent
-    (segments : List PencilSpec.Spec.Array.Transpose.PeerSpatialSegment)
-    (i : Nat) (hi : i < segments.length) (batch : Nat)
-    (countMax : Std.Usize) (mode : PencilSpec.Spec.Array.Transpose.TransportMode)
-    (sendCount sendDisplacement sendTotal recvCount recvDisplacement recvTotal : Std.Usize)
-    (hPrefix : PencilSpec.Spec.Array.Transpose.PrefixConsistentPeers segments)
-    (hSendCount : sendCount.val = (segments[i]'hi).sendSpatialLen * batch)
-    (hSendDisplacement : sendDisplacement.val = (segments[i]'hi).sendSpatialDisp * batch)
-    (hSendTotal : sendTotal.val =
-      (segments.map PencilSpec.Spec.Array.Transpose.PeerSpatialSegment.sendSpatialLen).sum * batch)
-    (hSendValid : PencilSpec.Spec.Array.Transpose.scaledSegmentValid Usize.max countMax.val mode
-      sendCount.val sendDisplacement.val 1 = true)
-    (hRecvCount : recvCount.val = (segments[i]'hi).recvSpatialLen * batch)
-    (hRecvDisplacement : recvDisplacement.val = (segments[i]'hi).recvSpatialDisp * batch)
-    (hRecvTotal : recvTotal.val =
-      (segments.map PencilSpec.Spec.Array.Transpose.PeerSpatialSegment.recvSpatialLen).sum * batch)
-    (hRecvValid : PencilSpec.Spec.Array.Transpose.scaledSegmentValid Usize.max countMax.val mode
-      recvCount.val recvDisplacement.val 1 = true) :
-    checked_partition_count sendCount sendDisplacement sendTotal (mode = .allToAllv) countMax =
-      ok (.Ok sendCount) /\
-    checked_partition_count recvCount recvDisplacement recvTotal (mode = .allToAllv) countMax =
-      ok (.Ok recvCount) := by
-  have hBounds := PencilSpec.Spec.Array.Transpose.prefixConsistent_implies_partition_bounds hPrefix
-  have hSendEnd : sendCount.val + sendDisplacement.val ≤ sendTotal.val := by
-    calc
-      sendCount.val + sendDisplacement.val =
-          (segments[i]'hi).sendSpatialLen * batch +
-            (segments[i]'hi).sendSpatialDisp * batch := by rw [hSendCount, hSendDisplacement]
-      _ = ((segments[i]'hi).sendSpatialDisp + (segments[i]'hi).sendSpatialLen) * batch := by
-        rw [Nat.add_mul]
-        omega
-      _ ≤ (segments.map PencilSpec.Spec.Array.Transpose.PeerSpatialSegment.sendSpatialLen).sum * batch :=
-        Nat.mul_le_mul_right batch (hBounds.1 i hi)
-      _ = sendTotal.val := hSendTotal.symm
-  have hRecvEnd : recvCount.val + recvDisplacement.val ≤ recvTotal.val := by
-    calc
-      recvCount.val + recvDisplacement.val =
-          (segments[i]'hi).recvSpatialLen * batch +
-            (segments[i]'hi).recvSpatialDisp * batch := by rw [hRecvCount, hRecvDisplacement]
-      _ = ((segments[i]'hi).recvSpatialDisp + (segments[i]'hi).recvSpatialLen) * batch := by
-        rw [Nat.add_mul]
-        omega
-      _ ≤ (segments.map PencilSpec.Spec.Array.Transpose.PeerSpatialSegment.recvSpatialLen).sum * batch :=
-        Nat.mul_le_mul_right batch (hBounds.2 i hi)
-      _ = recvTotal.val := hRecvTotal.symm
-  constructor
-  · simpa [hSendValid, hSendEnd] using
-      checked_partition_count_refines_scaledSegmentValid sendCount sendDisplacement sendTotal
-        countMax mode
-  · simpa [hRecvValid, hRecvEnd] using
-      checked_partition_count_refines_scaledSegmentValid recvCount recvDisplacement recvTotal
-        countMax mode
 
 structure ImplRegionLayout where
   localRanges : Slice AxisRange

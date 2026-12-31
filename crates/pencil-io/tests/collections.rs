@@ -210,6 +210,47 @@ fn collections_are_single_payloads_and_atomic_reads() {
         });
     }
 
+    // `i64` members whose eight bytes all differ round-trip through the collection commit.
+    {
+        let wide = |c: usize, x: usize, y: usize| {
+            -(((c * 100 + x * 10 + y + 1) as i64) << 40 | 0x0102_0304)
+        };
+        let mut source: Vec<_> = (0..2)
+            .map(|_| PencilArray::from_elem(pencil.clone(), ExtraShape::scalar(), 0i64).unwrap())
+            .collect();
+        for (c, a) in source.iter_mut().enumerate() {
+            let mut v = a.view_mut();
+            let r = v.pencil().local_ranges().clone();
+            for x in 0..r[0].len() {
+                for y in 0..r[1].len() {
+                    *v.get_local_mut(&[], [x, y]).unwrap() =
+                        wide(c, x + r[0].start, y + r[1].start);
+                }
+            }
+        }
+        let path = dir.join("collection-i64.pio");
+        write_mpi_collection(&path, comm, &member_views(&source)).unwrap();
+        let mut dest: Vec<_> = (0..2)
+            .map(|_| PencilArray::from_elem(reader.clone(), ExtraShape::scalar(), -1i64).unwrap())
+            .collect();
+        read_mpi_collection(&path, comm, &mut member_views_mut(&mut dest)).unwrap();
+        let mut local_ok = true;
+        for (c, a) in dest.iter().enumerate() {
+            let v = a.view();
+            let r = v.pencil().local_ranges();
+            for x in 0..r[0].len() {
+                for y in 0..r[1].len() {
+                    local_ok &=
+                        v.get_local(&[], [x, y]) == Some(&wide(c, x + r[0].start, y + r[1].start));
+                }
+            }
+        }
+        assert!(
+            support::all_ranks(&world, local_ok),
+            "CM_COLLECTION_COORDS assertion failed: i64 read coordinates"
+        );
+    }
+
     let tag2d = |c: usize, e: usize, x: usize, y: usize| (c * 1000 + e * 100 + x * 5 + y) as i32;
     for count in [1, 2, 3] {
         let extra = ExtraShape::new([2]).unwrap();

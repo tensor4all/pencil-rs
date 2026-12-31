@@ -24,13 +24,56 @@ pub struct FusedPlanSummary {
 }
 
 pub enum TransposeKernelError {
-    OutOfBounds { axis: usize },
-    Duplicate { axis: usize },
+    OutOfBounds {
+        axis: usize,
+    },
+    Duplicate {
+        axis: usize,
+    },
     InvalidDecompositionRank,
     CountOverflow,
     PreparationFailed,
     LengthMismatch,
+    SourceLayoutMismatch,
+    DestinationLayoutMismatch,
+    ExtraShapeMismatch,
+    WorkspaceTooSmall {
+        send_required: usize,
+        send_len: usize,
+        receive_required: usize,
+        receive_len: usize,
+    },
 }
+
+/// One peer of a distributed transpose plan: its rank in the subcommunicator along the changed
+/// axis, its coordinate there, and the spatial lengths and displacements of its send and receive
+/// segments.
+#[derive(Clone, Copy)]
+pub struct PeerSegment {
+    pub rank: usize,
+    pub coordinate: usize,
+    pub send_len: usize,
+    pub receive_len: usize,
+    pub send_displacement: usize,
+    pub receive_displacement: usize,
+}
+
+/// The extra count and the two storage lengths of an exchange whose preparation passed.
+#[derive(Clone, Copy)]
+pub struct ExchangeKey {
+    pub extra_count: usize,
+    pub source_len: usize,
+    pub destination_len: usize,
+}
+
+/// The workspace lengths of an exchange.
+pub struct ExchangeRequirements {
+    pub send_len: usize,
+    pub receive_len: usize,
+}
+
+/// The schema word of the transpose plan and execution descriptors and headers.
+pub const DESCRIPTOR_SCHEMA: u64 = 2;
 
 /// Checks that `axes` are distinct and below `dimensions`, using `seen` as scratch. Reports the
 /// first offending axis in scan order.
@@ -243,6 +286,75 @@ fn region_product(region: &[AxisRange]) -> Result<usize, TransposeKernelError> {
     Ok(product)
 }
 
+/// Fills the peer table of a plan: peer `i` gets rank `i`, the spatial lengths of its send region
+/// `send_regions[i * n..(i + 1) * n]` and receive region (the same slice of `receive_regions`),
+/// and the running sums of the earlier peers' lengths as displacements. Its coordinate is kept.
+pub fn fill_peer_segments(
+    send_regions: &[AxisRange],
+    receive_regions: &[AxisRange],
+    n: usize,
+    segments: &mut [PeerSegment],
+) -> Result<(), TransposeKernelError> {
+    let axes = match segments.len().checked_mul(n) {
+        Some(axes) => axes,
+        None => return Err(TransposeKernelError::LengthMismatch),
+    };
+    if send_regions.len() != axes || receive_regions.len() != axes {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    let mut send_displacement = 0usize;
+    let mut receive_displacement = 0usize;
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < segments.len() {
+        let next = at + n;
+        let (segment, next_send, next_receive) = peer_segment(
+            &send_regions[at..next],
+            &receive_regions[at..next],
+            i,
+            segments[i].coordinate,
+            send_displacement,
+            receive_displacement,
+        )?;
+        segments[i] = segment;
+        send_displacement = next_send;
+        receive_displacement = next_receive;
+        at = next;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// One peer of [`fill_peer_segments`]: its segment and the displacements after it.
+fn peer_segment(
+    send_region: &[AxisRange],
+    receive_region: &[AxisRange],
+    rank: usize,
+    coordinate: usize,
+    send_displacement: usize,
+    receive_displacement: usize,
+) -> Result<(PeerSegment, usize, usize), TransposeKernelError> {
+    let send_len = region_spatial_len(send_region)?;
+    let receive_len = region_spatial_len(receive_region)?;
+    let next_send = match send_displacement.checked_add(send_len) {
+        Some(value) => value,
+        None => return Err(TransposeKernelError::PreparationFailed),
+    };
+    let next_receive = match receive_displacement.checked_add(receive_len) {
+        Some(value) => value,
+        None => return Err(TransposeKernelError::PreparationFailed),
+    };
+    let segment = PeerSegment {
+        rank,
+        coordinate,
+        send_len,
+        receive_len,
+        send_displacement,
+        receive_displacement,
+    };
+    Ok((segment, next_send, next_receive))
+}
+
 /// Scales a peer's spatial lengths and displacements by the batch size.
 pub fn peer_scaled(
     send_spatial_len: usize,
@@ -295,24 +407,576 @@ pub fn checked_mpi_count(
     }
 }
 
-/// `checked_mpi_count`, plus the partition `displacement..displacement + count` must end inside
-/// `total`.
-pub fn checked_partition_count(
-    count: usize,
-    displacement: usize,
-    total: usize,
+/// One peer's turn of [`workspace_requirements`]: scales the peer's lengths and displacements by
+/// `batch`, checks both directions against the MPI count limits, and adds the scaled lengths to
+/// the running totals. Every failure is `CountOverflow`.
+pub fn requirements_step(
+    send_total: usize,
+    receive_total: usize,
+    segment: PeerSegment,
+    batch: usize,
     check_displacement: bool,
     count_max: usize,
-) -> Result<usize, TransposeKernelError> {
-    let checked = checked_mpi_count(count, displacement, check_displacement, count_max)?;
-    let end = match count.checked_add(displacement) {
+) -> Result<(usize, usize), TransposeKernelError> {
+    let (send_count, receive_count, send_displacement, receive_displacement) = peer_scaled(
+        segment.send_len,
+        segment.receive_len,
+        segment.send_displacement,
+        segment.receive_displacement,
+        batch,
+    )?;
+    checked_mpi_count(send_count, send_displacement, check_displacement, count_max)?;
+    checked_mpi_count(
+        receive_count,
+        receive_displacement,
+        check_displacement,
+        count_max,
+    )?;
+    let send = match send_total.checked_add(send_count) {
         Some(value) => value,
         None => return Err(TransposeKernelError::CountOverflow),
     };
-    if end > total {
+    match receive_total.checked_add(receive_count) {
+        Some(receive) => Ok((send, receive)),
+        None => Err(TransposeKernelError::CountOverflow),
+    }
+}
+
+/// The initialized send and receive lengths an exchange of `segments` needs for `batch` extra
+/// elements: the sums of the scaled spatial lengths, after the count checks of every peer.
+pub fn workspace_requirements(
+    segments: &[PeerSegment],
+    batch: usize,
+    check_displacement: bool,
+    count_max: usize,
+) -> Result<(usize, usize), TransposeKernelError> {
+    let mut send = 0usize;
+    let mut receive = 0usize;
+    let mut i = 0usize;
+    while i < segments.len() {
+        let (next_send, next_receive) = requirements_step(
+            send,
+            receive,
+            segments[i],
+            batch,
+            check_displacement,
+            count_max,
+        )?;
+        send = next_send;
+        receive = next_receive;
+        i += 1;
+    }
+    Ok((send, receive))
+}
+
+/// The workspace check: the initialized lengths, not the capacities, must reach the requirements.
+#[inline]
+pub fn ensure_workspace(
+    send_required: usize,
+    send_len: usize,
+    receive_required: usize,
+    receive_len: usize,
+) -> Result<(), TransposeKernelError> {
+    if send_len < send_required || receive_len < receive_required {
+        return Err(TransposeKernelError::WorkspaceTooSmall {
+            send_required,
+            send_len,
+            receive_required,
+            receive_len,
+        });
+    }
+    Ok(())
+}
+
+/// Whether `cached` holds `key`.
+#[inline]
+pub fn cache_hit(cached: Option<ExchangeKey>, key: ExchangeKey) -> bool {
+    match cached {
+        Some(old) => {
+            old.extra_count == key.extra_count
+                && old.source_len == key.source_len
+                && old.destination_len == key.destination_len
+        }
+        None => false,
+    }
+}
+
+/// The requirements of an exchange with `key`, computed for the key's extra count, and their
+/// workspace check.
+#[inline]
+pub fn exchange_requirements(
+    key: ExchangeKey,
+    segments: &[PeerSegment],
+    check_displacement: bool,
+    count_max: usize,
+    workspace_send_len: usize,
+    workspace_receive_len: usize,
+) -> Result<ExchangeRequirements, TransposeKernelError> {
+    let (send_len, receive_len) =
+        workspace_requirements(segments, key.extra_count, check_displacement, count_max)?;
+    ensure_workspace(
+        send_len,
+        workspace_send_len,
+        receive_len,
+        workspace_receive_len,
+    )?;
+    Ok(ExchangeRequirements {
+        send_len,
+        receive_len,
+    })
+}
+
+/// Checks one peer of a prepared exchange and returns its scaled send count, receive count, send
+/// displacement and receive displacement: the rank and coordinate bounds, the scaling and the MPI
+/// count limits of both directions, then the ends of both partitions against the requirements.
+#[allow(clippy::too_many_arguments)]
+pub fn peer_counts(
+    segment: PeerSegment,
+    batch: usize,
+    peer_count: usize,
+    coordinate_extent: usize,
+    check_displacement: bool,
+    count_max: usize,
+    send_required: usize,
+    receive_required: usize,
+) -> Result<(usize, usize, usize, usize), TransposeKernelError> {
+    if segment.rank >= peer_count || segment.coordinate >= coordinate_extent {
         return Err(TransposeKernelError::PreparationFailed);
     }
-    Ok(checked)
+    let (send_count, receive_count, send_displacement, receive_displacement) = peer_scaled(
+        segment.send_len,
+        segment.receive_len,
+        segment.send_displacement,
+        segment.receive_displacement,
+        batch,
+    )?;
+    checked_mpi_count(send_count, send_displacement, check_displacement, count_max)?;
+    checked_mpi_count(
+        receive_count,
+        receive_displacement,
+        check_displacement,
+        count_max,
+    )?;
+    if send_count + send_displacement > send_required
+        || receive_count + receive_displacement > receive_required
+    {
+        return Err(TransposeKernelError::PreparationFailed);
+    }
+    Ok((
+        send_count,
+        receive_count,
+        send_displacement,
+        receive_displacement,
+    ))
+}
+
+/// Writes every peer's counts at its rank, and its displacements too when `check_displacement`
+/// (Alltoallv), after checking it with [`peer_counts`]. The first failing peer's error wins.
+#[allow(clippy::too_many_arguments)]
+fn write_peer_counts(
+    segments: &[PeerSegment],
+    batch: usize,
+    coordinate_extent: usize,
+    check_displacement: bool,
+    count_max: usize,
+    send_required: usize,
+    receive_required: usize,
+    send_counts: &mut [i32],
+    send_displacements: &mut [i32],
+    receive_counts: &mut [i32],
+    receive_displacements: &mut [i32],
+) -> Result<(), TransposeKernelError> {
+    let mut i = 0usize;
+    while i < segments.len() {
+        let segment = segments[i];
+        let (send_count, receive_count, send_displacement, receive_displacement) = peer_counts(
+            segment,
+            batch,
+            segments.len(),
+            coordinate_extent,
+            check_displacement,
+            count_max,
+            send_required,
+            receive_required,
+        )?;
+        send_counts[segment.rank] = send_count as i32;
+        receive_counts[segment.rank] = receive_count as i32;
+        if check_displacement {
+            send_displacements[segment.rank] = send_displacement as i32;
+            receive_displacements[segment.rank] = receive_displacement as i32;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The sum of nonnegative `counts`, or `None` when one is negative or the sum overflows `usize`.
+// Pinned Aeneas does not model `?` on `Option`.
+#[allow(clippy::question_mark)]
+fn counts_total(counts: &[i32]) -> Option<usize> {
+    let mut total = 0usize;
+    let mut i = 0usize;
+    while i < counts.len() {
+        let count = counts[i];
+        if count < 0 {
+            return None;
+        }
+        total = match total.checked_add(count as usize) {
+            Some(value) => value,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(total)
+}
+
+/// Fills the per-rank counts of an exchange with [`write_peer_counts`], then requires the
+/// requirements to be the storage lengths of `key` and the counts to sum to them. With
+/// `check_displacement` (Alltoallv), the self peer's counts are then zeroed: its data moves by the
+/// direct copy. The four count vectors hold one entry per peer (the displacements none without
+/// `check_displacement`).
+#[allow(clippy::too_many_arguments)]
+pub fn fill_exchange_counts(
+    segments: &[PeerSegment],
+    key: ExchangeKey,
+    coordinate_extent: usize,
+    check_displacement: bool,
+    count_max: usize,
+    send_required: usize,
+    receive_required: usize,
+    self_index: usize,
+    send_counts: &mut [i32],
+    send_displacements: &mut [i32],
+    receive_counts: &mut [i32],
+    receive_displacements: &mut [i32],
+) -> Result<(), TransposeKernelError> {
+    let displacements = if check_displacement {
+        segments.len()
+    } else {
+        0
+    };
+    if send_counts.len() != segments.len()
+        || receive_counts.len() != segments.len()
+        || send_displacements.len() != displacements
+        || receive_displacements.len() != displacements
+        || self_index >= segments.len()
+    {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    write_peer_counts(
+        segments,
+        key.extra_count,
+        coordinate_extent,
+        check_displacement,
+        count_max,
+        send_required,
+        receive_required,
+        send_counts,
+        send_displacements,
+        receive_counts,
+        receive_displacements,
+    )?;
+    if send_required != key.source_len || receive_required != key.destination_len {
+        return Err(TransposeKernelError::PreparationFailed);
+    }
+    let send_total_matches = match counts_total(send_counts) {
+        Some(total) => total == key.source_len,
+        None => false,
+    };
+    let receive_total_matches = match counts_total(receive_counts) {
+        Some(total) => total == key.destination_len,
+        None => false,
+    };
+    if !send_total_matches || !receive_total_matches {
+        return Err(TransposeKernelError::PreparationFailed);
+    }
+    if check_displacement {
+        let rank = segments[self_index].rank;
+        send_counts[rank] = 0;
+        receive_counts[rank] = 0;
+    }
+    Ok(())
+}
+
+/// Whether one peer's regions match its segment and fit the storage: each region's spatial length
+/// is the segment's, and [`validate_region_offsets`] accepts the send region in the source layout
+/// and the receive region in the destination layout.
+#[allow(clippy::too_many_arguments)]
+fn peer_regions_ok(
+    segment: PeerSegment,
+    send_region: &[AxisRange],
+    receive_region: &[AxisRange],
+    source_ranges: &[AxisRange],
+    source_shape_memory: &[usize],
+    source_perm: &[usize],
+    source_local_len: usize,
+    source_len: usize,
+    destination_ranges: &[AxisRange],
+    destination_shape_memory: &[usize],
+    destination_perm: &[usize],
+    destination_local_len: usize,
+    destination_len: usize,
+    extra_count: usize,
+) -> bool {
+    let send_len = match region_spatial_len(send_region) {
+        Ok(len) => len,
+        Err(_) => return false,
+    };
+    let receive_len = match region_spatial_len(receive_region) {
+        Ok(len) => len,
+        Err(_) => return false,
+    };
+    if send_len != segment.send_len || receive_len != segment.receive_len {
+        return false;
+    }
+    match validate_region_offsets(
+        source_ranges,
+        source_shape_memory,
+        source_perm,
+        source_local_len,
+        source_len,
+        send_region,
+        extra_count,
+    ) {
+        Ok(()) => {}
+        Err(_) => return false,
+    }
+    match validate_region_offsets(
+        destination_ranges,
+        destination_shape_memory,
+        destination_perm,
+        destination_local_len,
+        destination_len,
+        receive_region,
+        extra_count,
+    ) {
+        Ok(()) => true,
+        Err(_) => false,
+    }
+}
+
+/// Checks every peer's regions with [`peer_regions_ok`]. Peer `i`'s send and receive regions are
+/// `send_regions[i * n..(i + 1) * n]` and the same slice of `receive_regions`, where `n` is the
+/// rank of the layouts.
+#[allow(clippy::too_many_arguments)]
+pub fn check_peer_regions(
+    segments: &[PeerSegment],
+    send_regions: &[AxisRange],
+    receive_regions: &[AxisRange],
+    source_ranges: &[AxisRange],
+    source_shape_memory: &[usize],
+    source_perm: &[usize],
+    source_local_len: usize,
+    source_len: usize,
+    destination_ranges: &[AxisRange],
+    destination_shape_memory: &[usize],
+    destination_perm: &[usize],
+    destination_local_len: usize,
+    destination_len: usize,
+    extra_count: usize,
+) -> Result<(), TransposeKernelError> {
+    let n = source_ranges.len();
+    let axes = match segments.len().checked_mul(n) {
+        Some(axes) => axes,
+        None => return Err(TransposeKernelError::LengthMismatch),
+    };
+    if send_regions.len() != axes || receive_regions.len() != axes || destination_ranges.len() != n
+    {
+        return Err(TransposeKernelError::LengthMismatch);
+    }
+    let mut at = 0usize;
+    let mut i = 0usize;
+    while i < segments.len() {
+        let next = at + n;
+        if !peer_regions_ok(
+            segments[i],
+            &send_regions[at..next],
+            &receive_regions[at..next],
+            source_ranges,
+            source_shape_memory,
+            source_perm,
+            source_local_len,
+            source_len,
+            destination_ranges,
+            destination_shape_memory,
+            destination_perm,
+            destination_local_len,
+            destination_len,
+            extra_count,
+        ) {
+            return Err(TransposeKernelError::PreparationFailed);
+        }
+        at = next;
+        i += 1;
+    }
+    Ok(())
+}
+
+/// The layout checks of an out-of-place execution: the source view's layout, the destination
+/// view's layout, then equal extra extents.
+#[inline]
+pub fn views_gate(
+    source_matches: bool,
+    destination_matches: bool,
+    source_extra: &[usize],
+    destination_extra: &[usize],
+) -> Result<(), TransposeKernelError> {
+    if !source_matches {
+        return Err(TransposeKernelError::SourceLayoutMismatch);
+    }
+    if !destination_matches {
+        return Err(TransposeKernelError::DestinationLayoutMismatch);
+    }
+    if !same_extents(source_extra, destination_extra) {
+        return Err(TransposeKernelError::ExtraShapeMismatch);
+    }
+    Ok(())
+}
+
+#[inline]
+fn same_extents(left: &[usize], right: &[usize]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut same = true;
+    let mut i = 0usize;
+    while i < left.len() {
+        if left[i] != right[i] {
+            same = false;
+        }
+        i += 1;
+    }
+    same
+}
+
+/// The layout checks of an in-place execution after the active layout is read: the active layout
+/// is the plan's source, then the array registers the plan's destination.
+#[inline]
+pub fn in_place_gate(source_matches: bool, registered: bool) -> Result<(), TransposeKernelError> {
+    if !source_matches {
+        return Err(TransposeKernelError::SourceLayoutMismatch);
+    }
+    if !registered {
+        return Err(TransposeKernelError::DestinationLayoutMismatch);
+    }
+    Ok(())
+}
+
+/// The word count of an execution descriptor whose plan descriptor, extra shapes and type names
+/// have the given lengths: four head words, the plan descriptor, each extra shape with its rank,
+/// the element size and alignment, and each type name as its byte length and its bytes packed
+/// eight per word.
+#[inline]
+pub fn execute_descriptor_len(
+    plan: usize,
+    source_extra: usize,
+    destination_extra: usize,
+    element_name: usize,
+    output_name: usize,
+) -> usize {
+    4 + plan
+        + (1 + source_extra)
+        + (1 + destination_extra)
+        + 2
+        + name_word_count(element_name)
+        + name_word_count(output_name)
+}
+
+#[inline]
+fn name_word_count(bytes: usize) -> usize {
+    1 + bytes / 8 + if bytes.is_multiple_of(8) { 0 } else { 1 }
+}
+
+/// Word `index` of an execution descriptor, `index < execute_descriptor_len(..)` of its parts:
+/// the schema, the operation, `N` and `M`, the plan descriptor, the source and destination extra
+/// shapes, each as its rank and extents, the element size and alignment, then the element and
+/// output type names, each as its byte length and its bytes packed eight per little-endian word.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn execute_descriptor_word(
+    index: usize,
+    operation: u64,
+    n: usize,
+    m: usize,
+    plan: &[u64],
+    source_extra: &[usize],
+    destination_extra: &[usize],
+    size: usize,
+    align: usize,
+    element_name: &[u8],
+    output_name: &[u8],
+) -> u64 {
+    if index == 0 {
+        return DESCRIPTOR_SCHEMA;
+    }
+    if index == 1 {
+        return operation;
+    }
+    if index == 2 {
+        return n as u64;
+    }
+    if index == 3 {
+        return m as u64;
+    }
+    let at = index - 4;
+    if at < plan.len() {
+        return plan[at];
+    }
+    let at = at - plan.len();
+    if at <= source_extra.len() {
+        return shape_word(source_extra, at);
+    }
+    let at = at - (source_extra.len() + 1);
+    if at <= destination_extra.len() {
+        return shape_word(destination_extra, at);
+    }
+    let at = at - (destination_extra.len() + 1);
+    if at == 0 {
+        return size as u64;
+    }
+    if at == 1 {
+        return align as u64;
+    }
+    let at = at - 2;
+    let element_words = name_word_count(element_name.len());
+    if at < element_words {
+        return name_word(element_name, at);
+    }
+    name_word(output_name, at - element_words)
+}
+
+// Word `at` of a shape: its rank, then its extents.
+#[inline]
+fn shape_word(shape: &[usize], at: usize) -> u64 {
+    if at == 0 {
+        return shape.len() as u64;
+    }
+    shape[at - 1] as u64
+}
+
+// Word `at` of a name: its byte length, then eight bytes per little-endian word, the last one
+// zero-padded.
+#[inline]
+fn name_word(name: &[u8], at: usize) -> u64 {
+    if at == 0 {
+        return name.len() as u64;
+    }
+    let first = (at - 1) * 8;
+    let rest = name.len() - first;
+    let mut word = 0u64;
+    let mut j = 0usize;
+    while j < 8 && j < rest {
+        word |= (name[first + j] as u64) << (8 * j);
+        j += 1;
+    }
+    word
+}
+
+/// The header agreed before an execution descriptor: the schema, the operation, `N`, `M` and the
+/// descriptor's word count.
+#[inline]
+pub fn execute_header(operation: u64, n: usize, m: usize, len: usize) -> [u64; 5] {
+    [DESCRIPTOR_SCHEMA, operation, n as u64, m as u64, len as u64]
 }
 
 /// Word count of a plan descriptor: six header words, four per topology axis and four per

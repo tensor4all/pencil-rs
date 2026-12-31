@@ -1,4 +1,4 @@
-//! Standalone commit-marker, rank-bound, writer-grid, and axis-slot kernels (`PencilSpec.Impl.SchemaKernel`).
+//! Standalone commit-marker, rank-bound, and writer-grid kernels (`PencilSpec.Impl.SchemaKernel`).
 
 /// The on-file format version used by both backends.
 pub const FORMAT_VERSION: u64 = 4;
@@ -22,12 +22,6 @@ pub enum CommitStateKernel {
 pub enum WriterGridError {
     Overflow,
     Invalid,
-}
-
-/// Where a native (C-order) axis comes from in the logical `[spatial..., extra...]` axis list.
-pub enum NativeAxisSlot {
-    Spatial { axis: usize },
-    Extra { axis: usize },
 }
 
 pub fn commit_state(value: u64) -> CommitStateKernel {
@@ -102,31 +96,4 @@ pub fn check_writer_grid(writer_grid: &[u64], spatial_rank: usize) -> Result<(),
         return Err(WriterGridError::Invalid);
     }
     Ok(())
-}
-
-/// The logical axis at native position `native_pos`: the column-major payload varies logical
-/// axis 0 fastest, while MPI subarrays and HDF5 dataspaces list the fastest axis last, so
-/// native order is the reversed logical order.
-// Pinned Aeneas does not model `?` on `Option`.
-#[allow(clippy::question_mark)]
-pub fn native_axis_slot(
-    spatial_rank: usize,
-    extra_rank: usize,
-    native_pos: usize,
-) -> Option<NativeAxisSlot> {
-    let total = match spatial_rank.checked_add(extra_rank) {
-        Some(total) => total,
-        None => return None,
-    };
-    if native_pos >= total {
-        return None;
-    }
-    let logical = total - 1 - native_pos;
-    if logical < spatial_rank {
-        Some(NativeAxisSlot::Spatial { axis: logical })
-    } else {
-        Some(NativeAxisSlot::Extra {
-            axis: logical - spatial_rank,
-        })
-    }
 }
