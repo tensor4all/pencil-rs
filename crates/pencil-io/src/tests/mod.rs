@@ -2222,3 +2222,833 @@ fn hdf5_collection_reads_decode_every_member() {
     });
     cleanup_owned_temp_dir(&world, &directory);
 }
+
+// #445 11d: direct-entry tests and MPI wire-call checks for the eight
+// collective I/O agreement protocols.
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_values_protocol_and_wire_calls() {
+    use crate::mpi_io::take_agreement_wire_trace;
+    use crate::options::agree_values;
+    use mpi::raw::AsRaw;
+
+    assert_eq!(
+        include_str!("../options.rs")
+            .matches(concat!("all_reduce", "_into("))
+            .count(),
+        0
+    );
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let comm = world.as_raw();
+    let size = world.size();
+    let rank = world.rank();
+
+    take_agreement_wire_trace();
+    agree_values(&world, &[7u64]).unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "u64", 1, comm), ("MAX", "u64", 1, comm)]
+    );
+
+    agree_values(&world, &[1u64, 2, 3, 4, 5]).unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "u64", 5, comm), ("MAX", "u64", 5, comm)]
+    );
+
+    if size > 1 {
+        let one = [if rank == 0 { 1u64 } else { 2u64 }];
+        let res = agree_values(&world, &one);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 1, comm), ("MAX", "u64", 1, comm)]
+        );
+
+        let five = [1u64, 2, 3, 4, if rank == size - 1 { 9 } else { 5 }];
+        let res = agree_values(&world, &five);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 5, comm), ("MAX", "u64", 5, comm)]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_phase_protocol_and_wire_calls() {
+    use crate::mpi_io::{agree_phase, take_agreement_wire_trace};
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let comm = world.as_raw();
+    let size = world.size();
+    let rank = world.rank();
+
+    take_agreement_wire_trace();
+    agree_phase(&world, true, "ok phase").unwrap();
+    assert_eq!(take_agreement_wire_trace(), [("MIN", "i32", 1, comm)]);
+
+    let all_false = agree_phase(&world, false, "all false");
+    every_rank(&world, || {
+        matches!(
+            all_false,
+            Err(IoError::CollectivePrecondition { phase: "all false" })
+        )
+    });
+    assert_eq!(take_agreement_wire_trace(), [("MIN", "i32", 1, comm)]);
+
+    if size > 1 {
+        for failing_rank in [0, size - 1] {
+            let res = agree_phase(&world, rank != failing_rank, "one failed");
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "one failed"
+                    })
+                )
+            });
+            assert_eq!(take_agreement_wire_trace(), [("MIN", "i32", 1, comm)]);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn gather_agreed_protocol_and_wire_calls() {
+    use crate::mpi_io::{gather_agreed, take_agreement_wire_trace};
+    use mpi::raw::AsRaw;
+
+    assert_eq!(
+        include_str!("../mpi_io.rs")
+            .matches(concat!("all_gather", "_into("))
+            .count(),
+        1
+    );
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let comm = world.as_raw();
+    let ranks = world.size() as usize;
+    let rank = world.rank() as usize;
+
+    take_agreement_wire_trace();
+    gather_agreed(&world, &[1, 2, 3, 4], "gather", "alloc").unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "i32", 1, comm), ("ALLGATHER", "u8", 4, comm)]
+    );
+
+    // Oversized allgather exits at check_allgather_limit before any collective.
+    let too_big = vec![0u8; 64 * 1024 * 1024 / ranks + 1];
+    let limit_res = gather_agreed(&world, &too_big, "gather", "alloc");
+    every_rank(&world, || {
+        matches!(limit_res, Err(IoError::SizeLimit { what: "gather" }))
+    });
+    assert_eq!(take_agreement_wire_trace(), []);
+
+    if ranks > 1 {
+        for (at, differs) in [(0, rank == 0), (3, rank == ranks - 1)] {
+            let mut bytes = [1u8, 2, 3, 4];
+            bytes[at] ^= u8::from(differs);
+            let res = gather_agreed(&world, &bytes, "gather", "alloc");
+            every_rank(&world, || {
+                matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+            });
+            assert_eq!(
+                take_agreement_wire_trace(),
+                [("MIN", "i32", 1, comm), ("ALLGATHER", "u8", 4, comm)]
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn descriptor_agreement_protocol_and_wire_calls() {
+    use crate::mpi_io::{descriptor_agreement, take_agreement_wire_trace};
+    use mpi::raw::AsRaw;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let pencil = Pencil::<1, 1>::new(topology, [size * 2], [0]).unwrap();
+    let comm = pencil.topology().communicator();
+    let raw = comm.as_raw();
+    let ok_path = Path::new("dir/descriptor.pio");
+    let nul_path = Path::new(OsStr::from_bytes(b"dir/\0bad"));
+    let over_bytes = vec![b'a'; 64 * 1024];
+    let over_path = Path::new(OsStr::from_bytes(&over_bytes));
+
+    // Agreement succeeds: fixed 5-word MIN/MAX, then gather_agreed MIN + ALLGATHER.
+    take_agreement_wire_trace();
+    descriptor_agreement(comm, ok_path, 1, &pencil, &[2], 10, 8).unwrap();
+    let trace = take_agreement_wire_trace();
+    assert_eq!(trace.len(), 4);
+    assert_eq!(
+        &trace[..3],
+        [
+            ("MIN", "u64", 5, raw),
+            ("MAX", "u64", 5, raw),
+            ("MIN", "i32", 1, raw),
+        ]
+    );
+    assert_eq!(trace[3].0, "ALLGATHER");
+    assert_eq!(trace[3].1, "u8");
+    assert!(trace[3].2 > 72);
+    assert_eq!(trace[3].3, raw);
+
+    // Local NUL on every rank stops at fixed header agreement without gather_agreed.
+    let res = descriptor_agreement(comm, nul_path, 1, &pencil, &[], 10, 8);
+    every_rank(&world, || matches!(res, Err(IoError::InvalidPath)));
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+    );
+
+    // Oversized descriptor (> 64 KiB) stops at fixed header agreement with SizeLimit.
+    let res = descriptor_agreement(comm, over_path, 1, &pencil, &[], 10, 8);
+    every_rank(&world, || {
+        matches!(res, Err(IoError::SizeLimit { what: "descriptor" }))
+    });
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+    );
+
+    if size > 1 {
+        // Rank 0 has NUL, peers valid: rank 0 keeps InvalidPath, peers get mismatch; no gather.
+        let path = if rank == 0 { nul_path } else { ok_path };
+        let res = descriptor_agreement(comm, path, 1, &pencil, &[], 10, 8);
+        if rank == 0 {
+            assert!(matches!(res, Err(IoError::InvalidPath)));
+        } else {
+            assert!(matches!(res, Err(IoError::CollectiveDescriptorMismatch)));
+        }
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+        );
+
+        // Operation mismatch stops at fixed header without gather_agreed.
+        let op = if rank == 0 { 1 } else { 2 };
+        let res = descriptor_agreement(comm, ok_path, op, &pencil, &[], 10, 8);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+        );
+
+        // Different path length stops at fixed header without gather_agreed.
+        let path = if rank == 0 {
+            Path::new("a.pio")
+        } else {
+            Path::new("longer.pio")
+        };
+        let res = descriptor_agreement(comm, path, 1, &pencil, &[], 10, 8);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+        );
+
+        // Same-length different path passes fixed header and is caught in gather_agreed.
+        let path = if rank == 0 {
+            Path::new("dir/file_a.pio")
+        } else {
+            Path::new("dir/file_b.pio")
+        };
+        let res = descriptor_agreement(comm, path, 1, &pencil, &[], 10, 8);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        let trace = take_agreement_wire_trace();
+        assert_eq!(trace.len(), 4);
+        assert_eq!(trace[3].0, "ALLGATHER");
+        assert_eq!(trace[3].3, raw);
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_controls_protocol_and_wire_calls() {
+    use crate::mpi_io::take_agreement_wire_trace;
+    use crate::options::{MpiIoMode, agree_controls};
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let raw = world.as_raw();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+    let hints = vec![("access".to_owned(), "read".to_owned())];
+    let bad_hints = vec![("".to_owned(), "read".to_owned())];
+    let too_many_extra = vec![0u64; 8191];
+
+    // Full success path: build phase MIN, length MIN/MAX, gather MIN + ALLGATHER.
+    take_agreement_wire_trace();
+    agree_controls(&world, MpiIoMode::Collective, &hints, &[3, 5]).unwrap();
+    let expected_len = 16 + 8 * 2 + (16 + 6 + 4);
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [
+            ("MIN", "i32", 1, raw),
+            ("MIN", "u64", 1, raw),
+            ("MAX", "u64", 1, raw),
+            ("MIN", "i32", 1, raw),
+            ("ALLGATHER", "u8", expected_len, raw),
+        ]
+    );
+
+    // Oversized options descriptor exits at build phase without length or gather.
+    let res = agree_controls(&world, MpiIoMode::Collective, &[], &too_many_extra);
+    every_rank(&world, || {
+        matches!(
+            res,
+            Err(IoError::SizeLimit {
+                what: "options descriptor"
+            })
+        )
+    });
+    assert_eq!(take_agreement_wire_trace(), [("MIN", "i32", 1, raw)]);
+
+    if size > 1 {
+        // Rank 0 invalid hint, peers valid: rank 0 keeps InvalidInput, peers get Precondition.
+        let local_hints = if rank == 0 { &bad_hints } else { &hints };
+        let res = agree_controls(&world, MpiIoMode::Collective, local_hints, &[]);
+        if rank == 0 {
+            assert!(matches!(res, Err(IoError::InvalidInput(_))));
+        } else {
+            assert!(matches!(res, Err(IoError::CollectivePrecondition { .. })));
+        }
+        assert_eq!(take_agreement_wire_trace(), [("MIN", "i32", 1, raw)]);
+
+        // Length mismatch exits at agree_values without gather_agreed.
+        let extra: &[u64] = if rank == 0 { &[1] } else { &[1, 2] };
+        let res = agree_controls(&world, MpiIoMode::Collective, &[], extra);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "i32", 1, raw),
+                ("MIN", "u64", 1, raw),
+                ("MAX", "u64", 1, raw),
+            ]
+        );
+
+        // Same-length mode mismatch reaches gather_agreed and is rejected there.
+        let mode = if rank == 0 {
+            MpiIoMode::Collective
+        } else {
+            MpiIoMode::Independent
+        };
+        let res = agree_controls(&world, mode, &[], &[]);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "i32", 1, raw),
+                ("MIN", "u64", 1, raw),
+                ("MAX", "u64", 1, raw),
+                ("MIN", "i32", 1, raw),
+                ("ALLGATHER", "u8", 16, raw),
+            ]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_byte_content_protocol_and_wire_calls() {
+    use crate::mpi_io::{agree_byte_content, take_agreement_wire_trace};
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let raw = world.as_raw();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+
+    // Empty slice issues zero collectives.
+    take_agreement_wire_trace();
+    agree_byte_content(&world, &[]).unwrap();
+    assert_eq!(take_agreement_wire_trace(), []);
+
+    // Exact single 512-byte chunk.
+    let one = vec![0x5au8; 512];
+    agree_byte_content(&world, &one).unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "u8", 512, raw), ("MAX", "u8", 512, raw)]
+    );
+
+    // Two chunks: 512 + 88 = 600 bytes.
+    let two = vec![0x3cu8; 600];
+    agree_byte_content(&world, &two).unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [
+            ("MIN", "u8", 512, raw),
+            ("MAX", "u8", 512, raw),
+            ("MIN", "u8", 88, raw),
+            ("MAX", "u8", 88, raw),
+        ]
+    );
+
+    if size > 1 {
+        // Mismatch in chunk 0 exits immediately without issuing chunk 1 collectives.
+        let mut bad0 = two.clone();
+        if rank == 0 {
+            bad0[511] ^= 1;
+        }
+        let res = agree_byte_content(&world, &bad0);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u8", 512, raw), ("MAX", "u8", 512, raw)]
+        );
+
+        // Mismatch in chunk 1 (at byte 512 and byte 599) issues both chunks.
+        for pos in [512, 599] {
+            let mut bad1 = two.clone();
+            if rank == size - 1 {
+                bad1[pos] ^= 1;
+            }
+            let res = agree_byte_content(&world, &bad1);
+            every_rank(&world, || {
+                matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+            });
+            assert_eq!(
+                take_agreement_wire_trace(),
+                [
+                    ("MIN", "u8", 512, raw),
+                    ("MAX", "u8", 512, raw),
+                    ("MIN", "u8", 88, raw),
+                    ("MAX", "u8", 88, raw),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_bytes_protocol_and_wire_calls() {
+    use crate::mpi_io::{agree_bytes, take_agreement_wire_trace};
+    use mpi::raw::AsRaw;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let raw = world.as_raw();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+
+    // Empty slice agrees length only.
+    take_agreement_wire_trace();
+    agree_bytes(&world, &[]).unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [("MIN", "u64", 1, raw), ("MAX", "u64", 1, raw)]
+    );
+
+    // Multi-chunk 600-byte agreement: length MIN/MAX, then two content chunks.
+    let buf = vec![0x22u8; 600];
+    agree_bytes(&world, &buf).unwrap();
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [
+            ("MIN", "u64", 1, raw),
+            ("MAX", "u64", 1, raw),
+            ("MIN", "u8", 512, raw),
+            ("MAX", "u8", 512, raw),
+            ("MIN", "u8", 88, raw),
+            ("MAX", "u8", 88, raw),
+        ]
+    );
+
+    if size > 1 {
+        // Length mismatch stops before agree_byte_content.
+        let local = if rank == 0 { &buf[..599] } else { &buf[..] };
+        let res = agree_bytes(&world, local);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 1, raw), ("MAX", "u64", 1, raw)]
+        );
+
+        // Equal-length content mismatch in chunk 1.
+        let mut bad = buf.clone();
+        if rank == 0 {
+            bad[550] ^= 1;
+        }
+        let res = agree_bytes(&world, &bad);
+        every_rank(&world, || {
+            matches!(res, Err(IoError::CollectiveDescriptorMismatch))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "u64", 1, raw),
+                ("MAX", "u64", 1, raw),
+                ("MIN", "u8", 512, raw),
+                ("MAX", "u8", 512, raw),
+                ("MIN", "u8", 88, raw),
+                ("MAX", "u8", 88, raw),
+            ]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn agree_path_protocol_and_wire_calls() {
+    use crate::CatalogError;
+    use crate::catalog::agree_path;
+    use crate::mpi_io::take_agreement_wire_trace;
+    use mpi::raw::AsRaw;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    assert_eq!(
+        include_str!("../catalog.rs")
+            .matches(concat!("all_reduce", "_into("))
+            .count(),
+        0
+    );
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+    let raw = comm.as_raw();
+
+    // Multi-chunk valid path (600 bytes).
+    let path600_bytes = vec![b'x'; 600];
+    let path600 = Path::new(OsStr::from_bytes(&path600_bytes));
+    take_agreement_wire_trace();
+    let cstr = agree_path(comm, 0x401, path600).unwrap();
+    assert_eq!(cstr.as_bytes(), &path600_bytes[..]);
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [
+            ("MIN", "u64", 5, raw),
+            ("MAX", "u64", 5, raw),
+            ("MIN", "i32", 1, raw),
+            ("MIN", "u64", 1, raw),
+            ("MAX", "u64", 1, raw),
+            ("MIN", "u64", 1, raw),
+            ("MAX", "u64", 1, raw),
+            ("MIN", "u8", 512, raw),
+            ("MAX", "u8", 512, raw),
+            ("MIN", "u8", 88, raw),
+            ("MAX", "u8", 88, raw),
+        ]
+    );
+
+    // Exact 64 KiB boundary: accepted at 65536, rejected at 65537.
+    let max_bytes = vec![b'p'; 64 * 1024];
+    agree_path(comm, 0x401, Path::new(OsStr::from_bytes(&max_bytes))).unwrap();
+    take_agreement_wire_trace();
+    let over_bytes = vec![b'p'; 64 * 1024 + 1];
+    let over_res = agree_path(comm, 0x401, Path::new(OsStr::from_bytes(&over_bytes)));
+    every_rank(&world, || {
+        matches!(over_res, Err(CatalogError::Io(IoError::InvalidPath)))
+    });
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [
+            ("MIN", "u64", 5, raw),
+            ("MAX", "u64", 5, raw),
+            ("MIN", "i32", 1, raw),
+        ]
+    );
+
+    // Empty and NUL paths rejected at validity gate.
+    for bad in [b"".as_slice(), b"a\0b".as_slice()] {
+        let res = agree_path(comm, 0x401, Path::new(OsStr::from_bytes(bad)));
+        every_rank(&world, || {
+            matches!(res, Err(CatalogError::Io(IoError::InvalidPath)))
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "u64", 5, raw),
+                ("MAX", "u64", 5, raw),
+                ("MIN", "i32", 1, raw),
+            ]
+        );
+    }
+
+    if size > 1 {
+        // Header op mismatch exits before path validity gate.
+        let op = if rank == 0 { 0x401 } else { 0x402 };
+        let res = agree_path(comm, op, path600);
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            )
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+        );
+
+        // Rank 0 invalid path, peers valid: rank 0 keeps InvalidPath, peers get mismatch.
+        let p = if rank == 0 {
+            Path::new(OsStr::from_bytes(b"bad\0path"))
+        } else {
+            path600
+        };
+        let res = agree_path(comm, 0x401, p);
+        if rank == 0 {
+            assert!(matches!(res, Err(CatalogError::Io(IoError::InvalidPath))));
+        } else {
+            assert!(matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            ));
+        }
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "u64", 5, raw),
+                ("MAX", "u64", 5, raw),
+                ("MIN", "i32", 1, raw),
+            ]
+        );
+
+        // Path length mismatch exits before agree_bytes.
+        let p = if rank == 0 {
+            Path::new("short.pio")
+        } else {
+            path600
+        };
+        let res = agree_path(comm, 0x401, p);
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            )
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "u64", 5, raw),
+                ("MAX", "u64", 5, raw),
+                ("MIN", "i32", 1, raw),
+                ("MIN", "u64", 1, raw),
+                ("MAX", "u64", 1, raw),
+            ]
+        );
+
+        // Equal-length mismatch in chunk 0 stops before chunk 1.
+        let mut p_bad = path600_bytes.clone();
+        if rank == size - 1 {
+            p_bad[10] = b'y';
+        }
+        let res = agree_path(comm, 0x401, Path::new(OsStr::from_bytes(&p_bad)));
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            )
+        });
+        assert_eq!(
+            take_agreement_wire_trace(),
+            [
+                ("MIN", "u64", 5, raw),
+                ("MAX", "u64", 5, raw),
+                ("MIN", "i32", 1, raw),
+                ("MIN", "u64", 1, raw),
+                ("MAX", "u64", 1, raw),
+                ("MIN", "u64", 1, raw),
+                ("MAX", "u64", 1, raw),
+                ("MIN", "u8", 512, raw),
+                ("MAX", "u8", 512, raw),
+            ]
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn catalog_header_mismatch_skips_path_as_ref() {
+    use crate::CatalogError;
+    use std::cell::Cell;
+    use std::path::Path;
+
+    struct CountingPath<'a> {
+        path: &'a Path,
+        calls: &'a Cell<usize>,
+    }
+
+    impl AsRef<Path> for CountingPath<'_> {
+        fn as_ref(&self) -> &Path {
+            self.calls.set(self.calls.get() + 1);
+            self.path
+        }
+    }
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let rank = world.rank() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+
+    if size > 1 {
+        let calls = Cell::new(0usize);
+        let path = Path::new("unused_catalog.pio");
+        let res = if rank == 0 {
+            super::read_mpi_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        } else {
+            super::read_mpi_named_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        };
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            ) && calls.get() == 0
+        });
+
+        let calls = Cell::new(0usize);
+        let res = if rank == 0 {
+            super::read_mpi_named_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        } else {
+            super::read_mpi_catalog(
+                CountingPath {
+                    path,
+                    calls: &calls,
+                },
+                comm,
+            )
+        };
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+            ) && calls.get() == 0
+        });
+
+        #[cfg(feature = "parallel-hdf5")]
+        {
+            let calls = Cell::new(0usize);
+            let res = if rank == 0 {
+                super::read_hdf5_catalog(
+                    CountingPath {
+                        path,
+                        calls: &calls,
+                    },
+                    comm,
+                )
+            } else {
+                super::read_mpi_catalog(
+                    CountingPath {
+                        path,
+                        calls: &calls,
+                    },
+                    comm,
+                )
+            };
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+                ) && calls.get() == 0
+            });
+        }
+    }
+
+    // Positive control: once the header agrees, `AsRef<Path>` runs exactly once before path
+    // validation rejects an empty path.
+    let empty = Path::new("");
+    let calls = Cell::new(0usize);
+    let res = super::read_mpi_catalog(
+        CountingPath {
+            path: empty,
+            calls: &calls,
+        },
+        comm,
+    );
+    every_rank(&world, || {
+        matches!(res, Err(CatalogError::Io(IoError::InvalidPath))) && calls.get() == 1
+    });
+
+    let calls = Cell::new(0usize);
+    let res = super::read_mpi_named_catalog(
+        CountingPath {
+            path: empty,
+            calls: &calls,
+        },
+        comm,
+    );
+    every_rank(&world, || {
+        matches!(res, Err(CatalogError::Io(IoError::InvalidPath))) && calls.get() == 1
+    });
+
+    #[cfg(feature = "parallel-hdf5")]
+    {
+        let calls = Cell::new(0usize);
+        let res = super::read_hdf5_catalog(
+            CountingPath {
+                path: empty,
+                calls: &calls,
+            },
+            comm,
+        );
+        every_rank(&world, || {
+            matches!(res, Err(CatalogError::Io(IoError::InvalidPath))) && calls.get() == 1
+        });
+    }
+}

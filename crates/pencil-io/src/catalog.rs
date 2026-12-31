@@ -12,6 +12,9 @@ use mpi::topology::CartesianCommunicator;
 use std::{ffi::CString, path::Path};
 
 const CATALOG_NAMESPACE: u64 = 0x494f_0000_0003;
+const _: () = assert!(CATALOG_NAMESPACE == mpi_protocol_kernel::CATALOG_NAMESPACE);
+const _: () = assert!(MAX_DESCRIPTOR_BYTES == mpi_protocol_kernel::MAX_CATALOG_PATH_BYTES);
+const _: () = assert!(FORMAT_VERSION == 4);
 const MPI_CATALOG_OP: u64 = 0x401;
 const NAMED_CATALOG_OP: u64 = 0x402;
 #[cfg(feature = "parallel-hdf5")]
@@ -125,7 +128,7 @@ pub enum CatalogError {
     InvalidTail,
 }
 fn catalog_header(c: &CartesianCommunicator, op: u64) -> Result<(), CatalogError> {
-    let fixed = [CATALOG_NAMESPACE, op, FORMAT_VERSION, 0, 0];
+    let fixed = mpi_protocol_kernel::catalog_fixed_header(op);
     crate::options::agree_values(c, &fixed).map_err(Into::into)
 }
 
@@ -136,15 +139,26 @@ fn agree<C: CommunicatorCollectives>(
 ) -> Result<(), CatalogError> {
     crate::mpi_io::agree_phase(c, ok, why).map_err(Into::into)
 }
-fn agree_path(c: &CartesianCommunicator, p: &Path) -> Result<CString, CatalogError> {
+pub(crate) fn agree_path<P: AsRef<Path> + ?Sized>(
+    c: &CartesianCommunicator,
+    op: u64,
+    p: &P,
+) -> Result<CString, CatalogError> {
+    catalog_header(c, op)?;
+    let p = p.as_ref();
     let local = path_bytes(p);
     let valid = local
         .as_ref()
-        .is_ok_and(|s| !s.is_empty() && s.len() <= MAX_DESCRIPTOR_BYTES && !s.contains(&0));
-    let flag = i32::from(valid);
+        .is_ok_and(|s| mpi_protocol_kernel::valid_catalog_path(s));
+    let flag = mpi_protocol_kernel::phase_word(valid);
     let mut all_valid = 0;
-    c.all_reduce_into(&flag, &mut all_valid, SystemOperation::min());
-    if all_valid == 0 {
+    crate::mpi_io::agreement_all_reduce(
+        c,
+        std::slice::from_ref(&flag),
+        std::slice::from_mut(&mut all_valid),
+        SystemOperation::min(),
+    );
+    if !mpi_protocol_kernel::phase_passed(all_valid) {
         return Err(if valid {
             IoError::CollectiveDescriptorMismatch.into()
         } else {
@@ -183,9 +197,10 @@ fn read_at(
 }
 fn open<P: AsRef<Path>>(
     c: &CartesianCommunicator,
+    op: u64,
     p: P,
 ) -> Result<(crate::mpi_io::CommGuard, FileGuard), CatalogError> {
-    let p = agree_path(c, p.as_ref())?;
+    let p = agree_path(c, op, &p)?;
     let (file, d) = open_guarded(
         c,
         duplicate_comm(c)?,
@@ -230,8 +245,7 @@ fn with_catalog_file<P: AsRef<Path>>(
     op: u64,
     body: impl FnOnce(ffi::MPI_File) -> Result<Vec<DatasetInfo>, CatalogError>,
 ) -> Result<Vec<DatasetInfo>, CatalogError> {
-    catalog_header(c, op)?;
-    let (d, f) = open(c, p)?;
+    let (d, f) = open(c, op, p)?;
     let r = body(f.raw);
     let agreement = agree(c, r.is_ok(), "catalog result validation");
     finish_resources(c, d, f, None);
@@ -286,8 +300,7 @@ pub fn read_hdf5_catalog<P: AsRef<Path>>(
     p: P,
     c: &CartesianCommunicator,
 ) -> Result<Vec<DatasetInfo>, CatalogError> {
-    catalog_header(c, HDF5_CATALOG_OP)?;
-    let _ = agree_path(c, p.as_ref())?;
+    let _ = agree_path(c, HDF5_CATALOG_OP, &p)?;
     crate::hdf5_io::inspect_catalog(p.as_ref(), c)
 }
 
