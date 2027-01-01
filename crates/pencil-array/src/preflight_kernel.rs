@@ -338,3 +338,32 @@ pub fn many_length_outcome(local_ok: bool, min: [u64; 2], max: [u64; 2]) -> Many
         ManyLengthOutcome::Proceed
     }
 }
+
+/// Number of `chunk_size`-word chunks covering `len` words (`0` when `len == 0` or `chunk_size == 0`).
+#[inline]
+pub fn word_chunk_count(len: usize, chunk_size: usize) -> usize {
+    if len == 0 || chunk_size == 0 {
+        0
+    } else {
+        (len - 1) / chunk_size + 1
+    }
+}
+
+/// Inclusive start and exclusive end of `chunk` in `len` words split into `chunk_size`-word groups.
+#[inline]
+pub fn word_chunk_bounds(len: usize, chunk_size: usize, chunk: usize) -> (usize, usize) {
+    let start = chunk * chunk_size;
+    let remaining = len - start;
+    let width = if remaining < chunk_size {
+        remaining
+    } else {
+        chunk_size
+    };
+    (start, start + width)
+}
+
+/// True when `minimum` and `maximum` hold the same words.
+#[inline]
+pub fn words_equal(minimum: &[u64], maximum: &[u64]) -> bool {
+    minimum == maximum
+}

@@ -138,7 +138,7 @@ def fails (a : Api) (fault : String) (c : Call) : Bool :=
 
 def faultNames (shape : WireShape) (a : Api) : List String :=
   let excluded := ["counts", "indices", "values", "maximum", "first", "duplicate",
-                   "partialsExchange", "header", "sumValues", "sumFlags"]
+                   "partialsExchange", "sumValues", "sumFlags"]
   let checks := ((trace shape a "none").map Call.phase).filter (fun f => !excluded.contains f)
   checks.eraseDups ++ match a with
     | .gather => ["divergence", "mixedFailure", "zst"]
@@ -177,7 +177,7 @@ theorem detects (shape : WireShape) (valid : shape.valid = true) (a : Api) (f : 
   simp only [faultNames, List.mem_append, List.mem_eraseDups, List.mem_filter, List.mem_map] at hf
   rcases hf with ⟨⟨c, hc, rfl⟩, hx⟩ | hx
   · have all : (trace shape a "none").any (fun c => !(["counts", "indices", "values", "maximum",
-        "first", "duplicate", "partialsExchange", "header", "sumValues", "sumFlags"].contains
+        "first", "duplicate", "partialsExchange", "sumValues", "sumFlags"].contains
         c.phase) && !(trace shape a c.phase).any (fails a c.phase)) = false := by
       cases a
       case sum =>
@@ -224,8 +224,8 @@ def mismatch : Bool := decide (∃ i, key (p.api i) ≠ key (p.api 0))
 theorem mismatch_eq : mismatch p = mixed p := by
   simp [mismatch, mixed, key_injective.eq_iff]
 
-def properOnly := ["signWords", "signChunk", "grid", "size", "extents", "length", "chunk", "tail",
-  "layout"]
+def properOnly := ["header", "signWords", "signChunk", "grid", "size", "extents", "length", "chunk",
+  "tail", "layout"]
 
 def allowedFault : Bool :=
   if p.fault = "none" then p.bad == ∅ else

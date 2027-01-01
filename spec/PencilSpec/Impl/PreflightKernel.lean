@@ -665,4 +665,40 @@ def many_length_outcome
     then ok ManyLengthOutcome.LengthMismatch
     else ok ManyLengthOutcome.Proceed
 
+/-- [preflight_kernel::word_chunk_count]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 344:0-350:1
+    Visibility: public -/
+def word_chunk_count
+  (len : Std.Usize) (chunk_size : Std.Usize) : Result Std.Usize := do
+  if len = 0#usize
+  then ok 0#usize
+  else
+    if chunk_size = 0#usize
+    then ok 0#usize
+    else let i ← len - 1#usize
+         let i1 ← i / chunk_size
+         i1 + 1#usize
+
+/-- [preflight_kernel::word_chunk_bounds]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 354:0-363:1
+    Visibility: public -/
+def word_chunk_bounds
+  (len : Std.Usize) (chunk_size : Std.Usize) (chunk : Std.Usize) :
+  Result (Std.Usize × Std.Usize)
+  := do
+  let start ← chunk * chunk_size
+  let remaining ← len - start
+  let width ← if remaining < chunk_size
+                then ok remaining
+                else ok chunk_size
+  let i ← start + width
+  ok (start, i)
+
+/-- [preflight_kernel::words_equal]:
+    Source: 'crates/pencil-array/src/preflight_kernel.rs', lines 367:0-369:1
+    Visibility: public -/
+def words_equal
+  (minimum : Slice Std.U64) (maximum : Slice Std.U64) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU64 minimum maximum
+
 end PencilSpec.Impl.PreflightKernel
