@@ -493,10 +493,12 @@ theorem pairedChunks_final (sem : MpiSemantics k) {n b : ℕ} (hn : 0 < n)
 in `agree_preflight_and_reservation` -> `agree_descriptor_and_bits`, each rank places
 `[indicator (!ok0 s), indicator (!ok1 s)]` ahead of the expanded tail chunk in
 `reduce_max_with_prefix` (`expand_for_max` -> `sem.allreduceMax` -> `paired_max_agrees`).
-Each reduced failure lane is `0` iff `flagPass univ_nonempty` holds for that flag, and when the
-descriptors agree `preflight_outcome` dispatches directly on `(flagPass ok0, flagPass ok1)`. -/
+Each reduced failure lane is `0` iff `flagPass univ_nonempty` holds for that flag, and
+`preflight_outcome` is guarded on `prefixOk && tailOk` (passing `0` lanes and returning
+`DescriptorMismatch` when either prefix or tail fails, matching `preflight.rs:258-267` and
+`point_to_point_transpose.rs:300-317`). -/
 theorem flagPass_final (sem : MpiSemantics k)
-    (ok0 ok1 : Fin k → Bool) (localOk : Bool) (r : Fin k)
+    (prefixOk : Bool) (ok0 ok1 : Fin k → Bool) (localOk : Bool) (r : Fin k)
     (tailPairs : Std.Usize) (htailLe : tailPairs.val ≤ 64)
     (tailValues tailPaired : Fin k → Slice Std.U64)
     (bitsSend : Fin k → Fin 2 → Std.U64)
@@ -522,8 +524,11 @@ theorem flagPass_final (sem : MpiSemantics k)
             flagPass (R := univ) univ_nonempty ok0 ∧
           decide ((tailWireReduced.val[1]!).val = 0) =
             flagPass (R := univ) univ_nonempty ok1 ∧
-          preflight_outcome true (tailWireReduced.val[0]!) (tailWireReduced.val[1]!) localOk =
-            ok (if !flagPass (R := univ) univ_nonempty ok0 then .PreflightFailed
+          preflight_outcome (prefixOk && tailOk)
+              (if prefixOk && tailOk then tailWireReduced.val[0]! else 0#u64)
+              (if prefixOk && tailOk then tailWireReduced.val[1]! else 0#u64) localOk =
+            ok (if !(prefixOk && tailOk) then .DescriptorMismatch
+                else if !flagPass (R := univ) univ_nonempty ok0 then .PreflightFailed
                 else if !flagPass (R := univ) univ_nonempty ok1 then
                   (if localOk then .PeerReservationFailed else .LocalReservationFailed)
                 else .Proceed) := by
@@ -551,15 +556,22 @@ theorem flagPass_final (sem : MpiSemantics k)
   refine ⟨_, by rw [hres, hokp hle htpLen], hfp0, hfp1, ?_⟩
   rw [preflight_outcome_spec]
   congr 1
-  rw [← hfp0, ← hfp1]
-  by_cases hb0 : (tailWireReduced.val[0]!).val = 0
-  · by_cases hb1 : (tailWireReduced.val[1]!).val = 0
-    · simp only [hb0, hb1, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-        ne_eq, not_true_eq_false]
-    · simp only [hb0, hb1, decide_true, decide_false, Bool.not_true, Bool.not_false,
-        Bool.false_eq_true, ↓reduceIte, ne_eq, not_true_eq_false, not_false_eq_true]
-  · simp only [hb0, decide_false, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
-      ne_eq, not_false_eq_true]
+  by_cases hdesc : prefixOk = true ∧
+      pairedMaxAgrees (List.map (fun x => x.val) tailPairedReduced.val) tailPairs.val
+  · simp only [hdesc.1, hdesc.2, decide_true, Bool.and_true, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte]
+    rw [← hfp0, ← hfp1]
+    by_cases hb0 : (tailWireReduced.val[0]!).val = 0
+    · by_cases hb1 : (tailWireReduced.val[1]!).val = 0
+      · simp only [hb0, hb1, decide_true, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+          ne_eq, not_true_eq_false]
+      · simp only [hb0, hb1, decide_true, decide_false, Bool.not_true, Bool.not_false,
+          Bool.false_eq_true, ↓reduceIte, ne_eq, not_true_eq_false, not_false_eq_true]
+    · simp only [hb0, decide_false, Bool.not_false, ↓reduceIte, ne_eq, not_false_eq_true]
+  · have hbf : (prefixOk && decide (pairedMaxAgrees (List.map (fun x => x.val) tailPairedReduced.val)
+        tailPairs.val)) = false := by
+      cases hp : prefixOk <;> simp_all
+    simp only [hbf, Bool.not_false, ↓reduceIte]
 
 /-! ## `TransposePreflight.pointToPointPreflight` (composed), `Preflight.p2pFlagPassOutcome`,
     and `TransposeExecution.agreement` -/

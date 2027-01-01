@@ -42,7 +42,8 @@ open PencilSpec.Impl.ArrayControlKernel
 open PencilSpec.Algorithm.Array.Preflight
 open PencilSpec.Algorithm.Array.LayoutPreflight
 open PencilSpec.Algorithm.Array.TransposePreflight
-open PencilSpec.Spec.Array.Transpose (TransposePreflightError)
+open PencilSpec.Spec.Array.Collectives (PreflightPreservesStateOnError)
+open PencilSpec.Spec.Array.Transpose (TransposePreflightError WorkspaceLengths)
 open PencilSpec.Algorithm.Array.RegionWalk.Distributed
 open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal
 open PencilSpec.Algorithm.Array.TransposeBuffer
@@ -63,6 +64,166 @@ open PencilSpec.Impl.Array.Transpose.ExchangeBuffers
 open PencilSpec.Impl.Array.Transpose.ExecutionSteps
 open PencilSpec.Impl.Array.Transpose.P2pPreflight
 open PencilSpec.Impl.Array.Transpose.P2pExchange
+
+/-! ## Workspace-capacity normalization (`CommonCall` vs `Setting.common`) and ordinary-path trace -/
+
+/-- Normalize workspace capacities to `0` while keeping `sendLen` and `recvLen`. `ensureWorkspace`,
+`prepareCommon`, and `cacheAfter` read only the initialized lengths, never capacities. -/
+def normalizeCommonWorkspace (c : Common) : Common :=
+  { c with workspace := ⟨c.workspace.sendLen, 0, c.workspace.recvLen, 0⟩ }
+
+lemma ensureWorkspace_normalize (req : ℕ × ℕ) (ws : WorkspaceLengths) :
+    ensureWorkspace req ⟨ws.sendLen, 0, ws.recvLen, 0⟩ = ensureWorkspace req ws := rfl
+
+lemma prepareFull_normalize (c : Common) :
+    prepareFull (normalizeCommonWorkspace c) = prepareFull c := by
+  unfold prepareFull normalizeCommonWorkspace
+  cases requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+  | none => rfl
+  | some req => rfl
+
+lemma prepareCommon_normalize (c : Common) :
+    prepareCommon (normalizeCommonWorkspace c) = prepareCommon c := by
+  unfold prepareCommon
+  by_cases hit : c.cached = some (c.batch, c.sourceLen, c.destinationLen)
+  · simp only [normalizeCommonWorkspace, hit, ↓reduceIte, ensureWorkspace_normalize]
+  · simp only [normalizeCommonWorkspace, hit, ↓reduceIte]
+    exact prepareFull_normalize c
+
+lemma cacheAfter_normalize (c : Common) :
+    cacheAfter (normalizeCommonWorkspace c) = cacheAfter c := by
+  unfold cacheAfter
+  by_cases hit : c.cached = some (c.batch, c.sourceLen, c.destinationLen)
+  · simp [normalizeCommonWorkspace, hit]
+  · simp only [normalizeCommonWorkspace, hit, ↓reduceIte]
+    cases hreq : requirements c.usizeMax c.countMax c.mode (c.peers.map (·.seg)) c.batch with
+    | none => rfl
+    | some req =>
+      dsimp only
+      rw [ensureWorkspace_normalize]
+      cases ensureWorkspace req c.workspace with
+      | error _ => rfl
+      | ok _ =>
+        dsimp only
+        have hpf := prepareFull_normalize c
+        unfold normalizeCommonWorkspace at hpf
+        rw [hpf]
+
+/-- Ordered protocol events on the ordinary point-to-point transpose path
+(`execute_views` / `execute_in_place`): Cartesian wire Allreduces (`begin_execute_agreement` +
+`agree_descriptor_and_bits`), pack (`pack_source`), rank-ordered receive posts via
+`receive_tail.split_at_mut`, rotated send posts (`from_self ++ before`), receive waits, send
+waits (draining sends before unpack because `after_receive` is a no-op on the ordinary wrapper),
+and finally unpack (plus `begin_in_place_write` / `commit` for in-place). -/
+inductive P2pEvent (parts : ℕ) where
+  | allreduceHeader (words : ℕ)
+  | allreducePrefixChunk (chunkIdx words : ℕ)
+  | allreduceTailBits (words : ℕ)
+  | pack (skipSelf : Bool) (sendLen : ℕ)
+  | postRecv (peer : Fin parts) (start stop : ℕ)
+  | postSend (peer : Fin parts) (start stop : ℕ)
+  | waitRecv (peer : Fin parts) (start stop : ℕ)
+  | waitSend (peer : Fin parts) (start stop : ℕ)
+  | beginWrite
+  | unpack (inPlace : Bool) (recvLen : ℕ)
+  | commit (dstIdx : ℕ)
+  deriving DecidableEq
+
+/-- Prefix-chunk Cartesian Allreduce events (`2 * 64 = 128` `u64` words each) for a descriptor
+of length `wordLen`. -/
+def prefixChunkEvents {parts : ℕ} (wordLen : ℕ) : List (P2pEvent parts) :=
+  (List.range (descriptorChunks wordLen)).map fun c => .allreducePrefixChunk c 128
+
+/-- Cartesian wire events after header agreement (`header` + prefix chunks + fused `tail+2bits`). -/
+def preflightWireEvents {parts : ℕ} (wordLen : ℕ) : List (P2pEvent parts) :=
+  [.allreduceHeader 10] ++ prefixChunkEvents wordLen ++
+    [.allreduceTailBits (2 + 2 * descriptorTailLen wordLen)]
+
+/-- Payload events on the ordinary views wrapper after agreement succeeds:
+`pack (skipSelf := true)` -> rank-ordered `postRecv` -> rotated `postSend` ->
+rank-ordered `waitRecv` -> rotated `waitSend` -> `unpack (inPlace := false)`. -/
+def ordinaryViewsPayloadEvents {parts : ℕ} (sendLen recvLen : ℕ)
+    (recvs sends : List (Fin parts × ℕ × ℕ)) : List (P2pEvent parts) :=
+  [.pack true sendLen] ++
+    recvs.map (fun p => .postRecv p.1 p.2.1 p.2.2) ++
+    sends.map (fun p => .postSend p.1 p.2.1 p.2.2) ++
+    recvs.map (fun p => .waitRecv p.1 p.2.1 p.2.2) ++
+    sends.map (fun p => .waitSend p.1 p.2.1 p.2.2) ++
+    [.unpack false recvLen]
+
+/-- Payload events on the ordinary in-place wrapper after agreement succeeds:
+`pack (skipSelf := false)` -> rank-ordered `postRecv` -> rotated `postSend` ->
+rank-ordered `waitRecv` -> rotated `waitSend` -> `beginWrite` -> `unpack (inPlace := true)` ->
+`commit dstIdx`. -/
+def ordinaryInPlacePayloadEvents {parts : ℕ} (sendLen recvLen dstIdx : ℕ)
+    (recvs sends : List (Fin parts × ℕ × ℕ)) : List (P2pEvent parts) :=
+  [.pack false sendLen] ++
+    recvs.map (fun p => .postRecv p.1 p.2.1 p.2.2) ++
+    sends.map (fun p => .postSend p.1 p.2.1 p.2.2) ++
+    recvs.map (fun p => .waitRecv p.1 p.2.1 p.2.2) ++
+    sends.map (fun p => .waitSend p.1 p.2.1 p.2.2) ++
+    [.beginWrite, .unpack true recvLen, .commit dstIdx]
+
+/-- Staged `prepare_common` helper: relates `CommonCall` to any `Common` (independent of
+workspace capacities via `normalizeCommonWorkspace`) and stages `check_peer_regions` strictly
+after `fill_exchange_counts` returns `Ok ()`, matching `transpose.rs:592-622`. -/
+private lemma prepare_common_staged (a : CommonCall) (hv : a.Valid) (c : Common)
+    (hcom : a.common = normalizeCommonWorkspace c) :
+    ∃ hit, cache_hit a.cached a.key = ok hit ∧
+      (hit = true → ∃ w,
+        ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
+        resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
+          some (prepareCommon c) ∧
+        a.cached.map keyModel = cacheAfter c) ∧
+      (hit = false →
+        ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
+        (∀ e, r1 = .Err e →
+          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+            some (prepareCommon c) ∧
+          a.cached.map keyModel = cacheAfter c) ∧
+        (∀ r', r1 = .Ok r' → a.allocates = false →
+          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
+            (.Err .PreparationFailed) = some (prepareCommon c) ∧
+          cacheAfter c = none) ∧
+        (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
+          ∃ r2,
+            fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
+              a.selfIndex sc sd rc rd = ok r2 ∧
+            (∀ e, r2.1 = .Err e →
+              resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                some (prepareCommon c) ∧
+              cacheAfter c = none) ∧
+            (r2.1 = .Ok () →
+              ∃ r3,
+                check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                  a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                  a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                (∀ e, r3 = .Err e →
+                  resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                    some (prepareCommon c) ∧
+                  cacheAfter c = none) ∧
+                (r3 = .Ok () →
+                  resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                    some (prepareCommon c) ∧
+                  some (keyModel a.key) = cacheAfter c)))) := by
+  have hp : prepareCommon a.common = prepareCommon c := by
+    rw [hcom, prepareCommon_normalize]
+  have hc : cacheAfter a.common = cacheAfter c := by
+    rw [hcom, cacheAfter_normalize]
+  obtain ⟨hit, hhit, htrue, hfalse⟩ := prepare_common_spec a hv
+  rw [hp, hc] at htrue hfalse
+  refine ⟨hit, hhit, htrue, fun hf => ?_⟩
+  obtain ⟨r1, hr1, he1, ha0, ha1⟩ := hfalse hf
+  refine ⟨r1, hr1, he1, ha0, fun r' hr' ha sc sd rc rd hrc => ?_⟩
+  obtain ⟨r2, r3, h2, h3, hres, hkey⟩ := ha1 r' hr' ha sc sd rc rd hrc
+  refine ⟨r2, h2, fun e he2 => ?_, fun hok2 => ?_⟩
+  · rw [he2] at hres hkey
+    simpa [fullTail] using And.intro hres hkey.symm
+  · refine ⟨r3, h3, fun e he3 => ?_, fun hok3 => ?_⟩
+    · rw [hok2, he3] at hres hkey
+      simpa [fullTail] using And.intro hres hkey.symm
+    · rw [hok2, hok3] at hres hkey
+      simpa [fullTail] using And.intro hres hkey
 
 /-! ## Helper lemmas for `Setting.reaches` and `Setting.cached` -/
 
@@ -244,7 +405,7 @@ theorem setting_agreed_views_final {N M k : ℕ} [NeZero k] {α : Type}
               resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
                 some (T.check r (before r)) ∧
               T.cached calls before r = (before r).cache) ∧
-            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
               ∃ hit, cache_hit a.cached a.key = ok hit ∧
                 (hit = true → ∃ w,
                   ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -262,15 +423,26 @@ theorem setting_agreed_views_final {N M k : ℕ} [NeZero k] {α : Type}
                       (.Err .PreparationFailed) = some (T.check r (before r)) ∧
                     T.cached calls before r = none) ∧
                   (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                    ∃ r2 r3,
+                    ∃ r2,
                       fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                         a.selfIndex sc sd rc rd = ok r2 ∧
-                      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                      resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                        (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)) ∧
-                      (fullTail a.key r' r2.1 r3).2.map keyModel = T.cached calls before r)))) ∧
+                      (∀ e, r2.1 = .Err e →
+                        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                          some (T.check r (before r)) ∧
+                        T.cached calls before r = none) ∧
+                      (r2.1 = .Ok () →
+                        ∃ r3,
+                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                          (∀ e, r3 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r)) ∧
+                            T.cached calls before r = none) ∧
+                          (r3 = .Ok () →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                              some (T.check r (before r)) ∧
+                            some (keyModel a.key) = T.cached calls before r)))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -341,8 +513,15 @@ theorem setting_agreed_views_final {N M k : ℕ} [NeZero k] {α : Type}
         sourceExtra destinationExtra hs hd hse hde g hg
     obtain ⟨hcFalse, hcTrue⟩ := cached_of_header_ok T calls before r hok
     refine ⟨g, hg, fun e he => ⟨herr e he (before r), hcFalse (hreachErr e he)⟩, fun hgok a hv hcom => ?_⟩
-    rw [hcTrue (hreachOk hgok)]
-    exact hgood hgok (before r) a hv hcom
+    have hreach := hreachOk hgok
+    rw [hcTrue hreach]
+    have hchkEq : T.check r (before r) = prepareCommon (T.common r (before r)) := by
+      simp only [Setting.reaches, hinPlace, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true,
+        beq_iff_eq] at hreach
+      obtain ⟨⟨h1, h2⟩, h3⟩ := hreach
+      simp [Setting.check, hinPlace, prepareViews, h1, h2, h3]
+    rw [hchkEq]
+    exact prepare_common_staged a hv (T.common r (before r)) hcom
   · intro chunkValues chunkPaired tailPairs tailValues tailPaired bitsSend
       htailPairs hcvLen hcvEq hcpLen htvLen htvEq htpLen hb0 hb1
     obtain ⟨resFailed, chunkSent, tailSent, hres, hcs, hts, hcont⟩ :=
@@ -394,7 +573,7 @@ theorem setting_agreed_in_place_final {N M k : ℕ} [NeZero k] {α : Type}
                   some (T.check r (before r)) ∧
                 T.cached calls before r = (before r).cache) ∧
               (g = .Ok () → (T.locals r).registered = true ∧
-                ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+                ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -412,15 +591,26 @@ theorem setting_agreed_in_place_final {N M k : ℕ} [NeZero k] {α : Type}
                           (.Err .PreparationFailed) = some (T.check r (before r)) ∧
                         T.cached calls before r = none) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                        ∃ r2 r3,
+                        ∃ r2,
                           fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                             a.selfIndex sc sd rc rd = ok r2 ∧
-                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                            (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)) ∧
-                          (fullTail a.key r' r2.1 r3).2.map keyModel = T.cached calls before r))))) ∧
+                          (∀ e, r2.1 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r)) ∧
+                            T.cached calls before r = none) ∧
+                          (r2.1 = .Ok () →
+                            ∃ r3,
+                              check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                                a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                                a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                              (∀ e, r3 = .Err e →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                                  some (T.check r (before r)) ∧
+                                T.cached calls before r = none) ∧
+                              (r3 = .Ok () →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                                  some (T.check r (before r)) ∧
+                                some (keyModel a.key) = T.cached calls before r))))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -495,10 +685,16 @@ theorem setting_agreed_in_place_final {N M k : ℕ} [NeZero k] {α : Type}
     · obtain ⟨g, hg, hgErr, hgOk⟩ := hactOk i hi
       refine ⟨g, hg, fun e he => ⟨hgErr e he (before r) hact.symm, hcFalse ((hreachOk i hi g hg).1 e he)⟩,
         fun hgok => ?_⟩
-      obtain ⟨hreg, hrest⟩ := hgOk hgok
+      obtain ⟨hreg, _⟩ := hgOk hgok
       refine ⟨hreg, fun a hv hcom => ?_⟩
-      rw [hcTrue ((hreachOk i hi g hg).2 hgok)]
-      exact hrest (before r) a hv hact.symm hcom
+      have hreach := (hreachOk i hi g hg).2 hgok
+      rw [hcTrue hreach]
+      have hchkEq : T.check r (before r) = prepareCommon (T.common r (before r)) := by
+        simp only [Setting.reaches, hinPlace, ↓reduceIte, Bool.and_eq_true, beq_iff_eq] at hreach
+        obtain ⟨hactEq', hregEq'⟩ := hreach
+        simp [Setting.check, hinPlace, prepareInPlace, hactEq', hregEq']
+      rw [hchkEq]
+      exact prepare_common_staged a hv (T.common r (before r)) hcom
   · intro chunkValues chunkPaired tailPairs tailValues tailPaired bitsSend
       htailPairs hcvLen hcvEq hcpLen htvLen htvEq htpLen hb0 hb1
     obtain ⟨resFailed, chunkSent, tailSent, hres, hcs, hts, hcont⟩ :=
@@ -588,6 +784,11 @@ private lemma setting_pack_to_exchange_bridge {n M k : ℕ} {α : Type} {inst : 
         ok (.Ok (some sl)) →
       ∀ off < sl.segment_end.val - sl.segment_start.val,
         (sendSlices j p)[off]? = (sendBufSeq j (Fin.last (T.source.parts T.axis)))[sl.segment_start.val + off]?)
+    (hrecvBeforeIn : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+      recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+        some ((before r).data.receive i.val))
+    (hrecvBeforeOut : ∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+      x < recvBefore.length → recvBefore[x]? = some ((before r).data.receive x))
     (hsliceRecv : ∀ (j : Fin (T.source.parts T.axis)) (sl : PeerTransferSlice),
       peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false none
         (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) extra_count = ok (.Ok (some sl)) →
@@ -607,9 +808,12 @@ private lemma setting_pack_to_exchange_bridge {n M k : ℕ} {α : Type} {inst : 
     (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
       (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
         some (dExch.send i.val)) ∧
+    (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+      x < (sendBufSeq selfIdx 0).length →
+      (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[x]? = some (dExch.send x)) ∧
+    (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+      (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[x]? = (sendBufSeq selfIdx 0)[x]?) ∧
     (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
-      ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
-        (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
       recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
         some (dExch.receive i.val)) ∧
     (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
@@ -617,6 +821,8 @@ private lemma setting_pack_to_exchange_bridge {n M k : ℕ} {α : Type} {inst : 
         (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
       recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
         recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) ∧
+    (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+      x < recvBefore.length → recvAfter[x]? = some (dExch.receive x)) ∧
     (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
       recvAfter[x]? = recvBefore[x]?) := by
   intro selfIdx dExch
@@ -758,35 +964,48 @@ private lemma setting_pack_to_exchange_bridge {n M k : ℕ} {α : Type} {inst : 
   obtain ⟨hrecvPeer, hrecvSelf, hrecvTail⟩ :=
     hbridge (fun j => sendBufSeq j (Fin.last (T.source.parts T.axis))) sendSlices recvBefore recvAfter
       hpackNonSelf hsliceSend hsliceRecv hrecvPres
-  refine ⟨?_, ?_, ?_, ?_⟩
-  · have hselfAux : ∀ (c0 : Fin M → ℕ), c0 = T.coords r →
-        (∀ i : Fin (sendLen T.source T.destination T.axis c0 T.extra),
-          (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[(wireSendEquiv T.source T.destination T.axis w c0 T.extra i).val]? =
-            some ((T.pack before (T.rankAt c0) (before (T.rankAt c0)).data).send i.val)) →
+  have hpackTailSelf :
+      (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+        x < (sendBufSeq selfIdx 0).length →
+        (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[x]? = some (dExch.send x)) ∧
+      (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+        (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[x]? = (sendBufSeq selfIdx 0)[x]?) := by
+    have hsend0Self :
         ∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
-          (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
-            some (dExch.send i.val) := by
-      rintro _ rfl hall i
-      simpa [dExch, Setting.exchange, T.own r] using hall i
-    exact hselfAux (Function.update (T.coords r) T.axis selfIdx.val) hcr (hpackAll selfIdx)
-  · have hpeerAux : ∀ (e1 e2 : ℕ) (he : e1 = e2),
-        (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) e1),
-          ((PeerSlot.peerEquiv (T.source.parts T.axis) e1
-            (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
-          recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) e1 i).val]? =
-            some (exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) e1
-              (T.sources before) i)) →
-        ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) e2),
-          ((PeerSlot.peerEquiv (T.source.parts T.axis) e2
-            (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
-          recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) e2 i).val]? =
-            some (exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) e2
-              (T.sources before) i) := by
-      rintro e1 _ rfl h; exact h
-    intro i hne
-    rw [hpeerAux extra_count.val T.extra hex hrecvPeer i hne,
-      T.exchange_receive_peer before r _ i.val i.isLt hne]
-  · have hselfRecvAux : ∀ (e1 e2 : ℕ) (he : e1 = e2),
+          (sendBufSeq selfIdx 0)[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+            some ((before r).data.send i.val) := by
+      have haux : ∀ (c0 : Fin M → ℕ), c0 = T.coords r →
+          (∀ i : Fin (sendLen T.source T.destination T.axis c0 T.extra),
+            (sendBufSeq selfIdx 0)[(wireSendEquiv T.source T.destination T.axis w c0 T.extra i).val]? =
+              some ((before (T.rankAt c0)).data.send i.val)) →
+          ∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
+            (sendBufSeq selfIdx 0)[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+              some ((before r).data.send i.val) := by
+        rintro _ rfl h i; simpa [T.own r] using h i
+      exact haux (Function.update (T.coords r) T.axis selfIdx.val) hcr (hsendBuf0 selfIdx).1
+    have hsp := (setting_pack_final (inst := inst) T r w before (before r).data (selfCoord selfIdx)
+      (peers selfIdx) extra_count (src_local_len selfIdx) hex
+      (by simpa [hcr] using hsrcLoc selfIdx)
+      (fun p => by
+        obtain ⟨h1, h2, _, _, h3⟩ := hpeers selfIdx p
+        rw [hcr] at h1 h2
+        exact ⟨h1, h2, by simpa [selfIdx] using h3⟩)
+      (by simpa [hcr] using hsendFit selfIdx)
+      (by simpa [hcr] using hsrcFit selfIdx)).2
+      (srcBuf selfIdx) (sendBufSeq selfIdx)
+      (by simpa [hcr] using hsrcBufLen selfIdx)
+      (by simpa [hcr] using hsrcBufVal selfIdx)
+      hsend0Self
+      (by simpa [hcr, T.own r] using (hsendBuf0 selfIdx).2)
+      (by simpa [hcr] using hsendBufLen selfIdx)
+      (by simpa [hcr] using hpackSteps selfIdx)
+    exact ⟨fun x hx hlt => by simpa [dExch, Setting.exchange] using hsp.2.1 x hx hlt, hsp.2.2.1⟩
+  have hselfRecv : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+      ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+        (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
+      recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+        recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? := by
+    have hselfRecvAux : ∀ (e1 e2 : ℕ) (he : e1 = e2),
         (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) e1),
           ((PeerSlot.peerEquiv (T.source.parts T.axis) e1
             (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
@@ -799,8 +1018,43 @@ private lemma setting_pack_to_exchange_bridge {n M k : ℕ} {α : Type} {inst : 
             recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) e2 i).val]? := by
       rintro e1 _ rfl h; exact h
     exact hselfRecvAux extra_count.val T.extra hex hrecvSelf
-  · intro x hx
-    exact hrecvTail x (by rw [hex]; exact hx)
+  have hrecvTail' : ∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+      recvAfter[x]? = recvBefore[x]? := fun x hx => hrecvTail x (by rw [hex]; exact hx)
+  refine ⟨?_, hpackTailSelf.1, hpackTailSelf.2, ?_, hselfRecv, ?_, hrecvTail'⟩
+  · have hselfAux : ∀ (c0 : Fin M → ℕ), c0 = T.coords r →
+        (∀ i : Fin (sendLen T.source T.destination T.axis c0 T.extra),
+          (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[(wireSendEquiv T.source T.destination T.axis w c0 T.extra i).val]? =
+            some ((T.pack before (T.rankAt c0) (before (T.rankAt c0)).data).send i.val)) →
+        ∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
+          (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis)))[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+            some (dExch.send i.val) := by
+      rintro _ rfl hall i
+      simpa [dExch, Setting.exchange, T.own r] using hall i
+    exact hselfAux (Function.update (T.coords r) T.axis selfIdx.val) hcr (hpackAll selfIdx)
+  · intro i
+    by_cases hself : ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+        (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis
+    · rw [hselfRecv i hself, hrecvBeforeIn i, T.exchange_receive_self before r _ i.val i.isLt hself]
+      rfl
+    · have hpeerAux : ∀ (e1 e2 : ℕ) (he : e1 = e2),
+          (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) e1),
+            ((PeerSlot.peerEquiv (T.source.parts T.axis) e1
+              (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
+            recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) e1 i).val]? =
+              some (exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) e1
+                (T.sources before) i)) →
+          ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) e2),
+            ((PeerSlot.peerEquiv (T.source.parts T.axis) e2
+              (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
+            recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) e2 i).val]? =
+              some (exchangedBuffer T.source T.destination T.axis (T.coords r) (T.onGrid r) e2
+                (T.sources before) i) := by
+        rintro e1 _ rfl h; exact h
+      rw [hpeerAux extra_count.val T.extra hex hrecvPeer i hself,
+        T.exchange_receive_peer before r _ i.val i.isLt hself]
+  · intro x hx hlt
+    rw [hrecvTail' x hx, hrecvBeforeOut x hx hlt]
+    simp [dExch, Setting.exchange, Setting.pack, not_lt.mpr hx]
 
 /-! ## `TransposeExecution.Setting.program` (`execute_views` and `execute_in_place`) -/
 
@@ -838,8 +1092,12 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header)))) ∧
       (¬ headersEqual (fun s => (calls s).header) →
-        (T.program calls before r).run (before r) =
-          (.error .collectiveDescriptorMismatch, before r)) ∧
+        ∃ trace : List (P2pEvent (T.source.parts T.axis)),
+          trace = [.allreduceHeader 10] ∧
+          (T.program calls before r).run (before r) =
+            (.error .collectiveDescriptorMismatch, before r) ∧
+          PreflightPreservesStateOnError (T.agreed calls before)
+            (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
       (headersEqual (fun s => (calls s).header) →
         (∀ (sourceMatches destinationMatches : Bool) (sourceExtra destinationExtra : Slice Std.Usize),
           sourceMatches = decide ((T.locals r).views.1 = (T.locals r).planSource) →
@@ -851,7 +1109,7 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
               resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
                 some (T.check r (before r)) ∧
               T.cached calls before r = (before r).cache) ∧
-            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
               ∃ hit, cache_hit a.cached a.key = ok hit ∧
                 (hit = true → ∃ w,
                   ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -869,15 +1127,26 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                       (.Err .PreparationFailed) = some (T.check r (before r)) ∧
                     T.cached calls before r = none) ∧
                   (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                    ∃ r2 r3,
+                    ∃ r2,
                       fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                         a.selfIndex sc sd rc rd = ok r2 ∧
-                      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                      resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                        (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)) ∧
-                      (fullTail a.key r' r2.1 r3).2.map keyModel = T.cached calls before r)))) ∧
+                      (∀ e, r2.1 = .Err e →
+                        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                          some (T.check r (before r)) ∧
+                        T.cached calls before r = none) ∧
+                      (r2.1 = .Ok () →
+                        ∃ r3,
+                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                          (∀ e, r3 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r)) ∧
+                            T.cached calls before r = none) ∧
+                          (r3 = .Ok () →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                              some (T.check r (before r)) ∧
+                            some (keyModel a.key) = T.cached calls before r)))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -934,8 +1203,12 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                   .preparationFailed out (T.check r (before r)) =
                   T.agreed calls before r) ∧
         (∀ e, T.agreed calls before r = .error e →
-          (T.program calls before r).run (before r) =
-            (.error e, ⟨(before r).data, T.cached calls before r⟩)) ∧
+          ∃ trace : List (P2pEvent (T.source.parts T.axis)),
+            trace = preflightWireEvents (calls r).words.length ∧
+            (T.program calls before r).run (before r) =
+              (.error e, ⟨(before r).data, T.cached calls before r⟩) ∧
+            PreflightPreservesStateOnError (T.agreed calls before)
+              (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
         (∀ v, T.agreed calls before r = .ok v →
           (T.program calls before r).run (before r) =
             (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r (before r).data))),
@@ -1036,6 +1309,11 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                   (sendSlices j p)[off]? =
                     (sendBufSeq j (Fin.last (T.source.parts T.axis)))[sl.segment_start.val + off]?) →
               recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ recvAfter.length →
+              (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  some ((before r).data.receive i.val)) →
+              (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                x < recvBefore.length → recvBefore[x]? = some ((before r).data.receive x)) →
               (∀ (j : Fin (T.source.parts T.axis)) (sl : PeerTransferSlice),
                 peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false none
                   (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) extra_count =
@@ -1202,20 +1480,79 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                                 pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                                 peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                               ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+              (∃ trace : List (P2pEvent (T.source.parts T.axis)),
+                trace = preflightWireEvents (calls r).words.length ++
+                  ordinaryViewsPayloadEvents
+                  (sendLen T.source T.destination T.axis (T.coords r) T.extra)
+                  (recvLen T.source T.destination T.axis (T.coords r) T.extra)
+                  (orderedRecvPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                    (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count)
+                  (orderedSendPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                    (T.coords r T.axis) (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count) ∧
+                (∀ j : Fin (T.source.parts T.axis),
+                  recvTailCursor (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                    (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count j.val =
+                    recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra) ∧
+                recvTailCursor (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                  (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count (T.source.parts T.axis) =
+                  recvLen T.source T.destination T.axis (T.coords r) T.extra ∧
+                orderedRecvPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                  (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count =
+                  ((List.finRange (T.source.parts T.axis)).filterMap fun j =>
+                    if j.val ≠ T.coords r T.axis ∧
+                        recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+                      some (j, recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                               recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                                 recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+                    else none) ∧
+                orderedSendPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                  (T.coords r T.axis) (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count =
+                  ((rotatedPeerOrder (T.source.parts T.axis) (T.coords r T.axis)).filterMap fun j =>
+                    if j.val ≠ T.coords r T.axis ∧
+                        sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+                      some (j, sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                               sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                                 sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+                    else none)) ∧
               (∀ slot < dstBefore.length,
                 (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
                   some (((T.program calls before r).run (before r)).2.data.storage slot)) ∧
               (∀ slot, (T.destination.layout (T.coords r)).localLen * T.extra ≤ slot →
-                (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = dstBefore[slot]?))) := by
+                (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = dstBefore[slot]?) ∧
+              (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
+                (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[
+                  (wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  some (((T.program calls before r).run (before r)).2.data.send i.val)) ∧
+              (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                x < (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0).length →
+                (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                  some (((T.program calls before r).run (before r)).2.data.send x)) ∧
+              (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0)[x]?) ∧
+              (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  some (((T.program calls before r).run (before r)).2.data.receive i.val)) ∧
+              (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+                  (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
+                recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) ∧
+              (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                x < recvBefore.length → recvAfter[x]? = some (((T.program calls before r).run (before r)).2.data.receive x)) ∧
+              (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                recvAfter[x]? = recvBefore[x]?))) := by
   obtain ⟨headerSent, hheadExp, hheadRed, hheadBad, hheadOk⟩ :=
     setting_agreed_views_final sem T hmode hinPlace calls before r
       headerValues headerPaired hheadLen hheadEq hheadPLen
   refine ⟨headerSent, hheadExp, hheadRed, fun hbad => ?_, fun hok => ?_⟩
   · have hrun := T.run_error calls before r (hheadBad hbad).1
     unfold Setting.run at hrun
-    rw [hrun, (hheadBad hbad).2]
+    exact ⟨[.allreduceHeader 10], rfl, by rw [hrun, (hheadBad hbad).2],
+      T.run_preserves_on_error calls before⟩
   · refine ⟨(hheadOk hok).1, (hheadOk hok).2, fun e herr => ?_, fun v hv => ?_⟩
-    · exact T.run_error calls before r herr
+    · exact ⟨preflightWireEvents (calls r).words.length, rfl,
+        T.run_error calls before r herr, T.run_preserves_on_error calls before⟩
     · have hrun : (T.program calls before r).run (before r) =
           (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r (before r).data))),
             T.cached calls before r⟩) := T.run_ok calls before r hv
@@ -1224,16 +1561,29 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
       intro subSem w extra_count dst_local_len src_local_len self_ranges peers selfCoord
         hex hfibre hstarts hends hszFit hsrcLoc hdstLoc hpeers hsendFit hsrcFit hdstFit hrecvFit
         srcBuf sendBufSeq sendSlices recvBefore recvAfter dstBefore dstAfterSelf dstBuf
-        hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen hpackSteps hsliceSend hrecvLen hsliceRecv
-        hrecvPres hdst0 hdstBeforeLen hdstBeforeVal hdstBufLen hselfZero hselfStep hunpackSteps
+        hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen hpackSteps hsliceSend hrecvLen
+        hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres hdst0 hdstBeforeLen hdstBeforeVal
+        hdstBufLen hselfZero hselfStep hunpackSteps
       set selfIdx : Fin (T.source.parts T.axis) := ⟨T.coords r T.axis, T.onGrid r⟩
       have hcr : Function.update (T.coords r) T.axis selfIdx.val = T.coords r :=
         Function.update_eq_self T.axis (T.coords r)
-      obtain ⟨_, hrecvExch, _, _⟩ :=
+      have hpeersSelf : ∀ j : Fin (T.source.parts T.axis),
+          (peers selfIdx j).send_len.val = sendSize T.source T.destination T.axis (T.coords r) j.val ∧
+          (peers selfIdx j).send_displacement.val = sendDisp T.source T.destination T.axis (T.coords r) j.val ∧
+          (peers selfIdx j).receive_len.val = recvSize T.source T.destination T.axis (T.coords r) j.val ∧
+          (peers selfIdx j).receive_displacement.val = recvDisp T.source T.destination T.axis (T.coords r) j.val ∧
+          ((peers selfIdx j).coordinate = selfCoord selfIdx ↔ j.val = T.coords r T.axis) := by
+        intro j
+        obtain ⟨h1, h2, h3, h4, h5⟩ := hpeers selfIdx j
+        rw [hcr] at h1 h2 h3 h4
+        exact ⟨h1, h2, h3, h4, by simpa [selfIdx] using h5⟩
+      obtain ⟨hsendActive, hsendTailVal, hsendTailFrame, hrecvAll, hrecvSelfFrame,
+          hrecvTailVal, hrecvTailFrame⟩ :=
         setting_pack_to_exchange_bridge (inst := inst) T before r subSem w extra_count
           src_local_len peers selfCoord hex hfibre hsrcLoc hpeers hsendFit hsrcFit hrecvFit
           srcBuf sendBufSeq sendSlices recvBefore recvAfter hsrcBufLen hsrcBufVal hsendBuf0
-          hsendBufLen (by simpa [hinPlace] using hpackSteps) hsliceSend hsliceRecv hrecvPres
+          hsendBufLen (by simpa [hinPlace] using hpackSteps) hsliceSend
+          hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres
       set dExch := T.exchange before r (T.pack before r (before r).data)
       have hsrcSelf : ∀ i < (T.source.layout (T.coords r)).localLen * T.extra,
           (srcBuf selfIdx)[i]? = some (dExch.source i) := by
@@ -1242,21 +1592,62 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
         rw [hcr] at h1
         simpa [dExch, Setting.exchange, Setting.pack, Setting.sources, T.own r,
           Setting.input, hinPlace] using h1
+      have hrecvPeer : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+          ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+            (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
+          recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+            some (dExch.receive i.val) := fun i _ => hrecvAll i
       have hunp := (setting_unpack_views_final (inst := inst) T r dExch hinPlace w extra_count
         (src_local_len selfIdx) dst_local_len self_ranges (selfCoord selfIdx) (peers selfIdx)
         hex hstarts hends hszFit (by simpa [hcr] using hsrcLoc selfIdx) hdstLoc
         (fun j => by
-          obtain ⟨_, _, hrl, hrd, hsc⟩ := hpeers selfIdx j
-          rw [hcr] at hrl hrd
-          exact ⟨hrl, hrd, by simpa [selfIdx] using hsc⟩)
+          obtain ⟨_, _, hrl, hrd, hsc⟩ := hpeersSelf j
+          exact ⟨hrl, hrd, hsc⟩)
         (by simpa [hcr] using hsrcFit selfIdx) hdstFit hrecvFit).2.2.2.2.2.2
         (srcBuf selfIdx) recvAfter dstBefore dstAfterSelf dstBuf hdst0
-        (by simpa [hcr] using hsrcBufLen selfIdx) hsrcSelf hrecvLen hrecvExch
+        (by simpa [hcr] using hsrcBufLen selfIdx) hsrcSelf hrecvLen hrecvPeer
         hdstBeforeLen (by simpa [dExch, Setting.exchange, Setting.pack] using hdstBeforeVal)
         hdstBufLen hselfZero hselfStep hunpackSteps
-      refine ⟨fun slot hlen => ?_, hunp.2⟩
-      rw [hrun]
-      simpa [Setting.commit, dExch] using hunp.1 slot hlen
+      have hcur : ∀ k ≤ T.source.parts T.axis,
+          recvTailCursor (peers selfIdx) (selfCoord selfIdx) extra_count k =
+            PeerSlot.disp (recvSize T.source T.destination T.axis (T.coords r)) k * T.extra := by
+        intro k hk
+        simpa [hex] using recvTailCursor_eq T.source T.destination T.axis (T.coords r) extra_count
+          (peers selfIdx) (selfCoord selfIdx) hpeersSelf
+          (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit) k hk
+      have hrecvOrd : orderedRecvPosts (peers selfIdx) (selfCoord selfIdx) extra_count =
+          ((List.finRange (T.source.parts T.axis)).filterMap fun j =>
+            if j.val ≠ T.coords r T.axis ∧
+                recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+              some (j, recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                       recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                         recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+            else none) := by
+        simpa [hex] using orderedRecvPosts_eq_coord T.source T.destination T.axis (T.coords r)
+          extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
+          (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit)
+      have hsendOrd : orderedSendPosts (peers selfIdx) (T.coords r T.axis) (selfCoord selfIdx) extra_count =
+          ((rotatedPeerOrder (T.source.parts T.axis) (T.coords r T.axis)).filterMap fun j =>
+            if j.val ≠ T.coords r T.axis ∧
+                sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+              some (j, sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                       sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                         sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+            else none) := by
+        simpa [hex] using orderedSendPosts_eq_coord T.source T.destination T.axis (T.coords r)
+          (T.coords r T.axis) extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
+          (by rw [hex, ← hcr]; exact hsendFit selfIdx)
+      refine ⟨⟨_, rfl, fun j => hcur j.val (Nat.le_of_lt j.isLt),
+          hcur (T.source.parts T.axis) (Nat.le_refl _), hrecvOrd, hsendOrd⟩,
+        fun slot hlen => by rw [hrun]; simpa [Setting.commit, dExch] using hunp.1 slot hlen,
+        hunp.2,
+        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendActive i,
+        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendTailVal x hx hlt,
+        hsendTailFrame,
+        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvAll i,
+        hrecvSelfFrame,
+        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvTailVal x hx hlt,
+        hrecvTailFrame⟩
 
 /-- **`TransposeExecution.Setting.program`** (`PointToPointTransposePlan::execute_in_place`,
 observation `trace`): full staged monadic trace of `(T.program calls before r).run (before r)`
@@ -1279,8 +1670,12 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header)))) ∧
       (¬ headersEqual (fun s => (calls s).header) →
-        (T.program calls before r).run (before r) =
-          (.error .collectiveDescriptorMismatch, before r)) ∧
+        ∃ trace : List (P2pEvent (T.source.parts T.axis)),
+          trace = [.allreduceHeader 10] ∧
+          (T.program calls before r).run (before r) =
+            (.error .collectiveDescriptorMismatch, before r) ∧
+          PreflightPreservesStateOnError (T.agreed calls before)
+            (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
       (headersEqual (fun s => (calls s).header) →
         (∀ (state : LayoutState) (count : Std.Usize) (sourceMatches : Bool),
           (∀ i, state = .Valid i → i.val < count.val) →
@@ -1296,7 +1691,7 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                   some (T.check r (before r)) ∧
                 T.cached calls before r = (before r).cache) ∧
               (g = .Ok () → (T.locals r).registered = true ∧
-                ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+                ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -1314,15 +1709,26 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                           (.Err .PreparationFailed) = some (T.check r (before r)) ∧
                         T.cached calls before r = none) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                        ∃ r2 r3,
+                        ∃ r2,
                           fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                             a.selfIndex sc sd rc rd = ok r2 ∧
-                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                            (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)) ∧
-                          (fullTail a.key r' r2.1 r3).2.map keyModel = T.cached calls before r))))) ∧
+                          (∀ e, r2.1 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r)) ∧
+                            T.cached calls before r = none) ∧
+                          (r2.1 = .Ok () →
+                            ∃ r3,
+                              check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                                a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                                a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                              (∀ e, r3 = .Err e →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                                  some (T.check r (before r)) ∧
+                                T.cached calls before r = none) ∧
+                              (r3 = .Ok () →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                                  some (T.check r (before r)) ∧
+                                some (keyModel a.key) = T.cached calls before r))))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -1379,8 +1785,12 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                   .preparationFailed out (T.check r (before r)) =
                   T.agreed calls before r) ∧
         (∀ e, T.agreed calls before r = .error e →
-          (T.program calls before r).run (before r) =
-            (.error e, ⟨(before r).data, T.cached calls before r⟩)) ∧
+          ∃ trace : List (P2pEvent (T.source.parts T.axis)),
+            trace = preflightWireEvents (calls r).words.length ∧
+            (T.program calls before r).run (before r) =
+              (.error e, ⟨(before r).data, T.cached calls before r⟩) ∧
+            PreflightPreservesStateOnError (T.agreed calls before)
+              (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
         (∀ v, T.agreed calls before r = .ok v →
           (T.program calls before r).run (before r) =
             (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r (before r).data))),
@@ -1485,6 +1895,11 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                     (sendSlices j p)[off]? =
                       (sendBufSeq j (Fin.last (T.source.parts T.axis)))[sl.segment_start.val + off]?) →
                 recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ recvAfter.length →
+                (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                  recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    some ((before r).data.receive i.val)) →
+                (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  x < recvBefore.length → recvBefore[x]? = some ((before r).data.receive x)) →
                 (∀ (j : Fin (T.source.parts T.axis)) (sl : PeerTransferSlice),
                   peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false none
                     (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) extra_count =
@@ -1581,20 +1996,80 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                                   pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                                   peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                                 ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+                (∃ trace : List (P2pEvent (T.source.parts T.axis)),
+                  trace = preflightWireEvents (calls r).words.length ++
+                    ordinaryInPlacePayloadEvents
+                    (sendLen T.source T.destination T.axis (T.coords r) T.extra)
+                    (recvLen T.source T.destination T.axis (T.coords r) T.extra)
+                    (T.locals r).planDestination
+                    (orderedRecvPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                      (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count)
+                    (orderedSendPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                      (T.coords r T.axis) (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count) ∧
+                  (∀ j : Fin (T.source.parts T.axis),
+                    recvTailCursor (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                      (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count j.val =
+                      recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra) ∧
+                  recvTailCursor (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                    (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count (T.source.parts T.axis) =
+                    recvLen T.source T.destination T.axis (T.coords r) T.extra ∧
+                  orderedRecvPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                    (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count =
+                    ((List.finRange (T.source.parts T.axis)).filterMap fun j =>
+                      if j.val ≠ T.coords r T.axis ∧
+                          recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+                        some (j, recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                                 recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                                   recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+                      else none) ∧
+                  orderedSendPosts (peers ⟨T.coords r T.axis, T.onGrid r⟩)
+                    (T.coords r T.axis) (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩) extra_count =
+                    ((rotatedPeerOrder (T.source.parts T.axis) (T.coords r T.axis)).filterMap fun j =>
+                      if j.val ≠ T.coords r T.axis ∧
+                          sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+                        some (j, sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                                 sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                                   sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+                      else none)) ∧
                 (∀ slot < (dstBuf 0).length,
                   (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
                     some (((T.program calls before r).run (before r)).2.data.storage slot)) ∧
                 (∀ slot, (T.destination.layout (T.coords r)).localLen * T.extra ≤ slot →
-                  (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = (dstBuf 0)[slot]?))) := by
+                  (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = (dstBuf 0)[slot]?) ∧
+                (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[
+                    (wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    some (((T.program calls before r).run (before r)).2.data.send i.val)) ∧
+                (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  x < (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0).length →
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                    some (((T.program calls before r).run (before r)).2.data.send x)) ∧
+                (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                    (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0)[x]?) ∧
+                (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                  recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    some (((T.program calls before r).run (before r)).2.data.receive i.val)) ∧
+                (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                  ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+                    (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
+                  recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) ∧
+                (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  x < recvBefore.length → recvAfter[x]? = some (((T.program calls before r).run (before r)).2.data.receive x)) ∧
+                (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  recvAfter[x]? = recvBefore[x]?))) := by
   obtain ⟨headerSent, hheadExp, hheadRed, hheadBad, hheadOk⟩ :=
     setting_agreed_in_place_final sem T hmode hinPlace calls before r
       headerValues headerPaired hheadLen hheadEq hheadPLen
   refine ⟨headerSent, hheadExp, hheadRed, fun hbad => ?_, fun hok => ?_⟩
   · have hrun := T.run_error calls before r (hheadBad hbad).1
     unfold Setting.run at hrun
-    rw [hrun, (hheadBad hbad).2]
+    exact ⟨[.allreduceHeader 10], rfl, by rw [hrun, (hheadBad hbad).2],
+      T.run_preserves_on_error calls before⟩
   · refine ⟨(hheadOk hok).1, (hheadOk hok).2, fun e herr => ?_, fun v hv => ?_⟩
-    · exact T.run_error calls before r herr
+    · exact ⟨preflightWireEvents (calls r).words.length, rfl,
+        T.run_error calls before r herr, T.run_preserves_on_error calls before⟩
     · have hrun : (T.program calls before r).run (before r) =
           (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r (before r).data))),
             T.cached calls before r⟩) := T.run_ok calls before r hv
@@ -1620,30 +2095,80 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
         hex hfibre hsrcLoc hdstLoc hpeers hsendFit hsrcFit hdstFit hrecvFit
         srcBuf sendBufSeq sendSlices recvBefore recvAfter dstBuf
         hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen hselfSendLen hpackSteps hsliceSend
-        hrecvLen hsliceRecv hrecvPres hdst0Val hdstBufLen hunpackSteps
+        hrecvLen hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres hdst0Val hdstBufLen hunpackSteps
       set selfIdx : Fin (T.source.parts T.axis) := ⟨T.coords r T.axis, T.onGrid r⟩
       have hcr : Function.update (T.coords r) T.axis selfIdx.val = T.coords r :=
         Function.update_eq_self T.axis (T.coords r)
-      obtain ⟨hsendSelf, hrecvExch, _, _⟩ :=
+      have hpeersSelf : ∀ j : Fin (T.source.parts T.axis),
+          (peers selfIdx j).send_len.val = sendSize T.source T.destination T.axis (T.coords r) j.val ∧
+          (peers selfIdx j).send_displacement.val = sendDisp T.source T.destination T.axis (T.coords r) j.val ∧
+          (peers selfIdx j).receive_len.val = recvSize T.source T.destination T.axis (T.coords r) j.val ∧
+          (peers selfIdx j).receive_displacement.val = recvDisp T.source T.destination T.axis (T.coords r) j.val ∧
+          ((peers selfIdx j).coordinate = selfCoord selfIdx ↔ j.val = T.coords r T.axis) := by
+        intro j
+        obtain ⟨h1, h2, h3, h4, h5⟩ := hpeers selfIdx j
+        rw [hcr] at h1 h2 h3 h4
+        exact ⟨h1, h2, h3, h4, by simpa [selfIdx] using h5⟩
+      obtain ⟨hsendSelf, hsendTailVal, hsendTailFrame, hrecvAll, hrecvSelfFrame,
+          hrecvTailVal, hrecvTailFrame⟩ :=
         setting_pack_to_exchange_bridge (inst := inst) T before r subSem w extra_count
           src_local_len peers selfCoord hex hfibre hsrcLoc hpeers hsendFit hsrcFit hrecvFit
           srcBuf sendBufSeq sendSlices recvBefore recvAfter hsrcBufLen hsrcBufVal hsendBuf0
-          hsendBufLen (by simpa [hinPlace] using hpackSteps) hsliceSend hsliceRecv hrecvPres
+          hsendBufLen (by simpa [hinPlace] using hpackSteps) hsliceSend
+          hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres
+      have hrecvPeer : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+          ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+            (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
+          recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+            some (dExch.receive i.val) := fun i _ => hrecvAll i
       have hunp := (hbwOk .Poisoned hbwVal).2.2.2.2.2 w extra_count dst_local_len
-        (selfCoord selfIdx) (peers selfIdx) hex hdstLoc
-        (fun j => by
-          obtain ⟨hsl, hsd, hrl, hrd, hsc⟩ := hpeers selfIdx j
-          rw [hcr] at hsl hsd hrl hrd
-          exact ⟨hsl, hsd, hrl, hrd, by simpa [selfIdx] using hsc⟩)
+        (selfCoord selfIdx) (peers selfIdx) hex hdstLoc hpeersSelf
         hdstFit (by simpa [hcr] using hsendFit selfIdx) hrecvFit
       obtain ⟨hvals, htail⟩ := hunp.2
         (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis))) recvAfter dstBuf
-        hselfSendLen hsendSelf hrecvLen hrecvExch
+        hselfSendLen hsendSelf hrecvLen hrecvPeer
         (by simpa [dExch, Setting.exchange, Setting.pack] using hdst0Val)
         hdstBufLen hunpackSteps
-      refine ⟨fun slot hlen => ?_, htail⟩
-      rw [hrun]
-      simpa [Setting.commit, dExch] using hvals slot hlen
+      have hcur : ∀ k ≤ T.source.parts T.axis,
+          recvTailCursor (peers selfIdx) (selfCoord selfIdx) extra_count k =
+            PeerSlot.disp (recvSize T.source T.destination T.axis (T.coords r)) k * T.extra := by
+        intro k hk
+        simpa [hex] using recvTailCursor_eq T.source T.destination T.axis (T.coords r) extra_count
+          (peers selfIdx) (selfCoord selfIdx) hpeersSelf
+          (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit) k hk
+      have hrecvOrd : orderedRecvPosts (peers selfIdx) (selfCoord selfIdx) extra_count =
+          ((List.finRange (T.source.parts T.axis)).filterMap fun j =>
+            if j.val ≠ T.coords r T.axis ∧
+                recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+              some (j, recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                       recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                         recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+            else none) := by
+        simpa [hex] using orderedRecvPosts_eq_coord T.source T.destination T.axis (T.coords r)
+          extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
+          (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit)
+      have hsendOrd : orderedSendPosts (peers selfIdx) (T.coords r T.axis) (selfCoord selfIdx) extra_count =
+          ((rotatedPeerOrder (T.source.parts T.axis) (T.coords r T.axis)).filterMap fun j =>
+            if j.val ≠ T.coords r T.axis ∧
+                sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra ≠ 0 then
+              some (j, sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra,
+                       sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
+                         sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
+            else none) := by
+        simpa [hex] using orderedSendPosts_eq_coord T.source T.destination T.axis (T.coords r)
+          (T.coords r T.axis) extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
+          (by rw [hex, ← hcr]; exact hsendFit selfIdx)
+      refine ⟨⟨_, rfl, fun j => hcur j.val (Nat.le_of_lt j.isLt),
+          hcur (T.source.parts T.axis) (Nat.le_refl _), hrecvOrd, hsendOrd⟩,
+        fun slot hlen => by rw [hrun]; simpa [Setting.commit, dExch] using hvals slot hlen,
+        htail,
+        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendSelf i,
+        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendTailVal x hx hlt,
+        hsendTailFrame,
+        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvAll i,
+        hrecvSelfFrame,
+        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvTailVal x hx hlt,
+        hrecvTailFrame⟩
 
 /-! ## `TransposeExecution.Setting.run` (`execute_views` and `execute_in_place`, `result` and `state`) -/
 
@@ -1676,7 +2201,7 @@ theorem setting_run_views_result_final {N M k : ℕ} [NeZero k] {α : Type}
             (∀ e, g = .Err e →
               resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
                 some (T.check r (before r))) ∧
-            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
               ∃ hit, cache_hit a.cached a.key = ok hit ∧
                 (hit = true → ∃ w,
                   ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -1691,14 +2216,23 @@ theorem setting_run_views_result_final {N M k : ℕ} [NeZero k] {α : Type}
                     resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
                       (.Err .PreparationFailed) = some (T.check r (before r))) ∧
                   (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                    ∃ r2 r3,
+                    ∃ r2,
                       fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                         a.selfIndex sc sd rc rd = ok r2 ∧
-                      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                      resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                        (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)))))) ∧
+                      (∀ e, r2.1 = .Err e →
+                        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                          some (T.check r (before r))) ∧
+                      (r2.1 = .Ok () →
+                        ∃ r3,
+                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                          (∀ e, r3 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r))) ∧
+                          (r3 = .Ok () →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                              some (T.check r (before r)))))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -1768,8 +2302,10 @@ theorem setting_run_views_result_final {N M k : ℕ} [NeZero k] {α : Type}
     · obtain ⟨r1, hr1, he1, ha0, ha1⟩ := hfalse hf
       refine ⟨r1, hr1, fun e he => (he1 e he).1, fun r' hr' ha => (ha0 r' hr' ha).1,
         fun r' hr' ha sc sd rc rd hrc => ?_⟩
-      obtain ⟨r2, r3, h2, h3, hres, _⟩ := ha1 r' hr' ha sc sd rc rd hrc
-      exact ⟨r2, r3, h2, h3, hres⟩
+      obtain ⟨r2, h2, h2err, h2ok⟩ := ha1 r' hr' ha sc sd rc rd hrc
+      refine ⟨r2, h2, fun e he2 => (h2err e he2).1, fun hok2 => ?_⟩
+      obtain ⟨r3, h3, h3err, h3ok⟩ := h2ok hok2
+      exact ⟨r3, h3, fun e he3 => (h3err e he3).1, fun hok3 => (h3ok hok3).1⟩
   · intro chunkValues chunkPaired tailPairs tailValues tailPaired bitsSend
       htailPairs hcvLen hcvEq hcpLen htvLen htvEq htpLen hb0 hb1
     obtain ⟨resFailed, chunkSent, tailSent, hres, hcs, hts, hcont⟩ :=
@@ -1819,7 +2355,7 @@ theorem setting_run_in_place_result_final {N M k : ℕ} [NeZero k] {α : Type}
                 resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
                   some (T.check r (before r))) ∧
               (g = .Ok () → (T.locals r).registered = true ∧
-                ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+                ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -1834,14 +2370,23 @@ theorem setting_run_in_place_result_final {N M k : ℕ} [NeZero k] {α : Type}
                         resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
                           (.Err .PreparationFailed) = some (T.check r (before r))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                        ∃ r2 r3,
+                        ∃ r2,
                           fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                             a.selfIndex sc sd rc rd = ok r2 ∧
-                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                            (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r))))))) ∧
+                          (∀ e, r2.1 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r))) ∧
+                          (r2.1 = .Ok () →
+                            ∃ r3,
+                              check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                                a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                                a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                              (∀ e, r3 = .Err e →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                                  some (T.check r (before r))) ∧
+                              (r3 = .Ok () →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                                  some (T.check r (before r))))))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -1924,8 +2469,10 @@ theorem setting_run_in_place_result_final {N M k : ℕ} [NeZero k] {α : Type}
     · obtain ⟨r1, hr1, he1, ha0, ha1⟩ := hfalse hf
       refine ⟨r1, hr1, fun e he => (he1 e he).1, fun r' hr' ha => (ha0 r' hr' ha).1,
         fun r' hr' ha sc sd rc rd hrc => ?_⟩
-      obtain ⟨r2, r3, h2, h3, hres, _⟩ := ha1 r' hr' ha sc sd rc rd hrc
-      exact ⟨r2, r3, h2, h3, hres⟩
+      obtain ⟨r2, h2, h2err, h2ok⟩ := ha1 r' hr' ha sc sd rc rd hrc
+      refine ⟨r2, h2, fun e he2 => (h2err e he2).1, fun hok2 => ?_⟩
+      obtain ⟨r3, h3, h3err, h3ok⟩ := h2ok hok2
+      exact ⟨r3, h3, fun e he3 => (h3err e he3).1, fun hok3 => (h3ok hok3).1⟩
   · intro chunkValues chunkPaired tailPairs tailValues tailPaired bitsSend
       htailPairs hcvLen hcvEq hcpLen htvLen htvEq htpLen hb0 hb1
     obtain ⟨resFailed, chunkSent, tailSent, hres, hcs, hts, hcont⟩ :=
@@ -1968,7 +2515,9 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header)))) ∧
       (¬ headersEqual (fun s => (calls s).header) →
-        (T.run calls before r).2 = before r) ∧
+        (T.run calls before r).2 = before r ∧
+        PreflightPreservesStateOnError (T.agreed calls before)
+          (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
       (headersEqual (fun s => (calls s).header) →
         (∀ (sourceMatches destinationMatches : Bool) (sourceExtra destinationExtra : Slice Std.Usize),
           sourceMatches = decide ((T.locals r).views.1 = (T.locals r).planSource) →
@@ -1980,7 +2529,7 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
               resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
                 some (T.check r (before r)) ∧
               (T.run calls before r).2.cache = (before r).cache) ∧
-            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+            (g = .Ok () → ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
               ∃ hit, cache_hit a.cached a.key = ok hit ∧
                 (hit = true → ∃ w,
                   ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -1998,15 +2547,26 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                       (.Err .PreparationFailed) = some (T.check r (before r)) ∧
                     (T.run calls before r).2.cache = none) ∧
                   (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                    ∃ r2 r3,
+                    ∃ r2,
                       fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                         a.selfIndex sc sd rc rd = ok r2 ∧
-                      check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                        a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                        a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                      resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                        (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)) ∧
-                      (fullTail a.key r' r2.1 r3).2.map keyModel = (T.run calls before r).2.cache)))) ∧
+                      (∀ e, r2.1 = .Err e →
+                        resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                          some (T.check r (before r)) ∧
+                        (T.run calls before r).2.cache = none) ∧
+                      (r2.1 = .Ok () →
+                        ∃ r3,
+                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                          (∀ e, r3 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r)) ∧
+                            (T.run calls before r).2.cache = none) ∧
+                          (r3 = .Ok () →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                              some (T.check r (before r)) ∧
+                            some (keyModel a.key) = (T.run calls before r).2.cache)))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -2063,7 +2623,9 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                   .preparationFailed out (T.check r (before r)) =
                   T.agreed calls before r) ∧
         (∀ e, T.agreed calls before r = .error e →
-          (T.run calls before r).2 = ⟨(before r).data, T.cached calls before r⟩) ∧
+          (T.run calls before r).2 = ⟨(before r).data, T.cached calls before r⟩ ∧
+          PreflightPreservesStateOnError (T.agreed calls before)
+            (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
         (∀ v, T.agreed calls before r = .ok v →
           (T.run calls before r).2.data.active = (before r).data.active ∧
           (T.run calls before r).2.data.source = (before r).data.source ∧
@@ -2162,6 +2724,11 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                   (sendSlices j p)[off]? =
                     (sendBufSeq j (Fin.last (T.source.parts T.axis)))[sl.segment_start.val + off]?) →
               recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ recvAfter.length →
+              (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  some ((before r).data.receive i.val)) →
+              (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                x < recvBefore.length → recvBefore[x]? = some ((before r).data.receive x)) →
               (∀ (j : Fin (T.source.parts T.axis)) (sl : PeerTransferSlice),
                 peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false none
                   (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) extra_count =
@@ -2332,7 +2899,30 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                 (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
                   some ((T.run calls before r).2.data.storage slot)) ∧
               (∀ slot, (T.destination.layout (T.coords r)).localLen * T.extra ≤ slot →
-                (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = dstBefore[slot]?))) := by
+                (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = dstBefore[slot]?) ∧
+              (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
+                (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[
+                  (wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  some ((T.run calls before r).2.data.send i.val)) ∧
+              (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                x < (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0).length →
+                (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                  some ((T.run calls before r).2.data.send x)) ∧
+              (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0)[x]?) ∧
+              (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  some ((T.run calls before r).2.data.receive i.val)) ∧
+              (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+                  (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
+                recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                  recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) ∧
+              (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                x < recvBefore.length → recvAfter[x]? = some ((T.run calls before r).2.data.receive x)) ∧
+              (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                recvAfter[x]? = recvBefore[x]?))) := by
   have hcacheEq : (T.run calls before r).2.cache = T.cached calls before r := by
     cases hag : T.agreed calls before r with
     | error e => rw [T.run_error calls before r hag]
@@ -2340,13 +2930,26 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
   obtain ⟨headerSent, hheadExp, hheadRed, hheadBad, hheadOk⟩ :=
     setting_program_views_final (inst := inst) sem T hmode hinPlace calls before r
       headerValues headerPaired hheadLen hheadEq hheadPLen
-  refine ⟨headerSent, hheadExp, hheadRed, fun hbad => congrArg Prod.snd (hheadBad hbad),
-    fun hok => ?_⟩
-  obtain ⟨hprep, hagree, herr, hgood⟩ := hheadOk hok
-  refine ⟨by simpa only [hcacheEq] using hprep, hagree,
-    fun e he => congrArg Prod.snd (herr e he), fun v hv => ?_⟩
-  obtain ⟨hrunEq, hact, hsrc, hpay⟩ := hgood v hv
-  exact ⟨hact, hsrc, hcacheEq, hpay⟩
+  refine ⟨headerSent, hheadExp, hheadRed, fun hbad => ?_, fun hok => ?_⟩
+  · obtain ⟨_, _, hrunB, hpresB⟩ := hheadBad hbad
+    exact ⟨congrArg Prod.snd hrunB, hpresB⟩
+  · obtain ⟨hprep, hagree, herr, hgood⟩ := hheadOk hok
+    refine ⟨by simpa only [hcacheEq] using hprep, hagree, fun e he => ?_, fun v hv => ?_⟩
+    · obtain ⟨_, _, hrunE, hpresE⟩ := herr e he
+      exact ⟨congrArg Prod.snd hrunE, hpresE⟩
+    · obtain ⟨_, hact, hsrc, hpay⟩ := hgood v hv
+      refine ⟨hact, hsrc, hcacheEq, fun subSem w extra_count dst_local_len src_local_len
+        self_ranges peers selfCoord hex hfibre hstarts hends hszFit hsrcLoc hdstLoc hpeers
+        hsendFit hsrcFit hdstFit hrecvFit srcBuf sendBufSeq sendSlices recvBefore recvAfter
+        dstBefore dstAfterSelf dstBuf hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen hpackSteps
+        hsliceSend hrecvLen hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres hdst0 hdstBeforeLen
+        hdstBeforeVal hdstBufLen hselfZero hselfStep hunpackSteps => ?_⟩
+      exact (hpay subSem w extra_count dst_local_len src_local_len
+        self_ranges peers selfCoord hex hfibre hstarts hends hszFit hsrcLoc hdstLoc hpeers
+        hsendFit hsrcFit hdstFit hrecvFit srcBuf sendBufSeq sendSlices recvBefore recvAfter
+        dstBefore dstAfterSelf dstBuf hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen hpackSteps
+        hsliceSend hrecvLen hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres hdst0 hdstBeforeLen
+        hdstBeforeVal hdstBufLen hselfZero hselfStep hunpackSteps).2
 
 /-- **`TransposeExecution.Setting.run` (`state`)** (`PointToPointTransposePlan::execute_in_place`):
 end-to-end post-state refinement `(T.run calls before r).2` (cache + buffers + active layout),
@@ -2366,7 +2969,9 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header)))) ∧
       (¬ headersEqual (fun s => (calls s).header) →
-        (T.run calls before r).2 = before r) ∧
+        (T.run calls before r).2 = before r ∧
+        PreflightPreservesStateOnError (T.agreed calls before)
+          (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
       (headersEqual (fun s => (calls s).header) →
         (∀ (state : LayoutState) (count : Std.Usize) (sourceMatches : Bool),
           (∀ i, state = .Valid i → i.val < count.val) →
@@ -2382,7 +2987,7 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                   some (T.check r (before r)) ∧
                 (T.run calls before r).2.cache = (before r).cache) ∧
               (g = .Ok () → (T.locals r).registered = true ∧
-                ∀ a : CommonCall, a.Valid → a.common = T.common r (before r) →
+                ∀ a : CommonCall, a.Valid → a.common = normalizeCommonWorkspace (T.common r (before r)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
@@ -2400,15 +3005,26 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                           (.Err .PreparationFailed) = some (T.check r (before r)) ∧
                         (T.run calls before r).2.cache = none) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true → ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
-                        ∃ r2 r3,
+                        ∃ r2,
                           fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                             a.selfIndex sc sd rc rd = ok r2 ∧
-                          check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
-                            a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
-                            a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                          resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val))
-                            (fullTail a.key r' r2.1 r3).1 = some (T.check r (before r)) ∧
-                          (fullTail a.key r' r2.1 r3).2.map keyModel = (T.run calls before r).2.cache))))) ∧
+                          (∀ e, r2.1 = .Err e →
+                            resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                              some (T.check r (before r)) ∧
+                            (T.run calls before r).2.cache = none) ∧
+                          (r2.1 = .Ok () →
+                            ∃ r3,
+                              check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+                                a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+                                a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
+                              (∀ e, r3 = .Err e →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Err e) =
+                                  some (T.check r (before r)) ∧
+                                (T.run calls before r).2.cache = none) ∧
+                              (r3 = .Ok () →
+                                resModel (fun r : ExchangeRequirements => (r.send_len.val, r.receive_len.val)) (.Ok r') =
+                                  some (T.check r (before r)) ∧
+                                some (keyModel a.key) = (T.run calls before r).2.cache))))))) ∧
         (∀ (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
           (tailPairs : Std.Usize) (tailValues tailPaired : Fin k → Slice Std.U64)
           (bitsSend : Fin k → Fin 2 → Std.U64),
@@ -2465,7 +3081,9 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                   .preparationFailed out (T.check r (before r)) =
                   T.agreed calls before r) ∧
         (∀ e, T.agreed calls before r = .error e →
-          (T.run calls before r).2 = ⟨(before r).data, T.cached calls before r⟩) ∧
+          (T.run calls before r).2 = ⟨(before r).data, T.cached calls before r⟩ ∧
+          PreflightPreservesStateOnError (T.agreed calls before)
+            (fun s => (before s).data) (fun s => (T.run calls before s).2.data)) ∧
         (∀ v, T.agreed calls before r = .ok v →
           (T.run calls before r).2.data.source = (before r).data.source ∧
           (T.run calls before r).2.cache = T.cached calls before r ∧
@@ -2567,6 +3185,11 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                     (sendSlices j p)[off]? =
                       (sendBufSeq j (Fin.last (T.source.parts T.axis)))[sl.segment_start.val + off]?) →
                 recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ recvAfter.length →
+                (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                  recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    some ((before r).data.receive i.val)) →
+                (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  x < recvBefore.length → recvBefore[x]? = some ((before r).data.receive x)) →
                 (∀ (j : Fin (T.source.parts T.axis)) (sl : PeerTransferSlice),
                   peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false none
                     (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) extra_count =
@@ -2667,7 +3290,30 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                   (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
                     some ((T.run calls before r).2.data.storage slot)) ∧
                 (∀ slot, (T.destination.layout (T.coords r)).localLen * T.extra ≤ slot →
-                  (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = (dstBuf 0)[slot]?))) := by
+                  (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = (dstBuf 0)[slot]?) ∧
+                (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[
+                    (wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    some ((T.run calls before r).2.data.send i.val)) ∧
+                (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  x < (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0).length →
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                    some ((T.run calls before r).2.data.send x)) ∧
+                (∀ x, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ (Fin.last (T.source.parts T.axis)))[x]? =
+                    (sendBufSeq ⟨T.coords r T.axis, T.onGrid r⟩ 0)[x]?) ∧
+                (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                  recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    some ((T.run calls before r).2.data.receive i.val)) ∧
+                (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
+                  ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+                    (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
+                  recvAfter[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
+                    recvBefore[(wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) ∧
+                (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  x < recvBefore.length → recvAfter[x]? = some ((T.run calls before r).2.data.receive x)) ∧
+                (∀ x, recvLen T.source T.destination T.axis (T.coords r) T.extra ≤ x →
+                  recvAfter[x]? = recvBefore[x]?))) := by
   have hcacheEq : (T.run calls before r).2.cache = T.cached calls before r := by
     cases hag : T.agreed calls before r with
     | error e => rw [T.run_error calls before r hag]
@@ -2675,12 +3321,25 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
   obtain ⟨headerSent, hheadExp, hheadRed, hheadBad, hheadOk⟩ :=
     setting_program_in_place_final (inst := inst) sem T hmode hinPlace calls before r
       headerValues headerPaired hheadLen hheadEq hheadPLen
-  refine ⟨headerSent, hheadExp, hheadRed, fun hbad => congrArg Prod.snd (hheadBad hbad),
-    fun hok => ?_⟩
-  obtain ⟨hprep, hagree, herr, hgood⟩ := hheadOk hok
-  refine ⟨by simpa only [hcacheEq] using hprep, hagree,
-    fun e he => congrArg Prod.snd (herr e he), fun v hv => ?_⟩
-  obtain ⟨_, hsrc, hpay⟩ := hgood v hv
-  exact ⟨hsrc, hcacheEq, hpay⟩
+  refine ⟨headerSent, hheadExp, hheadRed, fun hbad => ?_, fun hok => ?_⟩
+  · obtain ⟨_, _, hrunB, hpresB⟩ := hheadBad hbad
+    exact ⟨congrArg Prod.snd hrunB, hpresB⟩
+  · obtain ⟨hprep, hagree, herr, hgood⟩ := hheadOk hok
+    refine ⟨by simpa only [hcacheEq] using hprep, hagree, fun e he => ?_, fun v hv => ?_⟩
+    · obtain ⟨_, _, hrunE, hpresE⟩ := herr e he
+      exact ⟨congrArg Prod.snd hrunE, hpresE⟩
+    · obtain ⟨_, hsrc, hpay⟩ := hgood v hv
+      refine ⟨hsrc, hcacheEq, fun state count dstIndex hstate hact hdstIdx hdstLt => ?_⟩
+      obtain ⟨hbw, hcom, hpay2⟩ := hpay state count dstIndex hstate hact hdstIdx hdstLt
+      refine ⟨hbw, hcom, fun subSem w extra_count dst_local_len src_local_len peers selfCoord
+        hex hfibre hsrcLoc hdstLoc hpeers hsendFit hsrcFit hdstFit hrecvFit srcBuf sendBufSeq
+        sendSlices recvBefore recvAfter dstBuf hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen
+        hselfSendLen hpackSteps hsliceSend hrecvLen hrecvBeforeIn hrecvBeforeOut hsliceRecv
+        hrecvPres hdst0Val hdstBufLen hunpackSteps => ?_⟩
+      exact (hpay2 subSem w extra_count dst_local_len src_local_len peers selfCoord
+        hex hfibre hsrcLoc hdstLoc hpeers hsendFit hsrcFit hdstFit hrecvFit srcBuf sendBufSeq
+        sendSlices recvBefore recvAfter dstBuf hsrcBufLen hsrcBufVal hsendBuf0 hsendBufLen
+        hselfSendLen hpackSteps hsliceSend hrecvLen hrecvBeforeIn hrecvBeforeOut hsliceRecv
+        hrecvPres hdst0Val hdstBufLen hunpackSteps).2
 
 end PencilSpec.Impl.Array.Transpose.P2pExecution

@@ -479,14 +479,300 @@ theorem p2p_exchange_wire_bridge {n M : ℕ} {α : Type}
       rw [hen]
       exact le_trans (recv_peer_seg_le_recvLen PS PD t c extra_count.val j) hx
 
+/-! ## Ordered receive-tail cursor and rotated send post lists (`execute_point_to_point_exchange_core`) -/
+
+/-- Extract the `PeerTransferSlice` from a `peer_transfer_slice` ITree result when it succeeds with
+`Ok (some sl)`, and `none` otherwise. -/
+noncomputable def extractSlice
+    (r : Result (core.result.Result (Option PeerTransferSlice) TransposeKernelError)) :
+    Option PeerTransferSlice := by
+  classical
+  exact if h : ∃ sl, r = ok (.Ok (some sl)) then some h.choose else none
+
+private lemma extractSlice_ok_some (sl : PeerTransferSlice) :
+    extractSlice (ok (.Ok (some sl))) = some sl := by
+  classical
+  have hex : ∃ s, (ok (.Ok (some sl)) :
+      Result (core.result.Result (Option PeerTransferSlice) TransposeKernelError)) =
+      ok (.Ok (some s)) := ⟨sl, rfl⟩
+  simp only [extractSlice, dite_eq_left hex]
+  have h := hex.choose_spec
+  have h' := congrArg (fun r : Result _ => r ⦃ fun v => v = .Ok (some sl) ⦄) h
+  simp only [WP.spec_ok, core.result.Result.Ok.injEq, Option.some.injEq] at h'
+  exact congrArg some (of_eq_true h'.symm)
+
+private lemma extractSlice_ok_none :
+    extractSlice (ok (.Ok none)) = none := by
+  classical
+  have hne : ¬ ∃ s, (ok (.Ok none) :
+      Result (core.result.Result (Option PeerTransferSlice) TransposeKernelError)) =
+      ok (.Ok (some s)) := by
+    rintro ⟨s, hs⟩
+    have h' := congrArg (fun r : Result _ => r ⦃ fun v => v = .Ok none ⦄) hs
+    simp at h'
+  simp only [extractSlice, dite_eq_right hne]
+
+/-- Element count split off `receive_tail` for peer `j` during `execute_point_to_point_exchange_core`'s
+receive loop (`let count = slice.segment_end - slice.segment_start;
+let (segment, rest) = receive_tail.split_at_mut(count); receive_tail = rest`). -/
+noncomputable def recvTailAdvance {m : ℕ} (peers : Fin m → PeerSegment)
+    (selfCoord extra_count : Std.Usize) (j : Fin m) : ℕ :=
+  match extractSlice (peer_transfer_slice (peers j) false none (some selfCoord) extra_count) with
+  | some sl => sl.segment_end.val - sl.segment_start.val
+  | none => 0
+
+/-- Cursor offset into `workspace.receive_buffer[..receive_len]` before peer `k`, obtained by
+splitting off the first `k` peer segments in subcommunicator rank order `0, ..., k - 1`. -/
+noncomputable def recvTailCursor {m : ℕ} (peers : Fin m → PeerSegment)
+    (selfCoord extra_count : Std.Usize) (k : ℕ) : ℕ :=
+  ((List.finRange m).take k).foldl (fun acc j => acc + recvTailAdvance peers selfCoord extra_count j) 0
+
+/-- Exact ordered receive posts `(peer, start, end)` emitted by `execute_point_to_point_exchange_core`
+in subcommunicator rank order (`for peer in &plan.segments`), using `recvTailCursor` to select each
+posted slice `[cursor, cursor + count)`. -/
+noncomputable def orderedRecvPosts {m : ℕ} (peers : Fin m → PeerSegment)
+    (selfCoord extra_count : Std.Usize) : List (Fin m × ℕ × ℕ) :=
+  (List.finRange m).filterMap fun j =>
+    match extractSlice (peer_transfer_slice (peers j) false none (some selfCoord) extra_count) with
+    | some sl =>
+      if sl.use_send_source then none
+      else
+        let start := recvTailCursor peers selfCoord extra_count j.val
+        let count := sl.segment_end.val - sl.segment_start.val
+        some (j, start, start + count)
+    | none => none
+
+/-- Rotated subcommunicator peer order `from_self.iter().chain(before)` produced by
+`plan.segments.split_at(local.rank)`. -/
+def rotatedPeerOrder (m selfRank : ℕ) : List (Fin m) :=
+  (List.finRange m).drop selfRank ++ (List.finRange m).take selfRank
+
+/-- Exact ordered send posts `(peer, start, end)` emitted by `execute_point_to_point_exchange_core`
+in rotated subcommunicator order (`for peer in from_self.iter().chain(before)`). -/
+noncomputable def orderedSendPosts {m : ℕ} (peers : Fin m → PeerSegment) (selfRank : ℕ)
+    (selfCoord extra_count : Std.Usize) : List (Fin m × ℕ × ℕ) :=
+  (rotatedPeerOrder m selfRank).filterMap fun j =>
+    match extractSlice (peer_transfer_slice (peers j) true (some selfCoord) none extra_count) with
+    | some sl => some (j, sl.segment_start.val, sl.segment_end.val)
+    | none => none
+
+private lemma foldl_add_eq_sum {α : Type} (l : List α) (f : α → ℕ) (init : ℕ) :
+    l.foldl (fun acc x => acc + f x) init = init + (l.map f).sum := by
+  induction l generalizing init with
+  | nil => simp
+  | cons x xs ih =>
+    simp only [List.foldl_cons, List.map_cons, List.sum_cons]
+    rw [ih (init + f x)]
+    omega
+
+private lemma finRange_take_map_sum {m : ℕ} (f : ℕ → ℕ) (k : ℕ) (hk : k ≤ m) :
+    (((List.finRange m).take k).map (fun j : Fin m => f j.val)).sum =
+      (Finset.range k).sum f := by
+  induction k with
+  | zero => simp
+  | succ k ih =>
+    have hlt : k < m := Nat.lt_of_succ_le hk
+    have hlen : k < (List.finRange m).length := by simpa using hlt
+    rw [List.take_succ_eq_append_getElem hlen, List.map_append, List.sum_append,
+      ih (Nat.le_of_succ_le hk), Finset.sum_range_succ]
+    simp
+
+/-- For any valid peer table, `recvTailCursor` at peer `k` equals `PeerSlot.disp recvSize k * extra_count`,
+so each posted receive's `receive_tail.split_at_mut(count)` slice equals `[recvDisp * extra_count,
+recvDisp * extra_count + recvSize * extra_count)` and the full loop consumes exactly `recvLen`. -/
+theorem recvTailCursor_eq {n M : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
+    (c : Fin M → ℕ) (extra_count : Std.Usize)
+    (peers : Fin (PS.parts t) → PeerSegment) (selfCoord : Std.Usize)
+    (hpeers : ∀ j : Fin (PS.parts t),
+      (peers j).send_len.val = sendSize PS PD t c j.val ∧
+      (peers j).send_displacement.val = sendDisp PS PD t c j.val ∧
+      (peers j).receive_len.val = recvSize PS PD t c j.val ∧
+      (peers j).receive_displacement.val = recvDisp PS PD t c j.val ∧
+      ((peers j).coordinate = selfCoord ↔ j.val = c t))
+    (hsendFit : sendLen PS PD t c extra_count.val ≤ Usize.max)
+    (hrecvFit : recvLen PS PD t c extra_count.val ≤ Usize.max)
+    (k : ℕ) (hk : k ≤ PS.parts t) :
+    recvTailCursor peers selfCoord extra_count k =
+      PeerSlot.disp (recvSize PS PD t c) k * extra_count.val := by
+  have hadv : ∀ j : Fin (PS.parts t),
+      recvTailAdvance peers selfCoord extra_count j =
+        recvSize PS PD t c j.val * extra_count.val := by
+    intro j
+    obtain ⟨hsl, hsd, hrl, hrd, hsc⟩ := hpeers j
+    have hspec := peer_transfer_slice_spec (peers j) false none (some selfCoord) extra_count
+    dsimp only at hspec
+    simp only [Bool.false_eq_true, ↓reduceIte, false_or, and_true] at hspec
+    unfold recvTailAdvance
+    by_cases hsk : extra_count.val = 0 ∨ recvSize PS PD t c j.val = 0
+    · have hsk' : extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
+          (none : Option Std.Usize) = some (peers j).coordinate := by
+        simpa [hrl] using hsk
+      rw [ite_eq_left hsk'] at hspec
+      rw [hspec, extractSlice_ok_none]
+      rcases hsk with h0 | h0 <;> simp [h0]
+    · have hsk' : ¬ (extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
+          (none : Option Std.Usize) = some (peers j).coordinate) := by
+        simpa [hrl] using hsk
+      have hfit' : (if some selfCoord = some (peers j).coordinate
+          then (peers j).send_displacement.val else (peers j).receive_displacement.val) *
+          extra_count.val + (peers j).receive_len.val * extra_count.val ≤ Usize.max := by
+        by_cases hself : j.val = c t
+        · have hce : selfCoord = (peers j).coordinate := (hsc.mpr hself).symm
+          have hselfSize : recvSize PS PD t c j.val = sendSize PS PD t c j.val := by
+            rw [hself]; unfold recvSize sendSize; rw [sendRegion_self]
+          simp only [hce, ↓reduceIte, hsd, hrl, hselfSize]
+          exact le_trans (send_peer_seg_le_sendLen PS PD t c extra_count.val j) hsendFit
+        · have hce : selfCoord ≠ (peers j).coordinate := fun h => hself (hsc.mp h.symm)
+          simp only [Option.some.injEq, hce, ↓reduceIte, hrd, hrl]
+          exact le_trans (recv_peer_seg_le_recvLen PS PD t c extra_count.val j) hrecvFit
+      rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
+      obtain ⟨sl, hslEq, _, _, hst, hen⟩ := hspec
+      rw [hslEq, extractSlice_ok_some]
+      dsimp only
+      rw [hen, hst, hrl]
+      exact Nat.add_sub_cancel_left _ _
+  unfold recvTailCursor
+  rw [foldl_add_eq_sum, Nat.zero_add]
+  have hmap : ((List.finRange (PS.parts t)).take k).map (recvTailAdvance peers selfCoord extra_count) =
+      ((List.finRange (PS.parts t)).take k).map (fun j : Fin (PS.parts t) =>
+        recvSize PS PD t c j.val * extra_count.val) := by
+    exact List.map_congr_left fun j _ => hadv j
+  rw [hmap, finRange_take_map_sum (fun i => recvSize PS PD t c i * extra_count.val) k hk]
+  rw [← Finset.sum_mul]
+  rfl
+
+/-- `orderedRecvPosts` produces the exact rank-ordered list of non-self nonzero receive edges
+with cursor-selected slices `[recvDisp * extra_count, recvDisp * extra_count + recvSize * extra_count)`. -/
+theorem orderedRecvPosts_eq_coord {n M : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
+    (c : Fin M → ℕ) (extra_count : Std.Usize)
+    (peers : Fin (PS.parts t) → PeerSegment) (selfCoord : Std.Usize)
+    (hpeers : ∀ j : Fin (PS.parts t),
+      (peers j).send_len.val = sendSize PS PD t c j.val ∧
+      (peers j).send_displacement.val = sendDisp PS PD t c j.val ∧
+      (peers j).receive_len.val = recvSize PS PD t c j.val ∧
+      (peers j).receive_displacement.val = recvDisp PS PD t c j.val ∧
+      ((peers j).coordinate = selfCoord ↔ j.val = c t))
+    (hsendFit : sendLen PS PD t c extra_count.val ≤ Usize.max)
+    (hrecvFit : recvLen PS PD t c extra_count.val ≤ Usize.max) :
+    orderedRecvPosts peers selfCoord extra_count =
+      (List.finRange (PS.parts t)).filterMap fun j =>
+        if j.val ≠ c t ∧ recvSize PS PD t c j.val * extra_count.val ≠ 0 then
+          some (j, recvDisp PS PD t c j.val * extra_count.val,
+                   recvDisp PS PD t c j.val * extra_count.val +
+                     recvSize PS PD t c j.val * extra_count.val)
+        else none := by
+  unfold orderedRecvPosts
+  congr 1
+  funext j
+  obtain ⟨hsl, hsd, hrl, hrd, hsc⟩ := hpeers j
+  have hcur := recvTailCursor_eq PS PD t c extra_count peers selfCoord hpeers hsendFit hrecvFit
+    j.val (Nat.le_of_lt j.isLt)
+  have hspec := peer_transfer_slice_spec (peers j) false none (some selfCoord) extra_count
+  dsimp only at hspec
+  simp only [Bool.false_eq_true, ↓reduceIte, false_or, and_true] at hspec
+  by_cases hsk : extra_count.val = 0 ∨ recvSize PS PD t c j.val = 0
+  · have hsk' : extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
+        (none : Option Std.Usize) = some (peers j).coordinate := by
+      simpa [hrl] using hsk
+    rw [ite_eq_left hsk'] at hspec
+    rw [hspec, extractSlice_ok_none]
+    have hm0 : recvSize PS PD t c j.val * extra_count.val = 0 := by
+      rcases hsk with h0 | h0 <;> simp [h0]
+    simp [hm0]
+  · have hsk' : ¬ (extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
+        (none : Option Std.Usize) = some (peers j).coordinate) := by
+      simpa [hrl] using hsk
+    have hmul : recvSize PS PD t c j.val * extra_count.val ≠ 0 :=
+      Nat.mul_ne_zero (by tauto) (by tauto)
+    by_cases hself : j.val = c t
+    · have hce : selfCoord = (peers j).coordinate := (hsc.mpr hself).symm
+      have hselfSize : recvSize PS PD t c j.val = sendSize PS PD t c j.val := by
+        rw [hself]; unfold recvSize sendSize; rw [sendRegion_self]
+      have hfit' : (if some selfCoord = some (peers j).coordinate
+          then (peers j).send_displacement.val else (peers j).receive_displacement.val) *
+          extra_count.val + (peers j).receive_len.val * extra_count.val ≤ Usize.max := by
+        simp only [hce, ↓reduceIte, hsd, hrl, hselfSize]
+        exact le_trans (send_peer_seg_le_sendLen PS PD t c extra_count.val j) hsendFit
+      rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
+      obtain ⟨sl, hslEq, huse, _, _, _⟩ := hspec
+      rw [hslEq, extractSlice_ok_some]
+      simp [huse, hce, hself]
+    · have hce : selfCoord ≠ (peers j).coordinate := fun h => hself (hsc.mp h.symm)
+      have hfit' : (if some selfCoord = some (peers j).coordinate
+          then (peers j).send_displacement.val else (peers j).receive_displacement.val) *
+          extra_count.val + (peers j).receive_len.val * extra_count.val ≤ Usize.max := by
+        simp only [Option.some.injEq, hce, ↓reduceIte, hrd, hrl]
+        exact le_trans (recv_peer_seg_le_recvLen PS PD t c extra_count.val j) hrecvFit
+      rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
+      obtain ⟨sl, hslEq, huse, _, hst, hen⟩ := hspec
+      rw [hslEq, extractSlice_ok_some]
+      simp only [Option.some.injEq, hce, ↓reduceIte] at huse hst hen
+      have huseF : sl.use_send_source = false := by simpa using huse
+      have hcnt : sl.segment_end.val - sl.segment_start.val =
+          recvSize PS PD t c j.val * extra_count.val := by
+        rw [hen, hst, hrl]; exact Nat.add_sub_cancel_left _ _
+      simp [huseF, hcur, hcnt, hself, hmul, recvDisp]
+
+/-- `orderedSendPosts` produces the exact rotated-order list (`from_self ++ before`) of non-self
+nonzero send edges with slices `[sendDisp * extra_count, sendDisp * extra_count + sendSize * extra_count)`. -/
+theorem orderedSendPosts_eq_coord {n M : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
+    (c : Fin M → ℕ) (selfRank : ℕ) (extra_count : Std.Usize)
+    (peers : Fin (PS.parts t) → PeerSegment) (selfCoord : Std.Usize)
+    (hpeers : ∀ j : Fin (PS.parts t),
+      (peers j).send_len.val = sendSize PS PD t c j.val ∧
+      (peers j).send_displacement.val = sendDisp PS PD t c j.val ∧
+      (peers j).receive_len.val = recvSize PS PD t c j.val ∧
+      (peers j).receive_displacement.val = recvDisp PS PD t c j.val ∧
+      ((peers j).coordinate = selfCoord ↔ j.val = c t))
+    (hsendFit : sendLen PS PD t c extra_count.val ≤ Usize.max) :
+    orderedSendPosts peers selfRank selfCoord extra_count =
+      (rotatedPeerOrder (PS.parts t) selfRank).filterMap fun j =>
+        if j.val ≠ c t ∧ sendSize PS PD t c j.val * extra_count.val ≠ 0 then
+          some (j, sendDisp PS PD t c j.val * extra_count.val,
+                   sendDisp PS PD t c j.val * extra_count.val +
+                     sendSize PS PD t c j.val * extra_count.val)
+        else none := by
+  unfold orderedSendPosts
+  congr 1
+  funext j
+  obtain ⟨hsl, hsd, _, _, hsc⟩ := hpeers j
+  have hspec := peer_transfer_slice_spec (peers j) true (some selfCoord) none extra_count
+  dsimp only at hspec
+  simp only [↓reduceIte, true_or, Bool.true_eq_false, and_false] at hspec
+  by_cases hsk : extra_count.val = 0 ∨ sendSize PS PD t c j.val = 0 ∨ j.val = c t
+  · have hsk' : extra_count.val = 0 ∨ (peers j).send_len.val = 0 ∨
+        some selfCoord = some (peers j).coordinate := by
+      simpa [hsl, Option.some.injEq, eq_comm (a := selfCoord), hsc] using hsk
+    rw [ite_eq_left hsk'] at hspec
+    rw [hspec, extractSlice_ok_none]
+    have hnot : ¬ (j.val ≠ c t ∧ sendSize PS PD t c j.val * extra_count.val ≠ 0) := by
+      rcases hsk with h0 | h0 | h0 <;> simp [h0]
+    exact (ite_eq_right hnot).symm
+  · have hsk' : ¬ (extra_count.val = 0 ∨ (peers j).send_len.val = 0 ∨
+        some selfCoord = some (peers j).coordinate) := by
+      simpa [hsl, Option.some.injEq, eq_comm (a := selfCoord), hsc] using hsk
+    have hfit' : (peers j).send_displacement.val * extra_count.val +
+        (peers j).send_len.val * extra_count.val ≤ Usize.max := by
+      rw [hsd, hsl]
+      exact le_trans (send_peer_seg_le_sendLen PS PD t c extra_count.val j) hsendFit
+    rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
+    obtain ⟨sl, hslEq, _, _, hst, hen⟩ := hspec
+    rw [hslEq, extractSlice_ok_some]
+    have hne : j.val ≠ c t := by tauto
+    have hmul : sendSize PS PD t c j.val * extra_count.val ≠ 0 :=
+      Nat.mul_ne_zero (by tauto) (by tauto)
+    simp [hne, hmul, hst, hen, hsd, hsl]
+
 /-! ## `TransposeExecution.plan` (`execute_point_to_point_exchange_core` post loops) -/
 
 /-- **`TransposeExecution.plan`** (`PointToPointTransposePlan::execute_views`):
 on the changed-axis subcommunicator (`subSem : MpiSemantics (PS.parts t)`), `peer_transfer_slice`
 decides every outgoing send edge `(plan ...).edge r j` and every incoming receive edge
 `(plan ...).edge (F.peer r j) (F.index r)` (when `RankIsCoord lookup` and subcommunicator
-embedding `embeds` hold), giving the exact non-self slice bounds passed to `immediate_send_with_tag`
-and `immediate_receive_into_with_tag`. -/
+embedding `embeds` hold), gives the exact non-self slice bounds passed to `immediate_send_with_tag`
+and `immediate_receive_into_with_tag`, proves the `receive_tail.split_at_mut` cursor selects each
+proved receive slice and consumes `recvLen`, and proves the exact rank-ordered receive post list
+and rotated send post list (`from_self ++ before`). -/
 theorem plan_final {n M k : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
     (_subSem : MpiSemantics (PS.parts t))
     (F : PencilSpec.Algorithm.Array.P2pOverlap.Model.Fibres k (PS.parts t))
@@ -515,8 +801,20 @@ theorem plan_final {n M k : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
             sendSize PS PD t (coords r) (lookup j) * extra_count.val
       else
         peer_transfer_slice (peers j) true (some selfCoord) none extra_count = ok (.Ok none)) ∧
+    orderedSendPosts peers (F.index r).val selfCoord extra_count =
+      (rotatedPeerOrder (PS.parts t) (F.index r).val).filterMap (fun j =>
+        if P.edge r j then
+          some (j, sendDisp PS PD t (coords r) (lookup j) * extra_count.val,
+                   sendDisp PS PD t (coords r) (lookup j) * extra_count.val +
+                     sendSize PS PD t (coords r) (lookup j) * extra_count.val)
+        else none) ∧
+    (∀ j : Fin (PS.parts t),
+      recvTailCursor peers selfCoord extra_count j.val =
+        recvDisp PS PD t (coords r) (lookup j) * extra_count.val) ∧
+    recvTailCursor peers selfCoord extra_count (PS.parts t) =
+      recvLen PS PD t (coords r) extra_count.val ∧
     ((∀ j : Fin (PS.parts t), coords (F.peer r j) = Function.update (coords r) t (lookup j)) →
-      ∀ j : Fin (PS.parts t),
+      (∀ j : Fin (PS.parts t),
         if P.edge (F.peer r j) (F.index r) then
           ∃ sl, peer_transfer_slice (peers j) false none (some selfCoord) extra_count =
               ok (.Ok (some sl)) ∧
@@ -528,9 +826,24 @@ theorem plan_final {n M k : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
         else
           peer_transfer_slice (peers j) false none (some selfCoord) extra_count = ok (.Ok none) ∨
           ∃ sl, peer_transfer_slice (peers j) false none (some selfCoord) extra_count =
-              ok (.Ok (some sl)) ∧ sl.use_send_source = true) := by
+              ok (.Ok (some sl)) ∧ sl.use_send_source = true) ∧
+      orderedRecvPosts peers selfCoord extra_count =
+        (List.finRange (PS.parts t)).filterMap (fun j =>
+          if P.edge (F.peer r j) (F.index r) then
+            some (j, recvDisp PS PD t (coords r) (lookup j) * extra_count.val,
+                     recvDisp PS PD t (coords r) (lookup j) * extra_count.val +
+                       recvSize PS PD t (coords r) (lookup j) * extra_count.val)
+          else none)) := by
   intro P
-  constructor
+  have hpeers' : ∀ j : Fin (PS.parts t),
+      (peers j).send_len.val = sendSize PS PD t (coords r) j.val ∧
+      (peers j).send_displacement.val = sendDisp PS PD t (coords r) j.val ∧
+      (peers j).receive_len.val = recvSize PS PD t (coords r) j.val ∧
+      (peers j).receive_displacement.val = recvDisp PS PD t (coords r) j.val ∧
+      ((peers j).coordinate = selfCoord ↔ j.val = coords r t) := by
+    intro j
+    simpa only [rankIsCoord j] using hpeers j
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro j
     have hspec := peer_transfer_slice_spec (peers j) true (some selfCoord) none extra_count
     dsimp only at hspec
@@ -573,75 +886,104 @@ theorem plan_final {n M k : ℕ} (PS PD : Pencil (n + 1) M) (t : Fin M)
           · exact Or.inl h3
       rw [ite_eq_left hsk'] at hspec
       exact hspec
-  · intro hembeds j
+  · rw [orderedSendPosts_eq_coord PS PD t (coords r) (F.index r).val extra_count peers selfCoord
+      hpeers' hsendFit]
+    congr 1
+    funext j
+    simp only [P, PencilSpec.Algorithm.Array.TransposeExecution.plan, rankIsCoord j,
+      Bool.and_eq_true, decide_eq_true_eq]
+  · intro j
+    rw [recvTailCursor_eq PS PD t (coords r) extra_count peers selfCoord hpeers' hsendFit hrecvFit
+      j.val (Nat.le_of_lt j.isLt), rankIsCoord j]
+    rfl
+  · rw [recvTailCursor_eq PS PD t (coords r) extra_count peers selfCoord hpeers' hsendFit hrecvFit
+      (PS.parts t) (Nat.le_refl _)]
+    rfl
+  · intro hembeds
     have hself : lookup (F.index r) = coords r t := by
       have h := congrFun (hembeds (F.index r)) t
       rwa [F.peer_index, Function.update_self, eq_comm] at h
-    have hpeerCoord : coords (F.peer r j) t = lookup j := by
-      rw [hembeds j, Function.update_self]
-    have hreg : sendRegion PS PD t (coords (F.peer r j)) (lookup (F.index r)) =
-        recvRegion PS PD t (coords r) (lookup j) := by
-      rw [hembeds j, hself]
-      exact sendRegion_of_recv PS PD t (coords r) (lookup j)
-    have hszEq : sendSize PS PD t (coords (F.peer r j)) (coords r t) =
-        recvSize PS PD t (coords r) (lookup j) := by
-      unfold sendSize recvSize
-      rw [hself] at hreg
-      rw [hreg]
-    have hedge : P.edge (F.peer r j) (F.index r) = true ↔
-        (lookup j ≠ coords r t ∧ recvSize PS PD t (coords r) (lookup j) * extra_count.val ≠ 0) := by
+    have hedgeRecv : ∀ j : Fin (PS.parts t),
+        P.edge (F.peer r j) (F.index r) = true ↔
+          (j.val ≠ coords r t ∧ recvSize PS PD t (coords r) j.val * extra_count.val ≠ 0) := by
+      intro j
+      have hpeerCoord : coords (F.peer r j) t = lookup j := by
+        rw [hembeds j, Function.update_self]
+      have hreg : sendRegion PS PD t (coords (F.peer r j)) (lookup (F.index r)) =
+          recvRegion PS PD t (coords r) (lookup j) := by
+        rw [hembeds j, hself]
+        exact sendRegion_of_recv PS PD t (coords r) (lookup j)
+      have hszEq : sendSize PS PD t (coords (F.peer r j)) (coords r t) =
+          recvSize PS PD t (coords r) (lookup j) := by
+        unfold sendSize recvSize
+        rw [hself] at hreg
+        rw [hreg]
       simp only [P, PencilSpec.Algorithm.Array.TransposeExecution.plan, Bool.and_eq_true,
-        decide_eq_true_eq, hself, hpeerCoord, hszEq, ne_comm]
-    have hspec := peer_transfer_slice_spec (peers j) false none (some selfCoord) extra_count
-    dsimp only at hspec
-    simp only [Bool.false_eq_true, ↓reduceIte, false_or, and_true] at hspec
-    obtain ⟨hsl, hsd, hrl, hrd, hsc⟩ := hpeers j
-    by_cases he : P.edge (F.peer r j) (F.index r) = true
-    · rw [ite_eq_left he]
-      obtain ⟨hne, hmul⟩ := hedge.mp he
-      have hex0 : extra_count.val ≠ 0 := right_ne_zero_of_mul hmul
-      have hsz0 : recvSize PS PD t (coords r) (lookup j) ≠ 0 := left_ne_zero_of_mul hmul
-      have hsk' : ¬ (extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
-          (none : Option Std.Usize) = some (peers j).coordinate) := by
-        simp only [hrl]; tauto
-      have hce : selfCoord ≠ (peers j).coordinate := fun h => hne (hsc.mp h.symm)
-      have hfit' : (if some selfCoord = some (peers j).coordinate
-          then (peers j).send_displacement.val else (peers j).receive_displacement.val) *
-          extra_count.val + (peers j).receive_len.val * extra_count.val ≤ Usize.max := by
-        simp only [Option.some.injEq, hce, ↓reduceIte, hrd, hrl, rankIsCoord j]
-        exact le_trans (recv_peer_seg_le_recvLen PS PD t (coords r) extra_count.val j) hrecvFit
-      rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
-      obtain ⟨sl, hslEq, huse, hsp, hst, hen⟩ := hspec
-      simp only [Option.some.injEq, hce, ↓reduceIte] at huse hst hen
-      exact ⟨sl, hslEq, by simpa using huse, by rw [hsp, hrl], by rw [hst, hrd], by rw [hen, hrd, hrl]⟩
-    · rw [ite_eq_right he]
-      by_cases hsk : extra_count.val = 0 ∨ recvSize PS PD t (coords r) (lookup j) = 0
-      · left
-        have hsk' : extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
-            (none : Option Std.Usize) = some (peers j).coordinate := by
-          simpa [hrl] using hsk
-        rw [ite_eq_left hsk'] at hspec
-        exact hspec
-      · right
-        have hselfJ : lookup j = coords r t := by
-          by_contra hne
-          exact he (hedge.mpr ⟨hne, Nat.mul_ne_zero (by tauto) (by tauto)⟩)
-        have hce : selfCoord = (peers j).coordinate := (hsc.mpr hselfJ).symm
+        decide_eq_true_eq, hself, hpeerCoord, hszEq, rankIsCoord j, ne_comm]
+    refine ⟨fun j => ?_, ?_⟩
+    · have hedge : P.edge (F.peer r j) (F.index r) = true ↔
+          (lookup j ≠ coords r t ∧ recvSize PS PD t (coords r) (lookup j) * extra_count.val ≠ 0) := by
+        simpa only [rankIsCoord j] using hedgeRecv j
+      have hspec := peer_transfer_slice_spec (peers j) false none (some selfCoord) extra_count
+      dsimp only at hspec
+      simp only [Bool.false_eq_true, ↓reduceIte, false_or, and_true] at hspec
+      obtain ⟨hsl, hsd, hrl, hrd, hsc⟩ := hpeers j
+      by_cases he : P.edge (F.peer r j) (F.index r) = true
+      · rw [ite_eq_left he]
+        obtain ⟨hne, hmul⟩ := hedge.mp he
+        have hex0 : extra_count.val ≠ 0 := right_ne_zero_of_mul hmul
+        have hsz0 : recvSize PS PD t (coords r) (lookup j) ≠ 0 := left_ne_zero_of_mul hmul
         have hsk' : ¬ (extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
             (none : Option Std.Usize) = some (peers j).coordinate) := by
-          simpa [hrl] using hsk
-        have hselfSize : recvSize PS PD t (coords r) j.val =
-            sendSize PS PD t (coords r) j.val := by
-          have hj : j.val = coords r t := (rankIsCoord j).symm.trans hselfJ
-          rw [hj]; unfold recvSize sendSize; rw [sendRegion_self]
+          simp only [hrl]; tauto
+        have hce : selfCoord ≠ (peers j).coordinate := fun h => hne (hsc.mp h.symm)
         have hfit' : (if some selfCoord = some (peers j).coordinate
             then (peers j).send_displacement.val else (peers j).receive_displacement.val) *
             extra_count.val + (peers j).receive_len.val * extra_count.val ≤ Usize.max := by
-          simp only [hce, ↓reduceIte, hsd, hrl, rankIsCoord j, hselfSize]
-          exact le_trans (send_peer_seg_le_sendLen PS PD t (coords r) extra_count.val j) hsendFit
+          simp only [Option.some.injEq, hce, ↓reduceIte, hrd, hrl, rankIsCoord j]
+          exact le_trans (recv_peer_seg_le_recvLen PS PD t (coords r) extra_count.val j) hrecvFit
         rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
-        obtain ⟨sl, hslEq, huse, _, _, _⟩ := hspec
-        exact ⟨sl, hslEq, by simp [huse, hce]⟩
+        obtain ⟨sl, hslEq, huse, hsp, hst, hen⟩ := hspec
+        simp only [Option.some.injEq, hce, ↓reduceIte] at huse hst hen
+        exact ⟨sl, hslEq, by simpa using huse, by rw [hsp, hrl], by rw [hst, hrd], by rw [hen, hrd, hrl]⟩
+      · rw [ite_eq_right he]
+        by_cases hsk : extra_count.val = 0 ∨ recvSize PS PD t (coords r) (lookup j) = 0
+        · left
+          have hsk' : extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
+              (none : Option Std.Usize) = some (peers j).coordinate := by
+            simpa [hrl] using hsk
+          rw [ite_eq_left hsk'] at hspec
+          exact hspec
+        · right
+          have hselfJ : lookup j = coords r t := by
+            by_contra hne
+            exact he (hedge.mpr ⟨hne, Nat.mul_ne_zero (by tauto) (by tauto)⟩)
+          have hce : selfCoord = (peers j).coordinate := (hsc.mpr hselfJ).symm
+          have hsk' : ¬ (extra_count.val = 0 ∨ (peers j).receive_len.val = 0 ∨
+              (none : Option Std.Usize) = some (peers j).coordinate) := by
+            simpa [hrl] using hsk
+          have hselfSize : recvSize PS PD t (coords r) j.val =
+              sendSize PS PD t (coords r) j.val := by
+            have hj : j.val = coords r t := (rankIsCoord j).symm.trans hselfJ
+            rw [hj]; unfold recvSize sendSize; rw [sendRegion_self]
+          have hfit' : (if some selfCoord = some (peers j).coordinate
+              then (peers j).send_displacement.val else (peers j).receive_displacement.val) *
+              extra_count.val + (peers j).receive_len.val * extra_count.val ≤ Usize.max := by
+            simp only [hce, ↓reduceIte, hsd, hrl, rankIsCoord j, hselfSize]
+            exact le_trans (send_peer_seg_le_sendLen PS PD t (coords r) extra_count.val j) hsendFit
+          rw [ite_eq_right hsk', ite_eq_left hfit'] at hspec
+          obtain ⟨sl, hslEq, huse, _, _, _⟩ := hspec
+          exact ⟨sl, hslEq, by simp [huse, hce]⟩
+    · rw [orderedRecvPosts_eq_coord PS PD t (coords r) extra_count peers selfCoord hpeers'
+        hsendFit hrecvFit]
+      congr 1
+      funext j
+      by_cases he : P.edge (F.peer r j) (F.index r) = true
+      · have hc := (hedgeRecv j).mp he
+        rw [ite_eq_left hc, ite_eq_left he, rankIsCoord j]
+      · have hc : ¬ (j.val ≠ coords r t ∧ recvSize PS PD t (coords r) j.val * extra_count.val ≠ 0) :=
+          mt (hedgeRecv j).mpr he
+        rw [ite_eq_right hc, ite_eq_right he]
 
 /-! ## Four-way identity of `TransposeExchange` values at every destination slot -/
 

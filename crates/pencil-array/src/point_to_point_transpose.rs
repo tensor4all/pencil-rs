@@ -4,6 +4,31 @@ use std::{
 };
 
 #[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum P2pTraceEvent {
+    Pack,
+    PostRecv {
+        comm: mpi::ffi::MPI_Comm,
+        rank: i32,
+        ptr: usize,
+        len: usize,
+    },
+    PostSend {
+        comm: mpi::ffi::MPI_Comm,
+        rank: i32,
+        ptr: usize,
+        len: usize,
+    },
+    WaitRecv,
+    WaitSend {
+        ptr: usize,
+        len: usize,
+    },
+    UnpackViews,
+    FinishInPlace,
+}
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static POST_TRACE: std::cell::RefCell<Vec<(bool, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -12,6 +37,8 @@ thread_local! {
     pub(crate) static SEND_TRACE: std::cell::RefCell<Vec<(i32, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static WAIT_TRACE: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static P2P_TRACE: std::cell::RefCell<Vec<P2pTraceEvent>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -111,6 +138,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             timing,
             unpack,
         );
+        #[cfg(test)]
+        P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::UnpackViews));
         Ok(())
     }
 
@@ -263,6 +292,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         )?;
         self.core
             .timed_finish_in_place(array, &prepared, workspace, timing, unpack);
+        #[cfg(test)]
+        P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::FinishInPlace));
         Ok(())
     }
 }
@@ -377,6 +408,8 @@ where
         timed(timing.as_deref_mut().map(|t| &mut t.pack), || {
             pack(prepared.as_ref(), &mut workspace.send_buffer[..send_len]);
         });
+        #[cfg(test)]
+        P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::Pack));
         scope(|receive_scope| {
             let mut receive_requests = receive_requests;
             let subcommunicator = timed(timing.as_deref_mut().map(|t| &mut t.post_receive), || {
@@ -406,6 +439,15 @@ where
                     let rank = peer.rank as mpi::Count;
                     #[cfg(test)]
                     POST_TRACE.with_borrow_mut(|v| v.push((false, rank)));
+                    #[cfg(test)]
+                    P2P_TRACE.with_borrow_mut(|v| {
+                        v.push(P2pTraceEvent::PostRecv {
+                            comm: mpi::raw::AsRaw::as_raw(subcommunicator),
+                            rank,
+                            ptr: segment.as_ptr() as usize,
+                            len: segment.len(),
+                        })
+                    });
                     receive_requests.push(
                         subcommunicator
                             .process_at_rank(rank)
@@ -439,6 +481,15 @@ where
                 SEND_TRACE.with_borrow_mut(|v| v.push((rank, segment.as_ptr() as usize)));
                 #[cfg(test)]
                 POST_TRACE.with_borrow_mut(|v| v.push((true, rank)));
+                #[cfg(test)]
+                P2P_TRACE.with_borrow_mut(|v| {
+                    v.push(P2pTraceEvent::PostSend {
+                        comm: mpi::raw::AsRaw::as_raw(subcommunicator),
+                        rank,
+                        ptr: segment.as_ptr() as usize,
+                        len: segment.len(),
+                    })
+                });
                 send_requests.push(
                     subcommunicator
                         .process_at_rank(rank)
@@ -448,6 +499,8 @@ where
             timed(timing.as_deref_mut().map(|t| &mut t.receive_wait), || {
                 for request in receive_requests.drain(..) {
                     request.wait_without_status();
+                    #[cfg(test)]
+                    P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::WaitRecv));
                 }
             });
             Ok::<(), E>(())
@@ -464,6 +517,12 @@ where
                 {
                     let sent = request.wait_for_data();
                     WAIT_TRACE.with_borrow_mut(|v| v.push(sent.as_ptr() as usize));
+                    P2P_TRACE.with_borrow_mut(|v| {
+                        v.push(P2pTraceEvent::WaitSend {
+                            ptr: sent.as_ptr() as usize,
+                            len: sent.len(),
+                        })
+                    });
                 }
             }
         });

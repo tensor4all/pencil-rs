@@ -272,9 +272,14 @@ fn last_pair_chunk_boundary_agreement() {
         PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
 
     // `ExtraShape::new([1; 18])` places the `i64`/`u64` type-name mismatch at descriptor word 63
-    // (the last pair of the first 64-word prefix chunk), and `[1; 19]` exercises the tail chunk's
-    // last pair; empty workspace guarantees no payload communication even on an unkilled mutant.
-    for dims in [vec![1; 18], vec![1; 19]] {
+    // (the last pair of the first 64-word prefix chunk, killing a `paired_max_agrees` last-pair
+    // skip across all 4 entries), while `[1; 19]` pushes the mismatch into the fused tail chunk
+    // (word 65, followed by the 4-word `Equivalence::Out` name); empty workspace guarantees no
+    // payload communication even on an unkilled mutant.
+    for (label, dims) in [
+        ("prefix-chunk last-pair (word 63)", vec![1; 18]),
+        ("fused tail-chunk (word 65)", vec![1; 19]),
+    ] {
         let extra = ExtraShape::new(dims).unwrap();
         let setup = EntrySetup {
             source: Arc::clone(&source),
@@ -301,7 +306,7 @@ fn last_pair_chunk_boundary_agreement() {
             assert_eq!(
                 result,
                 Err(TransposeError::CollectiveDescriptorMismatch),
-                "last-pair mismatch entry={entry:?}"
+                "{label} mismatch entry={entry:?}"
             );
             let trace = take_wire_trace();
             assert_eq!(trace[0], ("MAX", "u64", 10, cart), "header allreduce");
@@ -325,13 +330,90 @@ fn last_pair_chunk_boundary_agreement() {
     drop(all_to_allv);
 }
 
-#[test]
-#[ignore = "run in an isolated MPI test process with at least two ranks"]
-fn point_to_point_views_protocol_wire_posts_and_exchange() {
-    use crate::preflight::take_wire_trace;
+fn expected_p2p_wire_trace(
+    desc_len: usize,
+    cart: mpi::ffi::MPI_Comm,
+) -> Vec<(&'static str, &'static str, usize, mpi::ffi::MPI_Comm)> {
+    let mut trace = vec![("MAX", "u64", 10, cart)];
+    let prefix_chunks = (desc_len - 1) / WORD_CHUNK;
+    let tail_len = (desc_len - 1) % WORD_CHUNK + 1;
+    for _ in 0..prefix_chunks {
+        trace.push(("MAX", "u64", 2 * WORD_CHUNK, cart));
+    }
+    trace.push(("MAX", "u64", 2 + 2 * tail_len, cart));
+    trace
+}
+
+fn expected_p2p_events<T, const N: usize, const M: usize>(
+    plan: &PointToPointTransposePlan<N, M>,
+    extra_count: usize,
+    ws: &TransposeWorkspace<T>,
+    is_views: bool,
+) -> Vec<P2pTraceEvent> {
     use mpi::raw::AsRaw;
 
-    // Direct unit check of `local_reservation_stage` across all 4 (preflight_ok, reserved) pairs.
+    let mut events = vec![P2pTraceEvent::Pack];
+    let subcomm = plan
+        .core
+        .source
+        .topology()
+        .subcommunicator(plan.core.changed_topology_axis)
+        .as_raw();
+    let self_idx = plan.core.self_peer_index;
+    let self_coord = plan.core.segments[self_idx].coordinate;
+
+    if extra_count > 0 {
+        let mut recv_count = 0usize;
+        for seg in &plan.core.segments {
+            if seg.coordinate == self_coord || seg.receive_len == 0 {
+                continue;
+            }
+            let start = seg.receive_displacement * extra_count;
+            let len = seg.receive_len * extra_count;
+            events.push(P2pTraceEvent::PostRecv {
+                comm: subcomm,
+                rank: seg.rank as i32,
+                ptr: ws.receive_buffer[start..start + len].as_ptr() as usize,
+                len,
+            });
+            recv_count += 1;
+        }
+        let mut send_waits = Vec::new();
+        let (before, from_self) = plan.core.segments.split_at(self_idx);
+        for seg in from_self.iter().chain(before) {
+            if seg.coordinate == self_coord || seg.send_len == 0 {
+                continue;
+            }
+            let start = seg.send_displacement * extra_count;
+            let len = seg.send_len * extra_count;
+            let ptr = ws.send_buffer[start..start + len].as_ptr() as usize;
+            events.push(P2pTraceEvent::PostSend {
+                comm: subcomm,
+                rank: seg.rank as i32,
+                ptr,
+                len,
+            });
+            send_waits.push(P2pTraceEvent::WaitSend { ptr, len });
+        }
+        for _ in 0..recv_count {
+            events.push(P2pTraceEvent::WaitRecv);
+        }
+        events.extend(send_waits);
+    }
+
+    events.push(if is_views {
+        P2pTraceEvent::UnpackViews
+    } else {
+        P2pTraceEvent::FinishInPlace
+    });
+    events
+}
+
+#[test]
+fn local_reservation_stage_cases() {
+    // Direct unit check of `local_reservation_stage` across all 4 (preflight_ok, reserved) pairs,
+    // kept separate from MPI entry tests so entry-level §4.3 kills prove coverage inside the
+    // public entry points themselves.
     assert_eq!(
         local_reservation_stage::<u32, TransposeError>(
             Ok(5),
@@ -364,6 +446,13 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
         ),
         Err(TransposeError::SourceLayoutMismatch)
     );
+}
+
+#[test]
+#[ignore = "run in an isolated MPI test process with at least two ranks"]
+fn point_to_point_views_protocol_wire_posts_and_exchange() {
+    use crate::preflight::take_wire_trace;
+    use mpi::raw::AsRaw;
 
     let universe = mpi::initialize().unwrap();
     let world = universe.world();
@@ -390,6 +479,8 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
     let other_pencil = Pencil::new(Arc::clone(&topology), [7, 11], [0]).unwrap();
     let plan =
         PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
+    assert_eq!(plan.core.validated_key(), None);
+    let self_seg = plan.core.segments[plan.core.self_peer_index];
 
     // Verify zero-extra, single-batch (`extra = 1`, slab-split path), and multi-batch (`extra = 3`)
     let max_req = plan
@@ -400,7 +491,8 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
         vec![sentinel; max_req.send_len + 5],
         vec![sentinel; max_req.receive_len + 7],
     );
-    // exchanges with excess storage tail preservation and exact wire + post traces.
+    // exchanges with excess storage tail preservation, self-segment frames, cache keys, and exact
+    // Cartesian wire + subcommunicator P2P traces.
     for extra_dims in [vec![0], vec![1], vec![3]] {
         let extra = ExtraShape::new(extra_dims).unwrap();
         let extra_count = extra.element_count();
@@ -410,6 +502,11 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
 
         let src_len = source.local_len() * extra_count;
         let dst_len = destination.local_len() * extra_count;
+        let expected_key = transpose_kernel::ExchangeKey {
+            extra_count,
+            source_len: src_len,
+            destination_len: dst_len,
+        };
         let mut src_data = vec![0_u64; src_len];
         {
             let mut src_view_mut =
@@ -431,40 +528,21 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
             PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut dst_buf[..dst_len])
                 .unwrap();
 
+        let expected_wire =
+            expected_p2p_wire_trace(plan.core.execute_descriptor_len_for::<u64>(&extra), cart);
+        let expected_events = expected_p2p_events(&plan, extra_count, &ws, true);
+
         take_wire_trace();
-        POST_TRACE.with_borrow_mut(Vec::clear);
-        SEND_TRACE.with_borrow_mut(Vec::clear);
-        WAIT_TRACE.with_borrow_mut(Vec::clear);
+        P2P_TRACE.with_borrow_mut(Vec::clear);
 
         plan.execute_views(src_view, dst_view, &mut ws).unwrap();
 
-        let wire = take_wire_trace();
-        assert_eq!(wire[0], ("MAX", "u64", 10, cart));
-        assert!(wire.len() >= 2);
-        assert!(
-            wire.iter()
-                .all(|c| c.0 == "MAX" && c.1 == "u64" && c.3 == cart)
-        );
+        assert_eq!(plan.core.validated_key(), Some(expected_key));
+        assert_eq!(take_wire_trace(), expected_wire);
+        assert_eq!(P2P_TRACE.take(), expected_events);
 
-        let posts = POST_TRACE.take();
-        let sends = SEND_TRACE.take();
-        let waits = WAIT_TRACE.take();
-        if extra_count == 0 {
-            assert!(posts.is_empty());
-            assert!(sends.is_empty());
-            assert!(waits.is_empty());
-        } else {
-            let first_send = posts.iter().position(|(is_send, _)| *is_send).unwrap();
-            assert!(posts[..first_send].iter().all(|(is_send, _)| !*is_send));
-            assert!(posts[first_send..].iter().all(|(is_send, _)| *is_send));
-            assert!(posts.iter().all(|(_, peer)| *peer != rank));
-            assert_eq!(posts.len(), 2 * (size - 1));
-            assert_eq!(sends.len(), size - 1);
-            assert_eq!(waits.len(), size - 1);
-            assert_eq!(waits, sends.iter().map(|(_, ptr)| *ptr).collect::<Vec<_>>());
-        }
-
-        // Verify every active destination slot matches global coordinates and tail is untouched.
+        // Verify every active destination slot matches global coordinates and all frames hold:
+        // destination tail, skipped self-send segment, skipped self-receive segment, and workspace tails.
         let dst_view_ro =
             PencilArrayView::from_slice(&destination, &extra, &dst_buf[..dst_len]).unwrap();
         let dst_ranges = destination.local_ranges();
@@ -477,6 +555,22 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
             }
         }
         assert!(dst_buf[dst_len..].iter().all(|&x| x == sentinel));
+        let self_send_start = self_seg.send_displacement * extra_count;
+        let self_send_end = self_send_start + self_seg.send_len * extra_count;
+        assert!(
+            ws.send_buffer[self_send_start..self_send_end]
+                .iter()
+                .all(|&x| x == sentinel),
+            "views must not touch skipped self-send workspace slots"
+        );
+        let self_recv_start = self_seg.receive_displacement * extra_count;
+        let self_recv_end = self_recv_start + self_seg.receive_len * extra_count;
+        assert!(
+            ws.receive_buffer[self_recv_start..self_recv_end]
+                .iter()
+                .all(|&x| x == sentinel),
+            "views must not touch skipped self-receive workspace slots"
+        );
         assert!(
             ws.send_buffer[req.send_len..]
                 .iter()
@@ -493,11 +587,17 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
         let dst_view2 =
             PencilArrayViewMut::from_slice_mut(&destination, &extra, &mut dst_buf[..dst_len])
                 .unwrap();
+        take_wire_trace();
+        P2P_TRACE.with_borrow_mut(Vec::clear);
         plan.execute_views(src_view2, dst_view2, &mut ws).unwrap();
+        assert_eq!(plan.core.validated_key(), Some(expected_key));
+        assert_eq!(take_wire_trace(), expected_wire);
+        assert_eq!(P2P_TRACE.take(), expected_events);
     }
 
-    // Error paths: header mismatch stops after 1 Allreduce; layout mismatch, workspace-too-small,
-    // and reservation failure post zero messages and leave destination untouched.
+    // Error paths: header mismatch stops after 1 Allreduce without populating cache; layout
+    // mismatch, workspace-too-small, and reservation failure emit exact wire calls, zero payload
+    // events, and leave destination and workspace untouched.
     let extra = ExtraShape::new([2]).unwrap();
     let req = plan.workspace_requirements(&extra).unwrap();
     let fill = 0xcafe_u64;
@@ -509,23 +609,33 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
         crate::PencilArray::from_elem(Arc::clone(&destination), extra.clone(), fill).unwrap();
     let mut ws =
         TransposeWorkspace::from_vecs(vec![fill; req.send_len], vec![fill; req.receive_len]);
+    let expected_err_wire =
+        expected_p2p_wire_trace(plan.core.execute_descriptor_len_for::<u64>(&extra), cart);
 
-    // 1. Header mismatch: rank 0 calls timed variant; only header Allreduce runs, 0 posts.
+    // 1. Header mismatch on a fresh plan: rank 0 calls timed variant; only header Allreduce runs,
+    // 0 payload events, cache stays None, destination and workspace untouched.
+    let fresh_plan =
+        PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
     take_wire_trace();
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     let err = if root {
-        plan.execute_views_with_timing(src_arr.view(), dst_arr.view_mut(), &mut ws)
+        fresh_plan
+            .execute_views_with_timing(src_arr.view(), dst_arr.view_mut(), &mut ws)
             .map(drop)
     } else {
-        plan.execute_views(src_arr.view(), dst_arr.view_mut(), &mut ws)
+        fresh_plan.execute_views(src_arr.view(), dst_arr.view_mut(), &mut ws)
     };
     assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
+    assert_eq!(fresh_plan.core.validated_key(), None);
     assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
-    assert!(POST_TRACE.take().is_empty());
+    assert!(P2P_TRACE.take().is_empty());
     assert!(dst_arr.as_slice().iter().all(|&x| x == fill));
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
-    // 2. Source layout mismatch on rank 0 -> local error on rank 0, peer error on others, 0 posts.
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    // 2. Source layout mismatch on rank 0 -> local error on rank 0, peer error on others, 0 payload events.
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     let err = if root {
         plan.execute_views(bad_src_arr.view(), dst_arr.view_mut(), &mut ws)
     } else {
@@ -539,11 +649,15 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
             TransposeError::CollectivePreconditionFailed
         })
     );
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert!(dst_arr.as_slice().iter().all(|&x| x == fill));
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
     // 3. Local reservation failure on rank 0 -> PreparationFailed on rank 0, peer error on others.
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     FAIL_RESERVATION.set(root);
     let err = plan.execute_views(src_arr.view(), dst_arr.view_mut(), &mut ws);
     assert_eq!(
@@ -554,12 +668,16 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
             TransposeError::CollectivePreconditionFailed
         })
     );
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert!(dst_arr.as_slice().iter().all(|&x| x == fill));
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
     // 4. Both preflight failure and reservation failure on rank 0 -> preflight error takes precedence.
     let mut small_ws = TransposeWorkspace::from_vecs(Vec::<u64>::new(), Vec::<u64>::new());
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     FAIL_RESERVATION.set(root);
     let err = if root {
         plan.execute_views(src_arr.view(), dst_arr.view_mut(), &mut small_ws)
@@ -571,8 +689,11 @@ fn point_to_point_views_protocol_wire_posts_and_exchange() {
     } else {
         assert_eq!(err, Err(TransposeError::CollectivePreconditionFailed));
     }
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert!(dst_arr.as_slice().iter().all(|&x| x == fill));
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
     FAIL_RESERVATION.set(false);
 
     // Exercise parallel Exec::copy slab-split (select_slab_split, packed_walk_strides, slab_walk)
@@ -657,6 +778,8 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
     .unwrap();
     let plan =
         PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
+    assert_eq!(plan.core.validated_key(), None);
+    let self_seg = plan.core.segments[plan.core.self_peer_index];
 
     let max_req = plan
         .workspace_requirements(&ExtraShape::new([3]).unwrap())
@@ -666,15 +789,23 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
         vec![sentinel; max_req.send_len + 4],
         vec![sentinel; max_req.receive_len + 6],
     );
-    // Success across extra = 0, 1 (slab-split), and 3 (multi-batch) with excess storage tail.
+    // Success across extra = 0, 1 (slab-split), and 3 (multi-batch) with excess storage tail,
+    // self-receive & workspace tail frames, cache keys, and exact Cartesian wire + P2P traces.
     for extra_dims in [vec![0], vec![1], vec![3]] {
         let extra = ExtraShape::new(extra_dims).unwrap();
         let extra_count = extra.element_count();
+        let req = plan.workspace_requirements(&extra).unwrap();
         ws.send_buffer.fill(sentinel);
         ws.receive_buffer.fill(sentinel);
 
         let min_len = source.local_len().max(destination.local_len()) * extra_count;
+        let src_len = source.local_len() * extra_count;
         let dst_len = destination.local_len() * extra_count;
+        let expected_key = transpose_kernel::ExchangeKey {
+            extra_count,
+            source_len: src_len,
+            destination_len: dst_len,
+        };
         let storage = vec![sentinel; min_len];
         let mut array = ManyPencilArray::from_vec_preserving(
             vec![Arc::clone(&source), Arc::clone(&destination)],
@@ -695,42 +826,24 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
                 }
             }
         }
-        let src_len = source.local_len() * extra_count;
         let tail_before: Vec<u64> = if dst_len < src_len {
             array.active_view().unwrap().as_slice()[dst_len..src_len].to_vec()
         } else {
             vec![sentinel; min_len - dst_len]
         };
 
+        let expected_wire =
+            expected_p2p_wire_trace(plan.core.execute_descriptor_len_for::<u64>(&extra), cart);
+        let expected_events = expected_p2p_events(&plan, extra_count, &ws, false);
+
         take_wire_trace();
-        POST_TRACE.with_borrow_mut(Vec::clear);
-        SEND_TRACE.with_borrow_mut(Vec::clear);
-        WAIT_TRACE.with_borrow_mut(Vec::clear);
+        P2P_TRACE.with_borrow_mut(Vec::clear);
 
         plan.execute_in_place(&mut array, &mut ws).unwrap();
 
-        let wire = take_wire_trace();
-        assert_eq!(wire[0], ("MAX", "u64", 10, cart));
-        assert!(wire.len() >= 2);
-        assert!(
-            wire.iter()
-                .all(|c| c.0 == "MAX" && c.1 == "u64" && c.3 == cart)
-        );
-
-        let posts = POST_TRACE.take();
-        let sends = SEND_TRACE.take();
-        let waits = WAIT_TRACE.take();
-        if extra_count == 0 {
-            assert!(posts.is_empty());
-        } else {
-            let first_send = posts.iter().position(|(is_send, _)| *is_send).unwrap();
-            assert!(posts[..first_send].iter().all(|(is_send, _)| !*is_send));
-            assert!(posts[first_send..].iter().all(|(is_send, _)| *is_send));
-            assert!(posts.iter().all(|(_, peer)| *peer != rank));
-            assert_eq!(posts.len(), 2 * (size - 1));
-            assert_eq!(sends.len(), size - 1);
-            assert_eq!(waits.len(), size - 1);
-        }
+        assert_eq!(plan.core.validated_key(), Some(expected_key));
+        assert_eq!(take_wire_trace(), expected_wire);
+        assert_eq!(P2P_TRACE.take(), expected_events);
 
         assert_eq!(array.active_index(), Ok(1));
         {
@@ -746,12 +859,47 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
                 }
             }
         }
+        let self_recv_start = self_seg.receive_displacement * extra_count;
+        let self_recv_end = self_recv_start + self_seg.receive_len * extra_count;
+        assert!(
+            ws.receive_buffer[self_recv_start..self_recv_end]
+                .iter()
+                .all(|&x| x == sentinel),
+            "in-place must not touch skipped self-receive workspace slots"
+        );
+        assert!(
+            ws.send_buffer[req.send_len..]
+                .iter()
+                .all(|&x| x == sentinel)
+        );
+        assert!(
+            ws.receive_buffer[req.receive_len..]
+                .iter()
+                .all(|&x| x == sentinel)
+        );
         let raw = array.into_storage();
         assert_eq!(&raw[dst_len..], &tail_before[..]);
+
+        // Repeat once more on the same key to exercise the cache-hit path.
+        let mut array2 = ManyPencilArray::from_elem(
+            vec![Arc::clone(&source), Arc::clone(&destination)],
+            0,
+            extra.clone(),
+            7_u64,
+        )
+        .unwrap();
+        take_wire_trace();
+        P2P_TRACE.with_borrow_mut(Vec::clear);
+        plan.execute_in_place(&mut array2, &mut ws).unwrap();
+        assert_eq!(plan.core.validated_key(), Some(expected_key));
+        assert_eq!(take_wire_trace(), expected_wire);
+        assert_eq!(P2P_TRACE.take(), expected_events);
+        assert_eq!(array2.active_index(), Ok(1));
     }
 
     // Error paths: header mismatch, unregistered destination, wrong active layout, poisoned array,
-    // and reservation failure preserve active layout & storage and post zero messages.
+    // reservation failure, and preflight+reservation failure preserve active layout, storage, and
+    // workspace and emit exact wire calls with zero payload events.
     let extra = ExtraShape::new([2]).unwrap();
     let req = plan.workspace_requirements(&extra).unwrap();
     let fill = 0x5555_u64;
@@ -764,19 +912,25 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
         fill,
     )
     .unwrap();
+    let expected_err_wire =
+        expected_p2p_wire_trace(plan.core.execute_descriptor_len_for::<u64>(&extra), cart);
 
-    // 1. Header mismatch stops after header Allreduce.
+    // 1. Header mismatch on a fresh plan stops after header Allreduce without caching.
+    let fresh_plan =
+        PointToPointTransposePlan::new(Arc::clone(&source), Arc::clone(&destination)).unwrap();
     take_wire_trace();
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     let err = if root {
-        plan.execute_in_place_with_timing(&mut array, &mut ws)
+        fresh_plan
+            .execute_in_place_with_timing(&mut array, &mut ws)
             .map(drop)
     } else {
-        plan.execute_in_place(&mut array, &mut ws)
+        fresh_plan.execute_in_place(&mut array, &mut ws)
     };
     assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
+    assert_eq!(fresh_plan.core.validated_key(), None);
     assert_eq!(take_wire_trace(), [("MAX", "u64", 10, cart)]);
-    assert!(POST_TRACE.take().is_empty());
+    assert!(P2P_TRACE.take().is_empty());
     assert_eq!(array.active_index(), Ok(0));
     assert!(
         array
@@ -786,11 +940,14 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
             .iter()
             .all(|&x| x == fill)
     );
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
     // 2. Unregistered destination on rank 0 -> DestinationLayoutMismatch on rank 0, peer error on others.
     let mut unreg =
         ManyPencilArray::from_elem(vec![Arc::clone(&source)], 0, extra.clone(), fill).unwrap();
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     let err = if root {
         plan.execute_in_place(&mut unreg, &mut ws)
     } else {
@@ -804,12 +961,24 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
             TransposeError::CollectivePreconditionFailed
         })
     );
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert_eq!(array.active_index(), Ok(0));
     assert_eq!(unreg.active_index(), Ok(0));
+    assert!(
+        unreg
+            .active_view()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .all(|&x| x == fill)
+    );
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
     // 3. Reservation failure on rank 0 -> PreparationFailed on rank 0, peer error on others, state preserved.
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     FAIL_RESERVATION.set(root);
     let err = plan.execute_in_place(&mut array, &mut ws);
     assert_eq!(
@@ -820,7 +989,8 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
             TransposeError::CollectivePreconditionFailed
         })
     );
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert_eq!(array.active_index(), Ok(0));
     assert!(
         array
@@ -830,6 +1000,8 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
             .iter()
             .all(|&x| x == fill)
     );
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
     // 4. Active layout mismatch on rank 0 -> SourceLayoutMismatch on rank 0, peer error on others.
     let mut wrong_active = ManyPencilArray::from_elem(
@@ -839,7 +1011,8 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
         fill,
     )
     .unwrap();
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     let err = if root {
         plan.execute_in_place(&mut wrong_active, &mut ws)
     } else {
@@ -853,9 +1026,20 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
             TransposeError::CollectivePreconditionFailed
         })
     );
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert_eq!(array.active_index(), Ok(0));
     assert_eq!(wrong_active.active_index(), Ok(1));
+    assert!(
+        wrong_active
+            .active_view()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .all(|&x| x == fill)
+    );
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
 
     // 5. Poisoned array on rank 0 -> ArrayError::Poisoned on rank 0, peer error on others.
     let mut poisoned = ManyPencilArray::from_elem(
@@ -868,7 +1052,8 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
     if root {
         let _ = poisoned.overwrite_with(&destination, |_| Err::<(), _>(()));
     }
-    POST_TRACE.with_borrow_mut(Vec::clear);
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
     let err = if root {
         plan.execute_in_place(&mut poisoned, &mut ws)
     } else {
@@ -882,11 +1067,44 @@ fn point_to_point_in_place_protocol_wire_posts_and_state() {
             TransposeError::CollectivePreconditionFailed
         })
     );
-    assert!(POST_TRACE.take().is_empty());
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
     assert_eq!(array.active_index(), Ok(0));
     if root {
         assert_eq!(poisoned.active_index(), Err(crate::ArrayError::Poisoned));
     }
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
+
+    // 6. Both preflight failure and reservation failure on rank 0 -> preflight error takes precedence.
+    let mut small_ws = TransposeWorkspace::from_vecs(Vec::<u64>::new(), Vec::<u64>::new());
+    take_wire_trace();
+    P2P_TRACE.with_borrow_mut(Vec::clear);
+    FAIL_RESERVATION.set(root);
+    let err = if root {
+        plan.execute_in_place(&mut array, &mut small_ws)
+    } else {
+        plan.execute_in_place(&mut array, &mut ws)
+    };
+    if root {
+        assert!(matches!(err, Err(TransposeError::WorkspaceTooSmall { .. })));
+    } else {
+        assert_eq!(err, Err(TransposeError::CollectivePreconditionFailed));
+    }
+    assert_eq!(take_wire_trace(), expected_err_wire);
+    assert!(P2P_TRACE.take().is_empty());
+    assert_eq!(array.active_index(), Ok(0));
+    assert!(
+        array
+            .active_view()
+            .unwrap()
+            .as_slice()
+            .iter()
+            .all(|&x| x == fill)
+    );
+    assert!(ws.send_buffer.iter().all(|&x| x == fill));
+    assert!(ws.receive_buffer.iter().all(|&x| x == fill));
+    FAIL_RESERVATION.set(false);
 
     // Exercise parallel Exec::copy slab-split in-place (select_slab_split, packed_walk_strides, slab_walk).
     if size == 2 {

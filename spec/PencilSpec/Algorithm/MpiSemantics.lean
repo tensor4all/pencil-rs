@@ -35,7 +35,8 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   /-- Nonblocking point-to-point exchange of one tagged round on an intracommunicator of `k`
   ranks: given the payload `send s r` that rank `s` posts to rank `r` (`s ≠ r`), `p2pRecv send r s`
   is the payload rank `r` receives from rank `s` after its matching `MPI_Irecv` and `MPI_Wait`. -/
-  p2pRecv : ∀ {α : Type}, (Fin k → Fin k → List α) → Fin k → Fin k → List α
+  p2pRecv : ∀ {α : Type}, (Fin k → Fin k → List α) → Fin k → Fin k → List α :=
+    fun send r s => send s r
   /-- Every rank receives `n` lanes, lane `i` being the maximum over the ranks of lane `i`. -/
   allreduceMax_lanes : ∀ (n : ℕ) (send : Fin k → List ℤ), (∀ s, (send s).length = n) →
     ∀ r, allreduceMax send r =
@@ -51,7 +52,8 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   `MPI_Irecv` of equal length from `s` on the same tag and waits for completion, the received
   buffer equals `send s r` (MPI 4.1 §3.2, §3.4, §3.7). -/
   p2pRecv_match : ∀ {α : Type} (send : Fin k → Fin k → List α) (s r : Fin k),
-    s ≠ r → p2pRecv send r s = send s r
+    s ≠ r → p2pRecv send r s = send s r :=
+    by intro _ _ _ _ _; rfl
 
 /-- Single-element specialization of `allgather_concat`: when each rank sends one value, every
 rank receives `List.ofFn send` in rank order. -/
