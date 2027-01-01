@@ -2532,13 +2532,132 @@ fn run_transition_moves_identity_local_and_distributed_buffers() {
                 );
             });
         }
+
+        // 4. Local parallel transitions via 2-thread team:
+        //    (a) single-batch outer-axis slab split (`FusedPlan::copy_single` -> `fused_copy_block`,
+        //        local_len = 256 * 136 = 34816 >= 2 * 16384 per rank), and
+        //    (b) multi-batch parallel chunks (`FusedPlan::copy` -> `fused_copy`,
+        //        4 batches * 64 * 136 = 34816 >= 2 * 16384 per rank).
+        {
+            let shape = [256, 136 * ranks];
+            let extra = ExtraShape::scalar();
+            let src_p = Pencil::<2, 1>::new_default(Arc::clone(&topology), shape).expect("src");
+            let dst_p = src_p
+                .with_permutation(AxisPermutation::new([1, 0]).expect("perm"))
+                .expect("dst");
+            let local_plan =
+                LocalTransposePlan::new(Arc::clone(&src_p), Arc::clone(&dst_p)).expect("local");
+            let pencils = registered_pencils([&src_p, &dst_p].into_iter()).expect("reg");
+            let mut array = ManyPencilArray::<Complex<f64>, 2, 1>::from_elem(
+                pencils,
+                0,
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("many");
+            let fill_val =
+                |g: [usize; 2]| Complex::new((g[0] * 2048 + g[1]) as f64, -(g[0] as f64) * 0.25);
+            {
+                let mut v = array.active_view_mut().expect("active mut");
+                for_each_2d(&src_p, |g| {
+                    *v.get_global_mut(&[], g).expect("owned") = fill_val(g);
+                });
+            }
+            let mut ws = TransposeWorkspace::from_vecs(
+                vec![Complex::new(0.0, 0.0); src_p.local_len()],
+                Vec::new(),
+            );
+            let mut outcome = StageOutcome::<2>::new(run);
+            run_transition(
+                &mut outcome,
+                &Transition::Local(local_plan),
+                &mut array,
+                &mut ws,
+                None,
+                &mut team,
+            )
+            .expect("local single-batch parallel transition");
+            let view = array
+                .active_view()
+                .expect("after local single-batch parallel");
+            assert!(view.pencil().same_layout(dst_p.as_ref()));
+            for_each_2d(&dst_p, |g| {
+                assert_eq!(
+                    *view
+                        .get_global(&[], g)
+                        .expect("owned after local single-batch parallel"),
+                    fill_val(g)
+                );
+            });
+        }
+        {
+            let shape = [64, 136 * ranks];
+            let extra = ExtraShape::new([4]).expect("extra");
+            let src_p = Pencil::<2, 1>::new_default(Arc::clone(&topology), shape).expect("src");
+            let dst_p = src_p
+                .with_permutation(AxisPermutation::new([1, 0]).expect("perm"))
+                .expect("dst");
+            let local_plan =
+                LocalTransposePlan::new(Arc::clone(&src_p), Arc::clone(&dst_p)).expect("local");
+            let pencils = registered_pencils([&src_p, &dst_p].into_iter()).expect("reg");
+            let mut array = ManyPencilArray::<Complex<f64>, 2, 1>::from_elem(
+                pencils,
+                0,
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("many");
+            let fill_val = |e: usize, g: [usize; 2]| {
+                Complex::new(
+                    (e * 100_000 + g[0] * 1024 + g[1]) as f64,
+                    (g[1] as f64) * 0.5 - (e as f64),
+                )
+            };
+            {
+                let mut v = array.active_view_mut().expect("active mut");
+                for_each_2d(&src_p, |g| {
+                    for e in 0..4 {
+                        *v.get_global_mut(&[e], g).expect("owned") = fill_val(e, g);
+                    }
+                });
+            }
+            let mut ws = TransposeWorkspace::from_vecs(
+                vec![Complex::new(0.0, 0.0); src_p.local_len() * 4],
+                Vec::new(),
+            );
+            let mut outcome = StageOutcome::<2>::new(run);
+            run_transition(
+                &mut outcome,
+                &Transition::Local(local_plan),
+                &mut array,
+                &mut ws,
+                None,
+                &mut team,
+            )
+            .expect("local multi-batch parallel transition");
+            let view = array
+                .active_view()
+                .expect("after local multi-batch parallel");
+            assert!(view.pencil().same_layout(dst_p.as_ref()));
+            for_each_2d(&dst_p, |g| {
+                for e in 0..4 {
+                    assert_eq!(
+                        *view
+                            .get_global(&[e], g)
+                            .expect("owned after local multi-batch parallel"),
+                        fill_val(e, g)
+                    );
+                }
+            });
+        }
     }
     drop(universe);
 }
 
-/// Same-type route execution (`MpiFftPlan::{execute_into, run_in_place, forward_into,
-/// inverse_into}` via `route_kernel::run_action`): verifies 2-D `fftn`, `r2rn`, and `dhtn`
-/// against exact DFT/DCT/DHT formulas and round trips in both out-of-place and in-place modes.
+/// Same-type route execution (`MpiFftPlan::{execute_into, forward_into, inverse_into}` via
+/// `route_kernel::run_action`): verifies 2-D `fftn` `forward_into` against the exact 2-D DFT
+/// oracle and `inverse_into` round trip (plus in-place agreement), 2-D `r2rn` (DCT-II)
+/// out-of-place round trip, and 2-D `dhtn` in-place round trip.
 #[test]
 #[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
 fn same_type_route_execution_follows_run_action() {
@@ -2712,9 +2831,161 @@ fn same_type_route_execution_follows_run_action() {
     });
 }
 
+/// In-place-only same-type route execution (`MpiFftPlan::run_in_place` via
+/// `route_kernel::run_action`): calls only `forward_in_place` and `inverse_in_place` (never
+/// out-of-place `forward_into`/`inverse_into`), verifying 2-D `fftn` `forward_in_place` against
+/// the exact 2-D DFT oracle and `inverse_in_place` round trip, plus 2-D `r2rn` (DCT-II) and
+/// `dhtn` in-place round trips.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn same_type_in_place_route_execution_follows_run_action() {
+    on_world(|_, topology| {
+        let ranks = topology.process_grid()[0];
+        let shape = [4, 2 * ranks.max(2)];
+        let extra = ExtraShape::scalar();
+        let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
+        let mut engine = CpuEngine::serial();
+        let run = MpiFftRunOptions::default();
+
+        fn for_each_2d(p: &Pencil<2, 1>, mut f: impl FnMut([usize; 2])) {
+            let [r0, r1] = p.local_ranges().clone();
+            for i0 in r0 {
+                for i1 in r1.clone() {
+                    f([i0, i1]);
+                }
+            }
+        }
+
+        // 2-D C2C fftn: forward_in_place against exact 2-D DFT oracle, then inverse_in_place.
+        let c2c = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+            Arc::clone(&input),
+            extra.clone(),
+            &FftnOptions::default(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+        )
+        .expect("fftn plan");
+        let mut ws = c2c.allocate_workspace().expect("ws");
+        let val = |g: [usize; 2]| {
+            Complex::new(
+                (g[0] as f64 + 1.0) * 0.5 - (g[1] as f64) * 0.25,
+                (g[0] as f64) * 0.3 + (g[1] as f64 + 1.0) * 0.1,
+            )
+        };
+        let mut carrier = c2c.allocate_in_place().expect("carrier");
+        {
+            let mut v = carrier.view_mut().expect("carrier mut");
+            for_each_2d(&input, |g| {
+                *v.get_global_mut(&[], g).expect("owned") = val(g);
+            });
+        }
+        c2c.forward_in_place(&mut carrier, &mut ws, &run, &mut engine)
+            .expect("fftn forward_in_place");
+        {
+            let view = carrier.view().expect("after forward_in_place");
+            for_each_2d(c2c.output_pencil(), |g| {
+                let mut sum = Complex::new(0.0, 0.0);
+                for j0 in 0..shape[0] {
+                    for j1 in 0..shape[1] {
+                        let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
+                        let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
+                        let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
+                        sum += val([j0, j1]) * w;
+                    }
+                }
+                let got = *view.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - sum).norm() < 1e-10,
+                    "fftn forward_in_place mismatch at {g:?}: got {got:?}, expected {sum:?}"
+                );
+            });
+        }
+        c2c.inverse_in_place(&mut carrier, &mut ws, &run, &mut engine)
+            .expect("fftn inverse_in_place");
+        {
+            let view = carrier.view().expect("after inverse_in_place");
+            for_each_2d(&input, |g| {
+                let got = *view.get_global(&[], g).expect("owned");
+                let expected = val(g);
+                assert!(
+                    (got - expected).norm() < 1e-10,
+                    "fftn inverse_in_place round-trip mismatch at {g:?}: got {got:?}, expected {expected:?}"
+                );
+            });
+        }
+
+        // 2-D R2R (DCT-II) in-place round trip.
+        let r2r = MpiFftPlan::<f64, f64, 2, 1>::r2rn(
+            Arc::clone(&input),
+            extra.clone(),
+            &R2rnOptions::default().kinds(vec![R2rKind::DctII]),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+        )
+        .expect("r2rn plan");
+        let mut r2r_ws = r2r.allocate_workspace().expect("r2r ws");
+        let rval = |g: [usize; 2]| (g[0] as f64 + 1.0) * 1.25 - (g[1] as f64) * 0.4;
+        let mut r2r_carrier = r2r.allocate_in_place().expect("r2r carrier");
+        {
+            let mut v = r2r_carrier.view_mut().expect("r2r mut");
+            for_each_2d(&input, |g| {
+                *v.get_global_mut(&[], g).expect("owned") = rval(g);
+            });
+        }
+        r2r.forward_in_place(&mut r2r_carrier, &mut r2r_ws, &run, &mut engine)
+            .expect("r2rn forward_in_place");
+        r2r.inverse_in_place(&mut r2r_carrier, &mut r2r_ws, &run, &mut engine)
+            .expect("r2rn inverse_in_place");
+        let r2r_scale = (4 * shape[0] * shape[1]) as f64;
+        {
+            let view = r2r_carrier.view().expect("r2r view");
+            for_each_2d(&input, |g| {
+                let got = *view.get_global(&[], g).expect("owned");
+                assert!(
+                    (got / r2r_scale - rval(g)).abs() < 1e-10,
+                    "r2rn in-place round-trip mismatch at {g:?}"
+                );
+            });
+        }
+
+        // 2-D DHT in-place round trip.
+        let dht = MpiFftPlan::<f64, f64, 2, 1>::dhtn(
+            Arc::clone(&input),
+            extra.clone(),
+            &DhtnOptions::default(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+        )
+        .expect("dhtn plan");
+        let mut dht_ws = dht.allocate_workspace().expect("dht ws");
+        let mut dht_carrier = dht.allocate_in_place().expect("dht carrier");
+        {
+            let mut v = dht_carrier.view_mut().expect("dht mut");
+            for_each_2d(&input, |g| {
+                *v.get_global_mut(&[], g).expect("owned") = rval(g);
+            });
+        }
+        dht.forward_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut engine)
+            .expect("dhtn forward_in_place");
+        dht.inverse_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut engine)
+            .expect("dhtn inverse_in_place");
+        let dht_scale = (shape[0] * shape[1]) as f64;
+        {
+            let view = dht_carrier.view().expect("dht view");
+            for_each_2d(&input, |g| {
+                let got = *view.get_global(&[], g).expect("owned");
+                assert!(
+                    (got / dht_scale - rval(g)).abs() < 1e-10,
+                    "dhtn in-place round-trip mismatch at {g:?}"
+                );
+            });
+        }
+    });
+}
+
 /// Real route execution (`real::execute_real` and `real::MpiFftPlan::{forward_into, inverse_into}`
-/// via `route_kernel::{boundary_stage, fft_stage_op, run_action}`): verifies 2-D `rfftn` and
-/// `irfftn` (and 1-axis real boundary) against exact 2-D DFT values and round trips.
+/// via `route_kernel::{boundary_stage, fft_stage_op, run_action}`): verifies two-axis 2-D `rfftn`
+/// and standalone 2-D `irfftn` against exact 2-D R2C DFT values and round trips.
 #[test]
 #[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
 fn real_route_execution_follows_run_kernels() {

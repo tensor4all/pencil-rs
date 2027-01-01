@@ -134,6 +134,8 @@ import PencilSpec.Impl.Fft.FftRoute.Plan
 import PencilSpec.Impl.Fft.FftRoute.Stage
 import PencilSpec.Impl.Fft.FftRoute.Storage
 import PencilSpec.Impl.Fft.FftRoute.Run
+import PencilSpec.Impl.Fft.FftRoute.MoveLocal
+import PencilSpec.Impl.Fft.FftRoute.Steps
 import PencilSpec.Impl.Fft.FftRoute.Execution
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.Io.SchemaKernelRefinement
