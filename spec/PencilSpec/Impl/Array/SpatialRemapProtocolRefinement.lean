@@ -779,17 +779,30 @@ inductive ProtoLocal where
   | stopped (passed : Bool)
   deriving DecidableEq
 
-/-- One rank's stateful wire-protocol program. -/
-structure ProtoRank where
+/-- One `MPI_Alltoallv` call's per-rank logical send payload and peerwise count matrices,
+constrained by MPI's pairwise count-matching contract (`sendCounts r p = recvCounts p r`) and
+send-buffer length consistency (`(send r).length = ∑ p, sendCounts r p`), allowing uneven per-rank
+totals across ranks (for example `[30, 30, 40, 40]` on uneven 4-rank pencils). -/
+structure AlltoallvCall (n : ℕ) where
+  send : Fin n → List ℤ
+  sendCounts : Fin n → Fin n → ℕ
+  recvCounts : Fin n → Fin n → ℕ
+  hsendLen : ∀ r, (send r).length = ∑ p : Fin n, sendCounts r p
+  hmatch : ∀ r p, sendCounts r p = recvCounts p r
+
+/-- One rank's stateful wire-protocol program on an `n`-rank communicator. -/
+structure ProtoRank (n : ℕ) where
   calls : ℕ
   isApply : Bool
   op : ℕ → WireOp
   send : ℕ → List ℤ
+  sendCounts : ℕ → Fin n → ℕ
+  recvCounts : ℕ → Fin n → ℕ
   step : ℕ → Bool → Option (List ℤ) → List ℤ → ProtoLocal
 
 /-- What rank `r` receives from `MpiSemantics` at call `i`; native non-`MIN`/`MAX`/`Allgather`
 joins are modeled separately from `allreduceMin`/`allreduceMax`. -/
-def protoReceive {n : ℕ} [NeZero n] (sem : MpiSemantics n) (prog : Fin n → ProtoRank)
+def protoReceive {n : ℕ} [NeZero n] (sem : MpiSemantics n) (prog : Fin n → ProtoRank n)
     (i : ℕ) (r : Fin n) : List ℤ :=
   match (prog r).op i with
   | .allreduceMin => sem.allreduceMin (fun s => (prog s).send i) r
@@ -797,13 +810,27 @@ def protoReceive {n : ℕ} [NeZero n] (sem : MpiSemantics n) (prog : Fin n → P
   | .allgather => sem.allgather (fun s => (prog s).send i) r
   | _ => []
 
-/-- Call `i` is a matched blocking collective: same wire op and send count on every rank. -/
-def ProtoMatched {n : ℕ} (prog : Fin n → ProtoRank) (i : ℕ) : Prop :=
-  ∀ r s, (prog r).op i = (prog s).op i ∧ ((prog r).send i).length = ((prog s).send i).length
+/-- Call `i` is a matched blocking collective, dispatched by wire operation:
+- every rank issues the same wire operation `(prog r).op i`;
+- for `Alltoallv`, each rank's send buffer length equals the sum of its per-peer send counts
+  `∑ p, (prog r).sendCounts i p` (permitting uneven per-rank totals across ranks) and every peer
+  pair satisfies MPI's pairwise count contract
+  `(prog r).sendCounts i p = (prog p).recvCounts i r`;
+- for all uniform collectives (`Allreduce`, `Allgather`, `Alltoall`, `Comm_dup`), every rank passes
+  the same send length `((prog r).send i).length = ((prog s).send i).length`. -/
+def ProtoMatched {n : ℕ} (prog : Fin n → ProtoRank n) (i : ℕ) : Prop :=
+  (∀ r s, (prog r).op i = (prog s).op i) ∧
+  ∀ r, match (prog r).op i with
+    | .alltoallv =>
+      ((prog r).send i).length = ∑ p : Fin n, (prog r).sendCounts i p ∧
+      ∀ p : Fin n, (prog r).sendCounts i p = (prog p).recvCounts i r
+    | _ => ∀ s, ((prog r).send i).length = ((prog s).send i).length
 
 /-- The stateful Rust protocol transition system (agreement phase + `apply_views` `pack_payload`
-and `values` `Alltoallv` payload phase). -/
-def protoSystem {n : ℕ} [NeZero n] (sem : MpiSemantics n) (prog : Fin n → ProtoRank) :
+and `values` `Alltoallv` payload phase). The post-packing `.packing true -> .applied` join uses the
+same `ProtoMatched` native-collective contract at call index `(prog 0).calls` (`Plan.values`,
+`WireOp.alltoallv`). -/
+def protoSystem {n : ℕ} [NeZero n] (sem : MpiSemantics n) (prog : Fin n → ProtoRank n) :
     System (Fin n → ProtoLocal) where
   init x := ∀ r, x r = .ready 0 true none
   next x y :=
@@ -814,7 +841,10 @@ def protoSystem {n : ℕ} [NeZero n] (sem : MpiSemantics n) (prog : Fin n → Pr
         | _ => False) ∨
     ((∀ s, ∃ b, x s = .packing b) ∧ ∃ r, x r = .packing false ∧
       y = Function.update x r (.packing true)) ∨
-    ((∀ r, x r = .packing true) ∧ ∀ r, y r = .applied)
+    ((∀ r, x r = .packing true) ∧
+      (∀ r, (prog r).op (prog 0).calls = .alltoallv) ∧
+      ProtoMatched prog (prog 0).calls ∧
+      ∀ r, y r = .applied)
 
 /-- Projection from the Rust protocol state to `CollectiveProtocol.Model.Stage n`. -/
 def protoView {n : ℕ} [NeZero n] (p : Inputs n) (x : Fin n → ProtoLocal) : Stage n :=
@@ -876,12 +906,16 @@ inductive ProtoStep (n : ℕ) [NeZero n] (p : Inputs n) (i : ℕ) where
           agreeWords (R := univ) univ_nonempty cs.val
             (fun s (j : Fin len.val) => ((words s).val[j.val]!).val) ↔ failsAt p i = false)
         else failsAt p i = false)
-  | native (op : WireOp) (send : Fin n → List ℤ)
+  | native (op : WireOp) (hopNe : op ≠ .alltoallv) (send : Fin n → List ℤ)
       (hsame : ∀ r s, (send r).length = (send s).length)
       (hphase : (callAt p i).phase ∈ nativePhases)
       (hop : op = wireOpOfCall (callAt p i))
       (hfail : failsAt p i = false ∨
         (p.api 0 = .sum ∧ (callAt p i).phase = "sumOverflow" ∧ p.fault = "localSum"))
+  | alltoallv (call : AlltoallvCall n)
+      (hphase : (callAt p i).phase ∈ nativePhases)
+      (hop : wireOpOfCall (callAt p i) = .alltoallv)
+      (hfail : failsAt p i = false)
 
 /-- Pairing invariant across adjacent steps of `steps`: every `wordMin` at `i` is immediately
 followed by `wordMax` at `i + 1` for the exact same `(len, cs, cIdx, words)`, every `wordMax` at
@@ -917,11 +951,14 @@ private def protoAfter (calls : ℕ) (isApply : Bool) (i : ℕ) (cont : Bool)
     else .stopped true
   else .stopped false
 
-/-- Builds the stateful `ProtoRank` program from call 0's `expand_for_max` output and the
-phase-indexed `ProtoStep` table. At every `wordMax` step, the rank decides equality solely from its
+/-- Builds the stateful `ProtoRank n` program from call 0's `expand_for_max` output, the
+phase-indexed `ProtoStep` table, and (for accepted `apply_views` runs) the post-packing
+`Plan.values` `AlltoallvCall n`. At every `wordMax` step, the rank decides equality solely from its
 stored received `MIN` buffer (`pm`) and its received `MAX` buffer (`recv`), folding `acc && eq`. -/
 def buildProtoRank {n : ℕ} [NeZero n] (p : Inputs n) (hdrSent : Fin n → Slice Std.U64)
-    (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i) (r : Fin n) : ProtoRank where
+    (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n)
+    (r : Fin n) : ProtoRank n where
   calls := checks p
   isApply := p.api 0 == .apply
   op i :=
@@ -932,6 +969,9 @@ def buildProtoRank {n : ℕ} [NeZero n] (p : Inputs n) (hdrSent : Fin n → Slic
       | .wordMin .. => .allreduceMin
       | .wordMax .. => .allreduceMax
       | .native op .. => op
+      | .alltoallv .. => .alltoallv
+    else if _ : i = checks p ∧ (mismatch p || failed p) = false ∧ p.api 0 = .apply then
+      .alltoallv
     else .allreduceMin
   send i :=
     if hi0 : i = 0 then wire (hdrSent r)
@@ -940,8 +980,29 @@ def buildProtoRank {n : ℕ} [NeZero n] (p : Inputs n) (hdrSent : Fin n → Slic
       | .gate flags .. => [(indicator (flags r) : ℤ)]
       | .wordMin len cs cIdx _ _ words .. => chunkWire (words r) len cs cIdx
       | .wordMax len cs cIdx _ _ words .. => chunkWire (words r) len cs cIdx
-      | .native _ send .. => send r
+      | .native _ _ send .. => send r
+      | .alltoallv call .. => call.send r
+    else if h : i = checks p ∧ (mismatch p || failed p) = false ∧ p.api 0 = .apply then
+      (applyValues h.2.1 h.2.2).send r
     else []
+  sendCounts i :=
+    if hi0 : i = 0 then fun _ => 0
+    else if hi : i < checks p then
+      match steps i (Nat.pos_of_ne_zero hi0) hi with
+      | .alltoallv call .. => call.sendCounts r
+      | _ => fun _ => 0
+    else if h : i = checks p ∧ (mismatch p || failed p) = false ∧ p.api 0 = .apply then
+      (applyValues h.2.1 h.2.2).sendCounts r
+    else fun _ => 0
+  recvCounts i :=
+    if hi0 : i = 0 then fun _ => 0
+    else if hi : i < checks p then
+      match steps i (Nat.pos_of_ne_zero hi0) hi with
+      | .alltoallv call .. => call.recvCounts r
+      | _ => fun _ => 0
+    else if h : i = checks p ∧ (mismatch p || failed p) = false ∧ p.api 0 = .apply then
+      (applyValues h.2.1 h.2.2).recvCounts r
+    else fun _ => 0
   step i acc pm recv :=
     let isApp := p.api 0 == .apply
     if hi0 : i = 0 then
@@ -964,6 +1025,8 @@ def buildProtoRank {n : ℕ} [NeZero n] (p : Inputs n) (hdrSent : Fin n → Slic
         let cont :=
           !(decide (p.api 0 = .sum ∧ (callAt p i).phase = "sumOverflow" ∧ p.fault = "localSum"))
         protoAfter (checks p) isApp i cont true none
+      | .alltoallv .. =>
+        protoAfter (checks p) isApp i true true none
     else .stopped false
 
 private lemma chunkWire_length (w : Slice Std.U64) (len cs cIdx : Std.Usize)
@@ -1048,7 +1111,7 @@ private def StepLocalOk {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs 
     (i : ℕ) (hi : i < checks p) (r : Fin n) (acc : Bool) (pm : Option (List ℤ)) : Prop :=
   if hi0 : i = 0 then acc = true ∧ pm = none
   else match steps i (Nat.pos_of_ne_zero hi0) hi with
-    | .gate .. | .native .. => acc = true ∧ pm = none
+    | .gate .. | .native .. | .alltoallv .. => acc = true ∧ pm = none
     | .wordMin len cs cIdx _ _ words _ _ _ =>
       pm = none ∧
       (acc = true ↔ ∀ c < cIdx.val, chunkAgrees (R := univ) univ_nonempty
@@ -1185,7 +1248,8 @@ private lemma step_local_ok_next_fresh {n : ℕ} [NeZero n] (sem : MpiSemantics 
   simp only [Nat.succ_ne_zero, ↓reduceDIte]
   cases hst : steps (i + 1) (Nat.succ_pos i) hi1 with
   | gate _ _ _ => simp
-  | native _ _ _ _ _ _ => simp
+  | native _ _ _ _ _ _ _ => simp
+  | alltoallv _ _ _ _ => simp
   | wordMin len cs cIdx hcs hidx words hlen hcall hnf =>
     refine ⟨trivial, ⟨fun _ c hc => ?_, fun _ => trivial⟩⟩
     have hc0 : cIdx.val = 0 := by
@@ -1210,23 +1274,60 @@ private lemma step_local_ok_next_fresh {n : ℕ} [NeZero n] (sem : MpiSemantics 
       simpa using hprev
     exact (hnotWordMin hi0 hi len cs cIdx hcs hidx words hlen hc' hnf' hprev').elim
 
+private lemma callAt_apply_values {n : ℕ} [NeZero n] (p : Inputs n)
+    (hmf : (mismatch p || failed p) = false) (ha : p.api 0 = .apply) :
+    callAt p (checks p) = values := by
+  have hm : mismatch p = false := (Bool.or_eq_false_iff.mp hmf).1
+  have hf : failed p = false := (Bool.or_eq_false_iff.mp hmf).2
+  unfold callAt checks
+  simp only [hm, hf, ha, ↓reduceIte, Bool.false_eq_true]
+  set tr := trace p.shape .apply p.fault with htr
+  have htr_eq : tr = (header :: (descriptor p.shape.chunk p.shape.descriptorWords ++ [gate "views"])) ++ [values] := by
+    simp [htr, trace]
+  rw [htr_eq]
+  simp
+
 private theorem proto_matched {n : ℕ} [NeZero n] (p : Inputs n)
     (sent : Fin n → Slice Std.U64) (hsentLen : ∀ s, (sent s).length = 10)
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n)
     {i : ℕ} (hi : i < checks p) :
-    ProtoMatched (buildProtoRank p sent steps) i := by
-  intro r s
+    ProtoMatched (buildProtoRank p sent steps applyValues) i := by
   by_cases hi0 : i = 0
   · subst hi0
+    refine ⟨fun _ _ => rfl, fun r s => ?_⟩
     simp [buildProtoRank, wire_length, hsentLen r, hsentLen s]
-  · simp only [buildProtoRank, hi0, ↓reduceDIte, hi]
+  · refine ⟨fun r s => by simp [buildProtoRank, hi0, hi], fun r => ?_⟩
+    simp only [buildProtoRank, hi0, ↓reduceDIte, hi]
     cases steps i (Nat.pos_of_ne_zero hi0) hi with
-    | gate _ _ _ => simp
+    | gate _ _ _ => intro s; simp
     | wordMin len cs cIdx _ _ words hlen _ _ =>
+      intro s
       simp [chunkWire_length _ _ _ _ (hlen r), chunkWire_length _ _ _ _ (hlen s)]
     | wordMax len cs cIdx _ _ words hlen _ _ _ _ _ _ =>
+      intro s
       simp [chunkWire_length _ _ _ _ (hlen r), chunkWire_length _ _ _ _ (hlen s)]
-    | native op send hsame _ _ _ => simp [hsame r s]
+    | native op hopNe send hsame _ _ _ =>
+      cases op with
+      | alltoallv => exact absurd rfl hopNe
+      | _ => intro s; exact hsame r s
+    | alltoallv call _ _ _ =>
+      exact ⟨call.hsendLen r, call.hmatch r⟩
+
+private theorem proto_matched_apply_values {n : ℕ} [NeZero n] (p : Inputs n)
+    (sent : Fin n → Slice Std.U64)
+    (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n)
+    (hmf : (mismatch p || failed p) = false) (ha : p.api 0 = .apply) :
+    (∀ r, (buildProtoRank p sent steps applyValues r).op (checks p) = .alltoallv) ∧
+    ProtoMatched (buildProtoRank p sent steps applyValues) (checks p) := by
+  have hne0 : checks p ≠ 0 := Nat.ne_of_gt (checks_positive p)
+  have hop : ∀ r, (buildProtoRank p sent steps applyValues r).op (checks p) = .alltoallv := fun r => by
+    simp [buildProtoRank, hne0, hmf, ha]
+  refine ⟨hop, fun r s => by rw [hop r, hop s], fun r => ?_⟩
+  rw [hop r]
+  simp only [buildProtoRank, hne0, ↓reduceDIte, Nat.lt_irrefl, hmf, ha, and_self]
+  exact ⟨(applyValues hmf ha).hsendLen r, (applyValues hmf ha).hmatch r⟩
 
 /-- One MPI collective join at step `i < checks p` preserves `ProtoInv` and moves `protoView` along
 `(Action.join, ...)` in `Model.successors p`. -/
@@ -1238,17 +1339,18 @@ private theorem proto_join_step {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p :
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
     (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n)
     {i : ℕ} (hi : i < checks p)
     {x y : Fin n → ProtoLocal}
     (hx : ∀ r, ∃ acc pm, x r = .waiting i acc pm ∧ StepLocalOk sem p steps i hi r acc pm)
     (hy : ∀ r, match x r with
       | .waiting _ acc pm =>
-        y r = (buildProtoRank p sent steps r).step i acc pm
-          (protoReceive sem (buildProtoRank p sent steps) i r)
+        y r = (buildProtoRank p sent steps applyValues r).step i acc pm
+          (protoReceive sem (buildProtoRank p sent steps applyValues) i r)
       | _ => False) :
     ProtoInv sem p steps y ∧
     (.join, protoView p y) ∈ successors p (.check i) := by
-  let prog := buildProtoRank p sent steps
+  let prog := buildProtoRank p sent steps applyValues
   have hstep_y : ∀ r, ∃ acc pm, x r = .waiting i acc pm ∧ StepLocalOk sem p steps i hi r acc pm ∧
       y r = (prog r).step i acc pm (protoReceive sem prog i r) := fun r => by
     obtain ⟨acc, pm, hxr, hok⟩ := hx r
@@ -1438,7 +1540,7 @@ private theorem proto_join_step {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p :
           (fun _ _ _ _ _ _ _ _ _ _ _ h => by rw [hst] at h; cases h) fun r => ?_
         obtain ⟨acc, pm, eq, hyr, hce⟩ := hcont_eq r
         rw [hyr, hce]
-    | native op send hsame hphase hop hfail =>
+    | native op hopNe send hsame hphase hop hfail =>
       set cont :=
         !(decide (p.api 0 = .sum ∧ (callAt p i).phase = "sumOverflow" ∧ p.fault = "localSum"))
       have hsumOverWire : ∀ c ∈ trace p.shape .sum "localSum",
@@ -1492,6 +1594,15 @@ private theorem proto_join_step {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p :
       obtain ⟨acc, pm, _, _, hyr⟩ := hstep_y r
       rw [hyr]
       simp [prog, buildProtoRank, hi0, hi, hst, cont]
+    | alltoallv call hphase hop hfail =>
+      have hcont : true = proceeds p i := by
+        rw [continue_iff_not_fails hmix hi, hfail]; rfl
+      refine finish_branch true hcont
+        (fun _ _ _ _ _ _ _ _ _ _ _ _ _ _ h => by rw [hst] at h; cases h)
+        (fun _ _ _ _ _ _ _ _ _ _ _ h => by rw [hst] at h; cases h) fun r => ?_
+      obtain ⟨acc, pm, _, _, hyr⟩ := hstep_y r
+      rw [hyr]
+      simp [prog, buildProtoRank, hi0, hi, hst]
 
 private theorem proto_inv_reachable {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n)
     (hs : scenario p = true) (hdr paired sent : Fin n → Slice Std.U64)
@@ -1501,10 +1612,11 @@ private theorem proto_inv_reachable {n : ℕ} [NeZero n] (sem : MpiSemantics n) 
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
     (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n)
     {x : Fin n → ProtoLocal}
-    (hreach : (protoSystem sem (buildProtoRank p sent steps)).Reachable x) :
+    (hreach : (protoSystem sem (buildProtoRank p sent steps applyValues)).Reachable x) :
     ProtoInv sem p steps x := by
-  refine (protoSystem sem (buildProtoRank p sent steps)).invariant ?_ ?_ hreach
+  refine (protoSystem sem (buildProtoRank p sent steps applyValues)).invariant ?_ ?_ hreach
   · intro a ha
     refine .inl ⟨0, checks_positive p, fun r => ⟨true, none, .inl (ha r), ?_⟩⟩
     simp [StepLocalOk]
@@ -1534,12 +1646,12 @@ private theorem proto_inv_reachable {n : ℕ} [NeZero n] (sem : MpiSemantics n) 
           · rw [hwr] at h; cases h
           · rw [hwr] at h; cases h; exact ⟨acc, pm, hwr, hok⟩
         exact (proto_join_step sem p hs hdr paired sent hheader hpairedLen hsentLen hsentExp hkey
-          steps hsteps hi hwait hb).1
+          steps hsteps applyValues hi hwait hb).1
       · obtain ⟨_, h0⟩ := hp 0
         obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [h0] at h <;> cases h
       · have h0 := hp 0
         obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [h0] at h <;> cases h
-    · rcases hstep with ⟨r, _, _, _, hr, -⟩ | ⟨_, hw, -, -⟩ | ⟨_, r, hr, rfl⟩ | ⟨_, hb⟩
+    · rcases hstep with ⟨r, _, _, _, hr, -⟩ | ⟨_, hw, -, -⟩ | ⟨_, r, hr, rfl⟩ | ⟨_, _, _, hb⟩
       · obtain ⟨_, h⟩ := hpack r; rw [hr] at h; cases h
       · obtain ⟨_, _, h⟩ := hw 0; obtain ⟨_, hp⟩ := hpack 0; rw [h] at hp; cases hp
       · refine .inr (.inl ⟨hmf, ha, fun s => ?_⟩)
@@ -1565,12 +1677,13 @@ private theorem proto_refines {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : I
     (hsentExp : ∀ s, wire (sent s) = expanded (fun j : Fin 5 => ((hdr s).val[j.val]!).val))
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
-    (hsteps : ProtoStepsPaired p steps) :
-    (protoSystem sem (buildProtoRank p sent steps)).Refines (protocol p) (protoView p) where
+    (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n) :
+    (protoSystem sem (buildProtoRank p sent steps applyValues)).Refines (protocol p) (protoView p) where
   initial a ha := ⟨hs, by simp [protoView, ha 0]⟩
   simulate a b hreach hstep := by
     have hinv := proto_inv_reachable sem p hs hdr paired sent hheader hpairedLen hsentLen hsentExp
-      hkey steps hsteps hreach
+      hkey steps hsteps applyValues hreach
     rcases hinv with ⟨i, hi, hall⟩ | ⟨hmf, ha, hpack⟩ | ⟨hmf, ha, happ⟩ | ⟨hcond, hstop⟩
     · rcases hstep with ⟨r, j, acc, pm, hr, rfl⟩ | ⟨j, hw, -, hb⟩ | ⟨hp, -⟩ | ⟨hp, -⟩
       · right
@@ -1593,7 +1706,7 @@ private theorem proto_refines {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : I
           · rw [hwr] at h; cases h
           · rw [hwr] at h; cases h; exact ⟨acc, pm, hwr, hok⟩
         obtain ⟨_, hsucc⟩ := proto_join_step sem p hs hdr paired sent hheader hpairedLen hsentLen
-          hsentExp hkey steps hsteps hi hwait hb
+          hsentExp hkey steps hsteps applyValues hi hwait hb
         obtain ⟨_, _, hw0⟩ := hw 0
         have hva : protoView p a = .check i := by simp [protoView, hw0]
         rw [hva]
@@ -1602,7 +1715,7 @@ private theorem proto_refines {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : I
         obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [h0] at h <;> cases h
       · have h0 := hp 0
         obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [h0] at h <;> cases h
-    · rcases hstep with ⟨r, _, _, _, hr, -⟩ | ⟨_, hw, -, -⟩ | ⟨_, r, hr, rfl⟩ | ⟨hp, hb⟩
+    · rcases hstep with ⟨r, _, _, _, hr, -⟩ | ⟨_, hw, -, -⟩ | ⟨_, r, hr, rfl⟩ | ⟨hp, _, _, hb⟩
       · obtain ⟨_, h⟩ := hpack r; rw [hr] at h; cases h
       · obtain ⟨_, _, h⟩ := hw 0; obtain ⟨_, hp⟩ := hpack 0; rw [h] at hp; cases hp
       · left
@@ -1678,13 +1791,14 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
     (hsentExp : ∀ s, wire (sent s) = expanded (fun j : Fin 5 => ((hdr s).val[j.val]!).val))
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
-    (hsteps : ProtoStepsPaired p steps) :
-    (protoSystem sem (buildProtoRank p sent steps)).Terminates ProtoTerminal (protoMeasure p)
-      (· < ·) where
+    (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n) :
+    (protoSystem sem (buildProtoRank p sent steps applyValues)).Terminates ProtoTerminal
+      (protoMeasure p) (· < ·) where
   wf := wellFounded_lt
   progress a hreach hnd := by
     have hinv := proto_inv_reachable sem p hs hdr paired sent hheader hpairedLen hsentLen hsentExp
-      hkey steps hsteps hreach
+      hkey steps hsteps applyValues hreach
     rcases hinv with ⟨i, hi, hall⟩ | ⟨hmf, ha, hpack⟩ | ⟨_, _, happ⟩ | ⟨_, hstop⟩
     · by_cases hr : ∃ r acc pm, a r = .ready i acc pm
       · obtain ⟨r, acc, pm, hr⟩ := hr
@@ -1695,7 +1809,7 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
           obtain ⟨acc, pm, h | h, _⟩ := hall r
           · exact absurd ⟨r, acc, pm, h⟩ hr
           · exact ⟨acc, pm, h⟩
-        let prog := buildProtoRank p sent steps
+        let prog := buildProtoRank p sent steps applyValues
         let b : Fin n → ProtoLocal := fun r =>
           match a r with
           | .waiting _ acc pm => (prog r).step i acc pm (protoReceive sem prog i r)
@@ -1705,7 +1819,7 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
             | _ => False := fun r => by
           obtain ⟨acc, pm, hwr⟩ := hw r
           simp [b, hwr]
-        refine ⟨b, .inr (.inl ⟨i, hw, proto_matched p sent hsentLen steps hi, hb⟩), fun h => ?_⟩
+        refine ⟨b, .inr (.inl ⟨i, hw, proto_matched p sent hsentLen steps applyValues hi, hb⟩), fun h => ?_⟩
         have hwait : ∀ r, ∃ acc pm, a r = .waiting i acc pm ∧ StepLocalOk sem p steps i hi r acc pm := by
           intro r
           obtain ⟨acc, pm, hwr⟩ := hw r
@@ -1713,7 +1827,7 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
           · rw [hwr] at h'; cases h'
           · rw [hwr] at h'; cases h'; exact ⟨acc, pm, hwr, hok⟩
         obtain ⟨_, hsucc⟩ := proto_join_step sem p hs hdr paired sent hheader hpairedLen hsentLen
-          hsentExp hkey steps hsteps hi hwait hb
+          hsentExp hkey steps hsteps applyValues hi hwait hb
         have hvb : protoView p b = protoView p a := congrArg (protoView p) h.symm
         obtain ⟨_, _, hw0⟩ := hw 0
         have hva : protoView p a = .check i := by simp [protoView, hw0]
@@ -1733,7 +1847,9 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
           cases b
           · exact absurd ⟨r, hb⟩ hu
           · exact hb
-        refine ⟨fun _ => .applied, .inr (.inr (.inr ⟨hallt, fun _ => rfl⟩)), fun h => ?_⟩
+        obtain ⟨hopv, hmatchv⟩ := proto_matched_apply_values p sent steps applyValues hmf ha
+        refine ⟨fun _ => .applied,
+          .inr (.inr (.inr ⟨hallt, hopv, hmatchv, fun _ => rfl⟩)), fun h => ?_⟩
         have := congrFun h 0
         rw [hallt 0] at this; cases this
     · exact absurd (fun r => by simp [happ r]) hnd
@@ -1741,7 +1857,7 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
   decreases a b hreach hmove := by
     obtain ⟨hstep, hne⟩ := hmove
     have hinv := proto_inv_reachable sem p hs hdr paired sent hheader hpairedLen hsentLen hsentExp
-      hkey steps hsteps hreach
+      hkey steps hsteps applyValues hreach
     rcases hinv with ⟨i, hi, hall⟩ | ⟨hmf, ha, hpack⟩ | ⟨_, _, happ⟩ | ⟨_, hstop⟩
     · rcases hstep with ⟨r, j, acc, pm, hr, rfl⟩ | ⟨j, hw, -, hb⟩ | ⟨hp, -⟩ | ⟨hp, -⟩
       · have hj : j = i := by
@@ -1785,7 +1901,7 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
         have hma : protoMeasure p a = (checks p - i) * (n + 1) + (n + 1) := by
           simp [protoMeasure, hw0, hzero]
         obtain ⟨hinvb, hsucc⟩ := proto_join_step sem p hs hdr paired sent hheader hpairedLen
-          hsentLen hsentExp hkey steps hsteps hi hwait hb
+          hsentLen hsentExp hkey steps hsteps applyValues hi hwait hb
         rw [hma]
         rcases hinvb with ⟨i', hi', hallb⟩ | ⟨_, _, hpb⟩ | ⟨_, _, hapb⟩ | ⟨_, hstb⟩
         · obtain ⟨_, _, h0b | h0b, _⟩ := hallb 0
@@ -1824,7 +1940,7 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
         · simp [protoMeasure, hstb 0]
       · obtain ⟨_, h0⟩ := hp 0; obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [h0] at h <;> cases h
       · have h0 := hp 0; obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [h0] at h <;> cases h
-    · rcases hstep with ⟨r, _, _, _, hr, -⟩ | ⟨_, hw, -, -⟩ | ⟨_, r, hr, rfl⟩ | ⟨hp, hb⟩
+    · rcases hstep with ⟨r, _, _, _, hr, -⟩ | ⟨_, hw, -, -⟩ | ⟨_, r, hr, rfl⟩ | ⟨hp, _, _, hb⟩
       · obtain ⟨_, h⟩ := hpack r; rw [hr] at h; cases h
       · obtain ⟨_, _, h⟩ := hw 0; obtain ⟨_, hp⟩ := hpack 0; rw [h] at hp; cases hp
       · have hcard : (univ.filter fun s => Function.update a r (.packing true) s = .packing false).card <
@@ -1868,13 +1984,16 @@ private theorem proto_terminates {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p 
 
 /-- Shared kernel-binding proposition connecting `buildProtoRank` to the extracted `preflight_kernel`
 functions (`expand_for_max`, `paired_max_agrees`, `gate_word`, `gate_outcome`, `word_chunk_count`,
-`word_chunk_bounds`, `words_equal`) on the actual received `MIN` and `MAX` buffers. -/
+`word_chunk_bounds`, `words_equal`) on the actual received `MIN` and `MAX` buffers, and binding
+both `Alltoallv` steps (`indices` in `prepare`, `values` in `apply_views`) to `AlltoallvCall` and
+`ProtoMatched`. -/
 private theorem buildProtoRank_kernels {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n)
     (hdr paired : Fin n → Slice Std.U64)
     (hheader : ∀ s, (hdr s).length = 5) (hpairedLen : ∀ s, (paired s).length = 10)
-    (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i) :
+    (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n) :
     ∃ (sent : Fin n → Slice Std.U64),
-      let prog := buildProtoRank p sent steps
+      let prog := buildProtoRank p sent steps applyValues
       (∀ s, (sent s).length = 10 ∧
         wire (sent s) = expanded (fun j : Fin 5 => ((hdr s).val[j.val]!).val)) ∧
       (∀ s, expand_for_max (hdr s) (paired s) = ok (.Ok (), sent s) ∧
@@ -1913,12 +2032,27 @@ private theorem buildProtoRank_kernels {n : ℕ} [NeZero n] (sem : MpiSemantics 
                   if isFinal then
                     protoAfter (checks p) (p.api 0 == .apply) i ((acc && eq) && !isZst) true none
                   else
-                    protoAfter (checks p) (p.api 0 == .apply) i true (acc && eq) none) := by
+                    protoAfter (checks p) (p.api 0 == .apply) i true (acc && eq) none) ∧
+      (∀ i (hi0 : 0 < i) (hi : i < checks p) call hphase hop hfail,
+        steps i hi0 hi = .alltoallv call hphase hop hfail →
+        (∀ r, (prog r).op i = .alltoallv ∧
+          (prog r).send i = call.send r ∧
+          (prog r).sendCounts i = call.sendCounts r ∧
+          (prog r).recvCounts i = call.recvCounts r) ∧
+        ProtoMatched prog i) ∧
+      (∀ (hmf : (mismatch p || failed p) = false) (ha : p.api 0 = .apply),
+        callAt p (checks p) = values ∧
+        (∀ r, (prog r).op (checks p) = .alltoallv ∧
+          (prog r).send (checks p) = (applyValues hmf ha).send r ∧
+          (prog r).sendCounts (checks p) = (applyValues hmf ha).sendCounts r ∧
+          (prog r).recvCounts (checks p) = (applyValues hmf ha).recvCounts r) ∧
+        ProtoMatched prog (checks p)) := by
   choose sent hexp hsentLen hsentVal using fun s =>
     expand_for_max_spec (hdr s) (paired s) (by rw [hpairedLen s, hheader s])
   have hsent10 : ∀ s, (sent s).length = 10 := fun s => (hsentLen s).trans (hpairedLen s)
   have hsentExp := expand_header_wire hdr paired sent hheader hpairedLen hsentLen hsentVal
-  refine ⟨sent, fun s => ⟨hsent10 s, hsentExp s⟩, fun s => ⟨hexp s, rfl, rfl⟩, ?_, ?_, ?_, ?_⟩
+  refine ⟨sent, fun s => ⟨hsent10 s, hsentExp s⟩, fun s => ⟨hexp s, rfl, rfl⟩, ?_, ?_, ?_, ?_,
+    ?_, ?_⟩
   · intro r red hred
     have hlen10 : red.length = 10 := by
       rw [sem.allreduceMax_lanes 10 _ (fun s => by rw [wire_length, hsent10 s]) r] at hred
@@ -1963,22 +2097,32 @@ private theorem buildProtoRank_kernels {n : ℕ} [NeZero n] (sem : MpiSemantics 
       have hweq : decide (wire minBuf = wire maxBuf) = decide (minBuf.val = maxBuf.val) := by
         rw [Bool.eq_iff_iff, decide_eq_true_eq, decide_eq_true_eq, wire_eq_iff]
       simp only [buildProtoRank, Nat.ne_of_gt hi0, ↓reduceDIte, hi, hst, hweq]
+  · intro i hi0 hi call hphase hop hfail hst
+    refine ⟨fun r => ?_, proto_matched p sent hsent10 steps applyValues hi⟩
+    simp [buildProtoRank, Nat.ne_of_gt hi0, hi, hst]
+  · intro hmf ha
+    have hne0 : checks p ≠ 0 := Nat.ne_of_gt (checks_positive p)
+    refine ⟨callAt_apply_values p hmf ha, fun r => ?_,
+      (proto_matched_apply_values p sent steps applyValues hmf ha).2⟩
+    simp [buildProtoRank, hne0, hmf, ha]
 
 /-- **`CollectiveProtocol.Model.protocol`** (`SpatialRemapPlan::prepare` / `apply_views`):
 composing the extracted header (`expand_for_max`, `paired_max_agrees`), gate (`gate_word`,
 `gate_outcome`) and chunked `MIN`/`MAX` word-comparison (`word_chunk_count`, `word_chunk_bounds`,
 `words_equal`) kernels under `MpiSemantics` produces a stateful phase-indexed Rust protocol system
 `protoSystem` (with genuine received-buffer `MIN`/`MAX` accumulation, local post-descriptor ZST
-exit, same-API header rejection, separate native collective ops, and `apply_views` `.packing` ->
-`.applied` transitions) that refines `Model.protocol p` and whose fair traces reach agreement exit
-at `Model.afterChecks p` (and `.applied` on accepted `apply_views`). -/
+exit, same-API header rejection, operation-dispatched native joins with peerwise `Alltoallv` count
+matching permitting uneven per-rank totals, and `apply_views` `.packing` -> `.applied` via the
+`ProtoMatched` `Plan.values` `Alltoallv` join) that refines `Model.protocol p` and whose fair
+traces reach agreement exit at `Model.afterChecks p` (and `.applied` on accepted `apply_views`). -/
 theorem protocol_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n)
     (hs : scenario p = true) (hdr paired : Fin n → Slice Std.U64)
     (hheader : ∀ s, (hdr s).length = 5) (hpairedLen : ∀ s, (paired s).length = 10)
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
-    (hsteps : ProtoStepsPaired p steps) :
-    ∃ prog : Fin n → ProtoRank,
+    (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n) :
+    ∃ prog : Fin n → ProtoRank n,
       (∃ sent : Fin n → Slice Std.U64,
         (∀ s, expand_for_max (hdr s) (paired s) = ok (.Ok (), sent s) ∧
           (prog s).op 0 = .allreduceMax ∧ (prog s).send 0 = wire (sent s)) ∧
@@ -2017,6 +2161,20 @@ theorem protocol_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n
                     protoAfter (checks p) (p.api 0 == .apply) i ((acc && eq) && !isZst) true none
                   else
                     protoAfter (checks p) (p.api 0 == .apply) i true (acc && eq) none) ∧
+      (∀ i (hi0 : 0 < i) (hi : i < checks p) call hphase hop hfail,
+        steps i hi0 hi = .alltoallv call hphase hop hfail →
+        (∀ r, (prog r).op i = .alltoallv ∧
+          (prog r).send i = call.send r ∧
+          (prog r).sendCounts i = call.sendCounts r ∧
+          (prog r).recvCounts i = call.recvCounts r) ∧
+        ProtoMatched prog i) ∧
+      (∀ (hmf : (mismatch p || failed p) = false) (ha : p.api 0 = .apply),
+        callAt p (checks p) = values ∧
+        (∀ r, (prog r).op (checks p) = .alltoallv ∧
+          (prog r).send (checks p) = (applyValues hmf ha).send r ∧
+          (prog r).sendCounts (checks p) = (applyValues hmf ha).sendCounts r ∧
+          (prog r).recvCounts (checks p) = (applyValues hmf ha).recvCounts r) ∧
+        ProtoMatched prog (checks p)) ∧
       (protoSystem sem prog).Refines (protocol p) (protoView p) ∧
       (∀ x : ℕ → Fin n → ProtoLocal,
         (protoSystem sem prog).Trace x → (protoSystem sem prog).Fair x →
@@ -2024,21 +2182,25 @@ theorem protocol_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n
           (protoView p (x t) =
             if (mismatch p || failed p) = false ∧ p.api 0 = .apply then .applied
             else afterChecks p)) := by
-  obtain ⟨sent, hsentProp, h0, h0p, hgate, hmin, hmax⟩ :=
-    buildProtoRank_kernels sem p hdr paired hheader hpairedLen steps
+  obtain ⟨sent, hsentProp, h0, h0p, hgate, hmin, hmax, hallv, happv⟩ :=
+    buildProtoRank_kernels sem p hdr paired hheader hpairedLen steps applyValues
   have hsent10 : ∀ s, (sent s).length = 10 := fun s => (hsentProp s).1
   have hsentExp : ∀ s, wire (sent s) = expanded (fun j : Fin 5 => ((hdr s).val[j.val]!).val) :=
     fun s => (hsentProp s).2
-  refine ⟨buildProtoRank p sent steps, ⟨sent, h0, h0p⟩, hgate, hmin, hmax,
-    proto_refines sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps hsteps,
+  refine ⟨buildProtoRank p sent steps applyValues, ⟨sent, h0, h0p⟩, hgate, hmin, hmax, hallv,
+    happv,
+    proto_refines sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps hsteps
+      applyValues,
     fun x htr hfair => ?_⟩
-  obtain ⟨t, ht⟩ := (protoSystem sem (buildProtoRank p sent steps)).eventually_done
-    (proto_terminates sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps hsteps)
+  obtain ⟨t, ht⟩ := (protoSystem sem (buildProtoRank p sent steps applyValues)).eventually_done
+    (proto_terminates sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps
+      hsteps applyValues)
     htr hfair
   have hterm : ProtoTerminal (x t) := ht t le_rfl
   refine ⟨t, hterm, ?_⟩
   have hinv := proto_inv_reachable sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp
-    hkey steps hsteps ((protoSystem sem (buildProtoRank p sent steps)).reachable_at htr t)
+    hkey steps hsteps applyValues
+    ((protoSystem sem (buildProtoRank p sent steps applyValues)).reachable_at htr t)
   rcases hinv with ⟨_, _, hall⟩ | ⟨_, _, hpack⟩ | ⟨hmf, ha, happ⟩ | ⟨hcond, hstop⟩
   · obtain ⟨_, _, h | h, _⟩ := hall 0
     · have := hterm 0; rw [h] at this; exact this.elim
@@ -2046,7 +2208,10 @@ theorem protocol_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n
   · obtain ⟨_, h⟩ := hpack 0; have := hterm 0; rw [h] at this; exact this.elim
   · simp [protoView, happ 0, hmf, ha]
   · have hnot : ¬ ((mismatch p || failed p) = false ∧ p.api 0 = .apply) := by
-      rintro ⟨hmf, ha⟩; rcases hcond with h | h <;> simp_all
+      rintro ⟨hmf, ha⟩
+      rcases hcond with h | h
+      · rw [hmf] at h; cases h
+      · exact h ha
     simp only [hnot, ↓reduceIte, protoView, hstop 0]
     cases hmf : (mismatch p || failed p)
     · rfl
@@ -2061,8 +2226,9 @@ theorem afterChecks_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Input
     (hheader : ∀ s, (hdr s).length = 5) (hpairedLen : ∀ s, (paired s).length = 10)
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
-    (hsteps : ProtoStepsPaired p steps) :
-    ∃ prog : Fin n → ProtoRank,
+    (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n) :
+    ∃ prog : Fin n → ProtoRank n,
       (∃ sent : Fin n → Slice Std.U64,
         (∀ s, expand_for_max (hdr s) (paired s) = ok (.Ok (), sent s) ∧
           (prog s).op 0 = .allreduceMax ∧ (prog s).send 0 = wire (sent s)) ∧
@@ -2101,22 +2267,36 @@ theorem afterChecks_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Input
                     protoAfter (checks p) (p.api 0 == .apply) i ((acc && eq) && !isZst) true none
                   else
                     protoAfter (checks p) (p.api 0 == .apply) i true (acc && eq) none) ∧
+      (∀ i (hi0 : 0 < i) (hi : i < checks p) call hphase hop hfail,
+        steps i hi0 hi = .alltoallv call hphase hop hfail →
+        (∀ r, (prog r).op i = .alltoallv ∧
+          (prog r).send i = call.send r ∧
+          (prog r).sendCounts i = call.sendCounts r ∧
+          (prog r).recvCounts i = call.recvCounts r) ∧
+        ProtoMatched prog i) ∧
+      (∀ (hmf : (mismatch p || failed p) = false) (ha : p.api 0 = .apply),
+        callAt p (checks p) = values ∧
+        (∀ r, (prog r).op (checks p) = .alltoallv ∧
+          (prog r).send (checks p) = (applyValues hmf ha).send r ∧
+          (prog r).sendCounts (checks p) = (applyValues hmf ha).sendCounts r ∧
+          (prog r).recvCounts (checks p) = (applyValues hmf ha).recvCounts r) ∧
+        ProtoMatched prog (checks p)) ∧
       (∀ x, (protoSystem sem prog).Reachable x →
         ((∀ r, x r = .packing false) ∨ (∀ r, ∃ b, x r = .stopped b)) →
         protoView p x = afterChecks p) ∧
       (∀ x : ℕ → Fin n → ProtoLocal,
         (protoSystem sem prog).Trace x → (protoSystem sem prog).Fair x →
         ∃ t, ProtoAgreementDone (x t) ∧ protoView p (x t) = afterChecks p) := by
-  obtain ⟨sent, hsentProp, h0, h0p, hgate, hmin, hmax⟩ :=
-    buildProtoRank_kernels sem p hdr paired hheader hpairedLen steps
+  obtain ⟨sent, hsentProp, h0, h0p, hgate, hmin, hmax, hallv, happv⟩ :=
+    buildProtoRank_kernels sem p hdr paired hheader hpairedLen steps applyValues
   have hsent10 : ∀ s, (sent s).length = 10 := fun s => (hsentProp s).1
   have hsentExp : ∀ s, wire (sent s) = expanded (fun j : Fin 5 => ((hdr s).val[j.val]!).val) :=
     fun s => (hsentProp s).2
-  let prog := buildProtoRank p sent steps
+  let prog := buildProtoRank p sent steps applyValues
   have hinv_fn := fun {x} hr =>
     proto_inv_reachable sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps
-      hsteps (x := x) hr
-  refine ⟨prog, ⟨sent, h0, h0p⟩, hgate, hmin, hmax, fun x hreach hexit => ?_,
+      hsteps applyValues (x := x) hr
+  refine ⟨prog, ⟨sent, h0, h0p⟩, hgate, hmin, hmax, hallv, happv, fun x hreach hexit => ?_,
     fun x htr hfair => ?_⟩
   · rcases hinv_fn hreach with ⟨_, _, hall⟩ | ⟨hmf, ha, _⟩ | ⟨_, _, happ⟩ | ⟨_, hstop⟩
     · rcases hexit with hp | hs'
@@ -2136,7 +2316,8 @@ theorem afterChecks_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Input
       · obtain ⟨_, hs0⟩ := hs' 0; have := happ 0; rw [hs0] at this; cases this
     · cases hmf' : (mismatch p || failed p) <;> simp [protoView, hstop 0, afterChecks, hmf']
   · obtain ⟨tEnd, htEnd⟩ := (protoSystem sem prog).eventually_done
-      (proto_terminates sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps hsteps)
+      (proto_terminates sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps
+        hsteps applyValues)
       htr hfair
     have hex : ∃ t, ProtoAgreementDone (x t) :=
       ⟨tEnd, fun r => by
@@ -2172,7 +2353,7 @@ theorem afterChecks_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Input
           · rw [hwr] at h'; cases h'
           · rw [hwr] at h'; cases h'; exact ⟨acc, pm, hwr, hok⟩
         obtain ⟨_, hsucc⟩ := proto_join_step sem p hs hdr paired sent hheader hpairedLen hsent10
-          hsentExp hkey steps hsteps hi hwait hb
+          hsentExp hkey steps hsteps applyValues hi hwait hb
         refine ⟨t0, ht0_done, ?_⟩
         simp only [successors, List.mem_singleton, Prod.mk.injEq, true_and] at hsucc
         split at hsucc
@@ -2199,16 +2380,17 @@ theorem afterChecks_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Input
 /-- **`CollectiveProtocol.Model.successors`** (`SpatialRemapPlan::prepare` / `apply_views`):
 every step of the stateful kernel-backed protocol system `protoSystem` projects to either a stutter
 or a transition in `Model.successors p`. Moreover, on any reachable `apply_views` packing state of
-`protoSystem`, each per-rank `pack_payload` step and the `values` (`Alltoallv`) payload join are
-actual `protoSystem` transitions projecting to the `.pack r` and `.join` edges of
+`protoSystem`, each per-rank `pack_payload` step and the `ProtoMatched` `Plan.values` (`Alltoallv`)
+payload join are actual `protoSystem` transitions projecting to the `.pack r` and `.join` edges of
 `Model.successors p`. -/
 theorem successors_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs n)
     (hs : scenario p = true) (hdr paired : Fin n → Slice Std.U64)
     (hheader : ∀ s, (hdr s).length = 5) (hpairedLen : ∀ s, (paired s).length = 10)
     (hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
     (steps : ∀ i, 0 < i → i < checks p → ProtoStep n p i)
-    (hsteps : ProtoStepsPaired p steps) :
-    ∃ prog : Fin n → ProtoRank,
+    (hsteps : ProtoStepsPaired p steps)
+    (applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall n) :
+    ∃ prog : Fin n → ProtoRank n,
       (∃ sent : Fin n → Slice Std.U64,
         (∀ s, expand_for_max (hdr s) (paired s) = ok (.Ok (), sent s) ∧
           (prog s).op 0 = .allreduceMax ∧ (prog s).send 0 = wire (sent s)) ∧
@@ -2247,6 +2429,20 @@ theorem successors_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs
                     protoAfter (checks p) (p.api 0 == .apply) i ((acc && eq) && !isZst) true none
                   else
                     protoAfter (checks p) (p.api 0 == .apply) i true (acc && eq) none) ∧
+      (∀ i (hi0 : 0 < i) (hi : i < checks p) call hphase hop hfail,
+        steps i hi0 hi = .alltoallv call hphase hop hfail →
+        (∀ r, (prog r).op i = .alltoallv ∧
+          (prog r).send i = call.send r ∧
+          (prog r).sendCounts i = call.sendCounts r ∧
+          (prog r).recvCounts i = call.recvCounts r) ∧
+        ProtoMatched prog i) ∧
+      (∀ (hmf : (mismatch p || failed p) = false) (ha : p.api 0 = .apply),
+        callAt p (checks p) = values ∧
+        (∀ r, (prog r).op (checks p) = .alltoallv ∧
+          (prog r).send (checks p) = (applyValues hmf ha).send r ∧
+          (prog r).sendCounts (checks p) = (applyValues hmf ha).sendCounts r ∧
+          (prog r).recvCounts (checks p) = (applyValues hmf ha).recvCounts r) ∧
+        ProtoMatched prog (checks p)) ∧
       (∀ x y, (protoSystem sem prog).Reachable x → (protoSystem sem prog).next x y →
         protoView p y = protoView p x ∨
         ∃ e, (e, protoView p y) ∈ successors p (protoView p x)) ∧
@@ -2259,16 +2455,19 @@ theorem successors_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs
         let y : Fin n → ProtoLocal := fun _ => .applied
         (protoSystem sem prog).next x y ∧
         (.join, protoView p y) ∈ successors p (protoView p x)) := by
-  obtain ⟨sent, hsentProp, h0, h0p, hgate, hmin, hmax⟩ :=
-    buildProtoRank_kernels sem p hdr paired hheader hpairedLen steps
+  obtain ⟨sent, hsentProp, h0, h0p, hgate, hmin, hmax, hallv, happv⟩ :=
+    buildProtoRank_kernels sem p hdr paired hheader hpairedLen steps applyValues
   have hsent10 : ∀ s, (sent s).length = 10 := fun s => (hsentProp s).1
   have hsentExp : ∀ s, wire (sent s) = expanded (fun j : Fin 5 => ((hdr s).val[j.val]!).val) :=
     fun s => (hsentProp s).2
-  let prog := buildProtoRank p sent steps
+  let prog := buildProtoRank p sent steps applyValues
   have href := proto_refines sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey
-    steps hsteps
-  refine ⟨prog, ⟨sent, h0, h0p⟩, hgate, hmin, hmax, fun x y hreach hstep => ?_,
-    fun x _ hpack r hr => ?_, fun x _ hallt => ?_⟩
+    steps hsteps applyValues
+  have hinv_fn := fun {x} hr =>
+    proto_inv_reachable sem p hs hdr paired sent hheader hpairedLen hsent10 hsentExp hkey steps
+      hsteps applyValues (x := x) hr
+  refine ⟨prog, ⟨sent, h0, h0p⟩, hgate, hmin, hmax, hallv, happv, fun x y hreach hstep => ?_,
+    fun x _ hpack r hr => ?_, fun x hreach hallt => ?_⟩
   · rcases href.simulate x y hreach hstep with hnext | hstut
     · exact .inr hnext
     · exact .inl hstut.symm
@@ -2293,7 +2492,16 @@ theorem successors_final {n : ℕ} [NeZero n] (sem : MpiSemantics n) (p : Inputs
     simp only [successors, hne, ↓reduceIte, List.mem_map, List.mem_filter,
       List.mem_finRange, true_and, decide_eq_true_eq]
     exact ⟨r, hmem, rfl⟩
-  · refine ⟨.inr (.inr (.inr ⟨hallt, fun _ => rfl⟩)), ?_⟩
+  · have hinv := hinv_fn hreach
+    have hmf_ha : (mismatch p || failed p) = false ∧ p.api 0 = .apply := by
+      rcases hinv with ⟨_, _, hall⟩ | ⟨hmf, ha, _⟩ | ⟨_, _, happ⟩ | ⟨_, hstop⟩
+      · obtain ⟨_, _, h | h, _⟩ := hall 0 <;> rw [hallt 0] at h <;> cases h
+      · exact ⟨hmf, ha⟩
+      · have h0 := happ 0; rw [hallt 0] at h0; cases h0
+      · have h0 := hstop 0; rw [hallt 0] at h0; cases h0
+    obtain ⟨hopv, hmatchv⟩ :=
+      proto_matched_apply_values p sent steps applyValues hmf_ha.1 hmf_ha.2
+    refine ⟨.inr (.inr (.inr ⟨hallt, hopv, hmatchv, fun _ => rfl⟩)), ?_⟩
     have hvx : protoView p x = .packing ∅ := by
       have hemp : (univ.filter fun s => x s = .packing false) = ∅ := by
         ext s; simp [hallt s]
@@ -2324,7 +2532,7 @@ example (sem : MpiSemantics 2) :
       (_hkey : (∀ r s, (hdr r).val = (hdr s).val) ↔ mismatch p = false ∧ p.fault ≠ "header")
       (steps : ∀ i, 0 < i → i < checks p → ProtoStep 2 p i),
       ProtoStepsPaired p steps ∧
-      ∃ prog : Fin 2 → ProtoRank,
+      ∃ prog : Fin 2 → ProtoRank 2,
         (protoSystem sem prog).Refines (protocol p) (protoView p) := by
   intro p
   have hs : scenario p = true := by decide +kernel
@@ -2348,20 +2556,26 @@ example (sem : MpiSemantics 2) :
   let steps : ∀ i, 0 < i → i < checks p → ProtoStep 2 p i := fun i hi0 hi => by omega
   have hsp : ProtoStepsPaired p steps := ⟨fun i hi0 hi => by omega, fun i hi0 hi => by omega,
     fun i hi0 hi => by omega⟩
-  obtain ⟨prog, -, -, -, -, href, -⟩ :=
-    protocol_final sem p hs hdr paired hh hp10 hkey steps hsp
+  let noApplyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall 2 :=
+    fun hmf _ => absurd hmf (by decide +kernel)
+  obtain ⟨prog, -, -, -, -, -, -, href, -⟩ :=
+    protocol_final sem p hs hdr paired hh hp10 hkey steps hsp noApplyValues
   exact ⟨hs, hmix, hmism, hchk, haft, hfin, hdr, paired, hh, hp10, hkey, steps, hsp, prog, href⟩
 
-/-- **Witness 2 (Multi-chunk `apply_views` reaching `.packing` -> `.applied`):** two ranks agree
-across all 6 wire steps (`header`, 2-word `chunk` MIN/MAX, 1-word `tail` MIN/MAX, `views` gate),
-enter `.packing`, and step through `pack_payload` and `values` (`Alltoallv`) to `.applied`. -/
+/-- **Witness 2 (Multi-chunk `apply_views` reaching `.packing` -> `.applied` with uneven
+`Plan.values` `Alltoallv` payload lengths `[8, 3]`):** two ranks agree across all 6 wire steps
+(`header`, 2-word `chunk` MIN/MAX, 1-word `tail` MIN/MAX, `views` gate), enter `.packing`, step
+through per-rank `pack_payload`, and complete the `ProtoMatched` `Plan.values` `Alltoallv` join
+with uneven per-rank send totals (`8` on rank 0, `3` on rank 1) to `.applied`. -/
 example (sem : MpiSemantics 2) :
     let p : Inputs 2 :=
       { api := fun _ => .apply
         fault := "none", bad := ∅, root := 0, nonempty := ∅, batches := 2,
         shape := wShapeSmall }
     scenario p = true ∧ checks p = 6 ∧ afterChecks p = .packing Finset.univ ∧
-    ∃ prog : Fin 2 → ProtoRank,
+    ∃ prog : Fin 2 → ProtoRank 2,
+      ((prog 0).send 6).length = 8 ∧ ((prog 1).send 6).length = 3 ∧
+      ProtoMatched prog 6 ∧
       (protoSystem sem prog).Refines (protocol p) (protoView p) ∧
       (protoSystem sem prog).Reachable (fun _ => .packing false) ∧
       (protoSystem sem prog).Reachable (fun _ => .applied) := by
@@ -2438,19 +2652,31 @@ example (sem : MpiSemantics 2) :
           by decide +kernel, by decide +kernel, rfl⟩
       · cases h
       · cases h
-  obtain ⟨sent, hsentProp, -, -, -, -, -⟩ :=
-    buildProtoRank_kernels sem p (fun _ => h0) (fun _ => z10) hh hp10 steps
+  let valuesCall : AlltoallvCall 2 :=
+    { send := fun r => if r = 0 then List.replicate 8 1 else List.replicate 3 2
+      sendCounts := fun r q =>
+        if r = 0 then (if q = 0 then 3 else 5) else (if q = 0 then 1 else 2)
+      recvCounts := fun r q =>
+        if q = 0 then (if r = 0 then 3 else 5) else (if r = 0 then 1 else 2)
+      hsendLen := fun r => by fin_cases r <;> decide
+      hmatch := fun r q => by fin_cases r <;> fin_cases q <;> rfl }
+  let applyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall 2 :=
+    fun _ _ => valuesCall
+  obtain ⟨sent, hsentProp, -, -, -, -, -, -, happv⟩ :=
+    buildProtoRank_kernels sem p (fun _ => h0) (fun _ => z10) hh hp10 steps applyValues
   have hsent10 : ∀ s, (sent s).length = 10 := fun s => (hsentProp s).1
   have hsentExp : ∀ s, wire (sent s) = expanded (fun j : Fin 5 => (h0.val[j.val]!).val) :=
     fun s => (hsentProp s).2
-  let prog := buildProtoRank p sent steps
+  let prog := buildProtoRank p sent steps applyValues
   have href : (protoSystem sem prog).Refines (protocol p) (protoView p) :=
-    proto_refines sem p hs (fun _ => h0) (fun _ => z10) sent hh hp10 hsent10 hsentExp hkey steps hsp
+    proto_refines sem p hs (fun _ => h0) (fun _ => z10) sent hh hp10 hsent10 hsentExp hkey steps
+      hsp applyValues
   have hterm_sys :=
-    proto_terminates sem p hs (fun _ => h0) (fun _ => z10) sent hh hp10 hsent10 hsentExp hkey steps hsp
+    proto_terminates sem p hs (fun _ => h0) (fun _ => z10) sent hh hp10 hsent10 hsentExp hkey steps
+      hsp applyValues
   have hinv_fn := fun {x} hr =>
     proto_inv_reachable sem p hs (fun _ => h0) (fun _ => z10) sent hh hp10 hsent10 hsentExp hkey
-      steps hsp (x := x) hr
+      steps hsp applyValues (x := x) hr
   have hreach_pack : (protoSystem sem prog).Reachable (fun _ => .packing false) := by
     classical
     let hsys := protoSystem sem prog
@@ -2546,9 +2772,20 @@ example (sem : MpiSemantics 2) :
         1 (.packing true) = fun _ => .packing true := by
       funext s; fin_cases s <;> simp
     exact heq ▸ (protoSystem sem prog).advance hreach_p1 hstep2
+  have hmf : (mismatch p || failed p) = false := by decide +kernel
+  obtain ⟨hopv, hmatchv⟩ := proto_matched_apply_values p sent steps applyValues hmf rfl
   have hreach_app : (protoSystem sem prog).Reachable (fun _ => .applied) :=
-    (protoSystem sem prog).advance hreach_p2 (.inr (.inr (.inr ⟨fun _ => rfl, fun _ => rfl⟩)))
-  exact ⟨hs, hchk, haft, prog, href, hreach_pack, hreach_app⟩
+    (protoSystem sem prog).advance hreach_p2
+      (.inr (.inr (.inr ⟨fun _ => rfl, hopv, hmatchv, fun _ => rfl⟩)))
+  have hbind6 := happv hmf rfl
+  have hlen0 : ((prog 0).send 6).length = 8 := by
+    have h0' : (prog 0).send 6 = valuesCall.send 0 := hchk ▸ (hbind6.2.1 0).2.1
+    rw [h0']; decide
+  have hlen1 : ((prog 1).send 6).length = 3 := by
+    have h1' : (prog 1).send 6 = valuesCall.send 1 := hchk ▸ (hbind6.2.1 1).2.1
+    rw [h1']; decide
+  have hm6 : ProtoMatched prog 6 := hchk ▸ hbind6.2.2
+  exact ⟨hs, hchk, haft, prog, hlen0, hlen1, hm6, href, hreach_pack, hreach_app⟩
 
 /-- **Witness 3 (Multi-chunk `apply_views` chunk-0 mismatch without short-circuiting):** rank 0
 differs in word 0 (`11` vs `10`) while chunk 1 (`tail`, word 2 = `30`) agrees on both ranks.
@@ -2559,7 +2796,7 @@ example (sem : MpiSemantics 2) :
         fault := "chunk", bad := {0}, root := 0, nonempty := ∅, batches := 2,
         shape := wShapeSmall }
     scenario p = true ∧ checks p = 5 ∧ afterChecks p = .rejected ∧
-    ∃ prog : Fin 2 → ProtoRank,
+    ∃ prog : Fin 2 → ProtoRank 2,
       (protoSystem sem prog).Refines (protocol p) (protoView p) := by
   intro p
   have hs : scenario p = true := by decide +kernel
@@ -2630,8 +2867,11 @@ example (sem : MpiSemantics 2) :
         exact ⟨by omega, 0#usize, rfl, by decide, by decide, false, by decide +kernel,
           by decide +kernel, by decide +kernel, rfl⟩
       · cases h
-  obtain ⟨prog, -, -, -, -, href, -⟩ :=
-    protocol_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps hsp
+  let noApplyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall 2 :=
+    fun hmf _ => absurd hmf (by decide +kernel)
+  obtain ⟨prog, -, -, -, -, -, -, href, -⟩ :=
+    protocol_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps
+      hsp noApplyValues
   exact ⟨hs, hchk, haft, prog, href⟩
 
 /-- **Witness 4 (Finding 2a — uniform ZST `prepare` failing locally after descriptor agreement):**
@@ -2645,7 +2885,7 @@ example (sem : MpiSemantics 2) :
         fault := "zst", bad := Finset.univ, root := 0, nonempty := ∅, batches := 2,
         shape := wShapeSmall }
     scenario p = true ∧ checks p = 23 ∧ afterChecks p = .rejected ∧
-    ∃ prog : Fin 2 → ProtoRank,
+    ∃ prog : Fin 2 → ProtoRank 2,
       (protoSystem sem prog).Refines (protocol p) (protoView p) := by
   intro p
   have hs : scenario p = true := by decide +kernel
@@ -2763,8 +3003,216 @@ example (sem : MpiSemantics 2) :
       · exact absurd hpos (by decide)
       · exact ⟨by omega, 0#usize, rfl, by decide, by decide, false, by decide +kernel,
           by decide +kernel, by decide +kernel, rfl⟩
-  obtain ⟨prog, -, -, -, -, href, -⟩ :=
-    protocol_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps hsp
+  let noApplyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall 2 :=
+    fun _ ha => by cases ha
+  obtain ⟨prog, -, -, -, -, -, -, href, -⟩ :=
+    protocol_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps
+      hsp noApplyValues
   exact ⟨hs, hchk, haft, prog, href⟩
+
+/-- **Witness 5 (4-rank uneven `prepare` with heterogeneous `Alltoallv` request-index counts):**
+four ranks run a successful `SpatialRemapPlan::prepare` (`checks p = 33`, `afterChecks p = .prepared`)
+whose request-index `Alltoallv` at step 28 uses the exact non-uniform per-peer count matrix from
+the four-rank MPI routing test: ranks 0–1 send `[8, 4, 12, 6]` (total 30) and ranks 2–3 send
+`[4, 12, 6, 18]` (total 40), with transposed receive counts `[8, 8, 4, 4]`, `[4, 4, 12, 12]`,
+`[12, 12, 6, 6]`, `[6, 6, 18, 18]`. Instantiates all three `Model` finals (`protocol_final`,
+`afterChecks_final`, `successors_final`). -/
+example (sem : MpiSemantics 4) :
+    let p : Inputs 4 :=
+      { api := fun _ => .prepare
+        fault := "none", bad := ∅, root := 0, nonempty := ∅, batches := 2,
+        shape := wShapeSmall }
+    scenario p = true ∧ checks p = 33 ∧ afterChecks p = .prepared ∧
+    (∃ prog : Fin 4 → ProtoRank 4,
+      ((prog 0).send 28).length = 30 ∧ ((prog 1).send 28).length = 30 ∧
+      ((prog 2).send 28).length = 40 ∧ ((prog 3).send 28).length = 40 ∧
+      ProtoMatched prog 28 ∧
+      (protoSystem sem prog).Refines (protocol p) (protoView p)) ∧
+    (∃ prog : Fin 4 → ProtoRank 4,
+      ((prog 0).send 28).length = 30 ∧ ((prog 1).send 28).length = 30 ∧
+      ((prog 2).send 28).length = 40 ∧ ((prog 3).send 28).length = 40 ∧
+      ProtoMatched prog 28 ∧
+      ∀ x, (protoSystem sem prog).Reachable x →
+        ((∀ r, x r = .packing false) ∨ (∀ r, ∃ b, x r = .stopped b)) →
+        protoView p x = .prepared) ∧
+    (∃ prog : Fin 4 → ProtoRank 4,
+      ((prog 0).send 28).length = 30 ∧ ((prog 1).send 28).length = 30 ∧
+      ((prog 2).send 28).length = 40 ∧ ((prog 3).send 28).length = 40 ∧
+      ProtoMatched prog 28 ∧
+      ∀ x y, (protoSystem sem prog).Reachable x → (protoSystem sem prog).next x y →
+        protoView p y = protoView p x ∨
+        ∃ e, (e, protoView p y) ∈ successors p (protoView p x)) := by
+  intro p
+  have hs : scenario p = true := by decide +kernel
+  have hchk : checks p = 33 := by decide +kernel
+  have haft : afterChecks p = .prepared := by decide +kernel
+  let h0 : Slice Std.U64 := (Array.make 5#usize [2#u64, 0x3601#u64, 1#u64, 1#u64, 0#u64]).to_slice
+  let z10 : Slice Std.U64 :=
+    (Array.make 10#usize [0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64, 0#u64]).to_slice
+  let w1 : Slice Std.U64 := (Array.make 1#usize [1#u64]).to_slice
+  let desc : Slice Std.U64 := (Array.make 3#usize [10#u64, 20#u64, 30#u64]).to_slice
+  have hkey : (∀ _ _ : Fin 4, h0.val = h0.val) ↔ mismatch p = false ∧ p.fault ≠ "header" := by
+    simp [p, mismatch, key]
+  have hag1 : ∀ cs, 0 < cs → agreeWords (R := (univ : Finset (Fin 4))) univ_nonempty cs
+      (fun _ (j : Fin (1#usize : Std.Usize).val) => (w1.val[j.val]!).val) := fun cs hcs => by
+    rw [agreeWords_iff_all_eq univ_nonempty cs hcs]; intro _ _ _ _ _; rfl
+  have hag3 : agreeWords (R := (univ : Finset (Fin 4))) univ_nonempty (2#usize : Std.Usize).val
+      (fun _ (j : Fin (3#usize : Std.Usize).val) => (desc.val[j.val]!).val) := by
+    rw [agreeWords_iff_all_eq univ_nonempty (2#usize : Std.Usize).val (by decide)]
+    intro _ _ _ _ _; rfl
+  let gStep (i : ℕ)
+      (hc : callAt p i = PencilSpec.Algorithm.Array.CollectiveProtocol.Plan.gate (callAt p i).phase)
+      (hf : failsAt p i = false) : ProtoStep 4 p i :=
+    .gate (fun _ => true) hc (fun _ => by simp [hf])
+  let pairMin1 (i : ℕ) (cs : Std.Usize) (hcs : 0 < cs.val) (hidx : 0 < chunkCount cs.val 1)
+      (hc : (callAt p i).wire.kind = "Allreduce" ∧ (callAt p i).wire.op = "MIN" ∧
+        ((callAt p i).wire.dtype = "u64" ∨ (callAt p i).wire.dtype = "u32") ∧
+        (callAt p i).wire.count = some (min cs.val (1 - 0 * cs.val)))
+      (hf : failsAt p i = false) : ProtoStep 4 p i :=
+    .wordMin 1#usize cs 0#usize hcs hidx (fun _ => w1) (fun _ => rfl) hc hf
+  let pairMax1 (i : ℕ) (cs : Std.Usize) (hcs : 0 < cs.val) (hidx : 0 < chunkCount cs.val 1)
+      (hfin : true = decide (0 + 1 = chunkCount cs.val 1))
+      (hz : false = decide (p.api 0 = .prepare ∧ (callAt p i).phase = "tail" ∧ p.fault = "zst"))
+      (hc : (callAt p i).wire.kind = "Allreduce" ∧ (callAt p i).wire.op = "MAX" ∧
+        ((callAt p i).wire.dtype = "u64" ∨ (callAt p i).wire.dtype = "u32") ∧
+        (callAt p i).wire.count = some (min cs.val (1 - 0 * cs.val)))
+      (hf : failsAt p i = false) : ProtoStep 4 p i :=
+    .wordMax 1#usize cs 0#usize hcs hidx (fun _ => w1) (fun _ => rfl) true hfin false hz hc
+      (by simpa [hf] using hag1 cs.val hcs)
+  let countsMat (r q : Fin 4) : ℕ :=
+    if r.val < 2 then
+      match q.val with | 0 => 8 | 1 => 4 | 2 => 12 | _ => 6
+    else
+      match q.val with | 0 => 4 | 1 => 12 | 2 => 6 | _ => 18
+  let indicesCall : AlltoallvCall 4 :=
+    { send := fun r => List.replicate (if r.val < 2 then 30 else 40) (r.val : ℤ)
+      sendCounts := countsMat
+      recvCounts := fun r q => countsMat q r
+      hsendLen := fun r => by fin_cases r <;> decide
+      hmatch := fun _ _ => rfl }
+  let s1 := pairMin1 1 2#usize (by decide) (by decide) (by decide +kernel) (by decide +kernel)
+  let s2 := pairMax1 2 2#usize (by decide) (by decide) (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s3 := gStep 3 (by decide +kernel) (by decide +kernel)
+  let s4 := gStep 4 (by decide +kernel) (by decide +kernel)
+  let s5 := gStep 5 (by decide +kernel) (by decide +kernel)
+  let s6 := gStep 6 (by decide +kernel) (by decide +kernel)
+  let s7 := pairMin1 7 1#usize (by decide) (by decide) (by decide +kernel) (by decide +kernel)
+  let s8 := pairMax1 8 1#usize (by decide) (by decide) (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s9 := pairMin1 9 1#usize (by decide) (by decide) (by decide +kernel) (by decide +kernel)
+  let s10 := pairMax1 10 1#usize (by decide) (by decide) (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s11 := gStep 11 (by decide +kernel) (by decide +kernel)
+  let s12 := pairMin1 12 1#usize (by decide) (by decide) (by decide +kernel) (by decide +kernel)
+  let s13 := pairMax1 13 1#usize (by decide) (by decide) (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s14 := gStep 14 (by decide +kernel) (by decide +kernel)
+  let s15 := gStep 15 (by decide +kernel) (by decide +kernel)
+  let s16 := pairMin1 16 1#usize (by decide) (by decide) (by decide +kernel) (by decide +kernel)
+  let s17 := pairMax1 17 1#usize (by decide) (by decide) (by decide) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s18 := gStep 18 (by decide +kernel) (by decide +kernel)
+  let s19 : ProtoStep 4 p 19 :=
+    .wordMin 3#usize 2#usize 0#usize (by decide) (by decide) (fun _ => desc) (fun _ => rfl)
+      (by decide +kernel) (by decide +kernel)
+  let s20 : ProtoStep 4 p 20 :=
+    .wordMax 3#usize 2#usize 0#usize (by decide) (by decide) (fun _ => desc) (fun _ => rfl)
+      false (by decide) false (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s21 : ProtoStep 4 p 21 :=
+    .wordMin 3#usize 2#usize 1#usize (by decide) (by decide) (fun _ => desc) (fun _ => rfl)
+      (by decide +kernel) (by decide +kernel)
+  let s22 : ProtoStep 4 p 22 :=
+    .wordMax 3#usize 2#usize 1#usize (by decide) (by decide) (fun _ => desc) (fun _ => rfl)
+      true (by decide) false (by decide +kernel) (by decide +kernel)
+      (by simpa [show failsAt p 22 = false by decide +kernel] using hag3)
+  let s23 := gStep 23 (by decide +kernel) (by decide +kernel)
+  let s24 := gStep 24 (by decide +kernel) (by decide +kernel)
+  let s25 : ProtoStep 4 p 25 :=
+    .native .alltoall (by decide)
+      (fun r => List.ofFn fun q : Fin 4 => (countsMat r q : ℤ))
+      (fun _ _ => by simp)
+      (by decide +kernel) (by decide +kernel) (.inl (by decide +kernel))
+  let s26 := gStep 26 (by decide +kernel) (by decide +kernel)
+  let s27 := gStep 27 (by decide +kernel) (by decide +kernel)
+  let s28 : ProtoStep 4 p 28 :=
+    .alltoallv indicesCall (by decide +kernel) (by decide +kernel) (by decide +kernel)
+  let s29 := gStep 29 (by decide +kernel) (by decide +kernel)
+  let s30 := gStep 30 (by decide +kernel) (by decide +kernel)
+  let s31 := gStep 31 (by decide +kernel) (by decide +kernel)
+  let s32 := gStep 32 (by decide +kernel) (by decide +kernel)
+  let steps : ∀ i, 0 < i → i < checks p → ProtoStep 4 p i := fun i hi0 hi =>
+    match i, hi0, hi with
+    | 1, _, _ => s1 | 2, _, _ => s2 | 3, _, _ => s3 | 4, _, _ => s4 | 5, _, _ => s5
+    | 6, _, _ => s6 | 7, _, _ => s7 | 8, _, _ => s8 | 9, _, _ => s9 | 10, _, _ => s10
+    | 11, _, _ => s11 | 12, _, _ => s12 | 13, _, _ => s13 | 14, _, _ => s14 | 15, _, _ => s15
+    | 16, _, _ => s16 | 17, _, _ => s17 | 18, _, _ => s18 | 19, _, _ => s19 | 20, _, _ => s20
+    | 21, _, _ => s21 | 22, _, _ => s22 | 23, _, _ => s23 | 24, _, _ => s24 | 25, _, _ => s25
+    | 26, _, _ => s26 | 27, _, _ => s27 | 28, _, _ => s28 | 29, _, _ => s29 | 30, _, _ => s30
+    | 31, _, _ => s31 | 32, _, _ => s32 | i + 33, _, hi => by omega
+  have hsp : ProtoStepsPaired p steps := by
+    refine ⟨?_, ?_, ?_⟩
+    · intro i hi0 hi
+      have : i < 33 := hchk ▸ hi
+      interval_cases i <;> intro len cs cIdx hcs hidx words hlen hc hnf h <;> cases h
+      · exact ⟨by omega, true, by decide, false, by decide +kernel, by decide +kernel,
+          by simpa [show failsAt p 2 = false by decide +kernel] using hag1 2 (by decide), rfl⟩
+      · exact ⟨by omega, true, by decide, false, by decide +kernel, by decide +kernel,
+          by simpa [show failsAt p 8 = false by decide +kernel] using hag1 1 (by decide), rfl⟩
+      · exact ⟨by omega, true, by decide, false, by decide +kernel, by decide +kernel,
+          by simpa [show failsAt p 10 = false by decide +kernel] using hag1 1 (by decide), rfl⟩
+      · exact ⟨by omega, true, by decide, false, by decide +kernel, by decide +kernel,
+          by simpa [show failsAt p 13 = false by decide +kernel] using hag1 1 (by decide), rfl⟩
+      · exact ⟨by omega, true, by decide, false, by decide +kernel, by decide +kernel,
+          by simpa [show failsAt p 17 = false by decide +kernel] using hag1 1 (by decide), rfl⟩
+      · exact ⟨by omega, false, by decide, false, by decide +kernel, by decide +kernel,
+          by decide +kernel, rfl⟩
+      · exact ⟨by omega, true, by decide, false, by decide +kernel, by decide +kernel,
+          by simpa [show failsAt p 22 = false by decide +kernel] using hag3, rfl⟩
+    · intro i hi0 hi
+      have : i < 33 := hchk ▸ hi
+      interval_cases i <;> intro len cs cIdx hcs hidx words hlen isFinal hf isZst hz hc ha h <;> cases h
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩, fun hf' => by cases hf'⟩
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩, fun hf' => by cases hf'⟩
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩, fun hf' => by cases hf'⟩
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩, fun hf' => by cases hf'⟩
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩, fun hf' => by cases hf'⟩
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩,
+          fun _ => ⟨by omega, 1#usize, rfl, by decide, by decide +kernel, by decide +kernel, rfl⟩⟩
+      · exact ⟨⟨by omega, by decide +kernel, by decide +kernel, rfl⟩, fun hf' => by cases hf'⟩
+    · intro i hi0 hi
+      have : i < 33 := hchk ▸ hi
+      interval_cases i <;> intro len cs cIdx hcs hidx words hlen hc hnf h hpos <;> cases h
+      · exact absurd hpos (by decide)
+      · exact absurd hpos (by decide)
+      · exact absurd hpos (by decide)
+      · exact absurd hpos (by decide)
+      · exact absurd hpos (by decide)
+      · exact absurd hpos (by decide)
+      · exact ⟨by omega, 0#usize, rfl, by decide, by decide, false, by decide +kernel,
+          by decide +kernel, by decide +kernel, rfl⟩
+  let noApplyValues : (mismatch p || failed p) = false → p.api 0 = .apply → AlltoallvCall 4 :=
+    fun _ ha => by cases ha
+  obtain ⟨progP, -, -, -, -, hallvP, -, href, -⟩ :=
+    protocol_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps
+      hsp noApplyValues
+  obtain ⟨progA, -, -, -, -, hallvA, -, hexitA, -⟩ :=
+    afterChecks_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps
+      hsp noApplyValues
+  obtain ⟨progS, -, -, -, -, hallvS, -, hstepS, -, -⟩ :=
+    successors_final sem p hs (fun _ => h0) (fun _ => z10) (fun _ => rfl) (fun _ => rfl) hkey steps
+      hsp noApplyValues
+  obtain ⟨hbindP, hmatchP⟩ :=
+    hallvP 28 (by decide) (by omega) indicesCall (by decide +kernel) (by decide +kernel)
+      (by decide +kernel) rfl
+  obtain ⟨hbindA, hmatchA⟩ :=
+    hallvA 28 (by decide) (by omega) indicesCall (by decide +kernel) (by decide +kernel)
+      (by decide +kernel) rfl
+  obtain ⟨hbindS, hmatchS⟩ :=
+    hallvS 28 (by decide) (by omega) indicesCall (by decide +kernel) (by decide +kernel)
+      (by decide +kernel) rfl
+  exact ⟨hs, hchk, haft,
+    ⟨progP, by rw [(hbindP 0).2.1]; decide, by rw [(hbindP 1).2.1]; decide,
+      by rw [(hbindP 2).2.1]; decide, by rw [(hbindP 3).2.1]; decide, hmatchP, href⟩,
+    ⟨progA, by rw [(hbindA 0).2.1]; decide, by rw [(hbindA 1).2.1]; decide,
+      by rw [(hbindA 2).2.1]; decide, by rw [(hbindA 3).2.1]; decide, hmatchA,
+      fun x hr he => by rw [hexitA x hr he, haft]⟩,
+    ⟨progS, by rw [(hbindS 0).2.1]; decide, by rw [(hbindS 1).2.1]; decide,
+      by rw [(hbindS 2).2.1]; decide, by rw [(hbindS 3).2.1]; decide, hmatchS, hstepS⟩⟩
 
 end PencilSpec.Impl.Array.SpatialRemapProtocolRefinement
