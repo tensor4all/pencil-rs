@@ -570,11 +570,46 @@ theorem flagPass_final (sem : MpiSemantics k)
     · simp only [hb0, decide_false, Bool.not_false, ↓reduceIte, ne_eq, not_false_eq_true]
   · have hbf : (prefixOk && decide (pairedMaxAgrees (List.map (fun x => x.val) tailPairedReduced.val)
         tailPairs.val)) = false := by
-      cases hp : prefixOk <;> simp_all
+      cases hp : prefixOk
+      · rfl
+      · simp only [Bool.true_and, decide_eq_false_iff_not]
+        intro h2
+        exact hdesc ⟨hp, h2⟩
     simp only [hbf, Bool.not_false, ↓reduceIte]
 
 /-! ## `TransposePreflight.pointToPointPreflight` (composed), `Preflight.p2pFlagPassOutcome`,
     and `TransposeExecution.agreement` -/
+
+private lemma finishOutcome_p2p_aux {γ : Type}
+    (P : Prop) [Decidable P] (okDesc : Bool) (b0 b1 : Std.U64) (resOk : Bool)
+    (lr : Except TransposePreflightError γ) :
+    (okDesc = true ↔ P) →
+    (b0.val = 0 → ∃ v, lr = .ok v) →
+    finishOutcome .collectiveDescriptorMismatch .collectivePreconditionFailed .preparationFailed
+      (if !okDesc then .DescriptorMismatch
+        else if (if P then b0 else 0#u64).val ≠ 0 then .PreflightFailed
+        else if (if P then b1 else 0#u64).val ≠ 0 then
+          (if resOk = true then .PeerReservationFailed else .LocalReservationFailed)
+        else .Proceed) lr =
+      match (if P then some (fun j : Fin 2 => if j.val = 0 then b0.val else b1.val) else none) with
+      | none => .error .collectiveDescriptorMismatch
+      | some failed =>
+        if failed 0 ≠ 0 then
+          match lr with | .error e => .error e | .ok _ => .error .collectivePreconditionFailed
+        else if failed 1 ≠ 0 then
+          if resOk = true then .error .collectivePreconditionFailed else .error .preparationFailed
+        else lr := by
+  intro hP hlr
+  cases okDesc
+  · have hnP : ¬ P := fun hp => Bool.false_ne_true (hP.mpr hp)
+    simp [hnP, finishOutcome]
+  · have hPt : P := hP.mp rfl
+    by_cases h0 : b0.val = 0
+    · obtain ⟨v, rfl⟩ := hlr h0
+      by_cases h1 : b1.val = 0
+      · simp [hPt, h0, h1, finishOutcome]
+      · cases resOk <;> simp [hPt, h0, h1, finishOutcome]
+    · cases lr <;> simp [hPt, h0, finishOutcome]
 
 /-- **`TransposePreflight.pointToPointPreflight`, composed**
 (`PointToPointTransposePlan::{execute_views, execute_in_place}`):
@@ -669,21 +704,20 @@ theorem pointToPointPreflight_composed_final (sem : MpiSemantics k) {γ : Type}
       fun s i => (calls s).header i :=
     funext fun s => funext fun i => hheadEq s i
   refine ⟨headerSent, hheadOk, fun headerReduced hhr => ?_,
-    fun hh localRes reserved => by simp [pointToPointPreflight, hh],
+    fun hh localRes reserved => by unfold pointToPointPreflight; simp only [hh, not_false_eq_true, ↓reduceIte],
     fun hh localRes reserved chunkValues chunkPaired tailPairs tailValues tailPaired bitsSend
         htailPairs hchunkVLen hchunkVEq hchunkPLen htailVLen htailVEq htailPLen hbit0 hbit1 => ?_⟩
   · have h := hheadDec headerReduced hhr
     rwa [hheadFun] at h
   have hres : ∀ s, (applyLocalReservation TransposePreflightError.preparationFailed (localRes s)
       ((localRes s).isOk && !reserved s)).isOk = ((localRes s).isOk && reserved s) := fun s => by
-    cases localRes s <;> cases reserved s <;>
-      simp [applyLocalReservation, Except.isOk, Except.toBool]
+    cases localRes s <;> cases reserved s <;> rfl
   have hbitsSend : ∀ s (j : Fin 2), (bitsSend s j).val =
       indicator (![!(localRes s).isOk, !((localRes s).isOk && reserved s)] j) := by
     intro s j
     fin_cases j
-    · simpa using hbit0 s
-    · simpa [hres s] using hbit1 s
+    · simpa only [Fin.zero_eta, Matrix.cons_val_zero] using hbit0 s
+    · simpa only [Fin.mk_one, Matrix.cons_val_one, Matrix.cons_val_zero, hres s] using hbit1 s
   obtain ⟨chunkSent, tailSent, hcs, hts, hfused⟩ :=
     fusedBits_composed_final sem (fun s => (calls s).words)
       (fun s => ![!(localRes s).isOk, !((localRes s).isOk && reserved s)]) r
@@ -692,7 +726,8 @@ theorem pointToPointPreflight_composed_final (sem : MpiSemantics k) {γ : Type}
   refine ⟨fun s => (localRes s).isOk && !reserved s, chunkSent, tailSent,
     fun s => ⟨local_reservation_failed_spec _ _, by
       cases hlr : localRes s <;> cases hr : reserved s <;>
-        simp [hlr, hr, applyLocalReservation, p2pReservationResult, Except.isOk, Except.toBool]⟩,
+        simp only [hlr, hr, applyLocalReservation, p2pReservationResult, Except.isOk, Except.toBool,
+          Bool.and_true, Bool.and_false, Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte]⟩,
     hcs, hts, fun chunkReduced tailWireSent tailWireReduced tailPairedReduced
         hchunkW htwsLen htwsPre htwsPost htwRed htpLen htpEq => ?_⟩
   obtain ⟨chunkOk, tailOk, hco, hto, hfb⟩ :=
@@ -706,8 +741,8 @@ theorem pointToPointPreflight_composed_final (sem : MpiSemantics k) {γ : Type}
       reduceMaxWithPrefix_lanes sem 2 tailPairs bitsSend tailValues tailPaired htailVLen htailPLen
     have htsEq : ∀ s, tailSent' s = tailSent s := fun s => by
       have h1 := (hts' s).symm.trans (hts s)
-      have h2 := congrArg (fun x : Result _ => x ⦃ fun p => p.2 = tailSent s ⦄) h1
-      simpa using h2
+      simp only [Result.ok.injEq, Prod.mk.injEq] at h1
+      exact h1.2
     obtain ⟨_, hbr, _⟩ :=
       htailRed' r tailWireSent tailWireReduced tailPairedReduced
         htwsLen htwsPre (fun s i hi => by rw [htwsPost s i hi, htsEq s]) htwRed htpLen htpEq
@@ -717,31 +752,31 @@ theorem pointToPointPreflight_composed_final (sem : MpiSemantics k) {γ : Type}
   refine ⟨chunkOk, tailOk, _, hco, hto, by rw [hres r]; exact preflight_outcome_spec _ _ _ _, ?_⟩
   unfold pointToPointPreflight
   rw [hfb]
-  by_cases heq : (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧
-      tailOk = true
-  · have hc := eq_true heq.1
-    by_cases hb0 : (tailWireReduced.val[0]!).val = 0
-    · have hall0 : ∀ s, (!(localRes s).isOk) = false :=
-        (indicator_sup_zero (fun s => !(localRes s).isOk)).mp (by simpa using (hbitsEq 0).symm.trans hb0)
-      have hokR : ∃ v, localRes r = .ok v := by
-        cases hlr : localRes r with
-        | error _ => have := hall0 r; simp [hlr, Except.isOk, Except.toBool] at this
-        | ok v => exact ⟨v, rfl⟩
-      obtain ⟨v, hv⟩ := hokR
-      have hb0' : (tailWireReduced.val[0]?.getD default).val = 0 := by
-        simpa [List.getElem!_eq_getElem?_getD] using hb0
-      by_cases hb1 : (tailWireReduced.val[1]!).val = 0
-      · have hb1' : (tailWireReduced.val[1]?.getD default).val = 0 := by
-          simpa [List.getElem!_eq_getElem?_getD] using hb1
-        simp [hh, heq, hc, hv, finishOutcome, hb0', hb1']
-      · have hb1' : (tailWireReduced.val[1]?.getD default).val ≠ 0 := by
-          simpa [List.getElem!_eq_getElem?_getD] using hb1
-        cases hrv : reserved r <;>
-          simp [hh, heq, hc, hv, finishOutcome, Except.isOk, Except.toBool, hb0', hb1']
-    · have hb0' : (tailWireReduced.val[0]?.getD default).val ≠ 0 := by
-        simpa [List.getElem!_eq_getElem?_getD] using hb0
-      cases hlr : localRes r <;> simp [hh, heq, hc, finishOutcome, hb0']
-  · simp [hh, heq, finishOutcome]
+  simp only [hh, not_true_eq_false, ↓reduceIte]
+  have hokDescEq :
+      (decide (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) && tailOk) = true ↔
+        (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true := by
+    simp only [Bool.and_eq_true, decide_eq_true_eq]
+  have hfunEq : (fun j : Fin 2 => (tailWireReduced.val[j.val]!).val) =
+      (fun j : Fin 2 => if j.val = 0 then (tailWireReduced.val[0]!).val else (tailWireReduced.val[1]!).val) := by
+    funext j; fin_cases j <;> rfl
+  have hhlr : (tailWireReduced.val[0]!).val = 0 → ∃ v, localRes r = .ok v := by
+    intro hb0
+    have hall0 : ∀ s, (!(localRes s).isOk) = false :=
+      (indicator_sup_zero (fun s => !(localRes s).isOk)).mp
+        (by simpa only [Matrix.cons_val_zero, Fin.val_zero] using (hbitsEq 0).symm.trans hb0)
+    cases hlr : localRes r with
+    | error _ =>
+      have hfalse := hall0 r
+      rw [hlr] at hfalse
+      cases hfalse
+    | ok v => exact ⟨v, rfl⟩
+  rw [hfunEq]
+  exact finishOutcome_p2p_aux
+    ((∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) ∧ tailOk = true)
+    (decide (∀ c < descriptorChunks (calls r).words.length, chunkOk c = true) && tailOk)
+    (tailWireReduced.val[0]!) (tailWireReduced.val[1]!)
+    ((localRes r).isOk && reserved r) (localRes r) hokDescEq hhlr
 
 /-- **`Preflight.p2pFlagPassOutcome`** (`PointToPointTransposePlan::execute_views`):
 composing `pointToPointPreflight_composed_final` with `TransposePreflight.pointToPointPreflight_eq`

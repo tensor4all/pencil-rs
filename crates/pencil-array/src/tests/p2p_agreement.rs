@@ -36,14 +36,16 @@ fn fused_descriptor_and_failure_precedence() {
             }
         };
         let check_p2p = |bad_word: Option<usize>, invalid: bool, reserved: bool| {
+            let mut local = local_status(invalid);
             agree_preflight_and_reservation(
                 &world,
                 &begin(bad_word),
-                local_status(invalid),
+                &mut local,
                 reserved,
                 TransposeError::CollectivePreconditionFailed,
                 TransposeError::PreparationFailed,
-            )
+            );
+            local
         };
         let check_a2a = |bad_word: Option<usize>, invalid: bool| {
             agree_descriptor_and_preflight(
@@ -363,20 +365,21 @@ fn expected_p2p_events<T, const N: usize, const M: usize>(
     let self_coord = plan.core.segments[self_idx].coordinate;
 
     if extra_count > 0 {
-        let mut recv_count = 0usize;
+        let mut recv_waits = Vec::new();
         for seg in &plan.core.segments {
             if seg.coordinate == self_coord || seg.receive_len == 0 {
                 continue;
             }
             let start = seg.receive_displacement * extra_count;
             let len = seg.receive_len * extra_count;
+            let ptr = ws.receive_buffer[start..start + len].as_ptr() as usize;
             events.push(P2pTraceEvent::PostRecv {
                 comm: subcomm,
                 rank: seg.rank as i32,
-                ptr: ws.receive_buffer[start..start + len].as_ptr() as usize,
+                ptr,
                 len,
             });
-            recv_count += 1;
+            recv_waits.push(P2pTraceEvent::WaitRecv { ptr, len });
         }
         let mut send_waits = Vec::new();
         let (before, from_self) = plan.core.segments.split_at(self_idx);
@@ -395,9 +398,7 @@ fn expected_p2p_events<T, const N: usize, const M: usize>(
             });
             send_waits.push(P2pTraceEvent::WaitSend { ptr, len });
         }
-        for _ in 0..recv_count {
-            events.push(P2pTraceEvent::WaitRecv);
-        }
+        events.extend(recv_waits);
         events.extend(send_waits);
     }
 
@@ -414,38 +415,21 @@ fn local_reservation_stage_cases() {
     // Direct unit check of `local_reservation_stage` across all 4 (preflight_ok, reserved) pairs,
     // kept separate from MPI entry tests so entry-level §4.3 kills prove coverage inside the
     // public entry points themselves.
-    assert_eq!(
-        local_reservation_stage::<u32, TransposeError>(
-            Ok(5),
-            true,
-            TransposeError::PreparationFailed
-        ),
-        Ok(5)
-    );
-    assert_eq!(
-        local_reservation_stage::<u32, TransposeError>(
-            Ok(5),
-            false,
-            TransposeError::PreparationFailed
-        ),
-        Err(TransposeError::PreparationFailed)
-    );
-    assert_eq!(
-        local_reservation_stage::<u32, TransposeError>(
-            Err(TransposeError::SourceLayoutMismatch),
-            true,
-            TransposeError::PreparationFailed
-        ),
-        Err(TransposeError::SourceLayoutMismatch)
-    );
-    assert_eq!(
-        local_reservation_stage::<u32, TransposeError>(
-            Err(TransposeError::SourceLayoutMismatch),
-            false,
-            TransposeError::PreparationFailed
-        ),
-        Err(TransposeError::SourceLayoutMismatch)
-    );
+    let mut r1: Result<u32, TransposeError> = Ok(5);
+    local_reservation_stage(&mut r1, true, TransposeError::PreparationFailed);
+    assert_eq!(r1, Ok(5));
+
+    let mut r2: Result<u32, TransposeError> = Ok(5);
+    local_reservation_stage(&mut r2, false, TransposeError::PreparationFailed);
+    assert_eq!(r2, Err(TransposeError::PreparationFailed));
+
+    let mut r3: Result<u32, TransposeError> = Err(TransposeError::SourceLayoutMismatch);
+    local_reservation_stage(&mut r3, true, TransposeError::PreparationFailed);
+    assert_eq!(r3, Err(TransposeError::SourceLayoutMismatch));
+
+    let mut r4: Result<u32, TransposeError> = Err(TransposeError::SourceLayoutMismatch);
+    local_reservation_stage(&mut r4, false, TransposeError::PreparationFailed);
+    assert_eq!(r4, Err(TransposeError::SourceLayoutMismatch));
 }
 
 #[test]

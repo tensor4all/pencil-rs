@@ -144,12 +144,12 @@ def preflightWireEvents {parts : ℕ} (wordLen : ℕ) : List (P2pEvent parts) :=
 rank-ordered `waitRecv` -> rotated `waitSend` -> `unpack (inPlace := false)`. -/
 def ordinaryViewsPayloadEvents {parts : ℕ} (sendLen recvLen : ℕ)
     (recvs sends : List (Fin parts × ℕ × ℕ)) : List (P2pEvent parts) :=
-  [.pack true sendLen] ++
-    recvs.map (fun p => .postRecv p.1 p.2.1 p.2.2) ++
-    sends.map (fun p => .postSend p.1 p.2.1 p.2.2) ++
-    recvs.map (fun p => .waitRecv p.1 p.2.1 p.2.2) ++
-    sends.map (fun p => .waitSend p.1 p.2.1 p.2.2) ++
-    [.unpack false recvLen]
+  let postRecvs : List (P2pEvent parts) := recvs.map fun p => P2pEvent.postRecv p.1 p.2.1 p.2.2
+  let postSends : List (P2pEvent parts) := sends.map fun p => P2pEvent.postSend p.1 p.2.1 p.2.2
+  let waitRecvs : List (P2pEvent parts) := recvs.map fun p => P2pEvent.waitRecv p.1 p.2.1 p.2.2
+  let waitSends : List (P2pEvent parts) := sends.map fun p => P2pEvent.waitSend p.1 p.2.1 p.2.2
+  P2pEvent.pack true sendLen ::
+    (postRecvs ++ (postSends ++ (waitRecvs ++ (waitSends ++ [P2pEvent.unpack false recvLen]))))
 
 /-- Payload events on the ordinary in-place wrapper after agreement succeeds:
 `pack (skipSelf := false)` -> rank-ordered `postRecv` -> rotated `postSend` ->
@@ -157,12 +157,13 @@ rank-ordered `waitRecv` -> rotated `waitSend` -> `beginWrite` -> `unpack (inPlac
 `commit dstIdx`. -/
 def ordinaryInPlacePayloadEvents {parts : ℕ} (sendLen recvLen dstIdx : ℕ)
     (recvs sends : List (Fin parts × ℕ × ℕ)) : List (P2pEvent parts) :=
-  [.pack false sendLen] ++
-    recvs.map (fun p => .postRecv p.1 p.2.1 p.2.2) ++
-    sends.map (fun p => .postSend p.1 p.2.1 p.2.2) ++
-    recvs.map (fun p => .waitRecv p.1 p.2.1 p.2.2) ++
-    sends.map (fun p => .waitSend p.1 p.2.1 p.2.2) ++
-    [.beginWrite, .unpack true recvLen, .commit dstIdx]
+  let postRecvs : List (P2pEvent parts) := recvs.map fun p => P2pEvent.postRecv p.1 p.2.1 p.2.2
+  let postSends : List (P2pEvent parts) := sends.map fun p => P2pEvent.postSend p.1 p.2.1 p.2.2
+  let waitRecvs : List (P2pEvent parts) := recvs.map fun p => P2pEvent.waitRecv p.1 p.2.1 p.2.2
+  let waitSends : List (P2pEvent parts) := sends.map fun p => P2pEvent.waitSend p.1 p.2.1 p.2.2
+  P2pEvent.pack false sendLen ::
+    (postRecvs ++ (postSends ++ (waitRecvs ++ (waitSends ++
+      [P2pEvent.beginWrite, P2pEvent.unpack true recvLen, P2pEvent.commit dstIdx]))))
 
 /-- Staged `prepare_common` helper: relates `CommonCall` to any `Common` (independent of
 workspace capacities via `normalizeCommonWorkspace`) and stages `check_peer_regions` strictly
@@ -985,21 +986,21 @@ private lemma setting_pack_to_exchange_bridge {n M k : ℕ} {α : Type} {inst : 
       exact haux (Function.update (T.coords r) T.axis selfIdx.val) hcr (hsendBuf0 selfIdx).1
     have hsp := (setting_pack_final (inst := inst) T r w before (before r).data (selfCoord selfIdx)
       (peers selfIdx) extra_count (src_local_len selfIdx) hex
-      (by simpa [hcr] using hsrcLoc selfIdx)
+      (by simpa only [hcr] using hsrcLoc selfIdx)
       (fun p => by
         obtain ⟨h1, h2, _, _, h3⟩ := hpeers selfIdx p
         rw [hcr] at h1 h2
-        exact ⟨h1, h2, by simpa [selfIdx] using h3⟩)
-      (by simpa [hcr] using hsendFit selfIdx)
-      (by simpa [hcr] using hsrcFit selfIdx)).2
+        exact ⟨h1, h2, by simpa only [selfIdx] using h3⟩)
+      (by simpa only [hcr] using hsendFit selfIdx)
+      (by simpa only [hcr] using hsrcFit selfIdx)).2
       (srcBuf selfIdx) (sendBufSeq selfIdx)
-      (by simpa [hcr] using hsrcBufLen selfIdx)
-      (by simpa [hcr] using hsrcBufVal selfIdx)
+      (by simpa only [hcr] using hsrcBufLen selfIdx)
+      (by simpa only [hcr] using hsrcBufVal selfIdx)
       hsend0Self
-      (by simpa [hcr, T.own r] using (hsendBuf0 selfIdx).2)
-      (by simpa [hcr] using hsendBufLen selfIdx)
-      (by simpa [hcr] using hpackSteps selfIdx)
-    exact ⟨fun x hx hlt => by simpa [dExch, Setting.exchange] using hsp.2.1 x hx hlt, hsp.2.2.1⟩
+      (by simpa only [hcr, T.own r] using (hsendBuf0 selfIdx).2)
+      (by simpa only [hcr] using hsendBufLen selfIdx)
+      (by simpa only [hcr] using hpackSteps selfIdx)
+    exact ⟨fun x hx hlt => by simpa only [dExch, Setting.exchange] using hsp.2.1 x hx hlt, hsp.2.2.1⟩
   have hselfRecv : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
       ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
         (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
@@ -1341,7 +1342,7 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                 (0 < spU.val →
                   ∃ (selfInp : SelfCopyInputs n),
                     selfInp.Valid T.source T.destination T.axis (T.coords r) ∧
-                    (((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
+                    ((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
                         dstAfterSelf[x]? = dstBefore[x]?) ∧
                       ∃ chunks : List (ℕ × ℕ),
                         CoversSlabs T.extra chunks ∧
@@ -1367,46 +1368,7 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                                     ok (.Ok (), c1, c2, dst') →
                                   ∀ y < (T.destination.layout (T.coords r)).localLen,
                                     dstAfterSelf[ch.1 * (T.destination.layout (T.coords r)).localLen +
-                                      b.dst_start.val + y]? = dst'.val[y]?)
-                    ∨
-                    (T.extra = 1 ∧
-                      (∀ x, (T.destination.layout (T.coords r)).localLen ≤ x →
-                        dstAfterSelf[x]? = dstBefore[x]?) ∧
-                      ∃ split, select_slab_split selfInp.extent selfInp.dstride selfInp.dstart =
-                          ok (.Ok (some split)) ∧
-                      ∀ b, batch_block_bounds 0#usize 0#usize
-                          (src_local_len ⟨T.coords r T.axis, T.onGrid r⟩) 0#usize 0#usize
-                          dst_local_len = ok (.Ok b) →
-                      ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
-                      ∃ slabs : List (ℕ × ℕ),
-                        CoversSlabs
-                          ((sendRegion T.source T.destination T.axis (T.coords r)
-                            (T.coords r T.axis)).ext ax) slabs ∧
-                        (∀ x < (T.destination.layout (T.coords r)).localLen,
-                          x < split.dst_start.val ∨ split.dst_start.val + split.dst_len.val ≤ x →
-                          dstAfterSelf[x]? = dstBefore[x]?) ∧
-                        ∀ (src_s dst_s : Slice α),
-                          src_s.length = (T.source.layout (T.coords r)).localLen →
-                          dst_s.length = (T.destination.layout (T.coords r)).localLen →
-                          (∀ i < src_s.length,
-                            src_s.val[i]? = (srcBuf ⟨T.coords r T.axis, T.onGrid r⟩)[i]?) →
-                          (∀ y < dst_s.length, dst_s.val[y]? = dstBefore[y]?) →
-                          ∀ s ∈ slabs, ∀ (first count base : Std.Usize) (part : Slice α),
-                            first.val = s.1 → count.val = s.2 →
-                            base.val = split.dst_start.val + s.1 * split.slab.val →
-                            part.length = s.2 * split.slab.val →
-                            (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
-                            ∀ ssum sext dsum dext c1 c2 part',
-                              slab_walk selfInp.extent selfInp.sstride selfInp.sstart selfInp.outer_len
-                                selfInp.run_len selfInp.srs selfInp.smax split.axis first count 0#usize =
-                                ok (.Ok ssum, sext) →
-                              slab_walk selfInp.extent selfInp.dstride selfInp.dstart selfInp.outer_len
-                                selfInp.run_len selfInp.drs selfInp.dmax split.axis first count base =
-                                ok (.Ok dsum, dext) →
-                              copy_region inst sext ssum.outer_len false ssum.start ssum.run_stride
-                                selfInp.sstride selfInp.sc false dsum.start dsum.run_stride
-                                selfInp.dstride selfInp.dc src_s part = ok (.Ok (), c1, c2, part') →
-                              ∀ y < part.length, dstAfterSelf[base.val + y]? = part'.val[y]?)))) →
+                                      b.dst_start.val + y]? = dst'.val[y]?))) →
               (∀ j : Fin (T.source.parts T.axis),
                 (peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false
                     (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) none extra_count =
@@ -1417,7 +1379,7 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                     ok (.Ok (some sl)) →
                   ∃ (peerInp : UnpackPeerInputs n),
                     peerInp.Valid T.source T.destination T.axis w (T.coords r) j ∧
-                    (((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
+                    ((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
                         (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
                       ∃ chunks : List (ℕ × ℕ),
                         CoversSlabs T.extra chunks ∧
@@ -1440,46 +1402,7 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                                     ok (.Ok (), c1, c2, dst') →
                                   ∀ y < (T.destination.layout (T.coords r)).localLen,
                                     (dstBuf j.succ)[ch.1 * (T.destination.layout (T.coords r)).localLen +
-                                      b.dst_start.val + y]? = dst'.val[y]?)
-                    ∨
-                    (T.extra = 1 ∧
-                      (∀ x, (T.destination.layout (T.coords r)).localLen ≤ x →
-                        (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                      ∃ split, select_slab_split peerInp.extent peerInp.stride peerInp.start =
-                          ok (.Ok (some split)) ∧
-                      ∀ b, batch_block_bounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
-                        dst_local_len = ok (.Ok b) →
-                      ∀ pmax pstride, packed_walk_strides peerInp.extent peerInp.pstride_buf =
-                        ok (.Ok pmax, pstride) →
-                      ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
-                      ∃ slabs : List (ℕ × ℕ),
-                        CoversSlabs
-                          ((permuteRegion w (recvRegion T.source T.destination T.axis (T.coords r)
-                            j.val)).ext ax) slabs ∧
-                        (∀ x < (T.destination.layout (T.coords r)).localLen,
-                          x < split.dst_start.val ∨ split.dst_start.val + split.dst_len.val ≤ x →
-                          (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                        ∀ (src_s dst_s : Slice α),
-                          src_s.length = sl.spatial_len.val →
-                          dst_s.length = (T.destination.layout (T.coords r)).localLen →
-                          (∀ s < src_s.length, src_s.val[s]? = recvAfter[b.src_start.val + s]?) →
-                          (∀ y < dst_s.length, dst_s.val[y]? = (dstBuf j.castSucc)[y]?) →
-                          ∀ s ∈ slabs, ∀ (first count base : Std.Usize) (part : Slice α),
-                            first.val = s.1 → count.val = s.2 →
-                            base.val = split.dst_start.val + s.1 * split.slab.val →
-                            part.length = s.2 * split.slab.val →
-                            (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
-                            ∀ ssum sext dsum dext c1 c2 part',
-                              slab_walk peerInp.extent pstride 0#usize peerInp.outer_len
-                                peerInp.run_len 1#usize pmax split.axis first count 0#usize =
-                                ok (.Ok ssum, sext) →
-                              slab_walk peerInp.extent peerInp.stride peerInp.start peerInp.outer_len
-                                peerInp.run_len peerInp.rs peerInp.max_off split.axis first count base =
-                                ok (.Ok dsum, dext) →
-                              copy_region inst sext ssum.outer_len false ssum.start ssum.run_stride
-                                pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
-                                peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
-                              ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+                                      b.dst_start.val + y]? = dst'.val[y]?))) →
               (∃ trace : List (P2pEvent (T.source.parts T.axis)),
                 trace = preflightWireEvents (calls r).words.length ++
                   ordinaryViewsPayloadEvents
@@ -1556,8 +1479,10 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
     · have hrun : (T.program calls before r).run (before r) =
           (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r (before r).data))),
             T.cached calls before r⟩) := T.run_ok calls before r hv
-      refine ⟨hrun, by rw [hrun]; simp [Setting.commit, Setting.unpack, Setting.exchange, Setting.pack, hinPlace],
-        by rw [hrun]; simp [Setting.commit, Setting.unpack, Setting.exchange, Setting.pack], ?_⟩
+      refine ⟨hrun,
+        by rw [hrun]; simp only [Setting.commit, Setting.unpack, Setting.exchange, Setting.pack,
+            hinPlace, Bool.false_eq_true, ↓reduceIte],
+        by rw [hrun]; simp only [Setting.commit, Setting.unpack, Setting.exchange, Setting.pack], ?_⟩
       intro subSem w extra_count dst_local_len src_local_len self_ranges peers selfCoord
         hex hfibre hstarts hends hszFit hsrcLoc hdstLoc hpeers hsendFit hsrcFit hdstFit hrecvFit
         srcBuf sendBufSeq sendSlices recvBefore recvAfter dstBefore dstAfterSelf dstBuf
@@ -1576,22 +1501,22 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
         intro j
         obtain ⟨h1, h2, h3, h4, h5⟩ := hpeers selfIdx j
         rw [hcr] at h1 h2 h3 h4
-        exact ⟨h1, h2, h3, h4, by simpa [selfIdx] using h5⟩
+        exact ⟨h1, h2, h3, h4, by simpa only [selfIdx] using h5⟩
       obtain ⟨hsendActive, hsendTailVal, hsendTailFrame, hrecvAll, hrecvSelfFrame,
           hrecvTailVal, hrecvTailFrame⟩ :=
         setting_pack_to_exchange_bridge (inst := inst) T before r subSem w extra_count
           src_local_len peers selfCoord hex hfibre hsrcLoc hpeers hsendFit hsrcFit hrecvFit
           srcBuf sendBufSeq sendSlices recvBefore recvAfter hsrcBufLen hsrcBufVal hsendBuf0
-          hsendBufLen (by simpa [hinPlace] using hpackSteps) hsliceSend
+          hsendBufLen (by simpa only [hinPlace, Bool.false_eq_true, ↓reduceIte] using hpackSteps) hsliceSend
           hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres
       set dExch := T.exchange before r (T.pack before r (before r).data)
       have hsrcSelf : ∀ i < (T.source.layout (T.coords r)).localLen * T.extra,
           (srcBuf selfIdx)[i]? = some (dExch.source i) := by
         intro i hi
-        have h1 := hsrcBufVal selfIdx i (by simpa [hcr] using hi)
+        have h1 := hsrcBufVal selfIdx i (by simpa only [hcr] using hi)
         rw [hcr] at h1
-        simpa [dExch, Setting.exchange, Setting.pack, Setting.sources, T.own r,
-          Setting.input, hinPlace] using h1
+        simpa only [dExch, Setting.exchange, Setting.pack, Setting.sources, T.own r,
+          Setting.input, hinPlace, Bool.false_eq_true, ↓reduceIte] using h1
       have hrecvPeer : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
           ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
             (recvSize T.source T.destination T.axis (T.coords r))).symm i).1.val ≠ T.coords r T.axis →
@@ -1599,20 +1524,26 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
             some (dExch.receive i.val) := fun i _ => hrecvAll i
       have hunp := (setting_unpack_views_final (inst := inst) T r dExch hinPlace w extra_count
         (src_local_len selfIdx) dst_local_len self_ranges (selfCoord selfIdx) (peers selfIdx)
-        hex hstarts hends hszFit (by simpa [hcr] using hsrcLoc selfIdx) hdstLoc
+        hex hstarts hends hszFit (by simpa only [hcr] using hsrcLoc selfIdx) hdstLoc
         (fun j => by
           obtain ⟨_, _, hrl, hrd, hsc⟩ := hpeersSelf j
           exact ⟨hrl, hrd, hsc⟩)
-        (by simpa [hcr] using hsrcFit selfIdx) hdstFit hrecvFit).2.2.2.2.2.2
+        (by simpa only [hcr] using hsrcFit selfIdx) hdstFit hrecvFit).2.2.2.2.2.2
         (srcBuf selfIdx) recvAfter dstBefore dstAfterSelf dstBuf hdst0
-        (by simpa [hcr] using hsrcBufLen selfIdx) hsrcSelf hrecvLen hrecvPeer
-        hdstBeforeLen (by simpa [dExch, Setting.exchange, Setting.pack] using hdstBeforeVal)
-        hdstBufLen hselfZero hselfStep hunpackSteps
+        (by simpa only [hcr] using hsrcBufLen selfIdx) hsrcSelf hrecvLen hrecvPeer
+        hdstBeforeLen (by simpa only [dExch, Setting.exchange, Setting.pack] using hdstBeforeVal)
+        hdstBufLen hselfZero
+        (fun spU hpos hlen =>
+          let ⟨h0, h1⟩ := hselfStep spU hpos hlen
+          ⟨h0, fun hsp => let ⟨selfInp, hv, hs⟩ := h1 hsp; ⟨selfInp, hv, Or.inl hs⟩⟩)
+        (fun j =>
+          let ⟨h0, h1⟩ := hunpackSteps j
+          ⟨h0, fun sl hsl => let ⟨peerInp, hv, hs⟩ := h1 sl hsl; ⟨peerInp, hv, Or.inl hs⟩⟩)
       have hcur : ∀ k ≤ T.source.parts T.axis,
           recvTailCursor (peers selfIdx) (selfCoord selfIdx) extra_count k =
             PeerSlot.disp (recvSize T.source T.destination T.axis (T.coords r)) k * T.extra := by
         intro k hk
-        simpa [hex] using recvTailCursor_eq T.source T.destination T.axis (T.coords r) extra_count
+        simpa only [hex] using recvTailCursor_eq T.source T.destination T.axis (T.coords r) extra_count
           (peers selfIdx) (selfCoord selfIdx) hpeersSelf
           (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit) k hk
       have hrecvOrd : orderedRecvPosts (peers selfIdx) (selfCoord selfIdx) extra_count =
@@ -1623,7 +1554,7 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                        recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
                          recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
             else none) := by
-        simpa [hex] using orderedRecvPosts_eq_coord T.source T.destination T.axis (T.coords r)
+        simpa only [hex] using orderedRecvPosts_eq_coord T.source T.destination T.axis (T.coords r)
           extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
           (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit)
       have hsendOrd : orderedSendPosts (peers selfIdx) (T.coords r T.axis) (selfCoord selfIdx) extra_count =
@@ -1634,19 +1565,19 @@ theorem setting_program_views_final {n M k : ℕ} [NeZero k] {α : Type} {inst :
                        sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
                          sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
             else none) := by
-        simpa [hex] using orderedSendPosts_eq_coord T.source T.destination T.axis (T.coords r)
+        simpa only [hex] using orderedSendPosts_eq_coord T.source T.destination T.axis (T.coords r)
           (T.coords r T.axis) extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
           (by rw [hex, ← hcr]; exact hsendFit selfIdx)
       refine ⟨⟨_, rfl, fun j => hcur j.val (Nat.le_of_lt j.isLt),
           hcur (T.source.parts T.axis) (Nat.le_refl _), hrecvOrd, hsendOrd⟩,
-        fun slot hlen => by rw [hrun]; simpa [Setting.commit, dExch] using hunp.1 slot hlen,
+        fun slot hlen => by rw [hrun]; exact hunp.1 slot hlen,
         hunp.2,
-        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendActive i,
-        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendTailVal x hx hlt,
+        fun i => by rw [hrun]; exact hsendActive i,
+        fun x hx hlt => by rw [hrun]; exact hsendTailVal x hx hlt,
         hsendTailFrame,
-        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvAll i,
+        fun i => by rw [hrun]; exact hrecvAll i,
         hrecvSelfFrame,
-        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvTailVal x hx hlt,
+        fun x hx hlt => by rw [hrun]; exact hrecvTailVal x hx hlt,
         hrecvTailFrame⟩
 
 /-- **`TransposeExecution.Setting.program`** (`PointToPointTransposePlan::execute_in_place`,
@@ -1654,7 +1585,7 @@ observation `trace`): full staged monadic trace of `(T.program calls before r).r
 under `MpiSemantics`, composing `begin_execute_agreement` -> `prepare_in_place` (`active_layout`,
 `in_place_gate`, `prepare_common`) -> `local_reservation_failed` + descriptor/bits agreement ->
 (`pack_source` with `skip_self = false`) -> `subSem.p2pRecv` -> `begin_write` -> `unpack_in_place`
-(`Serial` and parallel `Exec` slab-split) -> `commit_layout`. -/
+(`Serial::copy`) -> `commit_layout`. -/
 theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {inst : core.marker.Copy α}
     (sem : MpiSemantics k) (T : Setting (n + 1) M k)
     (hmode : T.mode = .pointToPoint) (hinPlace : T.inPlace = true)
@@ -1933,7 +1864,7 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                       else recvAfter
                     ∃ (peerInp : UnpackPeerInputs n),
                       peerInp.Valid T.source T.destination T.axis w (T.coords r) j ∧
-                      (((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
+                      ((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
                           (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
                         ∃ chunks : List (ℕ × ℕ),
                           CoversSlabs T.extra chunks ∧
@@ -1956,46 +1887,7 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                                       ok (.Ok (), c1, c2, dst') →
                                     ∀ y < (T.destination.layout (T.coords r)).localLen,
                                       (dstBuf j.succ)[ch.1 * (T.destination.layout (T.coords r)).localLen +
-                                        b.dst_start.val + y]? = dst'.val[y]?)
-                      ∨
-                      (T.extra = 1 ∧
-                        (∀ x, (T.destination.layout (T.coords r)).localLen ≤ x →
-                          (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                        ∃ split, select_slab_split peerInp.extent peerInp.stride peerInp.start =
-                            ok (.Ok (some split)) ∧
-                        ∀ b, batch_block_bounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
-                          dst_local_len = ok (.Ok b) →
-                        ∀ pmax pstride, packed_walk_strides peerInp.extent peerInp.pstride_buf =
-                          ok (.Ok pmax, pstride) →
-                        ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
-                        ∃ slabs : List (ℕ × ℕ),
-                          CoversSlabs
-                            ((permuteRegion w (recvRegion T.source T.destination T.axis (T.coords r)
-                              j.val)).ext ax) slabs ∧
-                          (∀ x < (T.destination.layout (T.coords r)).localLen,
-                            x < split.dst_start.val ∨ split.dst_start.val + split.dst_len.val ≤ x →
-                            (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                          ∀ (src_s dst_s : Slice α),
-                            src_s.length = sl.spatial_len.val →
-                            dst_s.length = (T.destination.layout (T.coords r)).localLen →
-                            (∀ s < src_s.length, src_s.val[s]? = src_eff[b.src_start.val + s]?) →
-                            (∀ y < dst_s.length, dst_s.val[y]? = (dstBuf j.castSucc)[y]?) →
-                            ∀ s ∈ slabs, ∀ (first count base : Std.Usize) (part : Slice α),
-                              first.val = s.1 → count.val = s.2 →
-                              base.val = split.dst_start.val + s.1 * split.slab.val →
-                              part.length = s.2 * split.slab.val →
-                              (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
-                              ∀ ssum sext dsum dext c1 c2 part',
-                                slab_walk peerInp.extent pstride 0#usize peerInp.outer_len
-                                  peerInp.run_len 1#usize pmax split.axis first count 0#usize =
-                                  ok (.Ok ssum, sext) →
-                                slab_walk peerInp.extent peerInp.stride peerInp.start peerInp.outer_len
-                                  peerInp.run_len peerInp.rs peerInp.max_off split.axis first count base =
-                                  ok (.Ok dsum, dext) →
-                                copy_region inst sext ssum.outer_len false ssum.start ssum.run_stride
-                                  pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
-                                  peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
-                                ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+                                        b.dst_start.val + y]? = dst'.val[y]?))) →
                 (∃ trace : List (P2pEvent (T.source.parts T.axis)),
                   trace = preflightWireEvents (calls r).words.length ++
                     ordinaryInPlacePayloadEvents
@@ -2073,7 +1965,7 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
     · have hrun : (T.program calls before r).run (before r) =
           (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r (before r).data))),
             T.cached calls before r⟩) := T.run_ok calls before r hv
-      refine ⟨hrun, by rw [hrun]; simp [Setting.commit, Setting.unpack, Setting.exchange, Setting.pack], ?_⟩
+      refine ⟨hrun, by rw [hrun]; simp only [Setting.commit, Setting.unpack, Setting.exchange, Setting.pack], ?_⟩
       intro state count dstIndex hstate hact hdstIdx hdstLt
       obtain ⟨⟨iValid, hstateEq, _⟩, _⟩ :=
         in_place_ok_state_valid T calls before r hmode hinPlace state hact hv
@@ -2086,7 +1978,7 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
         simp only [Result.ok.injEq] at h1
         have h2 := h1
         rw [hstateEq] at h2
-        simpa [hstate iValid hstateEq] using h2
+        simpa only [hstate iValid hstateEq, ↓reduceIte] using h2
       have hbw : begin_write state count = ok (.Ok .Poisoned) := by rwa [hbwVal] at hbwEq
       obtain ⟨committed, hcomEq, hcomAct⟩ :=
         settingCommit_final T r (T.unpack r dExch) dstIndex count hinPlace hdstIdx hdstLt
@@ -2108,13 +2000,13 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
         intro j
         obtain ⟨h1, h2, h3, h4, h5⟩ := hpeers selfIdx j
         rw [hcr] at h1 h2 h3 h4
-        exact ⟨h1, h2, h3, h4, by simpa [selfIdx] using h5⟩
+        exact ⟨h1, h2, h3, h4, by simpa only [selfIdx] using h5⟩
       obtain ⟨hsendSelf, hsendTailVal, hsendTailFrame, hrecvAll, hrecvSelfFrame,
           hrecvTailVal, hrecvTailFrame⟩ :=
         setting_pack_to_exchange_bridge (inst := inst) T before r subSem w extra_count
           src_local_len peers selfCoord hex hfibre hsrcLoc hpeers hsendFit hsrcFit hrecvFit
           srcBuf sendBufSeq sendSlices recvBefore recvAfter hsrcBufLen hsrcBufVal hsendBuf0
-          hsendBufLen (by simpa [hinPlace] using hpackSteps) hsliceSend
+          hsendBufLen (by simpa only [hinPlace, ↓reduceIte] using hpackSteps) hsliceSend
           hrecvBeforeIn hrecvBeforeOut hsliceRecv hrecvPres
       have hrecvPeer : ∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
           ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
@@ -2123,17 +2015,20 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
             some (dExch.receive i.val) := fun i _ => hrecvAll i
       have hunp := (hbwOk .Poisoned hbwVal).2.2.2.2.2 w extra_count dst_local_len
         (selfCoord selfIdx) (peers selfIdx) hex hdstLoc hpeersSelf
-        hdstFit (by simpa [hcr] using hsendFit selfIdx) hrecvFit
+        hdstFit (by simpa only [hcr] using hsendFit selfIdx) hrecvFit
       obtain ⟨hvals, htail⟩ := hunp.2
         (sendBufSeq selfIdx (Fin.last (T.source.parts T.axis))) recvAfter dstBuf
         hselfSendLen hsendSelf hrecvLen hrecvPeer
-        (by simpa [dExch, Setting.exchange, Setting.pack] using hdst0Val)
-        hdstBufLen hunpackSteps
+        (by simpa only [dExch, Setting.exchange, Setting.pack] using hdst0Val)
+        hdstBufLen
+        (fun j =>
+          let ⟨h0, h1⟩ := hunpackSteps j
+          ⟨h0, fun sl hsl => let ⟨peerInp, hv, hs⟩ := h1 sl hsl; ⟨peerInp, hv, Or.inl hs⟩⟩)
       have hcur : ∀ k ≤ T.source.parts T.axis,
           recvTailCursor (peers selfIdx) (selfCoord selfIdx) extra_count k =
             PeerSlot.disp (recvSize T.source T.destination T.axis (T.coords r)) k * T.extra := by
         intro k hk
-        simpa [hex] using recvTailCursor_eq T.source T.destination T.axis (T.coords r) extra_count
+        simpa only [hex] using recvTailCursor_eq T.source T.destination T.axis (T.coords r) extra_count
           (peers selfIdx) (selfCoord selfIdx) hpeersSelf
           (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit) k hk
       have hrecvOrd : orderedRecvPosts (peers selfIdx) (selfCoord selfIdx) extra_count =
@@ -2144,7 +2039,7 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                        recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
                          recvSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
             else none) := by
-        simpa [hex] using orderedRecvPosts_eq_coord T.source T.destination T.axis (T.coords r)
+        simpa only [hex] using orderedRecvPosts_eq_coord T.source T.destination T.axis (T.coords r)
           extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
           (by rw [hex, ← hcr]; exact hsendFit selfIdx) (by rw [hex]; exact hrecvFit)
       have hsendOrd : orderedSendPosts (peers selfIdx) (T.coords r T.axis) (selfCoord selfIdx) extra_count =
@@ -2155,19 +2050,19 @@ theorem setting_program_in_place_final {n M k : ℕ} [NeZero k] {α : Type} {ins
                        sendDisp T.source T.destination T.axis (T.coords r) j.val * T.extra +
                          sendSize T.source T.destination T.axis (T.coords r) j.val * T.extra)
             else none) := by
-        simpa [hex] using orderedSendPosts_eq_coord T.source T.destination T.axis (T.coords r)
+        simpa only [hex] using orderedSendPosts_eq_coord T.source T.destination T.axis (T.coords r)
           (T.coords r T.axis) extra_count (peers selfIdx) (selfCoord selfIdx) hpeersSelf
           (by rw [hex, ← hcr]; exact hsendFit selfIdx)
       refine ⟨⟨_, rfl, fun j => hcur j.val (Nat.le_of_lt j.isLt),
           hcur (T.source.parts T.axis) (Nat.le_refl _), hrecvOrd, hsendOrd⟩,
-        fun slot hlen => by rw [hrun]; simpa [Setting.commit, dExch] using hvals slot hlen,
+        fun slot hlen => by rw [hrun]; exact hvals slot hlen,
         htail,
-        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendSelf i,
-        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hsendTailVal x hx hlt,
+        fun i => by rw [hrun]; exact hsendSelf i,
+        fun x hx hlt => by rw [hrun]; exact hsendTailVal x hx hlt,
         hsendTailFrame,
-        fun i => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvAll i,
+        fun i => by rw [hrun]; exact hrecvAll i,
         hrecvSelfFrame,
-        fun x hx hlt => by rw [hrun]; simpa [Setting.commit, Setting.unpack, dExch] using hrecvTailVal x hx hlt,
+        fun x hx hlt => by rw [hrun]; exact hrecvTailVal x hx hlt,
         hrecvTailFrame⟩
 
 /-! ## `TransposeExecution.Setting.run` (`execute_views` and `execute_in_place`, `result` and `state`) -/
@@ -2756,7 +2651,7 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                 (0 < spU.val →
                   ∃ (selfInp : SelfCopyInputs n),
                     selfInp.Valid T.source T.destination T.axis (T.coords r) ∧
-                    (((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
+                    ((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
                         dstAfterSelf[x]? = dstBefore[x]?) ∧
                       ∃ chunks : List (ℕ × ℕ),
                         CoversSlabs T.extra chunks ∧
@@ -2782,46 +2677,7 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                                     ok (.Ok (), c1, c2, dst') →
                                   ∀ y < (T.destination.layout (T.coords r)).localLen,
                                     dstAfterSelf[ch.1 * (T.destination.layout (T.coords r)).localLen +
-                                      b.dst_start.val + y]? = dst'.val[y]?)
-                    ∨
-                    (T.extra = 1 ∧
-                      (∀ x, (T.destination.layout (T.coords r)).localLen ≤ x →
-                        dstAfterSelf[x]? = dstBefore[x]?) ∧
-                      ∃ split, select_slab_split selfInp.extent selfInp.dstride selfInp.dstart =
-                          ok (.Ok (some split)) ∧
-                      ∀ b, batch_block_bounds 0#usize 0#usize
-                          (src_local_len ⟨T.coords r T.axis, T.onGrid r⟩) 0#usize 0#usize
-                          dst_local_len = ok (.Ok b) →
-                      ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
-                      ∃ slabs : List (ℕ × ℕ),
-                        CoversSlabs
-                          ((sendRegion T.source T.destination T.axis (T.coords r)
-                            (T.coords r T.axis)).ext ax) slabs ∧
-                        (∀ x < (T.destination.layout (T.coords r)).localLen,
-                          x < split.dst_start.val ∨ split.dst_start.val + split.dst_len.val ≤ x →
-                          dstAfterSelf[x]? = dstBefore[x]?) ∧
-                        ∀ (src_s dst_s : Slice α),
-                          src_s.length = (T.source.layout (T.coords r)).localLen →
-                          dst_s.length = (T.destination.layout (T.coords r)).localLen →
-                          (∀ i < src_s.length,
-                            src_s.val[i]? = (srcBuf ⟨T.coords r T.axis, T.onGrid r⟩)[i]?) →
-                          (∀ y < dst_s.length, dst_s.val[y]? = dstBefore[y]?) →
-                          ∀ s ∈ slabs, ∀ (first count base : Std.Usize) (part : Slice α),
-                            first.val = s.1 → count.val = s.2 →
-                            base.val = split.dst_start.val + s.1 * split.slab.val →
-                            part.length = s.2 * split.slab.val →
-                            (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
-                            ∀ ssum sext dsum dext c1 c2 part',
-                              slab_walk selfInp.extent selfInp.sstride selfInp.sstart selfInp.outer_len
-                                selfInp.run_len selfInp.srs selfInp.smax split.axis first count 0#usize =
-                                ok (.Ok ssum, sext) →
-                              slab_walk selfInp.extent selfInp.dstride selfInp.dstart selfInp.outer_len
-                                selfInp.run_len selfInp.drs selfInp.dmax split.axis first count base =
-                                ok (.Ok dsum, dext) →
-                              copy_region inst sext ssum.outer_len false ssum.start ssum.run_stride
-                                selfInp.sstride selfInp.sc false dsum.start dsum.run_stride
-                                selfInp.dstride selfInp.dc src_s part = ok (.Ok (), c1, c2, part') →
-                              ∀ y < part.length, dstAfterSelf[base.val + y]? = part'.val[y]?)))) →
+                                      b.dst_start.val + y]? = dst'.val[y]?))) →
               (∀ j : Fin (T.source.parts T.axis),
                 (peer_transfer_slice (peers ⟨T.coords r T.axis, T.onGrid r⟩ j) false
                     (some (selfCoord ⟨T.coords r T.axis, T.onGrid r⟩)) none extra_count =
@@ -2832,7 +2688,7 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                     ok (.Ok (some sl)) →
                   ∃ (peerInp : UnpackPeerInputs n),
                     peerInp.Valid T.source T.destination T.axis w (T.coords r) j ∧
-                    (((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
+                    ((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
                         (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
                       ∃ chunks : List (ℕ × ℕ),
                         CoversSlabs T.extra chunks ∧
@@ -2855,46 +2711,7 @@ theorem setting_run_views_state_final {n M k : ℕ} [NeZero k] {α : Type} {inst
                                     ok (.Ok (), c1, c2, dst') →
                                   ∀ y < (T.destination.layout (T.coords r)).localLen,
                                     (dstBuf j.succ)[ch.1 * (T.destination.layout (T.coords r)).localLen +
-                                      b.dst_start.val + y]? = dst'.val[y]?)
-                    ∨
-                    (T.extra = 1 ∧
-                      (∀ x, (T.destination.layout (T.coords r)).localLen ≤ x →
-                        (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                      ∃ split, select_slab_split peerInp.extent peerInp.stride peerInp.start =
-                          ok (.Ok (some split)) ∧
-                      ∀ b, batch_block_bounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
-                        dst_local_len = ok (.Ok b) →
-                      ∀ pmax pstride, packed_walk_strides peerInp.extent peerInp.pstride_buf =
-                        ok (.Ok pmax, pstride) →
-                      ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
-                      ∃ slabs : List (ℕ × ℕ),
-                        CoversSlabs
-                          ((permuteRegion w (recvRegion T.source T.destination T.axis (T.coords r)
-                            j.val)).ext ax) slabs ∧
-                        (∀ x < (T.destination.layout (T.coords r)).localLen,
-                          x < split.dst_start.val ∨ split.dst_start.val + split.dst_len.val ≤ x →
-                          (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                        ∀ (src_s dst_s : Slice α),
-                          src_s.length = sl.spatial_len.val →
-                          dst_s.length = (T.destination.layout (T.coords r)).localLen →
-                          (∀ s < src_s.length, src_s.val[s]? = recvAfter[b.src_start.val + s]?) →
-                          (∀ y < dst_s.length, dst_s.val[y]? = (dstBuf j.castSucc)[y]?) →
-                          ∀ s ∈ slabs, ∀ (first count base : Std.Usize) (part : Slice α),
-                            first.val = s.1 → count.val = s.2 →
-                            base.val = split.dst_start.val + s.1 * split.slab.val →
-                            part.length = s.2 * split.slab.val →
-                            (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
-                            ∀ ssum sext dsum dext c1 c2 part',
-                              slab_walk peerInp.extent pstride 0#usize peerInp.outer_len
-                                peerInp.run_len 1#usize pmax split.axis first count 0#usize =
-                                ok (.Ok ssum, sext) →
-                              slab_walk peerInp.extent peerInp.stride peerInp.start peerInp.outer_len
-                                peerInp.run_len peerInp.rs peerInp.max_off split.axis first count base =
-                                ok (.Ok dsum, dext) →
-                              copy_region inst sext ssum.outer_len false ssum.start ssum.run_stride
-                                pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
-                                peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
-                              ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+                                      b.dst_start.val + y]? = dst'.val[y]?))) →
               (∀ slot < dstBefore.length,
                 (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
                   some ((T.run calls before r).2.data.storage slot)) ∧
@@ -3223,7 +3040,7 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                       else recvAfter
                     ∃ (peerInp : UnpackPeerInputs n),
                       peerInp.Valid T.source T.destination T.axis w (T.coords r) j ∧
-                      (((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
+                      ((∀ x, (T.destination.layout (T.coords r)).localLen * T.extra ≤ x →
                           (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
                         ∃ chunks : List (ℕ × ℕ),
                           CoversSlabs T.extra chunks ∧
@@ -3246,46 +3063,7 @@ theorem setting_run_in_place_state_final {n M k : ℕ} [NeZero k] {α : Type} {i
                                       ok (.Ok (), c1, c2, dst') →
                                     ∀ y < (T.destination.layout (T.coords r)).localLen,
                                       (dstBuf j.succ)[ch.1 * (T.destination.layout (T.coords r)).localLen +
-                                        b.dst_start.val + y]? = dst'.val[y]?)
-                      ∨
-                      (T.extra = 1 ∧
-                        (∀ x, (T.destination.layout (T.coords r)).localLen ≤ x →
-                          (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                        ∃ split, select_slab_split peerInp.extent peerInp.stride peerInp.start =
-                            ok (.Ok (some split)) ∧
-                        ∀ b, batch_block_bounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
-                          dst_local_len = ok (.Ok b) →
-                        ∀ pmax pstride, packed_walk_strides peerInp.extent peerInp.pstride_buf =
-                          ok (.Ok pmax, pstride) →
-                        ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
-                        ∃ slabs : List (ℕ × ℕ),
-                          CoversSlabs
-                            ((permuteRegion w (recvRegion T.source T.destination T.axis (T.coords r)
-                              j.val)).ext ax) slabs ∧
-                          (∀ x < (T.destination.layout (T.coords r)).localLen,
-                            x < split.dst_start.val ∨ split.dst_start.val + split.dst_len.val ≤ x →
-                            (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-                          ∀ (src_s dst_s : Slice α),
-                            src_s.length = sl.spatial_len.val →
-                            dst_s.length = (T.destination.layout (T.coords r)).localLen →
-                            (∀ s < src_s.length, src_s.val[s]? = src_eff[b.src_start.val + s]?) →
-                            (∀ y < dst_s.length, dst_s.val[y]? = (dstBuf j.castSucc)[y]?) →
-                            ∀ s ∈ slabs, ∀ (first count base : Std.Usize) (part : Slice α),
-                              first.val = s.1 → count.val = s.2 →
-                              base.val = split.dst_start.val + s.1 * split.slab.val →
-                              part.length = s.2 * split.slab.val →
-                              (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
-                              ∀ ssum sext dsum dext c1 c2 part',
-                                slab_walk peerInp.extent pstride 0#usize peerInp.outer_len
-                                  peerInp.run_len 1#usize pmax split.axis first count 0#usize =
-                                  ok (.Ok ssum, sext) →
-                                slab_walk peerInp.extent peerInp.stride peerInp.start peerInp.outer_len
-                                  peerInp.run_len peerInp.rs peerInp.max_off split.axis first count base =
-                                  ok (.Ok dsum, dext) →
-                                copy_region inst sext ssum.outer_len false ssum.start ssum.run_stride
-                                  pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
-                                  peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
-                                ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+                                        b.dst_start.val + y]? = dst'.val[y]?))) →
                 (∀ slot < (dstBuf 0).length,
                   (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
                     some ((T.run calls before r).2.data.storage slot)) ∧
