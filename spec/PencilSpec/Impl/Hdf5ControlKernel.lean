@@ -18,6 +18,16 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.Hdf5ControlKernel
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [hdf5_control_kernel::HDF5_MAX_RANK]
     Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 3:0-3:36
     Visibility: public -/
@@ -493,5 +503,33 @@ def MAX_SESSION_DESCRIPTOR_BYTES : Result Std.Usize := 64#usize * 1024#usize
 def session_descriptor_within_bound (len : Std.Usize) : Result Bool := do
   let i ← MAX_SESSION_DESCRIPTOR_BYTES
   ok (len <= i)
+
+/-- [hdf5_control_kernel::NamedLinkAbsence]
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 176:0-180:1
+    Visibility: public -/
+@[discriminant isize]
+inductive NamedLinkAbsence where
+| Absent : NamedLinkAbsence
+| Duplicate : NamedLinkAbsence
+| Mixed : NamedLinkAbsence
+
+/-- [hdf5_control_kernel::classify_named_link_absence]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 183:0-191:1
+    Visibility: public -/
+def classify_named_link_absence
+  (all_exist : Bool) (mixed : Bool) : Result NamedLinkAbsence := do
+  if mixed
+  then ok NamedLinkAbsence.Mixed
+  else
+    if all_exist
+    then ok NamedLinkAbsence.Duplicate
+    else ok NamedLinkAbsence.Absent
+
+/-- [hdf5_control_kernel::named_bytes_equal]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 194:0-196:1
+    Visibility: public -/
+def named_bytes_equal
+  (actual : Slice Std.U8) (expected : Slice Std.U8) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 actual expected
 
 end PencilSpec.Impl.Hdf5ControlKernel

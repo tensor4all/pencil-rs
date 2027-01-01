@@ -2940,3 +2940,40 @@ pub fn find_record_by_name<N: RecordNames>(names: &N, records: usize) -> Option<
     }
     None
 }
+
+// ---------------------------------------------------------------------------
+// Named MPI record metadata match (`named_mpi::find_matching_record`, #445, PR 11f).
+// ---------------------------------------------------------------------------
+
+fn usize_slices_equal(a: &[usize], b: &[usize]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Compares a located named MPI record's scalar type, width, global shape, and extra shape
+/// against the caller's target in `named_mpi::find_matching_record`.
+#[allow(clippy::too_many_arguments)]
+pub fn named_record_metadata_matches(
+    rec_typ: u64,
+    rec_width: usize,
+    rec_global: &[usize],
+    rec_extra: &[usize],
+    expected_typ: u64,
+    expected_width: usize,
+    expected_global: &[usize],
+    expected_extra: &[usize],
+) -> bool {
+    rec_typ == expected_typ
+        && rec_width == expected_width
+        && usize_slices_equal(rec_global, expected_global)
+        && usize_slices_equal(rec_extra, expected_extra)
+}

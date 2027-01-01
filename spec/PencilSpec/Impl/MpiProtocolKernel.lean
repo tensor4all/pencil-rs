@@ -4936,4 +4936,64 @@ def find_record_by_name
   := do
   find_record_by_name_loop RecordNamesInst names records 0#usize
 
+/-- [mpi_protocol_kernel::usize_slices_equal]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2953:4-2960:1 -/
+@[rust_loop_body]
+def usize_slices_equal_loop.body
+  (a : Slice Std.Usize) (b : Slice Std.Usize) (i : Std.Usize) :
+  Result (ControlFlow Std.Usize Bool)
+  := do
+  let i1 := Slice.len a
+  if i < i1
+  then
+    let i2 ← Slice.index_usize a i
+    let i3 ← Slice.index_usize b i
+    if i2 != i3
+    then ok (done false)
+    else let i4 ← i + 1#usize
+         ok (cont i4)
+  else ok (done true)
+
+/-- [mpi_protocol_kernel::usize_slices_equal]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2953:4-2960:1 -/
+@[rust_loop]
+def usize_slices_equal_loop
+  (a : Slice Std.Usize) (b : Slice Std.Usize) (i : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun i1 => usize_slices_equal_loop.body a b i1)
+    i
+
+/-- [mpi_protocol_kernel::usize_slices_equal]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2948:0-2960:1 -/
+def usize_slices_equal
+  (a : Slice Std.Usize) (b : Slice Std.Usize) : Result Bool := do
+  let i := Slice.len a
+  let i1 := Slice.len b
+  if i != i1
+  then ok false
+  else usize_slices_equal_loop a b 0#usize
+
+/-- [mpi_protocol_kernel::named_record_metadata_matches]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2965:0-2979:1
+    Visibility: public -/
+def named_record_metadata_matches
+  (rec_typ : Std.U64) (rec_width : Std.Usize) (rec_global : Slice Std.Usize)
+  (rec_extra : Slice Std.Usize) (expected_typ : Std.U64)
+  (expected_width : Std.Usize) (expected_global : Slice Std.Usize)
+  (expected_extra : Slice Std.Usize) :
+  Result Bool
+  := do
+  if rec_typ = expected_typ
+  then
+    if rec_width = expected_width
+    then
+      let b ← usize_slices_equal rec_global expected_global
+      if b
+      then usize_slices_equal rec_extra expected_extra
+      else ok false
+    else ok false
+  else ok false
+
 end PencilSpec.Impl.MpiProtocolKernel
