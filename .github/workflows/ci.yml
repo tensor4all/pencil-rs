@@ -140,7 +140,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # spec/scripts/ledger_ratchet.py compares the coverage ledger with the base commit.
+          # spec/scripts/impl_coverage.py compares the coverage ledger with the base commit.
           fetch-depth: 0
       - name: Install MPI toolchain
         run: .github/scripts/toolchain.sh install rust
@@ -169,13 +169,13 @@ jobs:
         run: python3 -B spec/scripts/test_scripts.py
 
       - name: Check coverage ledger citations
-        run: python3 -B spec/scripts/impl_coverage_rust.py
+        run: python3 -B spec/scripts/impl_coverage.py citations
 
       - name: Check coverage ledger ratchet
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           GITHUB_REF: ${{ github.ref }}
-        run: python3 -B spec/scripts/ledger_ratchet.py
+        run: python3 -B spec/scripts/impl_coverage.py ratchet
 
       - name: Check formatting
         run: cargo fmt --all -- --check

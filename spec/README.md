@@ -787,7 +787,7 @@ every listed kernel, and a test that calls the entry and kills a kernel mutant.
 
 - [`impl_coverage_audit.sh`](scripts/impl_coverage_audit.sh) (run by `verify_lean.sh`)
   checks that the ledger lists exactly the qualifying `Algorithm` declarations
-  (cross-checked against a static count of source headers), that no `Algorithm`
+  of the compiled environment, that no `Algorithm`
   definition is `private`, the closed lists of statuses, reasons, glue kinds and
   targets, the cited theorems and kernels, the `local`/`composed` pairs of
   [`impl_coverage_pairs.tsv`](impl_coverage_pairs.tsv), and the statement
@@ -795,10 +795,13 @@ every listed kernel, and a test that calls the entry and kills a kernel mutant.
   (`--update-finals` regenerates it). The fixtures of
   [`impl_coverage_fixtures.py`](scripts/impl_coverage_fixtures.py) run in the same Lean
   process. `SKIP_IMPL_COVERAGE=1` skips the ledger audit.
-- [`impl_coverage_rust.py`](scripts/impl_coverage_rust.py) (run by the `rust`
-  CI job) checks kernels, call chains, tests and dead-code allowances against the
-  Rust sources with test code stripped.
-- [`ledger_ratchet.py`](scripts/ledger_ratchet.py) (run by the `rust` CI job) compares
+- [`impl_coverage.py citations`](scripts/impl_coverage.py) (run by the `rust` CI job) checks by text search that the cited entries,
+  chain hops, kernels and tests exist, and that no lint attribute or `pub`
+  re-export hides a kernel from `dead_code`, so clippy rejects a kernel that
+  only tests call. It does not resolve
+  calls: that a chain is the real call path, that the test reaches the entry and
+  that it does so under the recorded features rest on mutation runs and review.
+- [`impl_coverage.py ratchet`](scripts/impl_coverage.py) (run by the `rust` CI job) compares
   the ledger with its base revision. Removing or narrowing an obligation,
   downgrading a row, changing its entry or test, or changing a `final`
   statement needs a line in
