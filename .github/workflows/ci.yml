@@ -140,7 +140,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # spec/ledger_ratchet.py compares the coverage ledger with the base commit.
+          # spec/scripts/ledger_ratchet.py compares the coverage ledger with the base commit.
           fetch-depth: 0
       - name: Install MPI toolchain
         run: .github/scripts/toolchain.sh install rust
@@ -163,16 +163,19 @@ jobs:
         run: cargo metadata --no-deps --format-version 1
 
       - name: Check Aeneas extraction manifests
-        run: ./spec/check_aeneas_manifests.sh
+        run: python3 -B spec/scripts/aeneas_kernels.py check
 
-      - name: Test coverage ledger scripts
-        run: python3 -B spec/test_impl_coverage_scripts.py
+      - name: Test the spec scripts
+        run: python3 -B spec/scripts/test_scripts.py
+
+      - name: Check coverage ledger citations
+        run: python3 -B spec/scripts/impl_coverage_rust.py
 
       - name: Check coverage ledger ratchet
         env:
           GITHUB_EVENT_BEFORE: ${{ github.event.before }}
           GITHUB_REF: ${{ github.ref }}
-        run: python3 -B spec/ledger_ratchet.py
+        run: python3 -B spec/scripts/ledger_ratchet.py
 
       - name: Check formatting
         run: cargo fmt --all -- --check

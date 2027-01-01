@@ -15,8 +15,8 @@ Spec  <  Algorithm  <  Impl
   exchanges, and R2R/DHT reductions to C2C).
 - **`Impl/`**: Aeneas-extracted Rust kernels and end-to-end refinement proofs.
 
-`audit_layers.py`, `verify_lean.sh` and `test_layer_audit.sh` enforce the layer
-order through source checks, compiled imports and negative tests.
+`verify_lean.sh` enforces the layer order on the compiled imports, and
+`test_layer_audit.sh` checks that it rejects violations.
 
 ## Lean 4 Modules (`spec/`)
 
@@ -628,7 +628,7 @@ for the 8 compared finite graphs).
 ### `PencilSpec.Impl.*` (Aeneas-extracted Rust kernels and refinement proofs)
 
 Every extracted `*Kernel.lean` module has zero custom axioms and a `.sha256`
-manifest checked by `check_aeneas_manifests.sh`. Its refinement modules share
+manifest checked by `aeneas_kernels.py check`. Its refinement modules share
 [`RefinementCommon.lean`](PencilSpec/Impl/RefinementCommon.lean) and, for I/O,
 [`IoCommon.lean`](PencilSpec/Impl/Io/IoCommon.lean). They prove 32- and 64-bit
 `usize` panic/overflow freedom,
@@ -663,9 +663,9 @@ Formal proofs cover `Spec/`, `Algorithm/`, and the kernels in
   run in the extracted `fused_copy`), and `spatial_remap.rs`, plus `agree_header`'s MPI
   all-reduce, `MPI_Dims_create`, `MPI_Comm_dup`, `MPI_Cart_create`, post-FFI
   checks, and packed exchanges/collectives, are reviewed and tested rather than
-  extracted. CI checks `.sha256` manifests, Aeneas banners, and workflow paths
+  extracted. CI checks `.sha256` manifests and Aeneas banners
   without re-running Charon or Aeneas, so extraction authenticity relies on
-  reviewing `aeneas_kernels.tsv` and running `./spec/extract_aeneas.sh --check`
+  reviewing `aeneas_kernels.tsv` and running `spec/scripts/aeneas_kernels.py extract --check`
   locally.
 - **`pencil-io` wrappers and FFI**: `scalar_code_kernel.rs`, `format_kernel.rs`,
   `index_decode_kernel.rs`, `schema_kernel.rs`, `mpi_protocol_kernel.rs`,
@@ -709,11 +709,12 @@ Run the verifier with Lean 4.36.0, Mathlib 4.36.0 and the pinned Aeneas runtime:
 ```sh
 cd spec
 lake exe cache get
-./verify_lean.sh
+scripts/verify_lean.sh
 ```
 
-`verify_lean.sh` checks the Aeneas manifests, runs `audit_layers.py`, builds
-both Lake libraries, rejects `sorry` warnings and runs `test_layer_audit.sh`.
+`verify_lean.sh` checks the Aeneas manifests, scans the sources for forbidden
+tokens and the root files for anything but plain `import` lines, builds both Lake libraries, rejects `sorry` warnings and runs
+`test_layer_audit.sh`.
 It then audits each import-only root in a separate Lean process:
 
 - [`PencilSpec`](PencilSpec.lean) must not import the tests. Its imports must
@@ -726,50 +727,47 @@ It then audits each import-only root in a separate Lean process:
 
 Both audits check module coverage, declaration ownership and source ranges.
 Every declaration, including generated lemmas, may use only `propext`,
-`Classical.choice` and `Quot.sound` as axioms. The static audit also rejects
-native decision procedures and `#eval` in both libraries.
+`Classical.choice` and `Quot.sound` as axioms. A declaration without a source
+range may lie outside its module's namespace, because Lean generates such
+lemmas; the axiom check still covers it. The token scan rejects `sorry`, native
+decision procedures, declaration-adding metaprograms and `#eval` anywhere in
+both libraries, and `example` in the tests, comments and strings included.
 
 ### Aeneas kernel registry
 
-[`aeneas_kernels.tsv`](aeneas_kernels.tsv) maps `crate_name<TAB>rust_rel`
-(`crate_name` matching `^[a-z][a-z0-9_]*$`, `rust_rel` under `crates/.../*.rs`;
-Aeneas CamelCase turns `scalar_kernel` into `ScalarKernel`,
-`PencilSpec/Impl/ScalarKernel.lean`, `PencilSpec.Impl.ScalarKernel`, and
-`PencilSpec/Impl/ScalarKernel.sha256`).
-[`aeneas_registry.py`](aeneas_registry.py) is the sole parser and
-rejects duplicate `crate_name`/`rust_rel`/`lean_module` entries, blank lines,
-CR bytes, and non-UTF-8 text.
+[`aeneas_kernels.tsv`](aeneas_kernels.tsv) maps `crate_name<TAB>rust_rel`, where
+`rust_rel` is `crates/<crate>/src/<name>_kernel.rs`. Aeneas CamelCase turns
+`scalar_kernel` into the module `PencilSpec.Impl.ScalarKernel` and its manifest
+`PencilSpec/Impl/ScalarKernel.sha256`. [`aeneas_kernels.py`](scripts/aeneas_kernels.py)
+is the sole parser and rejects malformed or duplicate lines.
 
-`./spec/check_aeneas_manifests.sh` (Lean-free; run by the required `rust`
-CI job and `verify_lean.sh`) checks the registry schema, `sha256sum <rust_rel>
-<lean_rel>` manifest equality, bidirectional Aeneas banner and `.sha256`
-registration under `PencilSpec/`, and presence of every `rust_rel` in **both**
-`paths:` lists of `formal-spec.yml`. `verify_lean.sh` restricts the
+`aeneas_kernels.py check` (Lean-free; run by the required `rust`
+CI job and `verify_lean.sh`) checks the registry, the SHA-256 manifest of each
+Rust/Lean pair, the Aeneas banners, and that every generated file and manifest
+under `PencilSpec/` is registered. `verify_lean.sh` restricts the
 `@[discriminant]` instance exception to registered modules and requires
 `PencilSpec.lean` to import every one. `SKIP_RUST_HASH_CHECK=1` skips
-`check_aeneas_manifests.sh`, which checks manifest hashes, banners, orphans,
-and workflow paths, inside `verify_lean.sh` only while Step A still validates
-`aeneas_kernels.tsv`. The `rust` CI job always runs the full checker.
+this check inside `verify_lean.sh`; the `rust` CI job always
+runs it.
 
-To add a kernel, append its row, add `rust_rel` to both `paths:` lists in
-`formal-spec.yml`, import the module in `PencilSpec.lean`, and extract with
-pinned Charon `f981ec14` and Aeneas `b89ab1eb` (`--target` selects one
-`crate_name`):
+To add a kernel, append its row, import the module in `PencilSpec.lean`, and
+extract with pinned Charon `f981ec14` and Aeneas `b89ab1eb` (`--target` selects
+one `crate_name`):
 
 ```sh
-./spec/extract_aeneas.sh --aeneas-dir /path/to/aeneas
-./spec/extract_aeneas.sh --check --aeneas-dir /path/to/aeneas
-./spec/extract_aeneas.sh --check --target scalar_kernel --aeneas-dir /path/to/aeneas
+python3 -B spec/scripts/aeneas_kernels.py extract --aeneas-dir /path/to/aeneas
+python3 -B spec/scripts/aeneas_kernels.py extract --check --aeneas-dir /path/to/aeneas
+python3 -B spec/scripts/aeneas_kernels.py extract --check --target scalar_kernel --aeneas-dir /path/to/aeneas
 ```
 
 [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml) runs
 `lean-proofs` (build, axiom/soundness audits, and coverage ledger audit) followed
-by `lean-layer-mutations` (`test_layer_audit.sh`) on `spec/**`, registered `rust_rel` paths, workflow edits, and
+by `lean-layer-mutations` (`test_layer_audit.sh`) on `spec/**`, `crates/*/src/*_kernel.rs`, workflow edits, and
 manual dispatch. `lean-proofs-macos` checks the scripts with macOS system bash
-3.2 and BSD tools (`shasum -a 256` fallback). It runs daily on `dev`, not on
+3.2 and BSD tools. It runs daily on `dev`, not on
 pushes or pull requests, because tensor4all shares five concurrent macOS jobs.
 A failing scheduled run files a `ci-nightly` issue. The schedule is active only
-once the workflow is on `main`. After changing a script in `spec/`, check the
+once the workflow is on `main`. After changing a script in `spec/scripts/`, check the
 branch by hand:
 
 ```sh
@@ -787,7 +785,7 @@ proof vocabulary, `vocab`. PR 0 seeds every `rust`, `proto` and `native` row as
 `refined` only with one `final` `Impl` theorem that mentions the definition and
 every listed kernel, and a test that calls the entry and kills a kernel mutant.
 
-- [`impl_coverage_audit.sh`](impl_coverage_audit.sh) (run by `verify_lean.sh`)
+- [`impl_coverage_audit.sh`](scripts/impl_coverage_audit.sh) (run by `verify_lean.sh`)
   checks that the ledger lists exactly the qualifying `Algorithm` declarations
   (cross-checked against a static count of source headers), that no `Algorithm`
   definition is `private`, the closed lists of statuses, reasons, glue kinds and
@@ -795,12 +793,12 @@ every listed kernel, and a test that calls the entry and kills a kernel mutant.
   [`impl_coverage_pairs.tsv`](impl_coverage_pairs.tsv), and the statement
   snapshot [`impl_coverage_finals.tsv`](impl_coverage_finals.tsv)
   (`--update-finals` regenerates it). The fixtures of
-  [`impl_coverage_fixtures.py`](impl_coverage_fixtures.py) run in the same Lean
+  [`impl_coverage_fixtures.py`](scripts/impl_coverage_fixtures.py) run in the same Lean
   process. `SKIP_IMPL_COVERAGE=1` skips the ledger audit.
-- [`impl_coverage_rust.py`](impl_coverage_rust.py) (run by
-  `check_aeneas_manifests.sh`) checks kernels, call chains, tests and dead-code
-  allowances against the Rust sources with test code stripped.
-- [`ledger_ratchet.py`](ledger_ratchet.py) (run by the `rust` CI job) compares
+- [`impl_coverage_rust.py`](scripts/impl_coverage_rust.py) (run by the `rust`
+  CI job) checks kernels, call chains, tests and dead-code allowances against the
+  Rust sources with test code stripped.
+- [`ledger_ratchet.py`](scripts/ledger_ratchet.py) (run by the `rust` CI job) compares
   the ledger with its base revision. Removing or narrowing an obligation,
   downgrading a row, changing its entry or test, or changing a `final`
   statement needs a line in

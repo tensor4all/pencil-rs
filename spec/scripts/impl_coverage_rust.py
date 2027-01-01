@@ -66,7 +66,7 @@ import sys
 from itertools import product
 from pathlib import Path
 
-import aeneas_registry
+import aeneas_kernels
 from ledger_ratchet import LEDGER, ROOT, chain_hops, parse
 
 LINT = re.compile(r"\b(?:allow|expect)\s*\([^\]]*?(?<![\w:])(?:dead_code|unused\w*)\b")
@@ -1152,7 +1152,7 @@ def check_config(row: dict[str, str], kernels: dict[str, str], errors: list[str]
             text = code(path)
             if not text or not defs(text, item):
                 errors.append(f"{where}: kernel file {path} does not define {item}")
-            expected = f"PencilSpec.Impl.{aeneas_registry.camel_case(kernels[path])}.{item}"
+            expected = f"PencilSpec.Impl.{aeneas_kernels.camel_case(kernels[path])}.{item}"
             if lean != expected:
                 errors.append(f"{where}: kernel Lean name {lean} is not the Aeneas name {expected}")
             if rust not in last_hops:
@@ -1217,7 +1217,7 @@ def main() -> int:
             return 0
         raise SystemExit(f"error: missing {LEDGER}")
     rows = parse(ledger.read_bytes().decode("utf-8"), LEDGER)
-    kernels = {rust_rel: crate_name for crate_name, rust_rel, *_ in aeneas_registry.load()}
+    kernels = {rust_rel: crate_name for crate_name, rust_rel, *_ in aeneas_kernels.load()}
     errors: list[str] = []
     for row in rows:
         check_row(row, kernels, errors)

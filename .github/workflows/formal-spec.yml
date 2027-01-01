@@ -4,40 +4,14 @@ on:
   push:
     paths:
       - 'spec/**'
-      # Every rust_rel in spec/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
-      - 'crates/pencil-array/src/preflight_kernel.rs'
-      - 'crates/pencil-array/src/scalar_kernel.rs'
-      - 'crates/pencil-io/src/scalar_code_kernel.rs'
-      - 'crates/pencil-io/src/format_kernel.rs'
-      - 'crates/pencil-io/src/index_decode_kernel.rs'
-      - 'crates/pencil-array/src/layout_kernel.rs'
-      - 'crates/pencil-fft/src/route_kernel.rs'
-      - 'crates/pencil-io/src/schema_kernel.rs'
-      - 'crates/pencil-array/src/transpose_kernel.rs'
-      - 'crates/pencil-array/src/spatial_remap_kernel.rs'
-      - 'crates/pencil-io/src/mpi_protocol_kernel.rs'
-      - 'crates/pencil-array/src/array_control_kernel.rs'
-      - 'crates/pencil-io/src/serial_layout_kernel.rs'
-      - 'crates/pencil-io/src/hdf5_control_kernel.rs'
+      # spec/scripts/aeneas_kernels.py requires every registered kernel to match this glob.
+      - 'crates/*/src/*_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   pull_request:
     paths:
       - 'spec/**'
-      # Every rust_rel in spec/aeneas_kernels.tsv (checked by check_aeneas_manifests.sh).
-      - 'crates/pencil-array/src/preflight_kernel.rs'
-      - 'crates/pencil-array/src/scalar_kernel.rs'
-      - 'crates/pencil-io/src/scalar_code_kernel.rs'
-      - 'crates/pencil-io/src/format_kernel.rs'
-      - 'crates/pencil-io/src/index_decode_kernel.rs'
-      - 'crates/pencil-array/src/layout_kernel.rs'
-      - 'crates/pencil-fft/src/route_kernel.rs'
-      - 'crates/pencil-io/src/schema_kernel.rs'
-      - 'crates/pencil-array/src/transpose_kernel.rs'
-      - 'crates/pencil-array/src/spatial_remap_kernel.rs'
-      - 'crates/pencil-io/src/mpi_protocol_kernel.rs'
-      - 'crates/pencil-array/src/array_control_kernel.rs'
-      - 'crates/pencil-io/src/serial_layout_kernel.rs'
-      - 'crates/pencil-io/src/hdf5_control_kernel.rs'
+      # spec/scripts/aeneas_kernels.py requires every registered kernel to match this glob.
+      - 'crates/*/src/*_kernel.rs'
       - '.github/workflows/formal-spec.yml'
   # Daily macOS check of dev. GitHub reads schedules only from the default branch (main).
   schedule:
@@ -115,7 +89,7 @@ jobs:
       - name: Build and audit Lean 4 proofs
         env:
           SKIP_LAYER_MUTATIONS: "1"
-        run: ./spec/verify_lean.sh
+        run: ./spec/scripts/verify_lean.sh
 
       # Hand off spec/.lake/build to lean-layer-mutations so #445 §8 keeps each
       # Linux Formal Spec job well under the 25-minute budget without skipping audits.
@@ -190,7 +164,7 @@ jobs:
           fail-on-cache-miss: true
 
       - name: Run Lean layer-audit mutations
-        run: bash ./spec/test_layer_audit.sh
+        run: bash ./spec/scripts/test_layer_audit.sh
 
   # The verification scripts must run on macOS's own bash 3.2 and BSD tools (#384).
   # Intel (14 GB), not arm64 (7 GB): `import PencilSpec` peaks at 7.7 GB RSS on Linux,
@@ -261,7 +235,7 @@ jobs:
           # Drop Homebrew from PATH so bash, sed, awk and friends are the macOS ones.
           export PATH="$HOME/.elan/bin:/usr/bin:/bin:/usr/sbin:/sbin"
           bash -c '[[ "${BASH_VERSINFO[0]}" == 3 ]]' || { bash --version; exit 1; }
-          ./spec/verify_lean.sh
+          ./spec/scripts/verify_lean.sh
 
   report-macos:
     needs: lean-proofs-macos
