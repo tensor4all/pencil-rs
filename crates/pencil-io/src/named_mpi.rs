@@ -25,17 +25,16 @@ use crate::mpi_io::{
     write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    self, AppendTargetError, NAMED_CONTAINER_BYTES, NAMED_RECORD_HEADER_BYTES, NamedFailureKind,
-    NamedRecordCheck, NamedRecordScalar, RECORD_MAGIC, RecordCommitOutcome, RecordNames,
-    STATUS_ALLOCATION, STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_HEADER,
-    STATUS_CONTAINER_SIZE, STATUS_DIMENSIONS_ALLOCATION, STATUS_INDEX_ALLOCATION,
-    STATUS_METADATA_READ, STATUS_RECORD_LIMIT, StoredScalarStatus, decode_named_report,
-    encode_named_report, named_record_layout, read_u64_le,
+    self, AppendTargetError, CatalogByteSink, CatalogDecodeSink, CatalogRecords,
+    NAMED_CONTAINER_BYTES, NAMED_RECORD_HEADER_BYTES, NamedFailureKind, NamedRecordCheck,
+    NamedRecordScalar, NamedScanHost, RECORD_MAGIC, RecordCommitOutcome, RecordNames,
+    STATUS_ALLOCATION, STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_SIZE,
+    STATUS_METADATA_READ, StoredScalarStatus, decode_named_report, encode_named_report,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
-    COMMIT_MARKER, FORMAT_VERSION as VERSION, IoError, MAX_NAME, MAX_PROTOCOL_RANK, NamedIoError,
-    ScalarType, valid_name_bytes,
+    COMMIT_MARKER, FORMAT_VERSION as VERSION, IoError, MAX_PROTOCOL_RANK, NamedIoError, ScalarType,
+    valid_name_bytes,
 };
 
 const CONTAINER_BYTES: usize = NAMED_CONTAINER_BYTES as usize;
@@ -200,6 +199,7 @@ pub(crate) fn set_catalog_chunk_bytes(bytes: usize) {
 }
 
 #[cfg(test)]
+#[inline(always)]
 fn scan_fault(fault: ScanFault) -> bool {
     SCAN_FAULT.with(|current| current.get() == fault)
 }
@@ -281,6 +281,7 @@ fn scan_bcast<C: CommunicatorCollectives>(
     scan_agree(comm, code == ffi::MPI_SUCCESS as i32, phase)
 }
 
+#[inline(always)]
 fn root_read(file: ffi::MPI_File, offset: usize, bytes: &mut [u8]) -> Result<(), u64> {
     let offset = i64::try_from(offset).map_err(|_| STATUS_METADATA_READ)?;
     match ffi::file_read_at(file, offset, bytes, false) {
@@ -314,6 +315,7 @@ pub(crate) struct RecordFields<'a> {
 /// their sum, the metadata length implied by that rank, the checked element
 /// product, the scalar code/width pair, and a declared `payload` equal to
 /// `elements * width`.
+#[inline]
 pub(crate) fn accept_record(fields: RecordFields<'_>) -> Option<u64> {
     let check = check_record(fields)?;
     matches!(check.scalar, NamedRecordScalar::Supported).then_some(check.payload_bytes)
@@ -322,6 +324,7 @@ pub(crate) fn accept_record(fields: RecordFields<'_>) -> Option<u64> {
 /// Checks a structurally valid record and whether this version reads its
 /// scalar. A retired scalar must keep its historical width, so a retired code
 /// never hides other damage.
+#[inline(always)]
 pub(crate) fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck> {
     let RecordFields {
         name,
@@ -350,6 +353,138 @@ pub(crate) fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck>
     )
 }
 
+struct RootScanHost {
+    file: ffi::MPI_File,
+    body: Vec<u8>,
+    dims: Vec<usize>,
+    out: Vec<Rec>,
+    names: std::collections::HashSet<Vec<u8>>,
+}
+
+impl NamedScanHost for RootScanHost {
+    #[inline(always)]
+    fn read_container_header(&mut self, buf: &mut [u8; 32]) -> bool {
+        root_read(self.file, 0, buf).is_ok()
+    }
+
+    #[inline(always)]
+    fn read_record_header(&mut self, offset: usize, buf: &mut [u8; 72]) -> bool {
+        root_read(self.file, offset, buf).is_ok()
+    }
+
+    #[inline(always)]
+    fn read_record_body(&mut self, offset: usize, body_len: usize) -> u64 {
+        self.body.clear();
+        let body_allocated = self.body.try_reserve_exact(body_len).is_ok();
+        #[cfg(test)]
+        let body_allocated = body_allocated && !scan_fault(ScanFault::BodyAllocation);
+        if !body_allocated {
+            return STATUS_ALLOCATION;
+        }
+        self.body.resize(body_len, 0);
+        if root_read(self.file, offset, &mut self.body).is_err() {
+            self.body.clear();
+            return STATUS_METADATA_READ;
+        }
+        0
+    }
+
+    #[inline(always)]
+    fn record_body(&self) -> &[u8] {
+        &self.body
+    }
+
+    #[inline(always)]
+    fn seen_name(&self, name_len: usize) -> bool {
+        self.names.contains(&self.body[..name_len])
+    }
+
+    #[inline(always)]
+    fn prepare_dims(&mut self, rank: usize) -> bool {
+        self.dims = Vec::new();
+        let dims_allocated = self.dims.try_reserve_exact(rank).is_ok();
+        #[cfg(test)]
+        let dims_allocated = dims_allocated && !scan_fault(ScanFault::DimensionsAllocation);
+        dims_allocated
+    }
+
+    #[inline(always)]
+    fn push_dim(&mut self, value: usize) {
+        self.dims.push(value);
+    }
+
+    #[inline(always)]
+    fn check_record(
+        &self,
+        name_len: usize,
+        typ: u64,
+        width: usize,
+        metadata_len: usize,
+        payload: usize,
+        spatial: usize,
+        extra_rank: usize,
+    ) -> Option<NamedRecordScalar> {
+        let fields = RecordFields {
+            name: &self.body[..name_len],
+            typ,
+            width,
+            metadata_len,
+            payload: Some(payload),
+            global: &self.dims[..spatial],
+            extra: &self.dims[spatial..spatial + extra_rank],
+        };
+        check_record(fields).map(|check| check.scalar)
+    }
+
+    #[inline(always)]
+    fn read_commit_marker(&mut self, offset: usize, buf: &mut [u8; 8]) -> bool {
+        root_read(self.file, offset, buf).is_ok()
+    }
+
+    // Keep push_record out of scan_root's hot loop body so LLVM retains inline
+    // budget for the Vec reservations and push inside it.
+    #[inline(never)]
+    fn push_record(
+        &mut self,
+        name_len: usize,
+        typ: u64,
+        width: usize,
+        spatial: usize,
+        extra_rank: usize,
+        payload_offset: usize,
+    ) -> bool {
+        let name = &self.body[..name_len];
+        let mut extra_vec = Vec::new();
+        let mut key = Vec::new();
+        let mut set_key = Vec::new();
+        let allocated = extra_vec.try_reserve_exact(extra_rank).is_ok()
+            && key.try_reserve_exact(name_len).is_ok()
+            && set_key.try_reserve_exact(name_len).is_ok()
+            && self.out.try_reserve(1).is_ok()
+            && self.names.try_reserve(1).is_ok();
+        #[cfg(test)]
+        let allocated = allocated && !scan_fault(ScanFault::IndexAllocation);
+        if !allocated {
+            return false;
+        }
+        let mut dims = std::mem::take(&mut self.dims);
+        extra_vec.extend_from_slice(&dims[spatial..spatial + extra_rank]);
+        dims.truncate(spatial);
+        set_key.extend_from_slice(name);
+        key.extend_from_slice(name);
+        self.names.insert(set_key);
+        self.out.push(Rec {
+            name: key,
+            typ,
+            width,
+            global: dims,
+            extra: extra_vec,
+            payload_offset,
+        });
+        true
+    }
+}
+
 /// Rank zero scans metadata with independent reads. Payload bytes never enter
 /// its buffers.
 fn scan_root(
@@ -357,152 +492,55 @@ fn scan_root(
     size: usize,
     max_records: usize,
 ) -> Result<(Vec<Rec>, usize), u64> {
-    if size < CONTAINER_BYTES {
-        return Err(STATUS_CONTAINER_HEADER);
+    let mut host = RootScanHost {
+        file,
+        body: Vec::new(),
+        dims: Vec::new(),
+        out: Vec::new(),
+        names: std::collections::HashSet::new(),
+    };
+    let tail = mpi_protocol_kernel::named_scan_root(&mut host, size, max_records, COMMIT_MARKER)?;
+    Ok((host.out, tail))
+}
+
+struct CatalogSlice<'a>(&'a [Rec]);
+
+impl CatalogRecords for CatalogSlice<'_> {
+    fn name(&self, index: usize) -> &[u8] {
+        &self.0[index].name
     }
-    let mut header = [0u8; CONTAINER_BYTES];
-    root_read(file, 0, &mut header)?;
-    if !mpi_protocol_kernel::valid_named_container_header(&header) {
-        return Err(STATUS_CONTAINER_HEADER);
+
+    fn typ(&self, index: usize) -> u64 {
+        self.0[index].typ
     }
-    let mut p = CONTAINER_BYTES;
-    let mut out: Vec<Rec> = Vec::new();
-    let mut names: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    while p < size {
-        if out.len() == max_records {
-            return Err(STATUS_RECORD_LIMIT);
-        }
-        if size - p < RECORD_HEADER_BYTES {
-            break;
-        }
-        let mut rh = [0u8; RECORD_HEADER_BYTES];
-        root_read(file, p, &mut rh)?;
-        let Some(record_header) = mpi_protocol_kernel::parse_named_record_header(&rh, p, size)
-        else {
-            break;
-        };
-        let (nl, ml, payload, end, body_len) = (
-            record_header.name_len,
-            record_header.metadata_len,
-            record_header.payload_len,
-            record_header.end_offset,
-            record_header.body_len,
-        );
-        let mut body = Vec::new();
-        let body_allocated = body.try_reserve_exact(body_len).is_ok();
-        #[cfg(test)]
-        let body_allocated = body_allocated && !scan_fault(ScanFault::BodyAllocation);
-        if !body_allocated {
-            return Err(STATUS_ALLOCATION);
-        }
-        body.resize(body_len, 0);
-        root_read(file, p + RECORD_HEADER_BYTES, &mut body)?;
-        let name = &body[..nl];
-        if names.contains(name) {
-            break;
-        }
-        let meta = &body[nl..];
-        let nr = match read_u64_le(meta, 0).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) if x > 0 && x <= MAX_PROTOCOL_RANK => x,
-            _ => break,
-        };
-        let er = match read_u64_le(meta, 8).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) if x <= MAX_PROTOCOL_RANK => x,
-            _ => break,
-        };
-        let rank = match named_record_layout(nr, er, ml) {
-            Some(rank) => rank,
-            None => break,
-        };
-        let mut dims = Vec::new();
-        let dims_allocated = dims.try_reserve_exact(rank).is_ok();
-        #[cfg(test)]
-        let dims_allocated = dims_allocated && !scan_fault(ScanFault::DimensionsAllocation);
-        if !dims_allocated {
-            return Err(STATUS_DIMENSIONS_ALLOCATION);
-        }
-        for i in 0..rank {
-            match read_u64_le(meta, 16 + i * 8).and_then(|x| usize::try_from(x).ok()) {
-                Some(x) => dims.push(x),
-                None => break,
-            }
-        }
-        if dims.len() != rank {
-            break;
-        }
-        let typ = match read_u64_le(&rh, 48) {
-            Some(x) => x,
-            None => break,
-        };
-        let width = match read_u64_le(&rh, 56).and_then(|x| usize::try_from(x).ok()) {
-            Some(x) => x,
-            None => break,
-        };
-        let fields = RecordFields {
-            name,
-            typ,
-            width,
-            metadata_len: ml,
-            payload: Some(payload),
-            global: &dims[..nr],
-            extra: &dims[nr..],
-        };
-        let Some(NamedRecordCheck { scalar, .. }) = check_record(fields) else {
-            break;
-        };
-        let mut marker = [0u8; 8];
-        root_read(file, end - 8, &mut marker)?;
-        if u64::from_le_bytes(marker) != COMMIT_MARKER {
-            break;
-        }
-        // A committed, otherwise valid record whose scalar this version no
-        // longer reads is a named failure, not a broken tail.
-        if matches!(scalar, NamedRecordScalar::Retired) {
-            return Err(mpi_protocol_kernel::unsupported_scalar_status(typ));
-        }
-        let mut extra = Vec::new();
-        let mut key = Vec::new();
-        let mut set_key = Vec::new();
-        let allocated = extra.try_reserve_exact(er).is_ok()
-            && key.try_reserve_exact(nl).is_ok()
-            && set_key.try_reserve_exact(nl).is_ok()
-            && out.try_reserve(1).is_ok()
-            && names.try_reserve(1).is_ok();
-        #[cfg(test)]
-        let allocated = allocated && !scan_fault(ScanFault::IndexAllocation);
-        if !allocated {
-            return Err(STATUS_INDEX_ALLOCATION);
-        }
-        extra.extend_from_slice(&dims[nr..]);
-        set_key.extend_from_slice(name);
-        dims.truncate(nr);
-        key.extend_from_slice(name);
-        names.insert(set_key);
-        out.push(Rec {
-            name: key,
-            typ,
-            width,
-            global: dims,
-            extra,
-            payload_offset: p + RECORD_HEADER_BYTES + nl + ml,
-        });
-        p = end;
+
+    fn width(&self, index: usize) -> usize {
+        self.0[index].width
     }
-    Ok((out, p))
+
+    fn global(&self, index: usize) -> &[usize] {
+        &self.0[index].global
+    }
+
+    fn extra(&self, index: usize) -> &[usize] {
+        &self.0[index].extra
+    }
+
+    fn payload_offset(&self, index: usize) -> usize {
+        self.0[index].payload_offset
+    }
+}
+
+impl CatalogByteSink for Vec<u8> {
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
 }
 
 pub(crate) fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
-    let catalog_len = records
-        .iter()
-        .try_fold(0u64, |acc, r| {
-            mpi_protocol_kernel::named_catalog_add_entry_len(
-                acc,
-                r.name.len(),
-                r.global.len(),
-                r.extra.len(),
-            )
-        })
-        .and_then(mpi_protocol_kernel::checked_catalog_len_usize)
+    let view = CatalogSlice(records);
+    let catalog_len = mpi_protocol_kernel::named_catalog_len(&view, records.len())
         .map_err(|_| STATUS_CATALOG_BYTES)?;
     let mut out = Vec::new();
     let prepared = out.try_reserve_exact(catalog_len).is_ok();
@@ -511,41 +549,69 @@ pub(crate) fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
     if !prepared {
         return Err(STATUS_CATALOG_ENCODING);
     }
-    for r in records {
-        for w in [
-            r.name.len() as u64,
-            r.typ,
-            r.width as u64,
-            r.global.len() as u64,
-            r.extra.len() as u64,
-            r.payload_offset as u64,
-        ] {
-            put(&mut out, w);
-        }
-        out.extend_from_slice(&r.name);
-        for &dim in r.global.iter().chain(&r.extra) {
-            put(&mut out, dim as u64);
-        }
-    }
+    mpi_protocol_kernel::write_named_catalog(&mut out, &view, records.len());
     debug_assert_eq!(out.len(), catalog_len);
     Ok(out)
 }
 
-fn catalog_word(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let word = read_u64_le(bytes, *at)?;
-    *at = at.checked_add(8)?;
-    Some(word)
+struct VecCatalogSink {
+    out: Vec<Rec>,
 }
 
-fn catalog_usize(bytes: &[u8], at: &mut usize) -> Option<usize> {
-    usize::try_from(catalog_word(bytes, at)?).ok()
-}
+impl CatalogDecodeSink for VecCatalogSink {
+    #[inline]
+    fn accept_record(
+        &self,
+        name: &[u8],
+        typ: u64,
+        width: usize,
+        metadata_len: usize,
+        global: &[usize],
+        extra: &[usize],
+    ) -> Option<u64> {
+        accept_record(RecordFields {
+            name,
+            typ,
+            width,
+            metadata_len,
+            payload: None,
+            global,
+            extra,
+        })
+    }
 
-fn catalog_slice<'a>(bytes: &'a [u8], at: &mut usize, len: usize) -> Option<&'a [u8]> {
-    let end = at.checked_add(len)?;
-    let slice = bytes.get(*at..end)?;
-    *at = end;
-    Some(slice)
+    #[inline]
+    fn push_record(
+        &mut self,
+        name: &[u8],
+        typ: u64,
+        width: usize,
+        global: &[usize],
+        extra: &[usize],
+        payload_offset: usize,
+    ) -> bool {
+        let mut global_vec = Vec::new();
+        let mut extra_vec = Vec::new();
+        let mut owned = Vec::new();
+        if global_vec.try_reserve_exact(global.len()).is_err()
+            || extra_vec.try_reserve_exact(extra.len()).is_err()
+            || owned.try_reserve_exact(name.len()).is_err()
+        {
+            return false;
+        }
+        global_vec.extend_from_slice(global);
+        extra_vec.extend_from_slice(extra);
+        owned.extend_from_slice(name);
+        self.out.push(Rec {
+            name: owned,
+            typ,
+            width,
+            global: global_vec,
+            extra: extra_vec,
+            payload_offset,
+        });
+        true
+    }
 }
 
 pub(crate) fn decode_catalog(
@@ -556,67 +622,9 @@ pub(crate) fn decode_catalog(
 ) -> Option<Vec<Rec>> {
     let mut out = Vec::new();
     out.try_reserve_exact(count).ok()?;
-    let (mut at, mut start) = (0usize, CONTAINER_BYTES);
-    for _ in 0..count {
-        let name_len = catalog_usize(bytes, &mut at)?;
-        if name_len == 0 || name_len > MAX_NAME {
-            return None;
-        }
-        let typ = catalog_word(bytes, &mut at)?;
-        let [width, spatial, extra_rank, payload_offset] = [
-            catalog_usize(bytes, &mut at)?,
-            catalog_usize(bytes, &mut at)?,
-            catalog_usize(bytes, &mut at)?,
-            catalog_usize(bytes, &mut at)?,
-        ];
-        let rank_bytes = spatial.checked_add(extra_rank)?.checked_mul(8)?;
-        let metadata_len = 16usize.checked_add(rank_bytes)?;
-        named_record_layout(spatial, extra_rank, metadata_len)?;
-        let name = catalog_slice(bytes, &mut at, name_len)?;
-        let header_len = RECORD_HEADER_BYTES
-            .checked_add(name_len)?
-            .checked_add(metadata_len)?;
-        if payload_offset.checked_sub(header_len)? != start
-            || bytes.len().checked_sub(at)? < rank_bytes
-        {
-            return None;
-        }
-        let mut read_dims = |n: usize| -> Option<Vec<usize>> {
-            let mut v = Vec::new();
-            v.try_reserve_exact(n).ok()?;
-            for _ in 0..n {
-                v.push(catalog_usize(bytes, &mut at)?);
-            }
-            Some(v)
-        };
-        let (global, extra) = (read_dims(spatial)?, read_dims(extra_rank)?);
-        let payload = usize::try_from(accept_record(RecordFields {
-            name,
-            typ,
-            width,
-            metadata_len,
-            payload: None,
-            global: &global,
-            extra: &extra,
-        })?)
-        .ok()?;
-        start = payload_offset
-            .checked_add(payload)?
-            .checked_add(8)
-            .filter(|&e| e <= size && i64::try_from(e).is_ok())?;
-        let mut owned = Vec::new();
-        owned.try_reserve_exact(name_len).ok()?;
-        owned.extend_from_slice(name);
-        out.push(Rec {
-            name: owned,
-            typ,
-            width,
-            global,
-            extra,
-            payload_offset,
-        });
-    }
-    (at == bytes.len() && start == tail).then_some(out)
+    let mut sink = VecCatalogSink { out };
+    mpi_protocol_kernel::decode_named_catalog(bytes, count, tail, size, &mut sink)
+        .then_some(sink.out)
 }
 
 fn failure_status(status: u64) -> Option<NamedIoError> {
@@ -1049,6 +1057,15 @@ pub(crate) fn check_append_target(
     }
 }
 
+pub(crate) fn find_record<'a>(records: &'a [Rec], name: &str) -> Result<&'a Rec, NamedIoError> {
+    let index = mpi_protocol_kernel::find_record_by_name(
+        &NameMatches(records, name.as_bytes()),
+        records.len(),
+    )
+    .ok_or(NamedIoError::NotFound)?;
+    Ok(&records[index])
+}
+
 pub(crate) fn find_matching_record<T: IoElement>(
     comm: &CartesianCommunicator,
     records: &[Rec],
@@ -1057,10 +1074,7 @@ pub(crate) fn find_matching_record<T: IoElement>(
     extra: &[usize],
     agree_metadata: Option<&'static str>,
 ) -> Result<usize, RecordError> {
-    let rec = records
-        .iter()
-        .find(|r| r.name == name.as_bytes())
-        .ok_or(RecordError::Named(NamedIoError::NotFound))?;
+    let rec = find_record(records, name).map_err(RecordError::Named)?;
     let matches =
         rec.typ == T::CODE && rec.width == T::WIDTH && rec.global == global && rec.extra == extra;
     match agree_metadata {
