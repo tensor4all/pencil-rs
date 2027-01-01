@@ -28,8 +28,8 @@ use num_complex::{Complex32, Complex64};
 use crate::{
     CollectiveError, Pencil, PencilArray, PencilArrayView,
     array_control_kernel::{
-        self, ExtremeOutcome, NormEdgeOutcome, SumNonFiniteOutcome, merge_nonfinite_flags,
-        resolve_sum_nonfinite,
+        self, ExtremeOutcome, GatherMessage, NormEdgeOutcome, SumNonFiniteOutcome,
+        merge_nonfinite_flags, resolve_sum_nonfinite,
     },
     checked::{checked_product, try_reserve_vec},
     error::ArrayError,
@@ -71,6 +71,26 @@ const INVALID_WORD: u64 = u64::MAX;
 const _: () = assert!(Count::MAX as usize == preflight_kernel::COUNT_MAX);
 const GATHER_SEED_TAG: mpi::Tag = 0x4741;
 const GATHER_PAYLOAD_TAG: mpi::Tag = 0x4742;
+
+#[cfg(test)]
+pub(crate) type GatherP2pCall = (&'static str, i32, mpi::Tag, usize, bool);
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_GATHER_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GATHER_P2P_TRACE: std::cell::RefCell<Vec<GatherP2pCall>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_next_gather_alloc(fail: bool) {
+    FAIL_NEXT_GATHER_ALLOC.with(|flag| flag.set(fail));
+}
+
+#[cfg(test)]
+pub(crate) fn take_gather_p2p_trace() -> Vec<GatherP2pCall> {
+    GATHER_P2P_TRACE.with(|trace| trace.take())
+}
 
 #[cfg(test)]
 crate::protocol_tests::pin_protocol! {
@@ -288,7 +308,12 @@ pub trait OrderedScalar: SupportedScalar + sealed::Ordered {
         } else {
             SystemOperation::max()
         };
-        communicator.all_reduce_into(&local, &mut result, op);
+        all_reduce(
+            communicator,
+            slice::from_ref(&local),
+            slice::from_mut(&mut result),
+            op,
+        );
         result
     }
 }
@@ -436,7 +461,7 @@ macro_rules! impl_integer_scalar {
 }
 
 macro_rules! impl_float_scalar {
-    ($ty:ty, $norm:ty, $sum_component:ident) => {
+    ($ty:ty, $norm:ty) => {
         impl FloatSumAcc<$ty> {
             #[cold]
             #[inline(never)]
@@ -495,7 +520,7 @@ macro_rules! impl_float_scalar {
                 local_flags: [u32; 6],
             ) -> Result<Self, CollectiveError> {
                 let (r, g) = reduce_sum_and_flags(communicator, local, local_flags);
-                Ok($sum_component(r, g[0], g[1], g[2]))
+                Ok(resolve_sum_component(r, g[0], g[1], g[2]))
             }
 
             fn nonfinite_flags(self) -> [u32; 6] {
@@ -544,7 +569,7 @@ macro_rules! impl_float_scalar {
 }
 
 macro_rules! impl_complex_scalar {
-    ($ty:ty, $real:ty, $norm:ty, $sum_component:ident) => {
+    ($ty:ty, $real:ty, $norm:ty) => {
         impl sealed::SumAccumulator<$ty> for ComplexSumAcc<$real> {
             #[inline]
             fn new() -> Self {
@@ -583,10 +608,8 @@ macro_rules! impl_complex_scalar {
                 local_flags: [u32; 6],
             ) -> Result<Self, CollectiveError> {
                 let (r, g) = reduce_sum_and_flags(communicator, local, local_flags);
-                Ok(Self::new(
-                    $sum_component(r.re, g[0], g[1], g[2]),
-                    $sum_component(r.im, g[3], g[4], g[5]),
-                ))
+                let (re, im) = resolve_complex_sum(r.re, r.im, g);
+                Ok(Self::new(re, im))
             }
 
             fn nonfinite_flags(self) -> [u32; 6] {
@@ -622,10 +645,10 @@ macro_rules! impl_scalar_truth {
 }
 
 impl_integer_scalar!(i32, i64);
-impl_float_scalar!(f32, f32, sum_component_f32);
-impl_float_scalar!(f64, f64, sum_component_f64);
-impl_complex_scalar!(Complex32, f32, f32, sum_component_f32);
-impl_complex_scalar!(Complex64, f64, f64, sum_component_f64);
+impl_float_scalar!(f32, f32);
+impl_float_scalar!(f64, f64);
+impl_complex_scalar!(Complex32, f32, f32);
+impl_complex_scalar!(Complex64, f64, f64);
 impl_scalar_truth!(i32, i64, f32, f64, Complex32, Complex64);
 
 impl sealed::Truth for bool {}
@@ -1918,12 +1941,15 @@ fn by_truth_layout<T, F: FnMut(&T) -> bool, const N: usize, const M: usize>(
     } else {
         SystemOperation::min()
     };
+    let local_word = array_control_kernel::truth_word(local);
     let mut result = 0i32;
-    view.pencil()
-        .topology()
-        .communicator()
-        .all_reduce_into(&i32::from(local), &mut result, op);
-    Ok(result != 0)
+    all_reduce(
+        view.pencil().topology().communicator(),
+        slice::from_ref(&local_word),
+        slice::from_mut(&mut result),
+        op,
+    );
+    Ok(array_control_kernel::truth_from_word(result))
 }
 
 struct ExtremeState<U> {
@@ -2250,21 +2276,41 @@ fn collective_flags<C: CommunicatorCollectives>(communicator: &C, local: [u32; 6
     global
 }
 
-macro_rules! impl_float_nonfinite_helpers {
-    ($ty:ty, $sum_component:ident) => {
-        fn $sum_component(value: $ty, nan: u32, positive: u32, negative: u32) -> $ty {
-            match resolve_sum_nonfinite(nan, positive, negative) {
-                SumNonFiniteOutcome::UseReduced => value,
-                SumNonFiniteOutcome::PosInf => <$ty>::INFINITY,
-                SumNonFiniteOutcome::NegInf => <$ty>::NEG_INFINITY,
-                SumNonFiniteOutcome::Nan => <$ty>::NAN,
-            }
-        }
-    };
+trait FloatNonFinite: Copy {
+    const POS_INF: Self;
+    const NEG_INF: Self;
+    const NAN_VAL: Self;
 }
 
-impl_float_nonfinite_helpers!(f32, sum_component_f32);
-impl_float_nonfinite_helpers!(f64, sum_component_f64);
+impl FloatNonFinite for f32 {
+    const POS_INF: Self = f32::INFINITY;
+    const NEG_INF: Self = f32::NEG_INFINITY;
+    const NAN_VAL: Self = f32::NAN;
+}
+
+impl FloatNonFinite for f64 {
+    const POS_INF: Self = f64::INFINITY;
+    const NEG_INF: Self = f64::NEG_INFINITY;
+    const NAN_VAL: Self = f64::NAN;
+}
+
+#[inline]
+fn resolve_sum_component<T: FloatNonFinite>(value: T, nan: u32, positive: u32, negative: u32) -> T {
+    match resolve_sum_nonfinite(nan, positive, negative) {
+        SumNonFiniteOutcome::UseReduced => value,
+        SumNonFiniteOutcome::PosInf => T::POS_INF,
+        SumNonFiniteOutcome::NegInf => T::NEG_INF,
+        SumNonFiniteOutcome::Nan => T::NAN_VAL,
+    }
+}
+
+#[inline]
+fn resolve_complex_sum<T: FloatNonFinite>(re: T, im: T, flags: [u32; 6]) -> (T, T) {
+    (
+        resolve_sum_component(re, flags[0], flags[1], flags[2]),
+        resolve_sum_component(im, flags[3], flags[4], flags[5]),
+    )
+}
 
 fn prepare_integer_collective_sum<T: SupportedScalar, C: CommunicatorCollectives>(
     communicator: &C,
@@ -2296,6 +2342,124 @@ fn integer_collective_sum_prepared<T: SupportedScalar, C: CommunicatorCollective
     T::local_sum(partials)
 }
 
+#[inline]
+fn duplicate_gather_communicator(
+    communicator: &CartesianCommunicator,
+) -> mpi::topology::SimpleCommunicator {
+    #[cfg(test)]
+    {
+        use mpi::raw::AsRaw;
+        crate::preflight::record_protocol_wire_call(
+            "Comm_dup",
+            "-",
+            "-",
+            Some(0),
+            communicator.as_raw(),
+        );
+    }
+    communicator.duplicate()
+}
+
+#[inline]
+fn send_gather_seed<T: Equivalence>(
+    gather_communicator: &mpi::topology::SimpleCommunicator,
+    _parent: &CartesianCommunicator,
+    dst_rank: i32,
+    seed: &T,
+) {
+    #[cfg(test)]
+    {
+        use mpi::raw::AsRaw;
+        GATHER_P2P_TRACE.with(|trace| {
+            trace.borrow_mut().push((
+                "SEND",
+                dst_rank,
+                GATHER_SEED_TAG,
+                1,
+                gather_communicator.as_raw() != _parent.as_raw(),
+            ));
+        });
+    }
+    gather_communicator
+        .process_at_rank(dst_rank)
+        .send_with_tag(seed, GATHER_SEED_TAG);
+}
+
+#[inline]
+fn receive_gather_seed<T: Equivalence>(
+    gather_communicator: &mpi::topology::SimpleCommunicator,
+    _parent: &CartesianCommunicator,
+    src_rank: i32,
+) -> T {
+    #[cfg(test)]
+    {
+        use mpi::raw::AsRaw;
+        GATHER_P2P_TRACE.with(|trace| {
+            trace.borrow_mut().push((
+                "RECV",
+                src_rank,
+                GATHER_SEED_TAG,
+                1,
+                gather_communicator.as_raw() != _parent.as_raw(),
+            ));
+        });
+    }
+    gather_communicator
+        .process_at_rank(src_rank)
+        .receive_with_tag::<T>(GATHER_SEED_TAG)
+        .0
+}
+
+#[inline]
+fn send_gather_payload<T: Equivalence>(
+    gather_communicator: &mpi::topology::SimpleCommunicator,
+    _parent: &CartesianCommunicator,
+    dst_rank: i32,
+    payload: &[T],
+) {
+    #[cfg(test)]
+    {
+        use mpi::raw::AsRaw;
+        GATHER_P2P_TRACE.with(|trace| {
+            trace.borrow_mut().push((
+                "SEND",
+                dst_rank,
+                GATHER_PAYLOAD_TAG,
+                payload.len(),
+                gather_communicator.as_raw() != _parent.as_raw(),
+            ));
+        });
+    }
+    gather_communicator
+        .process_at_rank(dst_rank)
+        .send_with_tag(payload, GATHER_PAYLOAD_TAG);
+}
+
+#[inline]
+fn receive_gather_payload<T: Equivalence>(
+    gather_communicator: &mpi::topology::SimpleCommunicator,
+    _parent: &CartesianCommunicator,
+    src_rank: i32,
+    scratch_block: &mut [T],
+) {
+    #[cfg(test)]
+    {
+        use mpi::raw::AsRaw;
+        GATHER_P2P_TRACE.with(|trace| {
+            trace.borrow_mut().push((
+                "RECV",
+                src_rank,
+                GATHER_PAYLOAD_TAG,
+                scratch_block.len(),
+                gather_communicator.as_raw() != _parent.as_raw(),
+            ));
+        });
+    }
+    gather_communicator
+        .process_at_rank(src_rank)
+        .receive_into_with_tag(scratch_block, GATHER_PAYLOAD_TAG);
+}
+
 fn gather_layout<T, R, const N: usize, const M: usize>(
     view: &PencilArrayView<'_, T, N, M>,
     root: R,
@@ -2309,7 +2473,7 @@ where
     let root_word = parsed_root.map_or(INVALID_WORD, |value| value as u64);
     let global_count = prepare_layout::<T, T, N, M>(view, OP_GATHER, root_word, type_name::<()>())?;
     let size = view.pencil().topology().size();
-    let (root, root_rank) = agree_preflight(
+    let (root, _) = agree_preflight(
         communicator,
         parsed_root
             .and_then(|r| {
@@ -2352,8 +2516,18 @@ where
         CollectiveError::CollectivePreconditionFailed,
     )?;
     let (mut maximum_count, mut first_nonempty) = (0u64, 0u64);
-    communicator.all_reduce_into(&local_count, &mut maximum_count, SystemOperation::max());
-    communicator.all_reduce_into(&local_first, &mut first_nonempty, SystemOperation::min());
+    all_reduce(
+        communicator,
+        slice::from_ref(&local_count),
+        slice::from_mut(&mut maximum_count),
+        SystemOperation::max(),
+    );
+    all_reduce(
+        communicator,
+        slice::from_ref(&local_first),
+        slice::from_mut(&mut first_nonempty),
+        SystemOperation::min(),
+    );
     // The shared layout determines every block count. Even a local discrepancy
     // must reach the same final agreement as a failed root allocation.
     let consistent = usize::try_from(maximum_count).ok() == Some(metadata.maximum_count)
@@ -2361,7 +2535,15 @@ where
     let root_buffers = if !consistent {
         Err(CollectiveError::CollectivePreconditionFailed)
     } else if rank == root {
-        reserved_vec(global_count)
+        #[cfg(test)]
+        let alloc_len = if FAIL_NEXT_GATHER_ALLOC.with(|flag| flag.replace(false)) {
+            usize::MAX
+        } else {
+            global_count
+        };
+        #[cfg(not(test))]
+        let alloc_len = global_count;
+        reserved_vec(alloc_len)
             .and_then(|global| Ok(Some((global, reserved_vec(metadata.maximum_count)?))))
     } else {
         Ok(None)
@@ -2372,11 +2554,26 @@ where
         CollectiveError::CollectivePreconditionFailed,
     )?;
 
-    let gather_communicator = communicator.duplicate();
-    if global_count != 0 && metadata.first_nonempty != root && rank == metadata.first_nonempty {
-        gather_communicator
-            .process_at_rank(root_rank)
-            .send_with_tag(&view.as_slice()[0], GATHER_SEED_TAG);
+    let gather_communicator = duplicate_gather_communicator(communicator);
+    let first_rank = array_control_kernel::gather_first_rank(metadata.first_nonempty, size, root);
+    let need_seed = array_control_kernel::gather_need_seed(first_rank, root);
+    let mut seed_sent = false;
+    if let GatherMessage::Seed { root: dst, .. } = array_control_kernel::gather_send_message(
+        rank,
+        first_rank,
+        root,
+        need_seed,
+        seed_sent,
+        view.len(),
+    ) {
+        let dst_rank = i32::try_from(dst).expect("rank fits MPI");
+        send_gather_seed(
+            &gather_communicator,
+            communicator,
+            dst_rank,
+            &view.as_slice()[0],
+        );
+        seed_sent = true;
     }
 
     if rank == root {
@@ -2384,13 +2581,20 @@ where
             .as_mut()
             .expect("root allocation agreement created root buffers");
         if global_count != 0 {
-            let seed = if metadata.first_nonempty == root {
-                view.as_slice()[0]
-            } else {
-                gather_communicator
-                    .process_at_rank(i32::try_from(metadata.first_nonempty).expect("rank fits MPI"))
-                    .receive_with_tag::<T>(GATHER_SEED_TAG)
-                    .0
+            let seed = match array_control_kernel::gather_receive_message(
+                first_rank,
+                first_rank,
+                root,
+                need_seed,
+                seed_sent,
+                metadata.blocks[first_rank].count,
+            ) {
+                GatherMessage::Seed { sender, .. } => {
+                    seed_sent = true;
+                    let src_rank = i32::try_from(sender).expect("rank fits MPI");
+                    receive_gather_seed::<T>(&gather_communicator, communicator, src_rank)
+                }
+                GatherMessage::Payload { .. } => view.as_slice()[0],
             };
             global.resize_with(global_count, || seed);
             scratch.resize_with(metadata.maximum_count, || seed);
@@ -2403,10 +2607,21 @@ where
             let physical = if source_rank == root {
                 view.as_slice()
             } else {
-                let scratch_block = &mut scratch[..block.count];
-                gather_communicator
-                    .process_at_rank(i32::try_from(source_rank).expect("rank fits MPI"))
-                    .receive_into_with_tag(scratch_block, GATHER_PAYLOAD_TAG);
+                let GatherMessage::Payload { sender, count, .. } =
+                    array_control_kernel::gather_receive_message(
+                        source_rank,
+                        first_rank,
+                        root,
+                        need_seed,
+                        seed_sent,
+                        block.count,
+                    )
+                else {
+                    unreachable!("seed already received before payload loop")
+                };
+                let src_rank = i32::try_from(sender).expect("rank fits MPI");
+                let scratch_block = &mut scratch[..count];
+                receive_gather_payload(&gather_communicator, communicator, src_rank, scratch_block);
                 &*scratch_block
             };
             let Ok(()) = layout_kernel::unpack_block(
@@ -2424,9 +2639,26 @@ where
         Ok(Some(std::mem::take(global)))
     } else {
         if rank < size {
-            gather_communicator
-                .process_at_rank(root_rank)
-                .send_with_tag(view.as_slice(), GATHER_PAYLOAD_TAG);
+            let GatherMessage::Payload {
+                root: dst, count, ..
+            } = array_control_kernel::gather_send_message(
+                rank,
+                first_rank,
+                root,
+                need_seed,
+                seed_sent,
+                view.len(),
+            )
+            else {
+                unreachable!("seed already sent before payload send")
+            };
+            let dst_rank = i32::try_from(dst).expect("rank fits MPI");
+            send_gather_payload(
+                &gather_communicator,
+                communicator,
+                dst_rank,
+                &view.as_slice()[..count],
+            );
         }
         Ok(None)
     }
