@@ -598,7 +598,7 @@ six required checks (`local-fft`, `rust`, `msrv`, `serial-hdf5`, `downstream-com
 and `mpi-io-openmpi4`), and branches up to date with `main` (strict). Required
 approvals are 0. `ci.yml` defines all six required checks. Separately,
 [Formal Spec](.github/workflows/formal-spec.yml) runs the non-required
-`lean-proofs` check when `spec/**`, a registered Aeneas kernel source listed in
+`lean-proofs` and `lean-layer-mutations` checks when `spec/**`, a registered Aeneas kernel source listed in
 [`spec/aeneas_kernels.tsv`](spec/aeneas_kernels.tsv), or the workflow
 itself changes, and on manual dispatch. `lean-proofs-macos` runs only on
 manual dispatch and, once the workflow is on `main`, daily on `dev`. The required `rust` check runs
