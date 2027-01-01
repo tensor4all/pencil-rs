@@ -4610,8 +4610,6 @@ fn every_rank_step<C: CommunicatorCollectives>(world: &C, label: &str, holds: bo
     assert_eq!(all_ok, 1, "per-rank expectation failed at step: {label}");
 }
 
-// #445 11g: V1File.catalog (`reads-and-alloc-ok`, `alloc-failure`, `native-read-failure`)
-// and V1File.lengthOk at `catalog::read_mpi_catalog`, using raw fixture bytes so every
 // #445 11g: V1File.lengthOk, V1File.catalog (`reads-and-alloc-ok`, `alloc-failure`,
 // `native-read-failure`) at `catalog::read_mpi_catalog`, using raw fixture bytes so every
 // mutation kill is strictly scoped inside `read_mpi_catalog`.
@@ -5420,8 +5418,45 @@ fn v1_read_composed_protocol_and_wire_calls() {
 
         // 1. Happy path decodes exact elements and pins exact stage-ordered agreement wire calls.
         take_agreement_wire_trace();
-        read_mpi(&valid_path, dst.view_mut()).expect("valid v1 read must succeed");
+        use crate::mpi_preflight_tests::{FAIL_BCAST_ON_COUNT, NativeWireCall, trace_native_wire};
+
+        let (result, native) = trace_native_wire(|| read_mpi(&valid_path, dst.view_mut()));
+        result.expect("valid v1 read must succeed");
         let trace = take_agreement_wire_trace();
+        // SAFETY: RSMPI_UINT8_T is a predefined MPI datatype.
+        let datatype = unsafe { mpi::ffi::RSMPI_UINT8_T };
+        let native_ok = match native.as_slice() {
+            [
+                NativeWireCall::Dup(original, duplicate),
+                _,
+                _,
+                NativeWireCall::Cleanup { .. },
+            ] => {
+                *original == raw_comm
+                    && *duplicate != raw_comm
+                    && native[1..3]
+                        == [
+                            NativeWireCall::Bcast {
+                                comm: *duplicate,
+                                root: 0,
+                                count: 96,
+                                datatype,
+                            },
+                            NativeWireCall::Bcast {
+                                comm: *duplicate,
+                                root: 0,
+                                count: expected_hl as i32,
+                                datatype,
+                            },
+                        ]
+            }
+            _ => false,
+        };
+        every_rank_step(
+            &world,
+            &format!("v1_read:1_bcast_communicator {native:?}"),
+            native_ok,
+        );
         let ranges = pencil.local_ranges();
         let mut decoded_ok = true;
         for x in ranges[0].clone() {
@@ -5475,8 +5510,41 @@ fn v1_read_composed_protocol_and_wire_calls() {
             decoded_ok && trace == expected_trace,
         );
 
-        // 2. Native file_get_size failure & mismatch preserve destination.
+        // Both checked broadcasts are entered on every rank before injecting a local status.
         dst.as_mut_slice().fill(-99.0);
+        for (count, operation, phase) in [
+            (
+                96,
+                "MPI_Bcast(header prefix)",
+                "MPI-IO header prefix broadcast",
+            ),
+            (
+                expected_hl as i32,
+                "MPI_Bcast(header)",
+                "MPI-IO complete header broadcast",
+            ),
+        ] {
+            let failing_rank = usize::from(size > 1);
+            let (res, native) = trace_native_wire(|| {
+                FAIL_BCAST_ON_COUNT
+                    .with(|fault| fault.set((rank == failing_rank).then_some(count)));
+                read_mpi(&valid_path, dst.view_mut())
+            });
+            let exact = if rank == failing_rank {
+                matches!(res, Err(IoError::Mpi { operation: op, code: -5 }) if op == operation)
+            } else {
+                matches!(res, Err(IoError::CollectivePrecondition { phase: p }) if p == phase)
+            };
+            every_rank_step(
+                &world,
+                &format!("v1_read:checked_bcast_{count} {res:?} {native:?}"),
+                exact
+                    && matches!(native.last(), Some(NativeWireCall::Bcast { count: n, .. }) if *n == count)
+                    && dst.as_slice().iter().all(|&v| v == -99.0),
+            );
+        }
+
+        // 2. Native file_get_size failure & mismatch preserve destination.
         crate::ffi::FAIL_GET_SIZE.with(|f| f.set(if rank == 0 { 1 } else { 0 }));
         let res = read_mpi(&valid_path, dst.view_mut());
         crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
@@ -6312,8 +6380,8 @@ fn chunked_scan_protocol_and_wire_calls() {
 }
 
 // #445 11g: IoChunkedRaw.chunkedRead at `chunked::read_inner`,
-// calling ONLY `read_mpi_chunked` (never `read_mpi_chunked_catalog` or `write_mpi_chunked`)
-// so every mutation kill is strictly scoped inside `chunked::read_inner`.
+// calling `read_inner` through `read_mpi_chunked` or the post-cleanup fault hook;
+// neither writer nor catalog runs while the read mutations are active.
 #[test]
 #[ignore = "requires a fresh MPI process; run this case under mpiexec"]
 fn chunked_read_protocol_and_wire_calls() {
@@ -6551,6 +6619,42 @@ fn chunked_read_protocol_and_wire_calls() {
             &world,
             &format!("chunked_read:1_happy decoded={decoded_ok} trace={read_trace:?}"),
             decoded_ok && read_trace == expected_read_trace,
+        );
+
+        // A fully successful action followed by a root-only cleanup failure must not publish.
+        use crate::mpi_preflight_tests::{NativeWireCall, trace_native_wire};
+        dst.as_mut_slice().fill(-123.0);
+        let (res, native) = trace_native_wire(|| {
+            crate::chunked::tests::read_with_cleanup_failure(&valid_path, dst.view_mut(), &opts)
+        });
+        let local_error = if rank == 0 {
+            matches!(
+                res,
+                Err(IoError::Native {
+                    operation: "chunked post-cleanup test",
+                    code: -1
+                })
+            )
+        } else {
+            matches!(
+                res,
+                Err(IoError::CollectivePrecondition {
+                    phase: "post-cleanup result"
+                })
+            )
+        };
+        every_rank_step(
+            &world,
+            &format!("chunked_read:cleanup_max {res:?} {native:?}"),
+            local_error
+                && native.last()
+                    == Some(&NativeWireCall::Cleanup {
+                        comm: raw_comm,
+                        op: mpi::collective::SystemOperation::max().as_raw(),
+                        local: i32::from(rank == 0),
+                        reduced: 1,
+                    })
+                && dst.as_slice().iter().all(|&v| v == -123.0),
         );
 
         // 2. Pre-scan `view_header` `checked_local_byte_count` + `agree_prepared` limit exit

@@ -122,6 +122,10 @@ pub(crate) fn comm_dup(comm: ffi::MPI_Comm) -> Result<ffi::MPI_Comm, i32> {
         let mut duplicate = ffi::RSMPI_COMM_NULL;
         let code = ffi::MPI_Comm_dup(comm, &mut duplicate);
         if code == ffi::MPI_SUCCESS as c_int && duplicate != ffi::RSMPI_COMM_NULL {
+            #[cfg(test)]
+            crate::mpi_preflight_tests::record_native_wire(
+                crate::mpi_preflight_tests::NativeWireCall::Dup(comm, duplicate),
+            );
             Ok(duplicate)
         } else {
             Err(code)
@@ -513,9 +517,20 @@ pub(crate) fn bcast_bytes(comm: ffi::MPI_Comm, root: i32, bytes: &mut [u8]) -> i
         Ok(value) => value,
         Err(_) => return ffi::MPI_ERR_COUNT as i32,
     };
+    // SAFETY: RSMPI_UINT8_T is a predefined MPI datatype.
+    let datatype = unsafe { ffi::RSMPI_UINT8_T };
+    #[cfg(test)]
+    crate::mpi_preflight_tests::record_native_wire(
+        crate::mpi_preflight_tests::NativeWireCall::Bcast {
+            comm,
+            root,
+            count,
+            datatype,
+        },
+    );
     // SAFETY: `bytes` is writable for the duration of MPI_Bcast and the byte
     // datatype is predefined; all ranks pass the same count and root.
-    unsafe {
+    let code = unsafe {
         ffi::MPI_Bcast(
             if bytes.is_empty() {
                 ptr::null_mut()
@@ -523,11 +538,19 @@ pub(crate) fn bcast_bytes(comm: ffi::MPI_Comm, root: i32, bytes: &mut [u8]) -> i
                 bytes.as_mut_ptr().cast::<c_void>()
             },
             count,
-            ffi::RSMPI_UINT8_T,
+            datatype,
             root,
             comm,
         )
+    };
+    #[cfg(test)]
+    if code == ffi::MPI_SUCCESS as i32
+        && crate::mpi_preflight_tests::FAIL_BCAST_ON_COUNT
+            .with(|target| target.get() == Some(count))
+    {
+        return -5;
     }
+    code
 }
 
 #[cfg(feature = "parallel-hdf5")]

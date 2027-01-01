@@ -387,6 +387,14 @@ pub(crate) mod tests {
     mod support {
         include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/mod.rs"));
     }
+    pub(crate) fn read_with_cleanup_failure<T: IoElement, const N: usize, const M: usize>(
+        path: &Path,
+        view: PencilArrayViewMut<'_, T, N, M>,
+        options: &MpiIoOptions,
+    ) -> Result<(), IoError> {
+        read_inner(path, view, options, true)
+    }
+
     // Reuse the crate's single MPI initialization across private I/O checks.
     pub(crate) fn cleanup_and_native_contracts(world: &mpi::topology::SimpleCommunicator) {
         let dir = support::owned_temp_dir(world, "chunked-native");

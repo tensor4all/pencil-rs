@@ -5,7 +5,7 @@
 //! rank; native MPI/HDF5 allocations are outside its scope.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -55,6 +55,54 @@ fn raw_single_dim_record(name: &[u8], dimension: u64, marker: u64) -> Vec<u8> {
         8,
         marker,
     )
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum NativeWireCall {
+    Dup(mpi::ffi::MPI_Comm, mpi::ffi::MPI_Comm),
+    Bcast {
+        comm: mpi::ffi::MPI_Comm,
+        root: i32,
+        count: i32,
+        datatype: mpi::ffi::MPI_Datatype,
+    },
+    Cleanup {
+        comm: mpi::ffi::MPI_Comm,
+        op: mpi::ffi::MPI_Op,
+        local: i32,
+        reduced: i32,
+    },
+}
+
+thread_local! {
+    static NATIVE_WIRE: RefCell<Option<Vec<NativeWireCall>>> = const { RefCell::new(None) };
+    pub(crate) static FAIL_BCAST_ON_COUNT: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+pub(crate) fn record_native_wire(call: NativeWireCall) {
+    NATIVE_WIRE.with(|wire| {
+        if let Some(calls) = wire.borrow_mut().as_mut() {
+            calls.push(call);
+        }
+    });
+}
+
+pub(crate) fn trace_native_wire<T>(f: impl FnOnce() -> T) -> (T, Vec<NativeWireCall>) {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            NATIVE_WIRE.with(|wire| wire.take());
+            FAIL_BCAST_ON_COUNT.with(|count| count.set(None));
+        }
+    }
+    assert!(
+        NATIVE_WIRE
+            .with(|wire| wire.replace(Some(Vec::with_capacity(4))))
+            .is_none()
+    );
+    let _reset = Reset;
+    let result = f();
+    (result, NATIVE_WIRE.with(|wire| wire.take().unwrap()))
 }
 
 const MAIN_COLUMNS: usize = 16_384;

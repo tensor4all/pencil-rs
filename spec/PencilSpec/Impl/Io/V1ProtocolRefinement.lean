@@ -334,7 +334,6 @@ inductive CatalogAllocOutcome where
   | ok
   | checkErr (err : HeaderError)
   | descriptorMismatch
-  | sizeConversionDivergence32
   | allocMetaPrecondition
   | allocFailed (requested : ℕ)
   | resultValidationPrecondition
@@ -425,6 +424,23 @@ private lemma v1_catalog_size_split_facts (native : Fin k → Std.I64)
   refine ⟨by omega, ⟨s, hgt, hcat_none hs⟩, ⟨t, hle⟩, ⟨s, t, ?_⟩⟩
   have hns := hnat s; have hnt := hnat t
   omega
+
+omit [NeZero k] in
+/-- Native size-success boundary: reports for the same stable file do not straddle
+`Usize.max` before Rust's conversion. Representable disagreements remain in scope. -/
+def CatalogSizeNonStraddling (native : Fin k → Std.I64) : Prop :=
+  ∀ s t, (native s).val.toNat ≤ Usize.max → (native t).val.toNat ≤ Usize.max
+
+omit [NeZero k] in
+lemma catalog_conversions_do_not_split (native : Fin k → Std.I64)
+    (hnat : ∀ s, 0 ≤ (native s).val) (hNative : CatalogSizeNonStraddling native)
+    (szOpt : Fin k → Option Std.Usize)
+    (h : ∀ s, v1_catalog_size (native s) = ok (szOpt s)) :
+    ¬ ((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)) := by
+  rintro ⟨hnone, hsome⟩
+  obtain ⟨_, ⟨s, hs, _⟩, ⟨t, ht⟩, _⟩ :=
+    v1_catalog_size_split_facts native hnat szOpt h hnone hsome
+  exact (not_lt_of_ge (hNative t s ht)) hs
 
 /-- Helper: `agree_bytes` on the 8-byte little-endian file size `file_size.to_le_bytes()`. -/
 private lemma catalog_agree_file_size (sem : MpiSemantics k) (sz : Fin k → Std.Usize) (r : Fin k)
@@ -533,14 +549,10 @@ private lemma catalog_agree_file_size (sem : MpiSemantics k) (sz : Fin k → Std
 Composes `V1HeaderRefinement.catalog_local_final` with `MpiSemantics` collectives strictly in
 Rust execution order (`catalog.rs:242-287`):
 1. `MPI_File_get_size` agreement (`agree` = `phase_word` + `allreduceMin` + `phase_passed`).
-2. `v1_catalog_size(native s)` on every rank — covering ALL THREE exhaustive cases:
-   - all `none`: every rank returns `Malformed("size")` and agrees `false` in `with_catalog_file`;
-   - mixed 32-bit straddling split (`(∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)`): provably
-     impossible on 64-bit (`Usize.max < 2^63 - 1`) and impossible whenever `MPI_File_get_size`
-     returns uniform sizes across ranks (`∃ s t, native s ≠ native t`), with failing ranks exiting
-     to `with_catalog_file`'s closing `agree` (`Malformed("size")`) while converting ranks enter
-     `agree_bytes` (`CatalogAllocOutcome.sizeConversionDivergence32`);
-   - all `some`: proceeds to `agree_bytes(c, &file_size.to_le_bytes())`.
+2. Under `CatalogSizeNonStraddling` at the native get-size success gate, `v1_catalog_size`
+   either returns `none` everywhere (closing validation with `Malformed("size")`) or returns
+   `some` everywhere (entering `agree_bytes`). A mixed 32-bit conversion sends ranks to
+   different collectives and is outside this refinement.
 3. `agree_bytes`: length `values_equal_u64` + 1-chunk `agreement_chunk_count`/`bounds`/`bytes_equal_u8`:
    disagreement returns `CollectiveDescriptorMismatch` and closes with `agree(false)`; agreement
    proves `∀ s, sz s = sz r ∧ native s = native r`.
@@ -548,7 +560,7 @@ Rust execution order (`catalog.rs:242-287`):
    `read_at(0, hl)` (`bcast 0`), `decode_v1_catalog` (ranks/type/offset → reserved/tail → arrays →
    provenance), and `with_catalog_file`'s closing `agree(c, r.is_ok(), "catalog result validation")`. -/
 theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I64)
-    (hnat : ∀ s, 0 ≤ (native s).val) (r : Fin k) :
+    (hnat : ∀ s, 0 ≤ (native s).val) (hNative : CatalogSizeNonStraddling native) (r : Fin k) :
     -- Stage 1: agree(c, native_size.is_ok(), "MPI_File_get_size")
     ∃ wGetSz : Fin k → Std.I32,
       (∀ s, phase_word true = ok (wGetSz s)) ∧
@@ -569,14 +581,7 @@ theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I6
                 ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
                 finishCatalogResult (fun _ => .checkErr (.malformed .size)) endOk r =
                   .checkErr (.malformed .size)) ∧
-          -- Case 2b: mixed 32-bit straddling conversion (impossible on 64-bit or uniform native sizes)
-          (((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)) →
-            Usize.max < 2 ^ 63 - 1 ∧
-            (∃ s, Usize.max < (native s).val.toNat ∧
-              ∀ (pfx : Array Std.U8 96#usize) G E GR P,
-                (v1FileOf pfx (native s).val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
-            (∃ t, (native t).val.toNat ≤ Usize.max) ∧
-            (∃ s t, (native s).val ≠ (native t).val)) ∧
+          (¬ ((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome))) ∧
           -- Case 2c: all ranks convert -> Stage 3: agree_bytes(c, &file_size.to_le_bytes())
           (∀ sz : Fin k → Std.Usize, (∀ s, szOpt s = some (sz s)) →
             (∀ s, (sz s).val = (native s).val.toNat) ∧
@@ -785,8 +790,7 @@ theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I6
     obtain ⟨o, ho, hnone, -⟩ := catalog_local_final (native r) (hnat r)
     rw [hszOpt r, ok.injEq] at ho; subst ho
     exact ⟨hnone (hallNone r), phaseErr (.checkErr (.malformed .size)) (by simp)⟩
-  · rintro ⟨hnone, hsome⟩
-    exact v1_catalog_size_split_facts native hnat szOpt hszOpt hnone hsome
+  · exact catalog_conversions_do_not_split native hnat hNative szOpt hszOpt
   · intro sz hszSome
     have hszVal : ∀ s, (sz s).val = (native s).val.toNat := fun s => by
       obtain ⟨o, ho, -, hsome⟩ := catalog_local_final (native s) (hnat s)
@@ -877,8 +881,9 @@ Models ALL preceding agreements AND ALL FOUR `try_reserve_exact` heap-allocation
 `catalog::read_mpi_catalog` strictly in Rust execution order — never binding decoded slices
 (`global, extra, grid, perm`) or array checks before the four `read_vec` reservations succeed,
 and never binding `allocProv` before `validate_catalog_arrays` returns `Ok(())`:
-1. `MPI_File_get_size` agreement, 3-way `v1_catalog_size` (including the explicit 32-bit mixed
-   conversion split), `agree_bytes` on `file_size.to_le_bytes()`, and `v1_prefix_in_file`.
+1. `MPI_File_get_size` agreement, `v1_catalog_size` after the same native non-straddling
+   premise as `catalog_composed_final`, `agree_bytes` on `file_size.to_le_bytes()`, and
+   `v1_prefix_in_file`.
 2. **Gate 1 (`read_at(0, 96)` `reserve_agreed_with`)**: if any rank fails 96B reservation, every
    rank returns `CollectivePrecondition("catalog metadata allocation")` and agrees `false`.
 3. Prefix read agreement + `bcast 0`, `v1_header_len` (identity → declared length).
@@ -897,7 +902,7 @@ and never binding `allocProv` before `validate_catalog_arrays` returns `Ok(())`:
    `.allocFailed ((grid_rank + n) * 8)` on failing ranks, `.ok` when all ranks succeeded all five
    allocations, and `.resultValidationPrecondition` on locally-ok peers when another rank failed. -/
 theorem catalog_alloc_failure_final (sem : MpiSemantics k) (native : Fin k → Std.I64)
-    (hnat : ∀ s, 0 ≤ (native s).val) (r : Fin k) :
+    (hnat : ∀ s, 0 ≤ (native s).val) (hNative : CatalogSizeNonStraddling native) (r : Fin k) :
     -- Stage 1: MPI_File_get_size agreement (succeeded on all ranks; native-read-failure is sibling row)
     ∃ wGetSz : Fin k → Std.I32,
       (∀ s, phase_word true = ok (wGetSz s)) ∧
@@ -907,13 +912,7 @@ theorem catalog_alloc_failure_final (sem : MpiSemantics k) (native : Fin k → S
         -- Stage 2: v1_catalog_size per rank (3 exhaustive cases)
         ∃ szOpt : Fin k → Option Std.Usize,
           (∀ s, v1_catalog_size (native s) = ok (szOpt s)) ∧
-          (((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)) →
-            Usize.max < 2 ^ 63 - 1 ∧
-            (∃ s, Usize.max < (native s).val.toNat ∧
-              ∀ (pfx : Array Std.U8 96#usize) G E GR P,
-                (v1FileOf pfx (native s).val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
-            (∃ t, (native t).val.toNat ≤ Usize.max) ∧
-            (∃ s t, (native s).val ≠ (native t).val)) ∧
+          (¬ ((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome))) ∧
           ∀ sz : Fin k → Std.Usize, (∀ s, szOpt s = some (sz s)) →
             -- Stage 3: agree_bytes(c, &file_size.to_le_bytes())
             ∀ (lenSlice : Fin k → Slice Std.U64),
@@ -1119,8 +1118,7 @@ theorem catalog_alloc_failure_final (sem : MpiSemantics k) (native : Fin k → S
   obtain ⟨getSzOk, hgetSzOk, hgetSzT⟩ := hGetSz redGetSz hredGetSz
   choose szOpt hszOpt _ using fun s => v1_catalog_size_eq (native s) (hnat s)
   refine ⟨getSzOk, hgetSzOk, hgetSzT, szOpt, hszOpt, ?_, ?_⟩
-  · rintro ⟨hnone, hsome⟩
-    exact v1_catalog_size_split_facts native hnat szOpt hszOpt hnone hsome
+  · exact catalog_conversions_do_not_split native hnat hNative szOpt hszOpt
   · intro sz hszSome lenSlice hlenW minL maxL hminL hmaxL szBytes hszB minC maxC hminC hmaxC
     obtain ⟨h1, chunks, hchunks, hch1, stop, hcbEq, hspEq, eq8, heq8, heq8Iff⟩ :=
       catalog_agree_file_size sem sz r lenSlice hlenW minL maxL hminL hmaxL szBytes hszB minC maxC hminC hmaxC
