@@ -1025,6 +1025,38 @@ def SlicesMatchWords (hdr : List Std.U8) (n e m : ℕ)
   vals d_s = (List.range m).map (fun j => wordAt hdr ((12 + n + e + m + j) * 8)) ∧
   vals p_s = (List.range n).map (fun j => wordAt hdr ((12 + n + e + 2 * m + j) * 8))
 
+private lemma decodedWordSlice (hdr : List Std.U8) (first len : ℕ) (hlen : len ≤ Usize.max)
+    (hfit : ∀ j < len, wordAt hdr ((first + j) * 8) ≤ Usize.max) :
+    ∃ decoded : Slice Std.Usize, vals decoded = (List.range len).map (fun j => wordAt hdr ((first + j) * 8)) := by
+  let words : List ℕ := List.range len
+  let converted : List Std.Usize := words.attach.map fun j =>
+    UScalar.ofNatCore (wordAt hdr ((first + j.val) * 8))
+      (Nat.lt_of_le_of_lt (hfit _ (List.mem_range.mp j.property)) usize_max_lt_pow)
+  have hbound : converted.length ≤ Usize.max := by simpa [converted, words] using hlen
+  refine ⟨Slice.from converted hbound, ?_⟩
+  unfold vals
+  rw [Slice.from_val, List.map_map]
+  change words.attach.map (fun j => wordAt hdr ((first + j.val) * 8)) = _
+  exact List.attach_map_val (l := words) (f := fun j => wordAt hdr ((first + j) * 8))
+
+private lemma decodedChunkedSlices (hdr : List Std.U8) (n e m : ℕ)
+    (hn : n ≤ 1024) (he : e ≤ 1024) (hm : m ≤ 1024) (hfit : wordsFitUsize hdr n e m) :
+    ∃ g x grid d p, SlicesMatchWords hdr n e m g x grid d p := by
+  have := usize_max_ge
+  obtain ⟨g, hg⟩ := decodedWordSlice hdr 12 n (by omega) (fun j hj => hfit.2 j (by omega))
+  obtain ⟨x, hx⟩ := decodedWordSlice hdr (12 + n) e (by omega) (fun j hj => by
+    rw [Nat.add_assoc]; exact hfit.2 (n + j) (by omega))
+  obtain ⟨grid, hgrid⟩ := decodedWordSlice hdr (12 + n + e) m (by omega) (fun j hj => by
+    rw [show 12 + n + e + j = 12 + (n + e + j) by omega]
+    exact hfit.2 (n + e + j) (by omega))
+  obtain ⟨d, hd⟩ := decodedWordSlice hdr (12 + n + e + m) m (by omega) (fun j hj => by
+    rw [show 12 + n + e + m + j = 12 + (n + e + m + j) by omega]
+    exact hfit.2 (n + e + m + j) (by omega))
+  obtain ⟨p, hp⟩ := decodedWordSlice hdr (12 + n + e + 2 * m) n (by omega) (fun j hj => by
+    rw [show 12 + n + e + 2 * m + j = 12 + (n + e + 2 * m + j) by omega]
+    exact hfit.2 (n + e + 2 * m + j) (by omega))
+  exact ⟨g, x, grid, d, p, hg, hx, hgrid, hd, hp⟩
+
 private lemma slicesMatchWords_lengths {hdr : List Std.U8} {n e m : ℕ}
     {g_s x_s grid_s d_s p_s : Slice Std.Usize}
     (h : SlicesMatchWords hdr n e m g_s x_s grid_s d_s p_s) :
@@ -1687,9 +1719,14 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
                                         [redVP.val] = sem.allreduceMin (fun s => [(wVP s).val]) r →
                                         ∃ vpOk, phase_passed redVP = ok vpOk ∧
                                           (vpOk = true ↔ ∀ s, ∃ l, vp s = .Ok l) ∧
-                                          -- Short-file Route B (OMPIO n>=4 zero-padded prefix with size < 96 -> InvalidFile)
+                                          -- A native full prefix count on a short file reaches prefix validation.
                                           ((∀ s, (size s).val < 96) →
-                                            vpOk = false ∧ agreeScanLocal vpLocal vpOk r = .invalidFile) ∧
+                                            vpOk = false ∧ agreeScanLocal vpLocal vpOk r = .invalidFile ∧
+                                            (∀ {N : ℕ} (L : ChunkedLayout N M_comm k) (fr : Bool) (mk : ℕ),
+                                              chunkedScan ⟨(size r).val, fr, L, mk⟩ commGrid commRankCoord =
+                                                some .collectivePrecondition ∧
+                                              (agreeScanLocal vpLocal vpOk r).toModelFailure ≠
+                                                chunkedScan ⟨(size r).val, fr, L, mk⟩ commGrid commRankCoord)) ∧
                                           (vpOk = false →
                                             agreeScanLocal vpLocal vpOk r =
                                               (match vp r with | .Ok _ => .precondition .preparation | .Err _ => .invalidFile) ∧
@@ -1783,6 +1820,16 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
                                                                                       (Nat.lt_of_le_of_lt (by have := usize_max_ge; omega) usize_max_lt_pow)
                                                                                     ∃ w : Std.U64, read_u64_le (hdrOut r) off = ok (some w) ∧
                                                                                       w.val = wordAt (hdrIn 0).val ((12 + j) * 8)) ∧
+                                                                                  ((∃ j < 2 * n.val + e_r.val + 2 * m.val,
+                                                                                    Usize.max < wordAt (hdrIn 0).val ((12 + j) * 8)) →
+                                                                                    (∀ tableOk,
+                                                                                      (chunkedHeaderOf (pfxIn 0).val (hdrIn 0).val (size r).val false tableOk).read =
+                                                                                        .error (.failed .invalidFile)) ∧
+                                                                                    (∀ {N : ℕ} (L : ChunkedLayout N M_comm k) (mk : ℕ),
+                                                                                      ChunkedScanOutcome.invalidFile.toModelFailure =
+                                                                                        chunkedScan ⟨(size r).val, false, L, mk⟩ commGrid commRankCoord)) ∧
+                                                                                  (wordsFitUsize (hdrIn 0).val n.val e_r.val m.val →
+                                                                                    ∃ g x grid d p, SlicesMatchWords (hdrIn 0).val n.val e_r.val m.val g x grid d p) ∧
                                                                                   (∀ (g_s x_s grid_s d_s p_s : Slice Std.Usize) (width_u : Std.Usize),
                                                                                     ∀ (hmatch : SlicesMatchWords (hdrIn 0).val n.val e_r.val m.val g_s x_s grid_s d_s p_s),
                                                                                     width_u.val = width.val →
@@ -1898,7 +1945,15 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
     obtain ⟨hpfxEq, vp, hvp, wVP, hwVP, hVP⟩ := hprT hprt pfxIn pfxOut hpfxLen hbpfx
     refine ⟨hpfxEq, vp, hvp, wVP, hwVP, fun redVP hredVP => ?_⟩
     obtain ⟨vpOk, hvpOk, hvpIff, hvpShort, hvpF, hvpT⟩ := hVP redVP hredVP
-    refine ⟨vpOk, hvpOk, hvpIff, hvpShort, ?_, ?_⟩
+    refine ⟨vpOk, hvpOk, hvpIff, ?_, ?_, ?_⟩
+    · intro hshort
+      obtain ⟨hbad, hout⟩ := hvpShort hshort
+      refine ⟨hbad, hout, fun L fr mk => ?_⟩
+      have hm : chunkedScan ⟨(size r).val, fr, L, mk⟩ commGrid commRankCoord =
+          some .collectivePrecondition := by
+        unfold chunkedScan
+        rw [ite_eq_left (show (size r).val < PublicChunkedPrefixBytes from hshort r)]
+      exact ⟨hm, by rw [hout, hm]; decide⟩
     · intro hvpf
       refine ⟨(hvpF hvpf).1, fun _ _ h96 _ _ _ => (hscanFalse _ _ _ h96).symm⟩
     · intro hvpt
@@ -1934,8 +1989,10 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
           obtain ⟨j, hj, hjNone, _⟩ := hoob hgt
           exact ⟨j, hj, hjNone, fun _ _ => (hscanFalse _ _ _ hsz96).symm⟩
         · intro hle
-          obtain ⟨hwords, _, hgeom⟩ := hinb hle
-          refine ⟨hwords, fun g_s x_s grid_s d_s p_s width_u hmatch hwu => ?_⟩
+          obtain ⟨hwords, hoverflow, hgeom⟩ := hinb hle
+          refine ⟨hwords, fun h => ⟨hoverflow h, fun _ _ => (hscanFalse _ _ _ hsz96).symm⟩,
+            decodedChunkedSlices _ _ _ _ hnB heB hmB,
+            fun g_s x_s grid_s d_s p_s width_u hmatch hwu => ?_⟩
           obtain ⟨gr, hgr, _, hgrok⟩ := hgeom g_s x_s grid_s d_s p_s width_u hmatch hwu
           refine ⟨gr, hgr, fun _ _ _ _ _ => (hscanFalse _ _ _ hsz96).symm, fun geom hgrEq => ?_⟩
           obtain ⟨_, hcgEq⟩ := hgrok geom hgrEq (List.ofFn commGrid)

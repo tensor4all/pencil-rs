@@ -567,7 +567,7 @@ theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I6
       ∀ redGetSz : Std.I32,
         [redGetSz.val] = sem.allreduceMin (fun s => [(wGetSz s).val]) r →
         ∃ getSzOk, phase_passed redGetSz = ok getSzOk ∧ getSzOk = true ∧
-        -- Stage 2: v1_catalog_size per rank (3 exhaustive cases)
+        -- Stage 2: v1_catalog_size per rank, with mixed conversion ruled out.
         ∃ szOpt : Fin k → Option Std.Usize,
           (∀ s, v1_catalog_size (native s) = ok (szOpt s)) ∧
           -- Case 2a: all ranks overflow usize -> Malformed("size") + closing agree(false)
@@ -909,7 +909,7 @@ theorem catalog_alloc_failure_final (sem : MpiSemantics k) (native : Fin k → S
       ∀ redGetSz : Std.I32,
         [redGetSz.val] = sem.allreduceMin (fun s => [(wGetSz s).val]) r →
         ∃ getSzOk, phase_passed redGetSz = ok getSzOk ∧ getSzOk = true ∧
-        -- Stage 2: v1_catalog_size per rank (3 exhaustive cases)
+        -- Stage 2: v1_catalog_size per rank, with mixed conversion ruled out.
         ∃ szOpt : Fin k → Option Std.Usize,
           (∀ s, v1_catalog_size (native s) = ok (szOpt s)) ∧
           (¬ ((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome))) ∧
