@@ -57,6 +57,7 @@ open PencilSpec.Impl.Array.Transpose.PreflightCommon
 open PencilSpec.Impl.Array.Transpose.RegionCopy
 open PencilSpec.Impl.Array.Transpose.SlabCopy
 open PencilSpec.Impl.Array.Transpose.Regions
+open PencilSpec.Impl.Array.Transpose.RegionBounds
 open PencilSpec.Impl.Array.Transpose.TransferBounds
 open PencilSpec.Impl.Array.Transpose.ExchangeBuffers
 open PencilSpec.Impl.Array.Transpose.ExecutionSteps
@@ -175,6 +176,114 @@ lemma setting_cached_of_agreed_ok [NeZero k] {N M : ℕ} {α : Type} (T : Settin
         cases hc : T.check r (before r) <;> simp [hc] at hok
   · rw [ite_eq_left hh] at hok; cases hok
 
+/-- Geometry from the constructed peer table and the execution's actual local storage.
+No predicate in this record calls a Rust checker. Empty intersections can lie outside
+one local box, but are accepted before the box check. -/
+structure RegionGeometry (lr box : Slice AxisRange) (shape perm : Slice Std.Usize)
+    (localLen storage batch segment : Std.Usize) (L : Layout N) (region : Region N) : Prop where
+  localStarts : starts lr = List.ofFn L.lo
+  localEnds : ends lr = List.ofFn L.hi
+  starts_eq : starts box = List.ofFn region.lo
+  ends_eq : ends box = List.ofFn region.hi
+  shape_eq : vals shape = List.ofFn L.memExt
+  perm_eq : vals perm = permVals L.perm
+  localLen_eq : localLen.val = L.localLen
+  storage_eq : storage.val = localLen.val * batch.val
+  size_eq : segment.val = region.size
+  ordered : ∀ i, region.lo i ≤ region.hi i
+  inside : (∀ i, region.lo i < region.hi i) → Preflight L region
+
+private theorem regionGeometry_checks {N : ℕ} {L : Layout N} {region : Region N}
+    (h : RegionGeometry lr box shape perm localLen storage batch segment L region) :
+    region_spatial_len box = ok (.Ok segment) ∧
+      validate_region_offsets lr shape perm localLen storage box batch = ok (.Ok ()) := by
+  obtain ⟨res, hres, hproduct, _, hvalue⟩ :=
+    region_spatial_len_refines_spec box region h.starts_eq h.ends_eq h.ordered
+  have hsize : (List.ofFn region.ext).prod = region.size := by rw [Fin.prod_ofFn]; rfl
+  have hfit : (List.ofFn region.ext).prod ≤ Usize.max := by
+    rw [hsize, ← h.size_eq]; exact usize_val_le_max segment
+  refine ⟨?_, ?_⟩
+  · cases res with
+    | Err err =>
+      simp only [PencilSpec.Spec.Io.IoPersistence.ZeroFirstCheckedProductSpec, ite_eq_left hfit] at hproduct
+      split at hproduct <;> cases hproduct
+    | Ok actual =>
+      have heq : actual = segment := UScalar.eq_of_val_eq ((hvalue actual rfl).trans h.size_eq.symm)
+      simpa [heq] using hres
+  · have hb : box.length = N := by rw [← starts_length, h.starts_eq, List.length_ofFn]
+    have hl : lr.length = box.length := by rw [← starts_length lr, h.localStarts, List.length_ofFn, hb]
+    have hs : shape.length = box.length := by rw [← vals_length, h.shape_eq, List.length_ofFn, hb]
+    have hp : perm.length = box.length := by rw [← vals_length, h.perm_eq, permVals, List.length_ofFn, hb]
+    by_cases hz : batch.val = 0
+    · have heq : batch = 0#usize := UScalar.eq_of_val_eq hz
+      rw [heq]; exact validate_region_offsets_extra_zero _ _ _ _ _ _ hl hs hp
+    by_cases he : ∃ i, region.lo i = region.hi i
+    · apply validate_region_offsets_empty_region lr shape perm localLen storage box batch hl hs hp hz
+      · intro i hi
+        have hiN : i < N := hb ▸ hi
+        rw [h.starts_eq, h.ends_eq, list_ofFn_get! _ _ hiN, list_ofFn_get! _ _ hiN]
+        exact h.ordered _
+      · obtain ⟨i, hi⟩ := he
+        refine ⟨i.val, hb.symm ▸ i.isLt, ?_⟩
+        rw [h.starts_eq, h.ends_eq, list_ofFn_get! _ _ i.isLt, list_ofFn_get! _ _ i.isLt, hi]
+    · have hpre := h.inside fun i => lt_of_le_of_ne (h.ordered i) fun heq => he ⟨i, heq⟩
+      have hloff := L.off_lt_localLen (fun a => region.hi a - 1) (fun a => by
+        have h1 := hpre.lo_le a; have h2 := hpre.hi_le a; have h3 := hpre.nonempty a
+        change L.lo a ≤ region.hi a - 1 ∧ region.hi a - 1 < L.hi a
+        constructor <;> omega)
+      apply validate_region_offsets_complete lr shape perm localLen storage box batch L region
+        h.localStarts h.localEnds h.starts_eq h.ends_eq h.perm_eq h.shape_eq (by omega) hpre
+      · rw [← h.localLen_eq]; exact usize_val_le_max localLen
+      · rw [h.localLen_eq]
+      · rw [h.storage_eq, h.localLen_eq]
+        calc
+          _ < (batch.val - 1) * L.localLen + L.localLen := Nat.add_lt_add_left hloff _
+          _ = ((batch.val - 1) + 1) * L.localLen := by simp [Nat.add_mul]
+          _ = _ := by rw [Nat.sub_add_cancel (by omega : 1 ≤ batch.val), Nat.mul_comm]
+
+/-- Raw preflight inputs match the rank's plan and storage; bounds flags are derived below. -/
+structure CommonMatches {N : ℕ} (a : CommonCall) (c : Common) : Prop where
+  raw : { a.common with peers := peersOf a.segs (fun _ => true) } = normalizeCommonWorkspace c
+  send : ∀ i (hi : i < a.segs.length), ∃ (L : Layout N) (region : Region N),
+    RegionGeometry a.sourceRanges (sub a.send (i * a.sourceRanges.length) (i * a.sourceRanges.length + a.sourceRanges.length))
+      a.sourceShape a.sourcePerm a.sourceLocalLen a.key.source_len a.key.extra_count a.segs.val[i].send_len L region
+  recv : ∀ i (hi : i < a.segs.length), ∃ (L : Layout N) (region : Region N),
+    RegionGeometry a.destinationRanges (sub a.recv (i * a.sourceRanges.length) (i * a.sourceRanges.length + a.sourceRanges.length))
+      a.destinationShape a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count a.segs.val[i].receive_len L region
+
+private theorem CommonMatches.peerOk {a : CommonCall} {c : Common} (h : CommonMatches (N := N) a c)
+    (i : ℕ) (hi : i < a.segs.length) : a.regionOk i = true := by
+  classical
+  obtain ⟨sl, sr, hs⟩ := h.send i hi
+  obtain ⟨dl, dr, hd⟩ := h.recv i hi
+  have hsend := regionGeometry_checks hs
+  have hrecv := regionGeometry_checks hd
+  unfold CommonCall.regionOk regionsOkAt
+  exact decide_eq_true ⟨hi, hsend.1, hrecv.1, hsend.2, hrecv.2⟩
+
+private theorem CommonMatches.common_eq {a : CommonCall} {c : Common}
+    (h : CommonMatches (N := N) a c) : a.common = normalizeCommonWorkspace c := by
+  have hh : peersOf a.segs a.regionOk = peersOf a.segs (fun _ => true) := by
+    unfold peersOf
+    apply congrArg List.ofFn
+    funext i
+    rw [h.peerOk i (by simpa [Slice.length] using i.isLt)]
+  exact (show a.common = { a.common with peers := peersOf a.segs (fun _ => true) } by
+    simp only [CommonCall.common, hh]).trans h.raw
+
+/-- The region scan accepts a constructed peer table whose regions fit the local layout
+and batch storage. This is a fact about the scan's actual return value. -/
+theorem check_peer_regions_of_geometry {N : ℕ} {a : CommonCall} {c : Common}
+    (hv : a.Valid) (h : CommonMatches (N := N) a c) :
+    check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
+      a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
+      a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok (.Ok ()) := by
+  rw [check_peer_regions_spec a.segs a.send a.recv a.sourceRanges a.destinationRanges
+    a.sourceShape a.sourcePerm a.destinationShape a.destinationPerm a.sourceLocalLen
+    a.key.source_len a.destinationLocalLen a.key.destination_len a.key.extra_count
+    hv.layouts hv.send hv.recv]
+  exact congrArg ok (ite_eq_left h.peerOk)
+
 /-! ## Staged `prepare_common` helper
 
 Derives branch-by-branch staging of `check_peer_regions` strictly inside `fill_exchange_counts`
@@ -237,7 +346,7 @@ inductive AlltoallvEvent where
   | localPreflight
   | fusedTailMax (words : ℕ)
   | pack (skipSelf : Bool) (sendLen : ℕ)
-  | alltoallv (subcommSize : ℕ) (sendLen recvLen : ℕ)
+  | alltoallv (fibre : List ℕ) (subRank sendLen recvLen : ℕ)
   | unpackViews (recvLen dstLen : ℕ)
   | beginWrite
   | unpackInPlace (sendLen recvLen dstLen : ℕ)
@@ -261,15 +370,15 @@ def preflightAgreedTrace (descLen : ℕ) : List AlltoallvEvent :=
     [.localPreflight, .fusedTailMax (1 + 2 * descriptorTailLen descLen)]
 
 /-- Trace of an accepted out-of-place `AllToAllvTransposePlan::execute_views` call. -/
-def alltoallvViewsTrace (descLen sendLen subcommSize recvLen dstLen : ℕ) : List AlltoallvEvent :=
+def alltoallvViewsTrace (descLen sendLen : ℕ) (fibre : List ℕ) (subRank recvLen dstLen : ℕ) : List AlltoallvEvent :=
   preflightAgreedTrace descLen ++
-    [.pack true sendLen, .alltoallv subcommSize sendLen recvLen, .unpackViews recvLen dstLen]
+    [.pack true sendLen, .alltoallv fibre subRank sendLen recvLen, .unpackViews recvLen dstLen]
 
 /-- Trace of an accepted in-place `AllToAllvTransposePlan::execute_in_place` call. -/
-def alltoallvInPlaceTrace (descLen sendLen subcommSize recvLen dstLen dstLayout : ℕ) :
+def alltoallvInPlaceTrace (descLen sendLen : ℕ) (fibre : List ℕ) (subRank recvLen dstLen dstLayout : ℕ) :
     List AlltoallvEvent :=
   preflightAgreedTrace descLen ++
-    [.pack false sendLen, .alltoallv subcommSize sendLen recvLen,
+    [.pack false sendLen, .alltoallv fibre subRank sendLen recvLen,
       .beginWrite, .unpackInPlace sendLen recvLen dstLen, .commit dstLayout]
 
 lemma headerMismatchTrace_no_payload :
@@ -301,6 +410,75 @@ lemma subRank_self {n M k : ℕ} (T : Setting (n + 1) M k) (r : Fin k) :
 
 /-! ## `TransposeExecution.Setting.agreed` (`execute_views` and `execute_in_place`) -/
 
+/-- The batch and two local storage lengths of `prepare_common` belong to the current
+rank's call. In the Rust entry the batch is the product of that call's extra shape. -/
+def rankSetting (T : Setting N M k) (batch : Fin k → ℕ) (r : Fin k) : Setting N M k :=
+  { T with extra := batch r }
+
+@[simp] private lemma rankSetting_reaches (T : Setting N M k) (batch : Fin k → ℕ)
+    (r : Fin k) (s : RankState α) : (rankSetting T batch r).reaches r s = T.reaches r s := rfl
+
+def rankAgreed [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ) (calls : Fin k → ExecCall)
+    (before : Fin k → RankState α) (r : Fin k) : Except TransposePreflightError (ℕ × ℕ) :=
+  agreement T.mode calls (fun s => (rankSetting T batch s).check s (before s))
+    (fun s => (T.locals s).reserved) r
+
+def rankCached [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ) (calls : Fin k → ExecCall)
+    (before : Fin k → RankState α) (r : Fin k) : Option (ℕ × ℕ × ℕ) :=
+  (rankSetting T batch r).cached calls before r
+
+private lemma rankAgreed_uniform [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (h : ∀ s, batch s = T.extra) : rankAgreed T batch calls before r = T.agreed calls before r := by
+  unfold rankAgreed Setting.agreed
+  congr 1
+  funext s
+  have hs : rankSetting T batch s = T := by cases T; cases h s; rfl
+  rw [hs]
+
+private lemma run_cache_eq_cached [NeZero k] (T : Setting N M k) (calls : Fin k → ExecCall)
+    (before : Fin k → RankState α) (r : Fin k) :
+    (T.run calls before r).2.cache = T.cached calls before r := by
+  cases h : T.agreed calls before r with
+  | error e => rw [T.run_error calls before r h]
+  | ok v => rw [T.run_ok calls before r h]
+
+private lemma rankCached_uniform [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (h : batch r = T.extra) : rankCached T batch calls before r = (T.run calls before r).2.cache := by
+  rw [run_cache_eq_cached]
+  unfold rankCached rankSetting
+  cases T
+  cases h
+  rfl
+
+private lemma rankCached_of_agreed_ok [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (hmode : T.mode = .allToAllv) {v : ℕ × ℕ}
+    (hok : rankAgreed T batch calls before r = .ok v) :
+    rankCached T batch calls before r =
+      some (batch r, (T.source.layout (T.coords r)).localLen * batch r,
+        (T.destination.layout (T.coords r)).localLen * batch r) := by
+  unfold rankAgreed agreement at hok
+  rw [hmode] at hok
+  unfold allToAllPreflight at hok
+  by_cases hh : headersEqual (fun s => (calls s).header)
+  · simp only [hh, not_true_eq_false, ite_false] at hok
+    cases hf : fusedBits (fun s => (calls s).words)
+      (fun s (_ : Fin 1) => !((rankSetting T batch s).check s (before s)).isOk) r with
+    | none => simp [hf] at hok
+    | some bits =>
+      simp only [hf] at hok
+      by_cases hb : bits 0 = 0
+      · simp [hb] at hok
+        obtain ⟨hreach, hcache⟩ := reaches_and_cacheAfter_of_check_ok (rankSetting T batch r) r (before r) hok
+        unfold rankCached Setting.cached
+        simp only [hh, not_true_eq_false, ite_false, hreach, ite_true]
+        exact hcache
+      · simp [hb] at hok
+        cases hc : (rankSetting T batch r).check r (before r) <;> simp [hc] at hok
+  · rw [ite_eq_left hh] at hok; cases hok
+
 section SettingAgreed
 
 variable {N M k : ℕ} [NeZero k] {α : Type}
@@ -312,6 +490,7 @@ Composes `AlltoallvPreflight.agreement_alltoallv_final` (`expand_for_max`, `MpiS
 `check_peer_regions` staged strictly inside `fill_exchange_counts = Ok ()`) with normalized
 workspace capacities so positive `sendCap`/`recvCap` are directly satisfiable. -/
 theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
+    (batch : Fin k → ℕ)
     (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = false)
     (sourceMatches destinationMatches : Fin k → Bool)
@@ -324,6 +503,7 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
+    ((∀ s, batch s = T.extra) → rankAgreed T batch calls before r = T.agreed calls before r) ∧
     ∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -331,33 +511,33 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          T.agreed calls before r = .error .collectiveDescriptorMismatch) ∧
+          rankAgreed T batch calls before r = .error .collectiveDescriptorMismatch) ∧
         (headersEqual (fun s => (calls s).header) →
           (∀ s, ∃ g, views_gate (sourceMatches s) (destinationMatches s)
               (sourceExtra s) (destinationExtra s) = ok g ∧
             (∀ e, g = .Err e →
               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                (.Err e) = some (T.check s (before s)) ∧
+                (.Err e) = some ((rankSetting T batch s).check s (before s)) ∧
               T.reaches s (before s) = false) ∧
             (g = .Ok () → T.reaches s (before s) = true ∧
               ∀ a : CommonCall, a.Valid →
-                a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                CommonMatches (N := N) a ((rankSetting T batch s).common s (before s)) →
                 ∃ hit, cache_hit a.cached a.key = ok hit ∧
                   (hit = true → ∃ w,
                     ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                     resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                      some (T.check s (before s)) ∧
-                    a.cached.map keyModel = cacheAfter (T.common s (before s))) ∧
+                      some ((rankSetting T batch s).check s (before s)) ∧
+                    a.cached.map keyModel = cacheAfter ((rankSetting T batch s).common s (before s))) ∧
                   (hit = false →
                     ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                     (∀ e, r1 = .Err e →
                       resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                        (.Err e) = some (T.check s (before s)) ∧
-                      a.cached.map keyModel = cacheAfter (T.common s (before s))) ∧
+                        (.Err e) = some ((rankSetting T batch s).check s (before s)) ∧
+                      a.cached.map keyModel = cacheAfter ((rankSetting T batch s).common s (before s))) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = false →
                       resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                        (.Err .PreparationFailed) = some (T.check s (before s)) ∧
-                      cacheAfter (T.common s (before s)) = none) ∧
+                        (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s)) ∧
+                      cacheAfter ((rankSetting T batch s).common s (before s)) = none) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = true →
                       ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                       ∃ r2,
@@ -365,8 +545,8 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
                           a.selfIndex sc sd rc rd = ok r2 ∧
                         (∀ e2, r2.1 = .Err e2 →
                           resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                            (.Err e2) = some (T.check s (before s)) ∧
-                          cacheAfter (T.common s (before s)) = none) ∧
+                            (.Err e2) = some ((rankSetting T batch s).check s (before s)) ∧
+                          cacheAfter ((rankSetting T batch s).common s (before s)) = none) ∧
                         (r2.1 = .Ok () →
                           ∃ r3,
                             check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -374,12 +554,12 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
                               a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                             (∀ e3, r3 = .Err e3 →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Err e3) = some (T.check s (before s)) ∧
-                              cacheAfter (T.common s (before s)) = none) ∧
+                                (.Err e3) = some ((rankSetting T batch s).check s (before s)) ∧
+                              cacheAfter ((rankSetting T batch s).common s (before s)) = none) ∧
                             (r3 = .Ok () →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Ok r') = some (T.check s (before s)) ∧
-                              some (keyModel a.key) = cacheAfter (T.common s (before s)))))))) ∧
+                                (.Ok r') = some ((rankSetting T batch s).check s (before s)) ∧
+                              some (keyModel a.key) = cacheAfter ((rankSetting T batch s).common s (before s)))))))) ∧
           ∀ (tailPairs : Std.Usize)
             (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
             (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -391,7 +571,7 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
               ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
             (∀ c < descriptorChunks (calls r).words.length, ∀ s,
               (chunkPaired c s).length = 128) →
-            (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+            (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
             (∀ s, (tailValues s).length = tailPairs.val) →
             (∀ s i, i < tailPairs.val →
               ((tailValues s).val[i]!).val =
@@ -424,21 +604,22 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
                         then tailWireReduced.val[0]! else 0#u64)
                       0#u64 true = ok o ∧
                   finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                      (T.check r (before r)) =
-                    T.agreed calls before r) := by
+                      ((rankSetting T batch r).check r (before r)) =
+                    rankAgreed T batch calls before r) := by
+  refine ⟨rankAgreed_uniform T batch calls before r, ?_⟩
   obtain ⟨headerSent, hhOk, hhCont⟩ :=
     agreement_alltoallv_final (γ := ℕ × ℕ) sem calls (fun s => (T.locals s).reserved) r
       header headerPaired hhLen hhEq hhPairLen
   refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
   obtain ⟨hpag, hmis, hmatch⟩ := hhCont headerReduced hhRed
   refine ⟨hpag, fun hne => ?_, fun heq => ⟨fun s => ?_, ?_⟩⟩
-  · unfold Setting.agreed
+  · unfold rankAgreed
     rw [hmode]
-    exact hmis hne (fun s => T.check s (before s))
-  · have hcheck : T.check s (before s) =
-        prepareViews (T.common s (before s)) (T.locals s).planSource (T.locals s).planDestination
+    exact hmis hne (fun s => (rankSetting T batch s).check s (before s))
+  · have hcheck : (rankSetting T batch s).check s (before s) =
+        prepareViews ((rankSetting T batch s).common s (before s)) (T.locals s).planSource (T.locals s).planDestination
           (T.locals s).views.1 (T.locals s).views.2 (T.locals s).extras.1 (T.locals s).extras.2 := by
-      simp [Setting.check, hinPlace]
+      simp [Setting.check, rankSetting, hinPlace]
     have hreach : T.reaches s (before s) =
         ((T.locals s).views.1 == (T.locals s).planSource &&
           (T.locals s).views.2 == (T.locals s).planDestination &&
@@ -449,7 +630,7 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
         (sourceExtra s) (destinationExtra s) (T.locals s).planSource (T.locals s).planDestination
         (T.locals s).views.1 (T.locals s).views.2 (hs s) (hd s)
     refine ⟨g, hg, fun e he => ⟨?_, ?_⟩, fun hok => ⟨?_, fun a hv hcom => ?_⟩⟩
-    · rw [hcheck, ← hse s, ← hde s]; exact hgerr e he (T.common s (before s))
+    · rw [hcheck, ← hse s, ← hde s]; exact hgerr e he ((rankSetting T batch s).common s (before s))
     · have hgval := views_gate_eq (sourceMatches s) (destinationMatches s) (sourceExtra s) (destinationExtra s)
       rw [hg] at hgval
       have hge := Result.ok_injective hgval
@@ -477,20 +658,21 @@ theorem setting_agreed_views_final (T : Setting N M k) (sem : MpiSemantics k)
         · simp [e1, e2] at hge
       · simp [e1] at hge
     · have ho := hgok hok a hv
-      rw [hcom, prepareViews_normalize, cacheAfter_normalize, hse s, hde s, ← hcheck] at ho
+      rw [hcom.common_eq, prepareViews_normalize, cacheAfter_normalize, hse s, hde s, ← hcheck] at ho
       exact prepare_common_staged ho
   · intro tailPairs chunkValues chunkPaired tailPrefix tailValues tailPaired
       htp hcLen hcEq hcPair hpref htvLen htvEq htvPair
-    have hrun := hmatch heq (fun s => T.check s (before s))
+    have hrun := hmatch heq (fun s => (rankSetting T batch s).check s (before s))
       tailPairs chunkValues chunkPaired tailPrefix tailValues tailPaired
       htp hcLen hcEq hcPair hpref htvLen htvEq htvPair
-    simpa only [Setting.agreed, hmode] using hrun
+    simpa only [rankAgreed, hmode] using hrun
 
 /-- **`TransposeExecution.Setting.agreed` (`AllToAllvTransposePlan::execute_in_place`).**
 Composes `AlltoallvPreflight.agreement_alltoallv_final` with `active_layout`, `in_place_gate`, and
 staged `prepare_common` (`cache_hit`, `ensure_workspace`, `exchange_requirements`,
 `fill_exchange_counts`, `check_peer_regions`) under normalized workspace capacities. -/
 theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
+    (batch : Fin k → ℕ)
     (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = true)
     (state : Fin k → ArrayControlKernel.LayoutState) (count : Fin k → Std.Usize)
@@ -502,6 +684,7 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
+    ((∀ s, batch s = T.extra) → rankAgreed T batch calls before r = T.agreed calls before r) ∧
     ∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -509,35 +692,35 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          T.agreed calls before r = .error .collectiveDescriptorMismatch) ∧
+          rankAgreed T batch calls before r = .error .collectiveDescriptorMismatch) ∧
         (headersEqual (fun s => (calls s).header) →
           (∀ s, ∃ act, ArrayControlKernel.active_layout (state s) (count s) = ok act ∧
-            (∀ e, act = .Err e → e = .Poisoned ∧ T.check s (before s) = .error .poisoned ∧
+            (∀ e, act = .Err e → e = .Poisoned ∧ (rankSetting T batch s).check s (before s) = .error .poisoned ∧
               T.reaches s (before s) = false) ∧
             (∀ i, act = .Ok i → ∃ g, in_place_gate (sourceMatches s) (T.locals s).registered = ok g ∧
               (∀ e, g = .Err e →
                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                  (.Err e) = some (T.check s (before s)) ∧
+                  (.Err e) = some ((rankSetting T batch s).check s (before s)) ∧
                 T.reaches s (before s) = false) ∧
               (g = .Ok () → (T.locals s).registered = true ∧ T.reaches s (before s) = true ∧
                 ∀ a : CommonCall, a.Valid →
-                  a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                  CommonMatches (N := N) a ((rankSetting T batch s).common s (before s)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                       resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                        some (T.check s (before s)) ∧
-                      a.cached.map keyModel = cacheAfter (T.common s (before s))) ∧
+                        some ((rankSetting T batch s).check s (before s)) ∧
+                      a.cached.map keyModel = cacheAfter ((rankSetting T batch s).common s (before s))) ∧
                     (hit = false →
                       ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                       (∀ e, r1 = .Err e →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err e) = some (T.check s (before s)) ∧
-                        a.cached.map keyModel = cacheAfter (T.common s (before s))) ∧
+                          (.Err e) = some ((rankSetting T batch s).check s (before s)) ∧
+                        a.cached.map keyModel = cacheAfter ((rankSetting T batch s).common s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = false →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err .PreparationFailed) = some (T.check s (before s)) ∧
-                        cacheAfter (T.common s (before s)) = none) ∧
+                          (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s)) ∧
+                        cacheAfter ((rankSetting T batch s).common s (before s)) = none) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true →
                         ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                         ∃ r2,
@@ -545,8 +728,8 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
                             a.selfIndex sc sd rc rd = ok r2 ∧
                           (∀ e2, r2.1 = .Err e2 →
                             resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                              (.Err e2) = some (T.check s (before s)) ∧
-                            cacheAfter (T.common s (before s)) = none) ∧
+                              (.Err e2) = some ((rankSetting T batch s).check s (before s)) ∧
+                            cacheAfter ((rankSetting T batch s).common s (before s)) = none) ∧
                           (r2.1 = .Ok () →
                             ∃ r3,
                               check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -554,12 +737,12 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
                                 a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                               (∀ e3, r3 = .Err e3 →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Err e3) = some (T.check s (before s)) ∧
-                                cacheAfter (T.common s (before s)) = none) ∧
+                                  (.Err e3) = some ((rankSetting T batch s).check s (before s)) ∧
+                                cacheAfter ((rankSetting T batch s).common s (before s)) = none) ∧
                               (r3 = .Ok () →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Ok r') = some (T.check s (before s)) ∧
-                                some (keyModel a.key) = cacheAfter (T.common s (before s))))))))) ∧
+                                  (.Ok r') = some ((rankSetting T batch s).check s (before s)) ∧
+                                some (keyModel a.key) = cacheAfter ((rankSetting T batch s).common s (before s))))))))) ∧
           ∀ (tailPairs : Std.Usize)
             (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
             (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -571,7 +754,7 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
               ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
             (∀ c < descriptorChunks (calls r).words.length, ∀ s,
               (chunkPaired c s).length = 128) →
-            (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+            (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
             (∀ s, (tailValues s).length = tailPairs.val) →
             (∀ s i, i < tailPairs.val →
               ((tailValues s).val[i]!).val =
@@ -604,21 +787,22 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
                         then tailWireReduced.val[0]! else 0#u64)
                       0#u64 true = ok o ∧
                   finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                      (T.check r (before r)) =
-                    T.agreed calls before r) := by
+                      ((rankSetting T batch r).check r (before r)) =
+                    rankAgreed T batch calls before r) := by
+  refine ⟨rankAgreed_uniform T batch calls before r, ?_⟩
   obtain ⟨headerSent, hhOk, hhCont⟩ :=
     agreement_alltoallv_final (γ := ℕ × ℕ) sem calls (fun s => (T.locals s).reserved) r
       header headerPaired hhLen hhEq hhPairLen
   refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
   obtain ⟨hpag, hmis, hmatch⟩ := hhCont headerReduced hhRed
   refine ⟨hpag, fun hne => ?_, fun heq => ⟨fun s => ?_, ?_⟩⟩
-  · unfold Setting.agreed
+  · unfold rankAgreed
     rw [hmode]
-    exact hmis hne (fun s => T.check s (before s))
-  · have hcheck : T.check s (before s) =
-        prepareInPlace (T.common s (before s)) (T.locals s).planSource (layoutActive (state s))
+    exact hmis hne (fun s => (rankSetting T batch s).check s (before s))
+  · have hcheck : (rankSetting T batch s).check s (before s) =
+        prepareInPlace ((rankSetting T batch s).common s (before s)) (T.locals s).planSource (layoutActive (state s))
           (T.locals s).registered := by
-      simp [Setting.check, hinPlace, hact s]
+      simp [Setting.check, rankSetting, hinPlace, hact s]
     have hreach : T.reaches s (before s) =
         (layoutActive (state s) == some (T.locals s).planSource && (T.locals s).registered) := by
       simp [Setting.reaches, hinPlace, hact s]
@@ -635,7 +819,7 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
         cases hs' : state s with
         | Poisoned => rfl
         | Valid j => simp [hs', hstate s j hs'] at heq'
-      refine ⟨heP, by rw [hcheck]; exact hprep (T.common s (before s)), ?_⟩
+      refine ⟨heP, by rw [hcheck]; exact hprep ((rankSetting T batch s).common s (before s)), ?_⟩
       rw [hreach, hstP]; rfl
     · obtain ⟨g, hg, hgerr, hgok⟩ := haok i hi
       have hstV : state s = .Valid i := by
@@ -648,7 +832,7 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
         | Valid j =>
           simp only [hs', hstate s j hs', ↓reduceIte, core.result.Result.Ok.injEq] at heq'
           subst heq'; rfl
-      refine ⟨g, hg, fun e he => ⟨by rw [hcheck]; exact hgerr e he (T.common s (before s)), ?_⟩,
+      refine ⟨g, hg, fun e he => ⟨by rw [hcheck]; exact hgerr e he ((rankSetting T batch s).common s (before s)), ?_⟩,
         fun hok => ⟨(hgok hok).1, ?_, fun a hv hcom => ?_⟩⟩
       · have hgv := in_place_gate_eq (sourceMatches s) (T.locals s).registered
         rw [hg] at hgv
@@ -667,14 +851,14 @@ theorem setting_agreed_in_place_final (T : Setting N M k) (sem : MpiSemantics k)
         · cases hreg : (T.locals s).registered <;> simp [layoutActive, e1, hreg] at hge ⊢
         · simp [layoutActive, e1] at hge
       · have ho := (hgok hok).2 a hv
-        rw [hcom, prepareInPlace_normalize, cacheAfter_normalize, ← hcheck] at ho
+        rw [hcom.common_eq, prepareInPlace_normalize, cacheAfter_normalize, ← hcheck] at ho
         exact prepare_common_staged ho
   · intro tailPairs chunkValues chunkPaired tailPrefix tailValues tailPaired
       htp hcLen hcEq hcPair hpref htvLen htvEq htvPair
-    have hrun := hmatch heq (fun s => T.check s (before s))
+    have hrun := hmatch heq (fun s => (rankSetting T batch s).check s (before s))
       tailPairs chunkValues chunkPaired tailPrefix tailValues tailPaired
       htp hcLen hcEq hcPair hpref htvLen htvEq htvPair
-    simpa only [Setting.agreed, hmode] using hrun
+    simpa only [rankAgreed, hmode] using hrun
 
 end SettingAgreed
 
@@ -691,12 +875,6 @@ private lemma run_fst_eq_map_agreed (T : Setting N M k) (calls : Fin k → ExecC
   | error e => rw [T.run_error calls before r h]; rfl
   | ok v => rw [T.run_ok calls before r h]; rfl
 
-private lemma run_cache_eq_cached (T : Setting N M k) (calls : Fin k → ExecCall)
-    (before : Fin k → RankState α) (r : Fin k) :
-    (T.run calls before r).2.cache = T.cached calls before r := by
-  cases h : T.agreed calls before r with
-  | error e => rw [T.run_error calls before r h]
-  | ok v => rw [T.run_ok calls before r h]
 
 /-- **`TransposeExecution.Setting.run` (`result`, `AllToAllvTransposePlan::execute_views`).**
 Refines `(T.run calls before r).1` through the full preflight agreement (`views_gate`, staged
@@ -704,6 +882,7 @@ Refines `(T.run calls before r).1` through the full preflight agreement (`views_
 `check_peer_regions`, `expand_for_max`, `MpiSemantics.allreduceMax`, `paired_max_agrees`,
 `preflight_outcome`). -/
 theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k)
+    (batch : Fin k → ℕ)
     (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = false)
     (sourceMatches destinationMatches : Fin k → Bool)
@@ -716,6 +895,8 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
+    ((∀ s, batch s = T.extra) → (rankAgreed T batch calls before r).map (fun _ => ()) =
+      (T.run calls before r).1) ∧
     ∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -723,29 +904,29 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          (T.run calls before r).1 = .error .collectiveDescriptorMismatch) ∧
+          ((rankAgreed T batch calls before r).map (fun _ => ())) = .error .collectiveDescriptorMismatch) ∧
         (headersEqual (fun s => (calls s).header) →
           (∀ s, ∃ g, views_gate (sourceMatches s) (destinationMatches s)
               (sourceExtra s) (destinationExtra s) = ok g ∧
             (∀ e, g = .Err e →
               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                (.Err e) = some (T.check s (before s))) ∧
+                (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
             (g = .Ok () →
               ∀ a : CommonCall, a.Valid →
-                a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                CommonMatches (N := N) a ((rankSetting T batch s).common s (before s)) →
                 ∃ hit, cache_hit a.cached a.key = ok hit ∧
                   (hit = true → ∃ w,
                     ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                     resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                      some (T.check s (before s))) ∧
+                      some ((rankSetting T batch s).check s (before s))) ∧
                   (hit = false →
                     ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                     (∀ e, r1 = .Err e →
                       resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                        (.Err e) = some (T.check s (before s))) ∧
+                        (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = false →
                       resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                        (.Err .PreparationFailed) = some (T.check s (before s))) ∧
+                        (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s))) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = true →
                       ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                       ∃ r2,
@@ -753,7 +934,7 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
                           a.selfIndex sc sd rc rd = ok r2 ∧
                         (∀ e2, r2.1 = .Err e2 →
                           resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                            (.Err e2) = some (T.check s (before s))) ∧
+                            (.Err e2) = some ((rankSetting T batch s).check s (before s))) ∧
                         (r2.1 = .Ok () →
                           ∃ r3,
                             check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -761,10 +942,10 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
                               a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                             (∀ e3, r3 = .Err e3 →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Err e3) = some (T.check s (before s))) ∧
+                                (.Err e3) = some ((rankSetting T batch s).check s (before s))) ∧
                             (r3 = .Ok () →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Ok r') = some (T.check s (before s)))))))) ∧
+                                (.Ok r') = some ((rankSetting T batch s).check s (before s)))))))) ∧
           ∀ (tailPairs : Std.Usize)
             (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
             (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -776,7 +957,7 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
               ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
             (∀ c < descriptorChunks (calls r).words.length, ∀ s,
               (chunkPaired c s).length = 128) →
-            (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+            (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
             (∀ s, (tailValues s).length = tailPairs.val) →
             (∀ s i, i < tailPairs.val →
               ((tailValues s).val[i]!).val =
@@ -809,14 +990,15 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
                         then tailWireReduced.val[0]! else 0#u64)
                       0#u64 true = ok o ∧
                   (finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                      (T.check r (before r))).map (fun _ => ()) =
-                    (T.run calls before r).1) := by
+                      ((rankSetting T batch r).check r (before r))).map (fun _ => ()) =
+                    ((rankAgreed T batch calls before r).map (fun _ => ()))) := by
+  refine ⟨fun h => by rw [rankAgreed_uniform T batch calls before r h, run_fst_eq_map_agreed], ?_⟩
   obtain ⟨headerSent, hhOk, hhCont⟩ :=
-    setting_agreed_views_final T sem calls before r hmode hinPlace sourceMatches destinationMatches
-      sourceExtra destinationExtra hs hd hse hde header headerPaired hhLen hhEq hhPairLen
+    (setting_agreed_views_final T sem batch calls before r hmode hinPlace sourceMatches destinationMatches
+      sourceExtra destinationExtra hs hd hse hde header headerPaired hhLen hhEq hhPairLen).2
   refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
   obtain ⟨hpag, hmis, hmatch⟩ := hhCont headerReduced hhRed
-  refine ⟨hpag, fun hne => by rw [run_fst_eq_map_agreed, hmis hne]; rfl, fun heq => ?_⟩
+  refine ⟨hpag, fun hne => by rw [hmis hne]; rfl, fun heq => ?_⟩
   obtain ⟨hloc, htail⟩ := hmatch heq
   refine ⟨fun s => ?_, fun tailPairs chunkValues chunkPaired tailPrefix tailValues tailPaired
       htp hcLen hcEq hcPair hpref htvLen htvEq htvPair => ?_⟩
@@ -838,12 +1020,13 @@ theorem setting_run_views_result_final (T : Setting N M k) (sem : MpiSemantics k
     refine ⟨cs, ts, hcs, hts, fun cr tws twr tr hcr htwsL htws0 htwsI htwr htrL htrI => ?_⟩
     obtain ⟨cok, tok, o, hcok, htok, hout, hfin⟩ :=
       hrest cr tws twr tr hcr htwsL htws0 htwsI htwr htrL htrI
-    exact ⟨cok, tok, o, hcok, htok, hout, by rw [hfin, run_fst_eq_map_agreed]⟩
+    exact ⟨cok, tok, o, hcok, htok, hout, by rw [hfin]⟩
 
 /-- **`TransposeExecution.Setting.run` (`result`, `AllToAllvTransposePlan::execute_in_place`).**
 Refines `(T.run calls before r).1` through `active_layout`, `in_place_gate`, staged
 `prepare_common`, and the fused Alltoallv preflight agreement. -/
 theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantics k)
+    (batch : Fin k → ℕ)
     (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = true)
     (state : Fin k → ArrayControlKernel.LayoutState) (count : Fin k → Std.Usize)
@@ -855,6 +1038,8 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
+    ((∀ s, batch s = T.extra) → (rankAgreed T batch calls before r).map (fun _ => ()) =
+      (T.run calls before r).1) ∧
     ∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -862,30 +1047,30 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          (T.run calls before r).1 = .error .collectiveDescriptorMismatch) ∧
+          ((rankAgreed T batch calls before r).map (fun _ => ())) = .error .collectiveDescriptorMismatch) ∧
         (headersEqual (fun s => (calls s).header) →
           (∀ s, ∃ act, ArrayControlKernel.active_layout (state s) (count s) = ok act ∧
-            (∀ e, act = .Err e → e = .Poisoned ∧ T.check s (before s) = .error .poisoned) ∧
+            (∀ e, act = .Err e → e = .Poisoned ∧ (rankSetting T batch s).check s (before s) = .error .poisoned) ∧
             (∀ i, act = .Ok i → ∃ g, in_place_gate (sourceMatches s) (T.locals s).registered = ok g ∧
               (∀ e, g = .Err e →
                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                  (.Err e) = some (T.check s (before s))) ∧
+                  (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
               (g = .Ok () → (T.locals s).registered = true ∧
                 ∀ a : CommonCall, a.Valid →
-                  a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                  CommonMatches (N := N) a ((rankSetting T batch s).common s (before s)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                       resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                        some (T.check s (before s))) ∧
+                        some ((rankSetting T batch s).check s (before s))) ∧
                     (hit = false →
                       ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                       (∀ e, r1 = .Err e →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err e) = some (T.check s (before s))) ∧
+                          (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = false →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err .PreparationFailed) = some (T.check s (before s))) ∧
+                          (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true →
                         ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                         ∃ r2,
@@ -893,7 +1078,7 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
                             a.selfIndex sc sd rc rd = ok r2 ∧
                           (∀ e2, r2.1 = .Err e2 →
                             resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                              (.Err e2) = some (T.check s (before s))) ∧
+                              (.Err e2) = some ((rankSetting T batch s).check s (before s))) ∧
                           (r2.1 = .Ok () →
                             ∃ r3,
                               check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -901,10 +1086,10 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
                                 a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                               (∀ e3, r3 = .Err e3 →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Err e3) = some (T.check s (before s))) ∧
+                                  (.Err e3) = some ((rankSetting T batch s).check s (before s))) ∧
                               (r3 = .Ok () →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Ok r') = some (T.check s (before s))))))))) ∧
+                                  (.Ok r') = some ((rankSetting T batch s).check s (before s))))))))) ∧
           ∀ (tailPairs : Std.Usize)
             (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
             (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -916,7 +1101,7 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
               ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
             (∀ c < descriptorChunks (calls r).words.length, ∀ s,
               (chunkPaired c s).length = 128) →
-            (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+            (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
             (∀ s, (tailValues s).length = tailPairs.val) →
             (∀ s i, i < tailPairs.val →
               ((tailValues s).val[i]!).val =
@@ -949,14 +1134,15 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
                         then tailWireReduced.val[0]! else 0#u64)
                       0#u64 true = ok o ∧
                   (finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                      (T.check r (before r))).map (fun _ => ()) =
-                    (T.run calls before r).1) := by
+                      ((rankSetting T batch r).check r (before r))).map (fun _ => ()) =
+                    ((rankAgreed T batch calls before r).map (fun _ => ()))) := by
+  refine ⟨fun h => by rw [rankAgreed_uniform T batch calls before r h, run_fst_eq_map_agreed], ?_⟩
   obtain ⟨headerSent, hhOk, hhCont⟩ :=
-    setting_agreed_in_place_final T sem calls before r hmode hinPlace state count sourceMatches
-      hact hstate hs header headerPaired hhLen hhEq hhPairLen
+    (setting_agreed_in_place_final T sem batch calls before r hmode hinPlace state count sourceMatches
+      hact hstate hs header headerPaired hhLen hhEq hhPairLen).2
   refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
   obtain ⟨hpag, hmis, hmatch⟩ := hhCont headerReduced hhRed
-  refine ⟨hpag, fun hne => by rw [run_fst_eq_map_agreed, hmis hne]; rfl, fun heq => ?_⟩
+  refine ⟨hpag, fun hne => by rw [hmis hne]; rfl, fun heq => ?_⟩
   obtain ⟨hloc, htail⟩ := hmatch heq
   refine ⟨fun s => ?_, fun tailPairs chunkValues chunkPaired tailPrefix tailValues tailPaired
       htp hcLen hcEq hcPair hpref htvLen htvEq htvPair => ?_⟩
@@ -980,7 +1166,7 @@ theorem setting_run_in_place_result_final (T : Setting N M k) (sem : MpiSemantic
     refine ⟨cs, ts, hcs, hts, fun cr tws twr tr hcr htwsL htws0 htwsI htwr htrL htrI => ?_⟩
     obtain ⟨cok, tok, o, hcok, htok, hout, hfin⟩ :=
       hrest cr tws twr tr hcr htwsL htws0 htwsI htwr htrL htrI
-    exact ⟨cok, tok, o, hcok, htok, hout, by rw [hfin, run_fst_eq_map_agreed]⟩
+    exact ⟨cok, tok, o, hcok, htok, hout, by rw [hfin]⟩
 
 /-- **`TransposeExecution.Setting.run` (`cache`, `AllToAllvTransposePlan::execute_views`).**
 Refines `(T.run calls before r).2.cache` across header mismatch (untouched), layout-gate failure
@@ -988,6 +1174,7 @@ Refines `(T.run calls before r).2.cache` across header mismatch (untouched), lay
 `fill_exchange_counts` / `check_peer_regions`), proves `CacheOk` preservation, and proves that
 every accepted call (including `T.extra = 0`) caches `some (T.extra, srcLen, dstLen)`. -/
 theorem setting_run_views_cache_final (T : Setting N M k) (sem : MpiSemantics k)
+    (batch : Fin k → ℕ)
     (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = false)
     (sourceMatches destinationMatches : Fin k → Bool)
@@ -1000,11 +1187,12 @@ theorem setting_run_views_cache_final (T : Setting N M k) (sem : MpiSemantics k)
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
-    (T.CacheOk r (before r).cache → T.CacheOk r (T.run calls before r).2.cache) ∧
-    ((T.run calls before r).1 = .ok () →
-      (T.run calls before r).2.cache =
-        some (T.extra, (T.source.layout (T.coords r)).localLen * T.extra,
-          (T.destination.layout (T.coords r)).localLen * T.extra)) ∧
+    (batch r = T.extra → rankCached T batch calls before r = (T.run calls before r).2.cache) ∧
+    (T.CacheOk r (before r).cache → T.CacheOk r (rankCached T batch calls before r)) ∧
+    ((rankAgreed T batch calls before r).map (fun _ => ()) = .ok () →
+      rankCached T batch calls before r =
+        some (batch r, (T.source.layout (T.coords r)).localLen * batch r,
+          (T.destination.layout (T.coords r)).localLen * batch r)) ∧
     ∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -1012,56 +1200,55 @@ theorem setting_run_views_cache_final (T : Setting N M k) (sem : MpiSemantics k)
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          (T.run calls before r).2.cache = (before r).cache) ∧
+          rankCached T batch calls before r = (before r).cache) ∧
         (headersEqual (fun s => (calls s).header) →
           ∃ g, views_gate (sourceMatches r) (destinationMatches r)
               (sourceExtra r) (destinationExtra r) = ok g ∧
-            (∀ e, g = .Err e → (T.run calls before r).2.cache = (before r).cache) ∧
+            (∀ e, g = .Err e → rankCached T batch calls before r = (before r).cache) ∧
             (g = .Ok () →
               ∀ a : CommonCall, a.Valid →
-                a.common = normalizeCommonWorkspace (T.common r (before r)) →
+                CommonMatches (N := N) a ((rankSetting T batch r).common r (before r)) →
                 ∃ hit, cache_hit a.cached a.key = ok hit ∧
                   (hit = true → ∃ w,
                     ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
-                    a.cached.map keyModel = (T.run calls before r).2.cache) ∧
+                    a.cached.map keyModel = rankCached T batch calls before r) ∧
                   (hit = false →
                     ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-                    (∀ e, r1 = .Err e → a.cached.map keyModel = (T.run calls before r).2.cache) ∧
+                    (∀ e, r1 = .Err e → a.cached.map keyModel = rankCached T batch calls before r) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = false →
-                      (T.run calls before r).2.cache = none) ∧
+                      rankCached T batch calls before r = none) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = true →
                       ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                       ∃ r2,
                         fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                           a.selfIndex sc sd rc rd = ok r2 ∧
-                        (∀ e2, r2.1 = .Err e2 → (T.run calls before r).2.cache = none) ∧
+                        (∀ e2, r2.1 = .Err e2 → rankCached T batch calls before r = none) ∧
                         (r2.1 = .Ok () →
                           ∃ r3,
                             check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
                               a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
                               a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                            (∀ e3, r3 = .Err e3 → (T.run calls before r).2.cache = none) ∧
+                            (∀ e3, r3 = .Err e3 → rankCached T batch calls before r = none) ∧
                             (r3 = .Ok () →
-                              some (keyModel a.key) = (T.run calls before r).2.cache)))))) := by
-  refine ⟨fun hok => by rw [run_cache_eq_cached]; exact T.cached_ok calls before r hok,
-    fun hok => ?_, ?_⟩
-  · rw [run_cache_eq_cached]
-    cases hag : T.agreed calls before r with
-    | error e => rw [T.run_error calls before r hag] at hok; cases hok
-    | ok v => exact setting_cached_of_agreed_ok T calls before r hmode hag
+                              some (keyModel a.key) = rankCached T batch calls before r)))))) := by
+  refine ⟨rankCached_uniform T batch calls before r,
+    fun hok => (rankSetting T batch r).cached_ok calls before r hok, fun hok => ?_, ?_⟩
+  · cases hag : rankAgreed T batch calls before r with
+    | error e => rw [hag] at hok; cases hok
+    | ok v => exact rankCached_of_agreed_ok T batch calls before r hmode hag
   · obtain ⟨headerSent, hhOk, hhCont⟩ :=
-      setting_agreed_views_final T sem calls before r hmode hinPlace sourceMatches destinationMatches
-        sourceExtra destinationExtra hs hd hse hde header headerPaired hhLen hhEq hhPairLen
+      (setting_agreed_views_final T sem batch calls before r hmode hinPlace sourceMatches destinationMatches
+        sourceExtra destinationExtra hs hd hse hde header headerPaired hhLen hhEq hhPairLen).2
     refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
     obtain ⟨hpag, -, hmatch⟩ := hhCont headerReduced hhRed
     refine ⟨hpag, fun hne => ?_, fun heq => ?_⟩
-    · rw [run_cache_eq_cached]; unfold Setting.cached; simp [hne]
+    · unfold rankCached Setting.cached; simp [hne]
     · obtain ⟨g, hg, hgerr, hgok⟩ := (hmatch heq).1 r
       refine ⟨g, hg, fun e he => ?_, fun hok a hv hcom => ?_⟩
-      · rw [run_cache_eq_cached]; unfold Setting.cached
+      · unfold rankCached Setting.cached
         simp [heq, (hgerr e he).2]
-      · have hrunC : (T.run calls before r).2.cache = cacheAfter (T.common r (before r)) := by
-          rw [run_cache_eq_cached]; unfold Setting.cached; simp [heq, (hgok hok).1]
+      · have hrunC : rankCached T batch calls before r = cacheAfter ((rankSetting T batch r).common r (before r)) := by
+          unfold rankCached Setting.cached; simp [heq, (hgok hok).1]
         rw [hrunC]
         obtain ⟨hit, hhit, htrue, hfalse⟩ := (hgok hok).2 a hv hcom
         refine ⟨hit, hhit, fun ht => by obtain ⟨w, hw, _, hc⟩ := htrue ht; exact ⟨w, hw, hc⟩,
@@ -1079,6 +1266,7 @@ Refines `(T.run calls before r).2.cache` across header mismatch, `active_layout`
 and staged `prepare_common`, proves `CacheOk` preservation, and proves that every accepted call
 (including `T.extra = 0`) caches `some (T.extra, srcLen, dstLen)`. -/
 theorem setting_run_in_place_cache_final (T : Setting N M k) (sem : MpiSemantics k)
+    (batch : Fin k → ℕ)
     (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = true)
     (state : Fin k → ArrayControlKernel.LayoutState) (count : Fin k → Std.Usize)
@@ -1090,11 +1278,12 @@ theorem setting_run_in_place_cache_final (T : Setting N M k) (sem : MpiSemantics
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
-    (T.CacheOk r (before r).cache → T.CacheOk r (T.run calls before r).2.cache) ∧
-    ((T.run calls before r).1 = .ok () →
-      (T.run calls before r).2.cache =
-        some (T.extra, (T.source.layout (T.coords r)).localLen * T.extra,
-          (T.destination.layout (T.coords r)).localLen * T.extra)) ∧
+    (batch r = T.extra → rankCached T batch calls before r = (T.run calls before r).2.cache) ∧
+    (T.CacheOk r (before r).cache → T.CacheOk r (rankCached T batch calls before r)) ∧
+    ((rankAgreed T batch calls before r).map (fun _ => ()) = .ok () →
+      rankCached T batch calls before r =
+        some (batch r, (T.source.layout (T.coords r)).localLen * batch r,
+          (T.destination.layout (T.coords r)).localLen * batch r)) ∧
     ∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -1102,59 +1291,58 @@ theorem setting_run_in_place_cache_final (T : Setting N M k) (sem : MpiSemantics
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          (T.run calls before r).2.cache = (before r).cache) ∧
+          rankCached T batch calls before r = (before r).cache) ∧
         (headersEqual (fun s => (calls s).header) →
           ∃ act, ArrayControlKernel.active_layout (state r) (count r) = ok act ∧
-            (∀ e, act = .Err e → e = .Poisoned ∧ (T.run calls before r).2.cache = (before r).cache) ∧
+            (∀ e, act = .Err e → e = .Poisoned ∧ rankCached T batch calls before r = (before r).cache) ∧
             (∀ i, act = .Ok i → ∃ g, in_place_gate (sourceMatches r) (T.locals r).registered = ok g ∧
-              (∀ e, g = .Err e → (T.run calls before r).2.cache = (before r).cache) ∧
+              (∀ e, g = .Err e → rankCached T batch calls before r = (before r).cache) ∧
               (g = .Ok () → (T.locals r).registered = true ∧
                 ∀ a : CommonCall, a.Valid →
-                  a.common = normalizeCommonWorkspace (T.common r (before r)) →
+                  CommonMatches (N := N) a ((rankSetting T batch r).common r (before r)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
-                      a.cached.map keyModel = (T.run calls before r).2.cache) ∧
+                      a.cached.map keyModel = rankCached T batch calls before r) ∧
                     (hit = false →
                       ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
-                      (∀ e, r1 = .Err e → a.cached.map keyModel = (T.run calls before r).2.cache) ∧
+                      (∀ e, r1 = .Err e → a.cached.map keyModel = rankCached T batch calls before r) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = false →
-                        (T.run calls before r).2.cache = none) ∧
+                        rankCached T batch calls before r = none) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true →
                         ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                         ∃ r2,
                           fill_exchange_counts a.segs a.key a.extent a.chk a.cmax r'.send_len r'.receive_len
                             a.selfIndex sc sd rc rd = ok r2 ∧
-                          (∀ e2, r2.1 = .Err e2 → (T.run calls before r).2.cache = none) ∧
+                          (∀ e2, r2.1 = .Err e2 → rankCached T batch calls before r = none) ∧
                           (r2.1 = .Ok () →
                             ∃ r3,
                               check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
                                 a.sourceLocalLen a.key.source_len a.destinationRanges a.destinationShape
                                 a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
-                              (∀ e3, r3 = .Err e3 → (T.run calls before r).2.cache = none) ∧
+                              (∀ e3, r3 = .Err e3 → rankCached T batch calls before r = none) ∧
                               (r3 = .Ok () →
-                                some (keyModel a.key) = (T.run calls before r).2.cache))))))) := by
-  refine ⟨fun hok => by rw [run_cache_eq_cached]; exact T.cached_ok calls before r hok,
-    fun hok => ?_, ?_⟩
-  · rw [run_cache_eq_cached]
-    cases hag : T.agreed calls before r with
-    | error e => rw [T.run_error calls before r hag] at hok; cases hok
-    | ok v => exact setting_cached_of_agreed_ok T calls before r hmode hag
+                                some (keyModel a.key) = rankCached T batch calls before r))))))) := by
+  refine ⟨rankCached_uniform T batch calls before r,
+    fun hok => (rankSetting T batch r).cached_ok calls before r hok, fun hok => ?_, ?_⟩
+  · cases hag : rankAgreed T batch calls before r with
+    | error e => rw [hag] at hok; cases hok
+    | ok v => exact rankCached_of_agreed_ok T batch calls before r hmode hag
   · obtain ⟨headerSent, hhOk, hhCont⟩ :=
-      setting_agreed_in_place_final T sem calls before r hmode hinPlace state count sourceMatches
-        hact hstate hs header headerPaired hhLen hhEq hhPairLen
+      (setting_agreed_in_place_final T sem batch calls before r hmode hinPlace state count sourceMatches
+        hact hstate hs header headerPaired hhLen hhEq hhPairLen).2
     refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
     obtain ⟨hpag, -, hmatch⟩ := hhCont headerReduced hhRed
     refine ⟨hpag, fun hne => ?_, fun heq => ?_⟩
-    · rw [run_cache_eq_cached]; unfold Setting.cached; simp [hne]
+    · unfold rankCached Setting.cached; simp [hne]
     · obtain ⟨act, hactEq, haerr, haok⟩ := (hmatch heq).1 r
       refine ⟨act, hactEq, fun e he => ⟨(haerr e he).1, ?_⟩, fun i hi => ?_⟩
-      · rw [run_cache_eq_cached]; unfold Setting.cached; simp [heq, (haerr e he).2.2]
+      · unfold rankCached Setting.cached; simp [heq, (haerr e he).2.2]
       · obtain ⟨g, hg, hgerr, hgok⟩ := haok i hi
         refine ⟨g, hg, fun e he => ?_, fun hok => ⟨(hgok hok).1, fun a hv hcom => ?_⟩⟩
-        · rw [run_cache_eq_cached]; unfold Setting.cached; simp [heq, (hgerr e he).2]
-        · have hrunC : (T.run calls before r).2.cache = cacheAfter (T.common r (before r)) := by
-            rw [run_cache_eq_cached]; unfold Setting.cached; simp [heq, (hgok hok).2.1]
+        · unfold rankCached Setting.cached; simp [heq, (hgerr e he).2]
+        · have hrunC : rankCached T batch calls before r = cacheAfter ((rankSetting T batch r).common r (before r)) := by
+            unfold rankCached Setting.cached; simp [heq, (hgok hok).2.1]
           rw [hrunC]
           obtain ⟨hit, hhit, htrue, hfalse⟩ := (hgok hok).2.2 a hv hcom
           refine ⟨hit, hhit, fun ht => by obtain ⟨w, hw, _, hc⟩ := htrue ht; exact ⟨w, hw, hc⟩,
@@ -1201,6 +1389,156 @@ private lemma send_coord_transport {n M : ℕ} {α : Type} (PS PD : Pencil (n + 
   subst this
   exact ⟨rfl, rfl⟩
 
+/-- Finite storage threaded through the serial pack loop on each rank of one Cartesian fibre.
+`steps s 0` is the initialized workspace, not a packed buffer. -/
+structure FibrePacking (T : Setting (n + 1) M k) (r : Fin k)
+    (w : Equiv.Perm (Fin (n + 1))) (before : Fin k → RankState α)
+    (extra : Std.Usize) (peers : Fin (T.source.parts T.axis) → Fin (T.source.parts T.axis) → PeerSegment)
+    (inst : core.marker.Copy α) where
+  source : Fin (T.source.parts T.axis) → List α
+  steps : Fin (T.source.parts T.axis) → Fin (T.source.parts T.axis + 1) → List α
+  localLen : Fin (T.source.parts T.axis) → Std.Usize
+  localLen_eq : ∀ s, (localLen s).val = (T.source.layout (subCoord T.source T.axis (T.coords r) s)).localLen
+  sourceFit : ∀ s, (localLen s).val * extra.val ≤ Usize.max
+  sourceLen : ∀ s, (localLen s).val * extra.val ≤ (source s).length
+  sourceVal : ∀ s i, i < (localLen s).val * extra.val →
+    (source s)[i]? = some (T.input (before (subRank T r s)).data i)
+  sendFit : ∀ s, sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s)
+    extra.val ≤ Usize.max
+  sendLen : ∀ s, PencilSpec.Algorithm.Array.TransposeDistributed.sendLen T.source T.destination T.axis
+    (subCoord T.source T.axis (T.coords r) s) extra.val ≤ (steps s 0).length
+  capacity : ∀ s p, (steps s p).length = (steps s 0).length
+  workspace : ∀ s, (steps s 0).length = (T.locals (subRank T r s)).workspace.sendLen
+  initial : ∀ s i, i < (steps s 0).length →
+    (steps s 0)[i]? = some ((before (subRank T r s)).data.send i)
+  coordinate : ∀ s p, (peers s p).coordinate.val = p.val
+  step : ∀ s p,
+    let c := subCoord T.source T.axis (T.coords r) s
+    let skip := if T.inPlace then none else some (peers s s).coordinate
+    (peer_transfer_slice (peers s p) true skip none extra = ok (.Ok none) →
+      steps s p.succ = steps s p.castSucc) ∧
+    (∀ sl, peer_transfer_slice (peers s p) true skip none extra = ok (.Ok (some sl)) →
+      ∃ inp : PackPeerInputs n, inp.Valid T.source T.destination T.axis w c p ∧
+        (∀ x, x < sl.segment_start.val ∨ sl.segment_end.val ≤ x →
+          (steps s p.succ)[x]? = (steps s p.castSucc)[x]?) ∧
+        ∀ (batch : Std.Usize), batch.val < extra.val →
+          ∀ b, batch_block_bounds batch 0#usize (localLen s) batch sl.segment_start sl.spatial_len = ok (.Ok b) →
+            ∀ (src dst : Slice α), src.length = (T.source.layout c).localLen → dst.length = sl.spatial_len.val →
+              (∀ i < src.length, src.val[i]? = (source s)[b.src_start.val + i]?) →
+              (∀ i < dst.length, dst.val[i]? = (steps s p.castSucc)[b.dst_start.val + i]?) →
+              ∀ c1 c2 out,
+                copy_region inst inp.extent inp.outer_len false inp.start inp.rs inp.stride inp.sc
+                  true 0#usize 1#usize inp.stride inp.dc src dst = ok (.Ok (), c1, c2, out) →
+                ∀ i < sl.spatial_len.val, (steps s p.succ)[b.dst_start.val + i]? = out.val[i]?)
+
+private theorem fibre_pack (T : Setting (n + 1) M k) (r : Fin k)
+    (w : Equiv.Perm (Fin (n + 1))) (before : Fin k → RankState α)
+    (extra : Std.Usize) (peers : Fin (T.source.parts T.axis) → Fin (T.source.parts T.axis) → PeerSegment)
+    (pack : FibrePacking T r w before extra peers inst)
+    (hgeo : ∀ s p,
+      (peers s p).send_len.val = sendSize T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) p.val ∧
+      (peers s p).send_displacement.val = sendDisp T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) p.val)
+    (hex : extra.val = T.extra) :
+    let send := fun s => pack.steps s (Fin.last (T.source.parts T.axis))
+    ∀ s : Fin (T.source.parts T.axis),
+      let c := subCoord T.source T.axis (T.coords r) s
+      sendLen T.source T.destination T.axis c T.extra ≤ (send s).length ∧
+      (∀ i : Fin (sendLen T.source T.destination T.axis c T.extra),
+        let p := ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra (sendSize T.source T.destination T.axis c)).symm i).1
+        let physical := (wireSendEquiv T.source T.destination T.axis w c T.extra i).val
+        if T.inPlace = false ∧ p = s then
+          (send s)[physical]? = (pack.steps s 0)[physical]?
+        else
+          (send s)[physical]? = some (sendBuffer T.source T.destination T.axis c T.extra (T.sources before) i)) ∧
+      (∀ i, sendLen T.source T.destination T.axis c T.extra ≤ i →
+        (send s)[i]? = (pack.steps s 0)[i]?) := by
+  intro send s c
+  have hs : (T.source.layout c).localLen * extra.val ≤ Usize.max := by
+    rw [← pack.localLen_eq s]; exact pack.sourceFit s
+  have h := (pack_loop_refines (inst := inst) T.source T.destination T.axis w c (peers s)
+    (if T.inPlace then none else some (peers s s).coordinate) extra (pack.localLen s)
+    (T.sources before) (hgeo s) (pack.localLen_eq s) (pack.sendFit s) hs).2
+    (pack.source s) (pack.steps s)
+    (by rw [← pack.localLen_eq s]; exact pack.sourceLen s)
+    (fun i hi => pack.sourceVal s i (by rwa [pack.localLen_eq s]))
+    (fun p => by rw [pack.capacity]; exact pack.sendLen s) (pack.step s)
+  suffices hs : ∀ p, ((if T.inPlace then none else some (peers s s).coordinate) =
+      some (peers s p).coordinate) ↔ (T.inPlace = false ∧ p = s) by
+    refine ⟨?_, ?_, ?_⟩
+    · change _ ≤ (pack.steps s _).length
+      rw [pack.capacity, ← hex]; exact pack.sendLen s
+    · generalize hE : T.extra = e
+      rw [← hex] at hE
+      subst e
+      simpa only [hs, send] using h.1
+    · simpa only [hex, send] using h.2
+  intro p
+  cases hip : T.inPlace with
+  | true => simp
+  | false =>
+    simp only [Bool.false_eq_true, ite_false, Option.some.injEq, true_and]
+    constructor
+    · intro h; exact Fin.ext ((pack.coordinate s p).symm.trans ((congrArg (·.val) h).symm.trans (pack.coordinate s s)))
+    · rintro rfl; rfl
+
+inductive PayloadPhase where
+  | packed | exchanged | writing | unpacked | done
+
+/-- Outputs and events of the executed payload prefix. The phase index prevents unpack
+from consuming a buffer that has not gone through the native exchange. -/
+structure PayloadRun (p : ℕ) (α : Type) (phase : PayloadPhase) where
+  send : Fin p → List α
+  receive : Fin p → List α
+  storage : List α
+  trace : List AlltoallvEvent
+
+def packPayload (preflight : List AlltoallvEvent) (skip : Bool) (sendLen : ℕ)
+    (send receive : Fin p → List α) : PayloadRun p α .packed :=
+  ⟨send, receive, [], preflight ++ [.pack skip sendLen]⟩
+
+def exchangePayload [NeZero p] (sem : MpiSemantics p) (fibre : List ℕ) (index sendLen recvLen : ℕ)
+    (sc sd rc rd : Fin p → Slice Std.I32) (pack : PayloadRun p α .packed) : PayloadRun p α .exchanged :=
+  ⟨pack.send, sem.alltoallv pack.send (fun s t => ((sc s).val[t.val]!).val.toNat)
+    (fun s t => ((sd s).val[t.val]!).val.toNat) (fun s t => ((rc s).val[t.val]!).val.toNat)
+    (fun s t => ((rd s).val[t.val]!).val.toNat) pack.receive,
+    [], pack.trace ++ [.alltoallv fibre index sendLen recvLen]⟩
+
+def unpackViewsPayload (recvLen dstLen : ℕ) (dst : List α)
+    (payload : PayloadRun p α .exchanged) : PayloadRun p α .done :=
+  ⟨payload.send, payload.receive, dst, payload.trace ++ [.unpackViews recvLen dstLen]⟩
+
+def beginWritePayload (payload : PayloadRun p α .exchanged) : PayloadRun p α .writing :=
+  ⟨payload.send, payload.receive, [], payload.trace ++ [.beginWrite]⟩
+
+def unpackInPlacePayload (sendLen recvLen dstLen : ℕ) (dst : List α)
+    (payload : PayloadRun p α .writing) : PayloadRun p α .unpacked :=
+  ⟨payload.send, payload.receive, dst, payload.trace ++ [.unpackInPlace sendLen recvLen dstLen]⟩
+
+def commitPayload (layout : ℕ) (payload : PayloadRun p α .unpacked) : PayloadRun p α .done :=
+  ⟨payload.send, payload.receive, payload.storage, payload.trace ++ [.commit layout]⟩
+
+/-- Cartesian members in the order used by the subcommunicator counts. -/
+def fibreRanks (T : Setting (n + 1) M k) (r : Fin k) : List ℕ :=
+  List.ofFn fun s => (subRank T r s).val
+
+noncomputable def executePayloadExchange (T : Setting (n + 1) M k) (r : Fin k)
+    [NeZero (T.source.parts T.axis)] (sem : MpiSemantics (T.source.parts T.axis)) (descriptorLen : ℕ)
+    (send receive : Fin (T.source.parts T.axis) → List α)
+    (sc sd rc rd : Fin (T.source.parts T.axis) → Slice Std.I32) :
+    PayloadRun (T.source.parts T.axis) α .exchanged :=
+  let sn := sendLen T.source T.destination T.axis (T.coords r) T.extra
+  let rn := recvLen T.source T.destination T.axis (T.coords r) T.extra
+  exchangePayload sem (fibreRanks T r) (T.coords r T.axis) sn rn sc sd rc rd
+    (packPayload (preflightAgreedTrace descriptorLen) (!T.inPlace) sn send receive)
+
+/-- The vector contents installed with a validated key. A hit reuses these four slices.
+A miss reads the slices from the current fill, not from the old cached key. -/
+def LiveCounts (before : Option (ℕ × ℕ × ℕ)) (key : ExchangeKey)
+    (cacheInvariant filled : Prop) : Prop :=
+  ∃ previous : Option ExchangeKey, previous.map keyModel = before ∧
+    ((cache_hit previous key = ok true ∧ cacheInvariant) ∨
+     (cache_hit previous key = ok false ∧ filled))
+
 /-- Composes concrete `fill_exchange_counts` + pairwise `MpiSemantics.alltoallv` on the axis
 subcommunicator to prove that rank `r`'s post-exchange receive buffer matches
 `(T.exchange before r (T.pack before r (before r).data)).receive` on non-self active slots,
@@ -1234,9 +1572,10 @@ private theorem setting_alltoallv_recv_bridge (T : Setting (n + 1) M k)
       ps.receive_displacement.val = recvDisp T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) j.val)
     (hselfRank : ∀ s,
       ((segs s).val[(selfIndex s).val]'(by rw [← Slice.length]; exact hself s)).rank.val = s.val)
-    (hfill : ∀ s, fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
-        (selfIndex s) (sc s) (sd s) (rc s) (rd s) =
-      ok (.Ok (), sc' s, sd' s, rc' s, rd' s))
+    (hfill : ∀ s, LiveCounts (before (subRank T r s)).cache (keys s)
+          (CountLayout T.source T.destination T.axis (T.coords r) T.extra s (sc' s) (sd' s) (rc' s) (rd' s))
+          (fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
+            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s)))
     (sendBuf recvBefore : Fin (T.source.parts T.axis) → List α)
     (hsendLen : ∀ s, sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (sendBuf s).length)
     (hsendVal : ∀ s (i : Fin (sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra)),
@@ -1271,56 +1610,48 @@ private theorem setting_alltoallv_recv_bridge (T : Setting (n + 1) M k)
   intro rSub recvAfter
   have hcoordSub : subCoord T.source T.axis (T.coords r) rSub = T.coords r := by
     unfold subCoord rSub; simp [Function.update_eq_self]
+  have hlive (s : Fin (T.source.parts T.axis)) :
+      CountLayout T.source T.destination T.axis (T.coords r) T.extra s (sc' s) (sd' s) (rc' s) (rd' s) := by
+    obtain ⟨_, _, hcached | hfilled⟩ := hfill s
+    · exact hcached.2
+    obtain ⟨hsc, hsd, hrc, hrd, hall⟩ := fill_exchange_counts_alltoallv_values (segs s) (keys s) extent cmax
+      (sreq s) (rreq s) (selfIndex s) (sc s) (sd s) (rc s) (rd s) (hscLen s) (hrcLen s)
+      (hsdLen s) (hrdLen s) (hself s) hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) hfilled.2
+    refine ⟨hsc.trans (hsegsLen s), hsd.trans (hsegsLen s), hrc.trans (hsegsLen s), hrd.trans (hsegsLen s), ?_⟩
+    intro p
+    obtain ⟨_, hscP, hrcP, hsdP, hrdP⟩ := hall p.val (by rw [hsegsLen s]; exact p.isLt)
+    have hg := hsegGeo s p
+    rw [hg.1, hselfRank s, hg.2.1, hkeyExtra s, hex] at hscP
+    rw [hg.1, hselfRank s, hg.2.2.1, hkeyExtra s, hex] at hrcP
+    rw [hg.1, hg.2.2.2.1, hkeyExtra s, hex] at hsdP
+    rw [hg.1, hg.2.2.2.2, hkeyExtra s, hex] at hrdP
+    refine ⟨?_, hsdP, ?_, hrdP⟩
+    · rw [hscP]; unfold a2aSendCounts
+      by_cases hps : p = s
+      · subst p; simp
+      · have hne : p.val ≠ s.val := fun hh => hps (Fin.ext hh)
+        simp [hps, hne]
+    · rw [hrcP]; unfold a2aRecvCounts
+      by_cases hps : p = s
+      · subst p; simp
+      · have hne : p.val ≠ s.val := fun hh => hps (Fin.ext hh)
+        simp [hps, hne]
   have hscEq : (fun s p => ((sc' s).val[p.val]!).val.toNat) =
       a2aSendCounts T.source T.destination T.axis (T.coords r) T.extra := by
     funext s p
-    obtain ⟨_, _, _, _, hall⟩ := fill_exchange_counts_alltoallv_values (segs s) (keys s) extent cmax
-      (sreq s) (rreq s) (selfIndex s) (sc s) (sd s) (rc s) (rd s) (hscLen s) (hrcLen s)
-      (hsdLen s) (hrdLen s) (hself s) hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) (hfill s)
-    obtain ⟨_, hscP, _, _, _⟩ := hall p.val (by rw [hsegsLen s]; exact p.isLt)
-    have hg := hsegGeo s p
-    have hsr := hselfRank s
-    rw [hg.1, hsr, hg.2.1, hkeyExtra s, hex] at hscP
-    unfold a2aSendCounts
-    by_cases hps : p = s
-    · subst hps; simp only [ite_true] at hscP ⊢; rw [hscP]; rfl
-    · have hne : p.val ≠ s.val := fun h => hps (Fin.ext h)
-      simp only [hps, hne, ite_false] at hscP ⊢; rw [hscP]; exact Int.toNat_natCast _
+    rw [((hlive s).2.2.2.2 p).1, Int.toNat_natCast]
   have hsdEq : (fun s p => ((sd' s).val[p.val]!).val.toNat) =
       a2aSendDisps T.source T.destination T.axis (T.coords r) T.extra := by
     funext s p
-    obtain ⟨_, _, _, _, hall⟩ := fill_exchange_counts_alltoallv_values (segs s) (keys s) extent cmax
-      (sreq s) (rreq s) (selfIndex s) (sc s) (sd s) (rc s) (rd s) (hscLen s) (hrcLen s)
-      (hsdLen s) (hrdLen s) (hself s) hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) (hfill s)
-    obtain ⟨_, _, _, hsdP, _⟩ := hall p.val (by rw [hsegsLen s]; exact p.isLt)
-    have hg := hsegGeo s p
-    rw [hg.1, hg.2.2.2.1, hkeyExtra s, hex] at hsdP
-    unfold a2aSendDisps; rw [hsdP]; exact Int.toNat_natCast _
+    rw [((hlive s).2.2.2.2 p).2.1, Int.toNat_natCast]
   have hrcEq : (fun s p => ((rc' s).val[p.val]!).val.toNat) =
       a2aRecvCounts T.source T.destination T.axis (T.coords r) T.extra := by
     funext s p
-    obtain ⟨_, _, _, _, hall⟩ := fill_exchange_counts_alltoallv_values (segs s) (keys s) extent cmax
-      (sreq s) (rreq s) (selfIndex s) (sc s) (sd s) (rc s) (rd s) (hscLen s) (hrcLen s)
-      (hsdLen s) (hrdLen s) (hself s) hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) (hfill s)
-    obtain ⟨_, _, hrcP, _, _⟩ := hall p.val (by rw [hsegsLen s]; exact p.isLt)
-    have hg := hsegGeo s p
-    have hsr := hselfRank s
-    rw [hg.1, hsr, hg.2.2.1, hkeyExtra s, hex] at hrcP
-    unfold a2aRecvCounts
-    by_cases hps : p = s
-    · subst hps; simp only [ite_true] at hrcP ⊢; rw [hrcP]; rfl
-    · have hne : p.val ≠ s.val := fun h => hps (Fin.ext h)
-      simp only [hps, hne, ite_false] at hrcP ⊢; rw [hrcP]; exact Int.toNat_natCast _
+    rw [((hlive s).2.2.2.2 p).2.2.1, Int.toNat_natCast]
   have hrdEq : (fun s p => ((rd' s).val[p.val]!).val.toNat) =
       a2aRecvDisps T.source T.destination T.axis (T.coords r) T.extra := by
     funext s p
-    obtain ⟨_, _, _, _, hall⟩ := fill_exchange_counts_alltoallv_values (segs s) (keys s) extent cmax
-      (sreq s) (rreq s) (selfIndex s) (sc s) (sd s) (rc s) (rd s) (hscLen s) (hrcLen s)
-      (hsdLen s) (hrdLen s) (hself s) hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) (hfill s)
-    obtain ⟨_, _, _, _, hrdP⟩ := hall p.val (by rw [hsegsLen s]; exact p.isLt)
-    have hg := hsegGeo s p
-    rw [hg.1, hg.2.2.2.2, hkeyExtra s, hex] at hrdP
-    unfold a2aRecvDisps; rw [hrdP]; exact Int.toNat_natCast _
+    rw [((hlive s).2.2.2.2 p).2.2.2, Int.toNat_natCast]
   have hrecvEq : recvAfter = semSub.alltoallv sendBuf
       (a2aSendCounts T.source T.destination T.axis (T.coords r) T.extra)
       (a2aSendDisps T.source T.destination T.axis (T.coords r) T.extra)
@@ -1365,24 +1696,115 @@ end PayloadBridge
 
 /-! ## `TransposeExecution.Setting.run` (`state` observation) -/
 
+/-- Rejection keeps the caller's data but can install a rank-local key. Only an accepted
+call uses the shared batch and executes the payload from `Setting.program`. -/
+noncomputable def rankRun [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k) :
+    Except TransposePreflightError Unit × RankState α :=
+  match rankAgreed T batch calls before r with
+  | .error e => (.error e, ⟨(before r).data, rankCached T batch calls before r⟩)
+  | .ok _ => (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r (T.pack before r
+      (before r).data))), rankCached T batch calls before r⟩)
+
+private lemma rankRun_fst [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k) :
+    (rankRun T batch calls before r).1 = (rankAgreed T batch calls before r).map (fun _ => ()) := by
+  cases h : rankAgreed T batch calls before r <;> simp [rankRun, h] <;> rfl
+
+private lemma rankRun_cache [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k) :
+    (rankRun T batch calls before r).2.cache = rankCached T batch calls before r := by
+  unfold rankRun
+  split <;> rfl
+
+private lemma rankRun_error [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    {e : TransposePreflightError} (he : rankAgreed T batch calls before r = .error e) :
+    rankRun T batch calls before r = (.error e, ⟨(before r).data, rankCached T batch calls before r⟩) := by
+  simp only [rankRun, he]
+
+private lemma rankRun_ok [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    {v : ℕ × ℕ} (h : rankAgreed T batch calls before r = .ok v) :
+    rankRun T batch calls before r = (.ok (), ⟨T.commit r (T.unpack r (T.exchange before r
+      (T.pack before r (before r).data))), rankCached T batch calls before r⟩) := by
+  simp only [rankRun, h]
+
+private lemma rankRun_uniform [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (h : ∀ s, batch s = T.extra) : rankRun T batch calls before r = T.run calls before r := by
+  have hg := rankAgreed_uniform T batch calls before r h
+  have hc := rankCached_uniform T batch calls before r (h r)
+  rw [run_cache_eq_cached] at hc
+  cases ha : T.agreed calls before r with
+  | error e => rw [rankRun_error T batch calls before r (hg.trans ha), T.run_error calls before r ha, hc]
+  | ok v => rw [rankRun_ok T batch calls before r (hg.trans ha), T.run_ok calls before r ha, hc]
+
+private lemma rankRun_preserves_on_error [NeZero k] (T : Setting N M k) (batch : Fin k → ℕ)
+    (calls : Fin k → ExecCall) (before : Fin k → RankState α) :
+    PreflightPreservesStateOnError (rankAgreed T batch calls before) (fun r => (before r).data)
+      (fun r => (rankRun T batch calls before r).2.data) := by
+  intro r he
+  cases h : rankAgreed T batch calls before r with
+  | error e => simp only [rankRun_error T batch calls before r h]
+  | ok => rw [h] at he; cases he
+
+private lemma execCall_srcExtra_eq {a b : ExecCall} (hp : a.plan.length = b.plan.length)
+    (hw : a.words = b.words) : a.srcExtra = b.srcExtra := by
+  have hd (c : ExecCall) : c.words.drop (4 + c.plan.length) =
+      (c.srcExtra.length :: c.srcExtra) ++ (c.dstExtra.length :: c.dstExtra) ++ c.element := by
+    have hw : c.words = ([2, c.operation, c.dims.1, c.dims.2] ++ c.plan) ++
+        ((c.srcExtra.length :: c.srcExtra) ++ (c.dstExtra.length :: c.dstExtra) ++ c.element) := by
+      simp only [ExecCall.words, List.append_assoc]
+    rw [hw, List.drop_left' (by simp; omega)]
+  have h := (hd a).symm.trans ((congrArg (List.drop (4 + a.plan.length)) hw).trans (by rw [hp, hd b]))
+  simp only [List.cons_append, List.cons.injEq] at h
+  have ht := congrArg (List.take a.srcExtra.length) h.2
+  simp only [List.append_assoc] at ht
+  rw [List.take_left, h.1, List.take_left] at ht
+  exact ht
+
+private theorem rankAgreed_uniform_batch [NeZero k] (T : Setting N M k)
+    (batch : Fin k → ℕ) (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (hmode : T.mode = .allToAllv) (hbounded : ∀ s, (calls s).Bounded)
+    (hplan : ∀ s, (calls s).plan.length = (calls r).plan.length)
+    (hbatch : ∀ s, batch s = (calls s).srcExtra.prod) (hroot : batch r = T.extra)
+    {v : ℕ × ℕ} (hok : rankAgreed T batch calls before r = .ok v) : ∀ s, batch s = T.extra := by
+  unfold rankAgreed agreement at hok
+  rw [hmode] at hok
+  change allToAllPreflight calls (fun s => (rankSetting T batch s).check s (before s)) r = .ok v at hok
+  unfold allToAllPreflight at hok
+  by_cases hh : headersEqual fun s => (calls s).header
+  · rw [ite_eq_right (not_not.mpr hh), fused_iff calls hbounded _ ((headers_iff calls hbounded).mp hh)] at hok
+    have heq : ∀ s, (calls s).words = (calls 0).words := by
+      by_contra hne
+      rw [ite_eq_right hne] at hok
+      cases hok
+    intro s
+    rw [hbatch s, execCall_srcExtra_eq (hplan s) ((heq s).trans (heq r).symm), ← hbatch r, hroot]
+  · rw [ite_eq_left hh] at hok; cases hok
+
 section SettingRunState
 
 variable {n M k : ℕ} [NeZero k] {α : Type} {inst : core.marker.Copy α}
 
 /-- **`TransposeExecution.Setting.run` (`state`, `AllToAllvTransposePlan::execute_views`).**
 Full end-to-end state refinement of `AllToAllvTransposePlan::execute_views`:
-- On rejection: `PreflightPreservesStateOnError` holds — `(T.run calls before r).2.data = (before r).data`
+- On rejection: `PreflightPreservesStateOnError` holds — `(rankRun T batch calls before r).2.data = (before r).data`
   (no caller buffers, active layout, or workspace data are written; no payload communication occurs).
 - On acceptance: binds `sendBefore`/`recvBefore` to `(before r).data.{send,receive}`, composes
   `pack_source` (`skip_self = true`, preserving self send segment and send tail),
   `fill_exchange_counts` + pairwise `MpiSemantics.alltoallv` (preserving skipped self-receive
   segment and receive tail), and `unpack_views` (`copy_self_region_regions` +
   `transfer_region_regions`, both `Serial`/multi-batch `Region::blocks` and single-batch parallel
-  `Exec::copy` slab-split), proving `(T.run calls before r).2.data` matches the concrete final
+  `Exec::copy` slab-split), proving `(rankRun T batch calls before r).2.data` matches the concrete final
   buffers and satisfies `InPlaceSuccessPreservesTail` with `Expected`. -/
 theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemantics k)
     [NeZero (T.source.parts T.axis)] (semSub : MpiSemantics (T.source.parts T.axis))
-    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (batch : Fin k → ℕ) (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (hbounded : ∀ s, (calls s).Bounded)
+    (hplan : ∀ s, (calls s).plan.length = (calls r).plan.length)
+    (hbatch : ∀ s, batch s = (calls s).srcExtra.prod) (hroot : batch r = T.extra)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = false)
     (sourceMatches destinationMatches : Fin k → Bool)
     (sourceExtra destinationExtra : Fin k → Slice Std.Usize)
@@ -1394,8 +1816,9 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
-    PreflightPreservesStateOnError (T.agreed calls before) (fun s => (before s).data)
-      (fun s => (T.run calls before s).2.data) ∧
+    ((∀ s, batch s = T.extra) → rankRun T batch calls before r = T.run calls before r) ∧
+    PreflightPreservesStateOnError (rankAgreed T batch calls before) (fun s => (before s).data)
+      (fun s => (rankRun T batch calls before s).2.data) ∧
     (∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -1403,30 +1826,30 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          (T.run calls before r).1 = .error .collectiveDescriptorMismatch ∧
-          (T.run calls before r).2.data = (before r).data) ∧
+          (rankRun T batch calls before r).1 = .error .collectiveDescriptorMismatch ∧
+          (rankRun T batch calls before r).2.data = (before r).data) ∧
         (headersEqual (fun s => (calls s).header) →
           (∀ s, ∃ g, views_gate (sourceMatches s) (destinationMatches s)
               (sourceExtra s) (destinationExtra s) = ok g ∧
             (∀ e, g = .Err e →
               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                (.Err e) = some (T.check s (before s))) ∧
+                (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
             (g = .Ok () →
               ∀ a : CommonCall, a.Valid →
-                a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                CommonMatches (N := n + 1) a ((rankSetting T batch s).common s (before s)) →
                 ∃ hit, cache_hit a.cached a.key = ok hit ∧
                   (hit = true → ∃ w,
                     ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                     resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                      some (T.check s (before s))) ∧
+                      some ((rankSetting T batch s).check s (before s))) ∧
                   (hit = false →
                     ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                     (∀ e, r1 = .Err e →
                       resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                        (.Err e) = some (T.check s (before s))) ∧
+                        (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = false →
                       resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                        (.Err .PreparationFailed) = some (T.check s (before s))) ∧
+                        (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s))) ∧
                     (∀ r', r1 = .Ok r' → a.allocates = true →
                       ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                       ∃ r2,
@@ -1434,7 +1857,7 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
                           a.selfIndex sc sd rc rd = ok r2 ∧
                         (∀ e2, r2.1 = .Err e2 →
                           resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                            (.Err e2) = some (T.check s (before s))) ∧
+                            (.Err e2) = some ((rankSetting T batch s).check s (before s))) ∧
                         (r2.1 = .Ok () →
                           ∃ r3,
                             check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -1442,10 +1865,10 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
                               a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                             (∀ e3, r3 = .Err e3 →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Err e3) = some (T.check s (before s))) ∧
+                                (.Err e3) = some ((rankSetting T batch s).check s (before s))) ∧
                             (r3 = .Ok () →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Ok r') = some (T.check s (before s)))))))) ∧
+                                (.Ok r') = some ((rankSetting T batch s).check s (before s)))))))) ∧
           ∀ (tailPairs : Std.Usize)
             (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
             (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -1457,7 +1880,7 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
               ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
             (∀ c < descriptorChunks (calls r).words.length, ∀ s,
               (chunkPaired c s).length = 128) →
-            (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+            (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
             (∀ s, (tailValues s).length = tailPairs.val) →
             (∀ s i, i < tailPairs.val →
               ((tailValues s).val[i]!).val =
@@ -1490,9 +1913,9 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
                         then tailWireReduced.val[0]! else 0#u64)
                       0#u64 true = ok o ∧
                   (finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                      (T.check r (before r))).map (fun _ => ()) =
-                    (T.run calls before r).1)) ∧
-    ((T.run calls before r).1 = .ok () →
+                      ((rankSetting T batch r).check r (before r))).map (fun _ => ()) =
+                    (rankRun T batch calls before r).1)) ∧
+    ((rankRun T batch calls before r).1 = .ok () →
       ∀ (w : Equiv.Perm (Fin (n + 1)))
         (extra_count src_local_len dst_local_len : Std.Usize)
         (self_ranges : Slice AxisRange) (selfCoord : Std.Usize)
@@ -1528,8 +1951,10 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
             rw [← Slice.length, hsegsLen _]; exact j.isLt)).coordinate =
             selfCoord ↔ j.val = T.coords r T.axis)) →
         (∀ s, ((segs s).val[(selfIndex s).val]'(by rw [← Slice.length]; exact hself s)).rank.val = s.val) →
-        (∀ s, fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
-            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s)) →
+        (∀ s, LiveCounts (before (subRank T r s)).cache (keys s)
+          (CountLayout T.source T.destination T.axis (T.coords r) T.extra s (sc' s) (sd' s) (rc' s) (rd' s))
+          (fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
+            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))) →
         (T.source.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
         (T.destination.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
         sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ Usize.max →
@@ -1557,36 +1982,19 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
               sl.use_send_source = false ∧
               sl.spatial_len.val = recvSize T.source T.destination T.axis (T.coords r) j.val ∧
               sl.segment_start.val = recvDisp T.source T.destination T.axis (T.coords r) j.val * T.extra) ∧
-        (∀ (sendBeforeR : List α) (sendBuf : Fin (T.source.parts T.axis) → List α)
+        (∀ (pack : FibrePacking T r w before extra_count
+             (fun s p => (segs s).val[p.val]'(by rw [← Slice.length, hsegsLen s]; exact p.isLt)) inst)
            (recvBefore : Fin (T.source.parts T.axis) → List α)
-           (srcBuf dstBefore dstAfterSelf : List α)
+           (dstBefore dstAfterSelf : List α)
            (dstBuf : Fin (T.source.parts T.axis + 1) → List α),
-          let recvAfter := semSub.alltoallv sendBuf
-            (fun s p => ((sc' s).val[p.val]!).val.toNat)
-            (fun s p => ((sd' s).val[p.val]!).val.toNat)
-            (fun s p => ((rc' s).val[p.val]!).val.toNat)
-            (fun s p => ((rd' s).val[p.val]!).val.toNat)
-            recvBefore
-          (sendBuf rSub).length = sendBeforeR.length →
-          (∀ i < sendBeforeR.length, sendBeforeR[i]? = some ((before r).data.send i)) →
-          (∀ s, sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (sendBuf s).length) →
-          (∀ s (i : Fin (sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra)),
-            ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
-              (sendSize T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s))).symm i).1 ≠ s →
-            (sendBuf s)[(wireSendEquiv T.source T.destination T.axis w (subCoord T.source T.axis (T.coords r) s) T.extra i).val]? =
-              some (sendBuffer T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra (T.sources before) i)) →
-          (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
-            ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
-              (sendSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
-            (sendBuf rSub)[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
-              sendBeforeR[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) →
-          (∀ idx, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ idx →
-            (sendBuf rSub)[idx]? = sendBeforeR[idx]?) →
+          let sendBuf := fun s => pack.steps s (Fin.last (T.source.parts T.axis))
+          let sendBeforeR := pack.steps rSub 0
+          let srcBuf := pack.source rSub
+          let exchanged := executePayloadExchange T r semSub (calls r).words.length sendBuf recvBefore sc' sd' rc' rd'
+          let recvAfter := exchanged.receive
           (∀ s, recvLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (recvBefore s).length) →
           (∀ i < (recvBefore rSub).length, (recvBefore rSub)[i]? = some ((before r).data.receive i)) →
           dstBuf 0 = dstAfterSelf →
-          (T.source.layout (T.coords r)).localLen * T.extra ≤ srcBuf.length →
-          (∀ i < (T.source.layout (T.coords r)).localLen * T.extra, srcBuf[i]? = some ((before r).data.source i)) →
           (T.destination.layout (T.coords r)).localLen * T.extra ≤ dstBefore.length →
           (∀ i < dstBefore.length, dstBefore[i]? = some ((before r).data.storage i)) →
           (∀ j : Fin (T.source.parts T.axis),
@@ -1715,7 +2123,7 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
                             pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                             peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                           ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
-          let after := (T.run calls before r).2.data
+          let after := (rankRun T batch calls before r).2.data
           (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
             ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
               (sendSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
@@ -1742,18 +2150,21 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
           (∀ expected, Expected T.source T.destination T.extra (T.sources before) (T.coords r) expected →
             InPlaceSuccessPreservesTail ((T.destination.layout (T.coords r)).localLen * T.extra)
               dstBefore.length (before r).data.storage after.storage expected))) := by
-  refine ⟨T.run_preserves_on_error calls before, ?_, ?_⟩
+  refine ⟨rankRun_uniform T batch calls before r,
+    rankRun_preserves_on_error T batch calls before, ?_, ?_⟩
   · obtain ⟨headerSent, hhOk, hhCont⟩ :=
-      setting_run_views_result_final T sem calls before r hmode hinPlace sourceMatches
+      by
+        have h := (setting_run_views_result_final T sem batch calls before r hmode hinPlace sourceMatches
         destinationMatches sourceExtra destinationExtra hs hd hse hde header headerPaired
-        hhLen hhEq hhPairLen
+        hhLen hhEq hhPairLen).2
+        simpa only [← rankRun_fst] using h
     refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
     obtain ⟨hpag, hmis, hmatch⟩ := hhCont headerReduced hhRed
     refine ⟨hpag, fun hne => ⟨hmis hne, ?_⟩, hmatch⟩
-    have hag : T.agreed calls before r = .error .collectiveDescriptorMismatch := by
-      unfold Setting.agreed agreement
+    have hag : rankAgreed T batch calls before r = .error .collectiveDescriptorMismatch := by
+      unfold rankAgreed agreement
       rw [hmode]; exact ite_eq_left hne
-    rw [T.run_error calls before r hag]
+    rw [rankRun_error T batch calls before r hag]
   · intro hok w extra_count src_local_len dst_local_len self_ranges selfCoord
       segs keys extent cmax sreq rreq selfIndex sc sd rc rd sc' sd' rc' rd'
       hex hsrcLoc hdstLoc hstarts hends hszFit hsegsLen hscLen hrcLen hsdLen hrdLen hself hcmax
@@ -1775,10 +2186,10 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
       have hg := hsegGeo rSub j
       rw [hcoordSub] at hg
       exact ⟨hg.2.2.1, hg.2.2.2.2, hselfCoord j⟩
-    cases hag : T.agreed calls before r with
-    | error e => rw [T.run_error calls before r hag] at hok; cases hok
+    cases hag : rankAgreed T batch calls before r with
+    | error e => rw [rankRun_error T batch calls before r hag] at hok; cases hok
     | ok v =>
-      have hrunEq := T.run_ok calls before r hag
+      have hrunEq := rankRun_ok T batch calls before r hag
       set dPacked := T.pack before r (before r).data
       set dExch := T.exchange before r dPacked
       have hpack := setting_pack_final (inst := inst) T r w before (before r).data selfCoord peersR
@@ -1800,14 +2211,37 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
         · rw [ite_eq_right hcond] at hj
           obtain ⟨sl, hsl, h1, h2, h3, -⟩ := hj
           exact ⟨sl, hsl, h1, h2, h3⟩
-      · intro sendBeforeR sendBuf recvBefore srcBuf dstBefore dstAfterSelf dstBuf recvAfter
-          hsbLen hsbBind hsendLen hsendVal hsendSelf hsendTail hrecvLen hrecvBind h0 hsrcLen
-          hsrcVal hdstLen hdstVal hbLen hselfZero hselfRun hpeerSteps after
+      · intro pack recvBefore dstBefore dstAfterSelf dstBuf sendBuf sendBeforeR srcBuf exchanged recvAfter
+          hrecvLen hrecvBind h0 hdstLen hdstVal hbLen hselfZero hselfRun hpeerSteps after
+        have hpacked := fibre_pack T r w before extra_count _ pack
+          (fun s p => ⟨(hsegGeo s p).2.1, (hsegGeo s p).2.2.2.1⟩) hex
+        have hsendLen := fun s => (hpacked s).1
+        have hsendTail := fun i (hi : sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ i) =>
+          (hpacked rSub).2.2 i (by simpa only [hcoordSub] using hi)
+        have hrank : subRank T r rSub = r := subRank_self T r
+        have hsbBind (i : ℕ) (hi : i < sendBeforeR.length) :
+            sendBeforeR[i]? = some ((before r).data.send i) := by
+          simpa only [hrank] using pack.initial rSub i hi
+        have hsendVal (s : Fin (T.source.parts T.axis))
+            (i : Fin (sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra))
+            (hne : ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+              (sendSize T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s))).symm i).1 ≠ s) :
+            (sendBuf s)[(wireSendEquiv T.source T.destination T.axis w (subCoord T.source T.axis (T.coords r) s) T.extra i).val]? =
+              some (sendBuffer T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra (T.sources before) i) := by
+          simpa only [hinPlace, true_and, ite_eq_right hne] using (hpacked s).2.1 i
+        have hsrcLen : (T.source.layout (T.coords r)).localLen * T.extra ≤ srcBuf.length := by
+          simpa only [pack.localLen_eq, hex, hcoordSub] using pack.sourceLen rSub
+        have hsrcVal : ∀ i < (T.source.layout (T.coords r)).localLen * T.extra,
+            srcBuf[i]? = some ((before r).data.source i) := by
+          intro i hi
+          have h := pack.sourceVal rSub i (by rwa [pack.localLen_eq, hcoordSub, hex])
+          simpa only [srcBuf, hrank, Setting.input, hinPlace, Bool.false_eq_true, ite_false] using h
         have hbridge := setting_alltoallv_recv_bridge T semSub before r w extra_count
           hex segs keys extent cmax sreq rreq selfIndex sc sd rc rd sc' sd' rc' rd' hsegsLen
           hscLen hrcLen hsdLen hrdLen hself hcmax hnodup hkeyExtra hsegGeo hselfRank hfill sendBuf
           recvBefore hsendLen hsendVal hrecvLen hrecvBind
-        obtain ⟨hrecvAfterLen, hrecvPeer, hrecvSelf, hrecvTail⟩ := hbridge
+        obtain ⟨hRecvLength, hrecvPeer, hrecvSelf, hrecvTail⟩ := hbridge
+        have hrecvAfterLen : (recvAfter rSub).length = (recvBefore rSub).length := hRecvLength
         have hdExchSrc : dExch.source = (before r).data.source := rfl
         have hdExchStor : dExch.storage = (before r).data.storage := rfl
         obtain ⟨hfinalVals, hfinalTail⟩ := hunpack.2.2.2.2.2.2 srcBuf (recvAfter rSub) dstBefore
@@ -1823,12 +2257,35 @@ theorem setting_run_views_state_final (T : Setting (n + 1) M k) (sem : MpiSemant
         refine ⟨fun i hselfI => ?_, fun idx hge hlt => ?_, hrecvAfterLen, hrecvSelf, hrecvTail,
           fun slot hslot => by rw [hafterStor]; exact hfinalVals slot hslot, hfinalTail,
           hafterSrc, hafterAct, fun expected hexp => ?_⟩
-        · have hltW : (wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val <
+        · have hi' : i.val < sendLen T.source T.destination T.axis
+              (subCoord T.source T.axis (T.coords r) rSub) T.extra := by rw [hcoordSub]; exact i.isLt
+          let i' : Fin (sendLen T.source T.destination T.axis
+              (subCoord T.source T.axis (T.coords r) rSub) T.extra) := ⟨i.val, hi'⟩
+          have hp' : ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
+                (sendSize T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) rSub))).symm
+                i').1 = rSub := by
+            apply Fin.ext
+            generalize hc : subCoord T.source T.axis (T.coords r) rSub = c at hi' i' ⊢
+            rw [hcoordSub] at hc
+            subst c
+            exact hselfI
+          have hv := (hpacked rSub).2.1 i'
+          simp only [hinPlace, hp', and_self, if_true] at hv
+          have hw := (send_coord_transport T.source T.destination T.axis w T.extra
+            (T.sources before) hcoordSub i' i rfl).1
+          have hltW : (wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val <
               sendBeforeR.length := by
-            rw [← hsbLen]; exact Nat.lt_of_lt_of_le (Fin.isLt _) (by simpa [hcoordSub] using hsendLen rSub)
-          rw [hsendSelf i hselfI, hsbBind _ hltW]
+            have hl := hsendLen rSub
+            change _ ≤ (pack.steps rSub (Fin.last _)).length at hl
+            rw [pack.capacity, hcoordSub] at hl
+            exact Nat.lt_of_lt_of_le (Fin.isLt _) hl
+          rw [hw] at hv
+          exact hv.trans (hsbBind _ hltW)
         · rw [hsendTail idx hge, hsbBind idx hlt]
-        · exact (T.run_values calls before r hok hexp dstBefore.length).1
+        · have hu := rankRun_uniform T batch calls before r
+            (rankAgreed_uniform_batch T batch calls before r hmode hbounded hplan hbatch hroot hag)
+          have hok' : (T.run calls before r).1 = .ok () := by rwa [← hu]
+          simpa only [← hu] using (T.run_values calls before r hok' hexp dstBefore.length).1
 
 /-- **`TransposeExecution.Setting.run` (`state`, `AllToAllvTransposePlan::execute_in_place`).**
 Full end-to-end state refinement of `AllToAllvTransposePlan::execute_in_place`:
@@ -1843,7 +2300,10 @@ Full end-to-end state refinement of `AllToAllvTransposePlan::execute_in_place`:
   `InPlaceSuccessPreservesTail` with `Expected`. -/
 theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSemantics k)
     [NeZero (T.source.parts T.axis)] (semSub : MpiSemantics (T.source.parts T.axis))
-    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (batch : Fin k → ℕ) (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (hbounded : ∀ s, (calls s).Bounded)
+    (hplan : ∀ s, (calls s).plan.length = (calls r).plan.length)
+    (hbatch : ∀ s, batch s = (calls s).srcExtra.prod) (hroot : batch r = T.extra)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = true)
     (state : Fin k → ArrayControlKernel.LayoutState) (count : Fin k → Std.Usize)
     (sourceMatches : Fin k → Bool)
@@ -1854,8 +2314,9 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
-    PreflightPreservesStateOnError (T.agreed calls before) (fun s => (before s).data)
-      (fun s => (T.run calls before s).2.data) ∧
+    ((∀ s, batch s = T.extra) → rankRun T batch calls before r = T.run calls before r) ∧
+    PreflightPreservesStateOnError (rankAgreed T batch calls before) (fun s => (before s).data)
+      (fun s => (rankRun T batch calls before s).2.data) ∧
     (∃ headerSent : Fin k → Slice Std.U64,
       (∀ s, expand_for_max (header s) (headerPaired s) = ok (.Ok (), headerSent s)) ∧
       ∀ headerReduced : Slice Std.U64,
@@ -1863,31 +2324,31 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
         paired_max_agrees headerReduced 5#usize =
           ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
         (¬ headersEqual (fun s => (calls s).header) →
-          (T.run calls before r).1 = .error .collectiveDescriptorMismatch ∧
-          (T.run calls before r).2.data = (before r).data) ∧
+          (rankRun T batch calls before r).1 = .error .collectiveDescriptorMismatch ∧
+          (rankRun T batch calls before r).2.data = (before r).data) ∧
         (headersEqual (fun s => (calls s).header) →
           (∀ s, ∃ act, ArrayControlKernel.active_layout (state s) (count s) = ok act ∧
-            (∀ e, act = .Err e → e = .Poisoned ∧ T.check s (before s) = .error .poisoned) ∧
+            (∀ e, act = .Err e → e = .Poisoned ∧ (rankSetting T batch s).check s (before s) = .error .poisoned) ∧
             (∀ i, act = .Ok i → ∃ g, in_place_gate (sourceMatches s) (T.locals s).registered = ok g ∧
               (∀ e, g = .Err e →
                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                  (.Err e) = some (T.check s (before s))) ∧
+                  (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
               (g = .Ok () → (T.locals s).registered = true ∧
                 ∀ a : CommonCall, a.Valid →
-                  a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                  CommonMatches (N := n + 1) a ((rankSetting T batch s).common s (before s)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                       resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                        some (T.check s (before s))) ∧
+                        some ((rankSetting T batch s).check s (before s))) ∧
                     (hit = false →
                       ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                       (∀ e, r1 = .Err e →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err e) = some (T.check s (before s))) ∧
+                          (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = false →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err .PreparationFailed) = some (T.check s (before s))) ∧
+                          (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true →
                         ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                         ∃ r2,
@@ -1895,7 +2356,7 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
                             a.selfIndex sc sd rc rd = ok r2 ∧
                           (∀ e2, r2.1 = .Err e2 →
                             resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                              (.Err e2) = some (T.check s (before s))) ∧
+                              (.Err e2) = some ((rankSetting T batch s).check s (before s))) ∧
                           (r2.1 = .Ok () →
                             ∃ r3,
                               check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -1903,10 +2364,10 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
                                 a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                               (∀ e3, r3 = .Err e3 →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Err e3) = some (T.check s (before s))) ∧
+                                  (.Err e3) = some ((rankSetting T batch s).check s (before s))) ∧
                               (r3 = .Ok () →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Ok r') = some (T.check s (before s))))))))) ∧
+                                  (.Ok r') = some ((rankSetting T batch s).check s (before s))))))))) ∧
           ∀ (tailPairs : Std.Usize)
             (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
             (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -1918,7 +2379,7 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
               ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
             (∀ c < descriptorChunks (calls r).words.length, ∀ s,
               (chunkPaired c s).length = 128) →
-            (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+            (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
             (∀ s, (tailValues s).length = tailPairs.val) →
             (∀ s i, i < tailPairs.val →
               ((tailValues s).val[i]!).val =
@@ -1951,9 +2412,9 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
                         then tailWireReduced.val[0]! else 0#u64)
                       0#u64 true = ok o ∧
                   (finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                      (T.check r (before r))).map (fun _ => ()) =
-                    (T.run calls before r).1)) ∧
-    ((T.run calls before r).1 = .ok () →
+                      ((rankSetting T batch r).check r (before r))).map (fun _ => ()) =
+                    (rankRun T batch calls before r).1)) ∧
+    ((rankRun T batch calls before r).1 = .ok () →
       ∀ (dstIndex : Std.Usize) (hdstIdx : dstIndex.val = (T.locals r).planDestination)
         (hdstReg : dstIndex.val < (count r).val)
         (w : Equiv.Perm (Fin (n + 1)))
@@ -1987,8 +2448,10 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
             rw [← Slice.length, hsegsLen _]; exact j.isLt)).coordinate =
             selfCoord ↔ j.val = T.coords r T.axis)) →
         (∀ s, ((segs s).val[(selfIndex s).val]'(by rw [← Slice.length]; exact hself s)).rank.val = s.val) →
-        (∀ s, fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
-            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s)) →
+        (∀ s, LiveCounts (before (subRank T r s)).cache (keys s)
+          (CountLayout T.source T.destination T.axis (T.coords r) T.extra s (sc' s) (sd' s) (rc' s) (rd' s))
+          (fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
+            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))) →
         (T.source.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
         (T.destination.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
         sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ Usize.max →
@@ -2000,7 +2463,7 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
           poisoned = .Poisoned ∧ layoutActive poisoned = none) ∧
         (∃ committed, commit_layout dstIndex (count r) = ok (.Ok committed) ∧
           committed = .Valid dstIndex ∧
-          layoutActive committed = (T.run calls before r).2.data.active) ∧
+          layoutActive committed = (rankRun T batch calls before r).2.data.active) ∧
         (∀ p : Fin (T.source.parts T.axis),
           if T.extra = 0 ∨ sendSize T.source T.destination T.axis (T.coords r) p.val = 0 then
             peer_transfer_slice (peersR p) true none none extra_count = ok (.Ok none)
@@ -2018,23 +2481,14 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
               sl.segment_start.val = (if j.val = T.coords r T.axis then
                 sendDisp T.source T.destination T.axis (T.coords r) j.val
               else recvDisp T.source T.destination T.axis (T.coords r) j.val) * T.extra) ∧
-        (∀ (sendBeforeR : List α) (sendBuf : Fin (T.source.parts T.axis) → List α)
+        (∀ (pack : FibrePacking T r w before extra_count
+             (fun s p => (segs s).val[p.val]'(by rw [← Slice.length, hsegsLen s]; exact p.isLt)) inst)
            (recvBefore : Fin (T.source.parts T.axis) → List α)
            (dstBuf : Fin (T.source.parts T.axis + 1) → List α),
-          let recvAfter := semSub.alltoallv sendBuf
-            (fun s p => ((sc' s).val[p.val]!).val.toNat)
-            (fun s p => ((sd' s).val[p.val]!).val.toNat)
-            (fun s p => ((rc' s).val[p.val]!).val.toNat)
-            (fun s p => ((rd' s).val[p.val]!).val.toNat)
-            recvBefore
-          (sendBuf rSub).length = sendBeforeR.length →
-          (∀ i < sendBeforeR.length, sendBeforeR[i]? = some ((before r).data.send i)) →
-          (∀ s, sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (sendBuf s).length) →
-          (∀ s (i : Fin (sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra)),
-            (sendBuf s)[(wireSendEquiv T.source T.destination T.axis w (subCoord T.source T.axis (T.coords r) s) T.extra i).val]? =
-              some (sendBuffer T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra (T.sources before) i)) →
-          (∀ idx, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ idx →
-            (sendBuf rSub)[idx]? = sendBeforeR[idx]?) →
+          let sendBuf := fun s => pack.steps s (Fin.last (T.source.parts T.axis))
+          let sendBeforeR := pack.steps rSub 0
+          let exchanged := executePayloadExchange T r semSub (calls r).words.length sendBuf recvBefore sc' sd' rc' rd'
+          let recvAfter := exchanged.receive
           (∀ s, recvLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (recvBefore s).length) →
           (∀ i < (recvBefore rSub).length, (recvBefore rSub)[i]? = some ((before r).data.receive i)) →
           (T.destination.layout (T.coords r)).localLen * T.extra ≤ (dstBuf 0).length →
@@ -2106,7 +2560,7 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
                             pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                             peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                           ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
-          let after := (T.run calls before r).2.data
+          let after := (rankRun T batch calls before r).2.data
           (∀ idx, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ idx →
             idx < sendBeforeR.length →
             (sendBuf rSub)[idx]? = some ((before r).data.send idx)) ∧
@@ -2128,17 +2582,20 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
           (∀ expected, Expected T.source T.destination T.extra (T.sources before) (T.coords r) expected →
             InPlaceSuccessPreservesTail ((T.destination.layout (T.coords r)).localLen * T.extra)
               (dstBuf 0).length (before r).data.storage after.storage expected))) := by
-  refine ⟨T.run_preserves_on_error calls before, ?_, ?_⟩
+  refine ⟨rankRun_uniform T batch calls before r,
+    rankRun_preserves_on_error T batch calls before, ?_, ?_⟩
   · obtain ⟨headerSent, hhOk, hhCont⟩ :=
-      setting_run_in_place_result_final T sem calls before r hmode hinPlace state count
-        sourceMatches hact hstate hs header headerPaired hhLen hhEq hhPairLen
+      by
+        have h := (setting_run_in_place_result_final T sem batch calls before r hmode hinPlace state count
+        sourceMatches hact hstate hs header headerPaired hhLen hhEq hhPairLen).2
+        simpa only [← rankRun_fst] using h
     refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
     obtain ⟨hpag, hmis, hmatch⟩ := hhCont headerReduced hhRed
     refine ⟨hpag, fun hne => ⟨hmis hne, ?_⟩, hmatch⟩
-    have hag : T.agreed calls before r = .error .collectiveDescriptorMismatch := by
-      unfold Setting.agreed agreement
+    have hag : rankAgreed T batch calls before r = .error .collectiveDescriptorMismatch := by
+      unfold rankAgreed agreement
       rw [hmode]; exact ite_eq_left hne
-    rw [T.run_error calls before r hag]
+    rw [rankRun_error T batch calls before r hag]
   · intro hok dstIndex hdstIdx hdstReg w extra_count src_local_len dst_local_len
       selfCoord segs keys extent cmax sreq rreq selfIndex sc sd rc rd sc' sd' rc' rd'
       hex hsrcLoc hdstLoc hsegsLen hscLen hrcLen hsdLen hrdLen hself hcmax hnodup hkeyExtra
@@ -2162,29 +2619,29 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
       have hg := hsegGeo rSub j
       rw [hcoordSub] at hg
       exact ⟨hg.2.1, hg.2.2.2.1, hg.2.2.1, hg.2.2.2.2, hselfCoord j⟩
-    cases hag : T.agreed calls before r with
-    | error e => rw [T.run_error calls before r hag] at hok; cases hok
+    cases hag : rankAgreed T batch calls before r with
+    | error e => rw [rankRun_error T batch calls before r hag] at hok; cases hok
     | ok v =>
-      have hrunEq := T.run_ok calls before r hag
+      have hrunEq := rankRun_ok T batch calls before r hag
       have hstValid : ∃ idx, state r = .Valid idx := by
-        unfold Setting.agreed agreement at hag
+        unfold rankAgreed agreement at hag
         rw [hmode] at hag
         unfold allToAllPreflight at hag
         by_cases hh : headersEqual (fun s => (calls s).header)
         · simp only [hh, not_true_eq_false, ite_false] at hag
-          cases hf : fusedBits (fun s => (calls s).words) (fun s (_ : Fin 1) => !(T.check s (before s)).isOk) r with
+          cases hf : fusedBits (fun s => (calls s).words) (fun s (_ : Fin 1) => !((rankSetting T batch s).check s (before s)).isOk) r with
           | none => simp [hf] at hag
           | some bits =>
             simp only [hf] at hag
             by_cases hb : bits 0 = 0
             · simp [hb] at hag
               unfold Setting.check at hag
-              simp only [hinPlace, ite_true, hact r] at hag
+              simp only [rankSetting, hinPlace, ite_true, hact r] at hag
               cases hs' : state r with
               | Poisoned => simp [hs', layoutActive, prepareInPlace] at hag
               | Valid idx => exact ⟨idx, rfl⟩
             · simp [hb] at hag
-              cases hc : T.check r (before r) <;> simp [hc] at hag
+              cases hc : (rankSetting T batch r).check r (before r) <;> simp [hc] at hag
         · rw [ite_eq_left hh] at hag; cases hag
       obtain ⟨srcIdx, hstValid⟩ := hstValid
       set dPacked := T.pack before r (before r).data
@@ -2221,14 +2678,26 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
         · rw [ite_eq_right hcond] at hp
           obtain ⟨sl, hsl, h1, h2, -⟩ := hp
           exact ⟨sl, hsl, h1, h2⟩
-      · intro sendBeforeR sendBuf recvBefore dstBuf recvAfter
-          hsbLen hsbBind hsendLen hsendVal hsendTail hrecvLen hrecvBind hdstLen hdstVal hbLen
-          hpeerSteps after
+      · intro pack recvBefore dstBuf sendBuf sendBeforeR exchanged recvAfter hrecvLen hrecvBind hdstLen
+          hdstVal hbLen hpeerSteps after
+        have hpacked := fibre_pack T r w before extra_count _ pack
+          (fun s p => ⟨(hsegGeo s p).2.1, (hsegGeo s p).2.2.2.1⟩) hex
+        have hsendLen := fun s => (hpacked s).1
+        have hsendTail := fun i (hi : sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ i) =>
+          (hpacked rSub).2.2 i (by simpa only [hcoordSub] using hi)
+        have hrank : subRank T r rSub = r := subRank_self T r
+        have hsbBind (i : ℕ) (hi : i < sendBeforeR.length) :
+            sendBeforeR[i]? = some ((before r).data.send i) := by
+          simpa only [hrank] using pack.initial rSub i hi
+        have hsendVal := fun s i => by
+          have h := (hpacked s).2.1 i
+          simpa only [hinPlace, Bool.true_eq_false, false_and, if_false] using h
         have hbridge := setting_alltoallv_recv_bridge T semSub before r w extra_count
           hex segs keys extent cmax sreq rreq selfIndex sc sd rc rd sc' sd' rc' rd' hsegsLen
           hscLen hrcLen hsdLen hrdLen hself hcmax hnodup hkeyExtra hsegGeo hselfRank hfill sendBuf
           recvBefore hsendLen (fun s i _ => hsendVal s i) hrecvLen hrecvBind
-        obtain ⟨hrecvAfterLen, hrecvPeer, hrecvSelf, hrecvTail⟩ := hbridge
+        obtain ⟨hRecvLength, hrecvPeer, hrecvSelf, hrecvTail⟩ := hbridge
+        have hrecvAfterLen : (recvAfter rSub).length = (recvBefore rSub).length := hRecvLength
         have hdExchSend : ∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
             (sendBuf rSub)[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
               some (dExch.send i.val) := fun i => by
@@ -2258,7 +2727,10 @@ theorem setting_run_in_place_state_final (T : Setting (n + 1) M k) (sem : MpiSem
           hrecvAfterLen, hrecvSelf, hrecvTail,
           fun slot hslot => by rw [hafterStor]; exact hfinalVals slot hslot, hfinalTail,
           hafterSrc, hafterAct, fun expected hexp => ?_⟩
-        exact (T.run_values calls before r hok hexp (dstBuf 0).length).1
+        have hu := rankRun_uniform T batch calls before r
+          (rankAgreed_uniform_batch T batch calls before r hmode hbounded hplan hbatch hroot hag)
+        have hok' : (T.run calls before r).1 = .ok () := by rwa [← hu]
+        simpa only [← hu] using (T.run_values calls before r hok' hexp (dstBuf 0).length).1
 
 end SettingRunState
 
@@ -2269,7 +2741,7 @@ section SettingProgram
 variable {n M k : ℕ} [NeZero k] {α : Type} {inst : core.marker.Copy α}
 
 /-- **`TransposeExecution.Setting.program` (`trace`, `AllToAllvTransposePlan::execute_views`).**
-Refines `(T.program calls before r).run (before r)` together with its exact ordered
+Refines `rankRun T batch calls before r` together with its exact ordered
 `AlltoallvEvent` trace across all three execution branches:
 1. Header mismatch → `headerMismatchTrace` (`[.headerMax 10]`, no local preflight, no payload,
    buffers and cache untouched).
@@ -2281,7 +2753,10 @@ Refines `(T.program calls before r).run (before r)` together with its exact orde
    `validated` cache updated. -/
 theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantics k)
     [NeZero (T.source.parts T.axis)] (semSub : MpiSemantics (T.source.parts T.axis))
-    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (batch : Fin k → ℕ) (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (hbounded : ∀ s, (calls s).Bounded)
+    (hplan : ∀ s, (calls s).plan.length = (calls r).plan.length)
+    (hbatch : ∀ s, batch s = (calls s).srcExtra.prod) (hroot : batch r = T.extra)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = false)
     (sourceMatches destinationMatches : Fin k → Bool)
     (sourceExtra destinationExtra : Fin k → Slice Std.Usize)
@@ -2293,26 +2768,22 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
+    ((∀ s, batch s = T.extra) → rankRun T batch calls before r = (T.program calls before r).run (before r)) ∧
     ∃ tr : List AlltoallvEvent,
       (¬ headersEqual (fun s => (calls s).header) →
         tr = headerMismatchTrace ∧
         AlltoallvEvent.localPreflight ∉ tr ∧
         (∀ ev ∈ tr, ev.isPayload = false) ∧
-        (T.program calls before r).run (before r) =
+        rankRun T batch calls before r =
           (.error .collectiveDescriptorMismatch, before r)) ∧
       (headersEqual (fun s => (calls s).header) →
-        ∀ e, (T.program calls before r).run (before r) =
-            (.error e, ⟨(before r).data, T.cached calls before r⟩) →
+        ∀ e, rankRun T batch calls before r =
+            (.error e, ⟨(before r).data, rankCached T batch calls before r⟩) →
           tr = preflightAgreedTrace (calls r).words.length ∧
           (∀ ev ∈ tr, ev.isPayload = false)) ∧
-      ((T.program calls before r).run (before r) =
-          (.ok (), ((T.program calls before r).run (before r)).2) →
-        tr = alltoallvViewsTrace (calls r).words.length
-          (sendLen T.source T.destination T.axis (T.coords r) T.extra)
-          (T.source.parts T.axis)
-          (recvLen T.source T.destination T.axis (T.coords r) T.extra)
-          ((T.destination.layout (T.coords r)).localLen * T.extra) ∧
-        ((T.program calls before r).run (before r)).2.cache =
+      (rankRun T batch calls before r =
+          (.ok (), (rankRun T batch calls before r).2) →
+        (rankRun T batch calls before r).2.cache =
           some (T.extra, (T.source.layout (T.coords r)).localLen * T.extra,
             (T.destination.layout (T.coords r)).localLen * T.extra)) ∧
       (∃ headerSent : Fin k → Slice Std.U64,
@@ -2326,23 +2797,23 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                 (sourceExtra s) (destinationExtra s) = ok g ∧
               (∀ e, g = .Err e →
                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                  (.Err e) = some (T.check s (before s))) ∧
+                  (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
               (g = .Ok () →
                 ∀ a : CommonCall, a.Valid →
-                  a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                  CommonMatches (N := n + 1) a ((rankSetting T batch s).common s (before s)) →
                   ∃ hit, cache_hit a.cached a.key = ok hit ∧
                     (hit = true → ∃ w,
                       ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                       resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                        some (T.check s (before s))) ∧
+                        some ((rankSetting T batch s).check s (before s))) ∧
                     (hit = false →
                       ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                       (∀ e, r1 = .Err e →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err e) = some (T.check s (before s))) ∧
+                          (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = false →
                         resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                          (.Err .PreparationFailed) = some (T.check s (before s))) ∧
+                          (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s))) ∧
                       (∀ r', r1 = .Ok r' → a.allocates = true →
                         ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                         ∃ r2,
@@ -2350,7 +2821,7 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                             a.selfIndex sc sd rc rd = ok r2 ∧
                           (∀ e2, r2.1 = .Err e2 →
                             resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                              (.Err e2) = some (T.check s (before s))) ∧
+                              (.Err e2) = some ((rankSetting T batch s).check s (before s))) ∧
                           (r2.1 = .Ok () →
                             ∃ r3,
                               check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -2358,10 +2829,10 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                                 a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                               (∀ e3, r3 = .Err e3 →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Err e3) = some (T.check s (before s))) ∧
+                                  (.Err e3) = some ((rankSetting T batch s).check s (before s))) ∧
                               (r3 = .Ok () →
                                 resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                  (.Ok r') = some (T.check s (before s)))))))) ∧
+                                  (.Ok r') = some ((rankSetting T batch s).check s (before s)))))))) ∧
             ∀ (tailPairs : Std.Usize)
               (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
               (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -2373,7 +2844,7 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                 ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
               (∀ c < descriptorChunks (calls r).words.length, ∀ s,
                 (chunkPaired c s).length = 128) →
-              (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+              (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
               (∀ s, (tailValues s).length = tailPairs.val) →
               (∀ s i, i < tailPairs.val →
                 ((tailValues s).val[i]!).val =
@@ -2406,9 +2877,9 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                           then tailWireReduced.val[0]! else 0#u64)
                         0#u64 true = ok o ∧
                     (finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                        (T.check r (before r))).map (fun _ => ()) =
-                      ((T.program calls before r).run (before r)).1)) ∧
-      (((T.program calls before r).run (before r)).1 = .ok () →
+                        ((rankSetting T batch r).check r (before r))).map (fun _ => ()) =
+                      (rankRun T batch calls before r).1)) ∧
+      ((rankRun T batch calls before r).1 = .ok () →
         ∀ (w : Equiv.Perm (Fin (n + 1)))
           (extra_count src_local_len dst_local_len : Std.Usize)
           (self_ranges : Slice AxisRange) (selfCoord : Std.Usize)
@@ -2444,8 +2915,10 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
               rw [← Slice.length, hsegsLen _]; exact j.isLt)).coordinate =
               selfCoord ↔ j.val = T.coords r T.axis)) →
           (∀ s, ((segs s).val[(selfIndex s).val]'(by rw [← Slice.length]; exact hself s)).rank.val = s.val) →
-          (∀ s, fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
-              (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s)) →
+          (∀ s, LiveCounts (before (subRank T r s)).cache (keys s)
+          (CountLayout T.source T.destination T.axis (T.coords r) T.extra s (sc' s) (sd' s) (rc' s) (rd' s))
+          (fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
+            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))) →
           (T.source.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
           (T.destination.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
           sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ Usize.max →
@@ -2464,36 +2937,19 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
               ∃ sl, peer_transfer_slice (peersR p) true (some selfCoord) none extra_count = ok (.Ok (some sl)) ∧
                 sl.spatial_len.val = sendSize T.source T.destination T.axis (T.coords r) p.val ∧
                 sl.segment_start.val = sendDisp T.source T.destination T.axis (T.coords r) p.val * T.extra) ∧
-          (∀ (sendBeforeR : List α) (sendBuf : Fin (T.source.parts T.axis) → List α)
+          (∀ (pack : FibrePacking T r w before extra_count
+               (fun s p => (segs s).val[p.val]'(by rw [← Slice.length, hsegsLen s]; exact p.isLt)) inst)
              (recvBefore : Fin (T.source.parts T.axis) → List α)
-             (srcBuf dstBefore dstAfterSelf : List α)
+             (dstBefore dstAfterSelf : List α)
              (dstBuf : Fin (T.source.parts T.axis + 1) → List α),
-            let recvAfter := semSub.alltoallv sendBuf
-              (fun s p => ((sc' s).val[p.val]!).val.toNat)
-              (fun s p => ((sd' s).val[p.val]!).val.toNat)
-              (fun s p => ((rc' s).val[p.val]!).val.toNat)
-              (fun s p => ((rd' s).val[p.val]!).val.toNat)
-              recvBefore
-            (sendBuf rSub).length = sendBeforeR.length →
-            (∀ i < sendBeforeR.length, sendBeforeR[i]? = some ((before r).data.send i)) →
-            (∀ s, sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (sendBuf s).length) →
-            (∀ s (i : Fin (sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra)),
-              ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
-                (sendSize T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s))).symm i).1 ≠ s →
-              (sendBuf s)[(wireSendEquiv T.source T.destination T.axis w (subCoord T.source T.axis (T.coords r) s) T.extra i).val]? =
-                some (sendBuffer T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra (T.sources before) i)) →
-            (∀ i : Fin (sendLen T.source T.destination T.axis (T.coords r) T.extra),
-              ((PeerSlot.peerEquiv (T.source.parts T.axis) T.extra
-                (sendSize T.source T.destination T.axis (T.coords r))).symm i).1.val = T.coords r T.axis →
-              (sendBuf rSub)[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]? =
-                sendBeforeR[(wireSendEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val]?) →
-            (∀ idx, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ idx →
-              (sendBuf rSub)[idx]? = sendBeforeR[idx]?) →
+            let sendBuf := fun s => pack.steps s (Fin.last (T.source.parts T.axis))
+            let sendBeforeR := pack.steps rSub 0
+            let srcBuf := pack.source rSub
+            let exchanged := executePayloadExchange T r semSub (calls r).words.length sendBuf recvBefore sc' sd' rc' rd'
+            let recvAfter := exchanged.receive
             (∀ s, recvLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (recvBefore s).length) →
             (∀ i < (recvBefore rSub).length, (recvBefore rSub)[i]? = some ((before r).data.receive i)) →
             dstBuf 0 = dstAfterSelf →
-            (T.source.layout (T.coords r)).localLen * T.extra ≤ srcBuf.length →
-            (∀ i < (T.source.layout (T.coords r)).localLen * T.extra, srcBuf[i]? = some ((before r).data.source i)) →
             (T.destination.layout (T.coords r)).localLen * T.extra ≤ dstBefore.length →
             (∀ i < dstBefore.length, dstBefore[i]? = some ((before r).data.storage i)) →
             (∀ j : Fin (T.source.parts T.axis),
@@ -2622,9 +3078,16 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                               pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                               peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                             ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+            let sn := sendLen T.source T.destination T.axis (T.coords r) T.extra
+            let rn := recvLen T.source T.destination T.axis (T.coords r) T.extra
+            let dn := (T.destination.layout (T.coords r)).localLen * T.extra
+            let dst := dstBuf (Fin.last (T.source.parts T.axis))
+            let done := unpackViewsPayload rn dn dst exchanged
+            done.trace = alltoallvViewsTrace (calls r).words.length sn (fibreRanks T r)
+              (T.coords r T.axis) rn dn ∧
             (∀ slot < dstBefore.length,
-              (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
-                some (((T.program calls before r).run (before r)).2.data.storage slot)) ∧
+              done.storage[slot]? =
+                some ((rankRun T batch calls before r).2.data.storage slot)) ∧
             (∀ slot, (T.destination.layout (T.coords r)).localLen * T.extra ≤ slot →
               (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = dstBefore[slot]?) ∧
             (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
@@ -2634,49 +3097,30 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
                 some ((before r).data.receive (wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val)))) := by
   let tr : List AlltoallvEvent :=
     if ¬ headersEqual (fun s => (calls s).header) then headerMismatchTrace
-    else if (T.agreed calls before r).isOk then
-      alltoallvViewsTrace (calls r).words.length
-        (sendLen T.source T.destination T.axis (T.coords r) T.extra)
-        (T.source.parts T.axis)
-        (recvLen T.source T.destination T.axis (T.coords r) T.extra)
-        ((T.destination.layout (T.coords r)).localLen * T.extra)
     else preflightAgreedTrace (calls r).words.length
-  obtain ⟨-, hpre, hpay⟩ :=
-    setting_run_views_state_final (inst := inst) T sem semSub calls before r hmode hinPlace
+  obtain ⟨hprogram, -, hpre, hpay⟩ :=
+    setting_run_views_state_final (inst := inst) T sem semSub batch calls before r hbounded hplan hbatch hroot hmode hinPlace
       sourceMatches destinationMatches sourceExtra destinationExtra hs hd hse hde
       header headerPaired hhLen hhEq hhPairLen
-  refine ⟨tr, fun hne => ?_, fun heq e herr => ?_, fun hok => ?_, ?_, ?_⟩
-  · have hag : T.agreed calls before r = .error .collectiveDescriptorMismatch := by
-      unfold Setting.agreed agreement; rw [hmode]; exact ite_eq_left hne
-    have hrun := T.run_error calls before r hag
-    have hcache : T.cached calls before r = (before r).cache := by
-      unfold Setting.cached; simp [hne]
+  refine ⟨hprogram, tr, fun hne => ?_, fun heq e herr => ?_, fun hok => ?_, ?_, ?_⟩
+  · have hag : rankAgreed T batch calls before r = .error .collectiveDescriptorMismatch := by
+      unfold rankAgreed agreement; rw [hmode]; exact ite_eq_left hne
+    have hrun := rankRun_error T batch calls before r hag
+    have hcache : rankCached T batch calls before r = (before r).cache := by
+      unfold rankCached Setting.cached; simp [hne]
     refine ⟨by simp [tr, hne], by simp [tr, hne, headerMismatchTrace_no_local],
       by simpa [tr, hne] using headerMismatchTrace_no_payload, ?_⟩
-    change T.run calls before r = _
+    change rankRun T batch calls before r = _
     rw [hrun, hcache]
-  · have hnotOk : (T.agreed calls before r).isOk = false := by
-      cases hag : T.agreed calls before r with
-      | error _ => rfl
-      | ok v =>
-        have hok := T.run_ok calls before r hag
-        change T.run calls before r = _ at herr
-        rw [hok] at herr; cases herr
-    exact ⟨by simp [tr, heq, hnotOk],
-      by simpa [tr, heq, hnotOk] using preflightAgreedTrace_no_payload (calls r).words.length⟩
-  · have hrun1 : (T.run calls before r).1 = .ok () := congrArg Prod.fst hok
-    cases hag : T.agreed calls before r with
-    | error e => rw [T.run_error calls before r hag] at hrun1; cases hrun1
+  · exact ⟨by simp [tr, heq],
+      by simpa [tr, heq] using preflightAgreedTrace_no_payload (calls r).words.length⟩
+  · have hrun1 : (rankRun T batch calls before r).1 = .ok () := congrArg Prod.fst hok
+    cases hag : rankAgreed T batch calls before r with
+    | error e => rw [rankRun_error T batch calls before r hag] at hrun1; cases hrun1
     | ok v =>
-      have heq : headersEqual (fun s => (calls s).header) := by
-        by_contra hne
-        have : T.agreed calls before r = .error .collectiveDescriptorMismatch := by
-          unfold Setting.agreed agreement; rw [hmode]; exact ite_eq_left hne
-        rw [this] at hag; cases hag
-      refine ⟨by simp [tr, heq, hag, Except.isOk, Except.toBool], ?_⟩
-      change (T.run calls before r).2.cache = _
-      rw [run_cache_eq_cached]
-      exact setting_cached_of_agreed_ok T calls before r hmode hag
+      change (rankRun T batch calls before r).2.cache = _
+      rw [rankRun_cache]
+      simpa only [hroot] using rankCached_of_agreed_ok T batch calls before r hmode hag
   · obtain ⟨headerSent, hhOk, hhCont⟩ := hpre
     refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
     obtain ⟨hpag, -, hmatch⟩ := hhCont headerReduced hhRed
@@ -2690,21 +3134,24 @@ theorem setting_program_views_final (T : Setting (n + 1) M k) (sem : MpiSemantic
         segs keys extent cmax sreq rreq selfIndex sc sd rc rd sc' sd' rc' rd'
         hex hsrcLoc hdstLoc hstarts hends hszFit hsegsLen hscLen hrcLen hsdLen hrdLen hself hcmax
         hnodup hkeyExtra hsegGeo hselfCoord hselfRank hfill hsrcFit hdstFit hsendFit hrecvFit
-    refine ⟨hsp, hpk, fun sendBeforeR sendBuf recvBefore srcBuf dstBefore dstAfterSelf dstBuf
-        hsbLen hsbBind hsendLen hsendVal hsendSelf hsendTail hrecvLen hrecvBind h0 hsrcLen hsrcVal
-        hdstLen hdstVal hbLen hselfZero hselfRun hpeerSteps => ?_⟩
-    have hr := hrest sendBeforeR sendBuf recvBefore srcBuf dstBefore dstAfterSelf dstBuf
-      hsbLen hsbBind hsendLen hsendVal hsendSelf hsendTail hrecvLen hrecvBind h0 hsrcLen hsrcVal
-      hdstLen hdstVal hbLen hselfZero hselfRun hpeerSteps
-    exact ⟨hr.2.2.2.2.2.1, hr.2.2.2.2.2.2.1, hr.2.2.2.1⟩
+    refine ⟨hsp, hpk, fun pack recvBefore dstBefore dstAfterSelf dstBuf
+        hrecvLen hrecvBind h0 hdstLen hdstVal hbLen hselfZero hselfRun hpeerSteps => ?_⟩
+    have hr := hrest pack recvBefore dstBefore dstAfterSelf dstBuf
+      hrecvLen hrecvBind h0 hdstLen hdstVal hbLen hselfZero hselfRun hpeerSteps
+    refine ⟨?_, hr.2.2.2.2.2.1, hr.2.2.2.2.2.2.1, hr.2.2.2.1⟩
+    simp [executePayloadExchange, packPayload, exchangePayload, unpackViewsPayload,
+      alltoallvViewsTrace, hinPlace, List.append_assoc]
 
 /-- **`TransposeExecution.Setting.program` (`trace`, `AllToAllvTransposePlan::execute_in_place`).**
-Refines `(T.program calls before r).run (before r)` together with its exact ordered
+Refines `rankRun T batch calls before r` together with its exact ordered
 `AlltoallvEvent` trace across all three branches, including `beginWrite` → `unpackInPlace` →
 `commit` on acceptance and zero payload events on rejection. -/
 theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSemantics k)
     [NeZero (T.source.parts T.axis)] (semSub : MpiSemantics (T.source.parts T.axis))
-    (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (batch : Fin k → ℕ) (calls : Fin k → ExecCall) (before : Fin k → RankState α) (r : Fin k)
+    (hbounded : ∀ s, (calls s).Bounded)
+    (hplan : ∀ s, (calls s).plan.length = (calls r).plan.length)
+    (hbatch : ∀ s, batch s = (calls s).srcExtra.prod) (hroot : batch r = T.extra)
     (hmode : T.mode = .allToAllv) (hinPlace : T.inPlace = true)
     (state : Fin k → ArrayControlKernel.LayoutState) (count : Fin k → Std.Usize)
     (sourceMatches : Fin k → Bool)
@@ -2715,27 +3162,22 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
     (hhLen : ∀ s, (header s).length = 5)
     (hhEq : ∀ s (i : Fin 5), ((header s).val[i.val]!).val = (calls s).header i)
     (hhPairLen : ∀ s, (headerPaired s).length = 10) :
+    ((∀ s, batch s = T.extra) → rankRun T batch calls before r = (T.program calls before r).run (before r)) ∧
     ∃ tr : List AlltoallvEvent,
       (¬ headersEqual (fun s => (calls s).header) →
         tr = headerMismatchTrace ∧
         AlltoallvEvent.localPreflight ∉ tr ∧
         (∀ ev ∈ tr, ev.isPayload = false) ∧
-        (T.program calls before r).run (before r) =
+        rankRun T batch calls before r =
           (.error .collectiveDescriptorMismatch, before r)) ∧
       (headersEqual (fun s => (calls s).header) →
-        ∀ e, (T.program calls before r).run (before r) =
-            (.error e, ⟨(before r).data, T.cached calls before r⟩) →
+        ∀ e, rankRun T batch calls before r =
+            (.error e, ⟨(before r).data, rankCached T batch calls before r⟩) →
           tr = preflightAgreedTrace (calls r).words.length ∧
           (∀ ev ∈ tr, ev.isPayload = false)) ∧
-      ((T.program calls before r).run (before r) =
-          (.ok (), ((T.program calls before r).run (before r)).2) →
-        tr = alltoallvInPlaceTrace (calls r).words.length
-          (sendLen T.source T.destination T.axis (T.coords r) T.extra)
-          (T.source.parts T.axis)
-          (recvLen T.source T.destination T.axis (T.coords r) T.extra)
-          ((T.destination.layout (T.coords r)).localLen * T.extra)
-          (T.locals r).planDestination ∧
-        ((T.program calls before r).run (before r)).2.cache =
+      (rankRun T batch calls before r =
+          (.ok (), (rankRun T batch calls before r).2) →
+        (rankRun T batch calls before r).2.cache =
           some (T.extra, (T.source.layout (T.coords r)).localLen * T.extra,
             (T.destination.layout (T.coords r)).localLen * T.extra)) ∧
       (∃ headerSent : Fin k → Slice Std.U64,
@@ -2746,27 +3188,27 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
             ok (.Ok (decide (headersEqual fun s => (calls s).header))) ∧
           (headersEqual (fun s => (calls s).header) →
             (∀ s, ∃ act, ArrayControlKernel.active_layout (state s) (count s) = ok act ∧
-              (∀ e, act = .Err e → e = .Poisoned ∧ T.check s (before s) = .error .poisoned) ∧
+              (∀ e, act = .Err e → e = .Poisoned ∧ (rankSetting T batch s).check s (before s) = .error .poisoned) ∧
               (∀ i, act = .Ok i → ∃ g, in_place_gate (sourceMatches s) (T.locals s).registered = ok g ∧
                 (∀ e, g = .Err e →
                   resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                    (.Err e) = some (T.check s (before s))) ∧
+                    (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                 (g = .Ok () → (T.locals s).registered = true ∧
                   ∀ a : CommonCall, a.Valid →
-                    a.common = normalizeCommonWorkspace (T.common s (before s)) →
+                    CommonMatches (N := n + 1) a ((rankSetting T batch s).common s (before s)) →
                     ∃ hit, cache_hit a.cached a.key = ok hit ∧
                       (hit = true → ∃ w,
                         ensure_workspace a.key.source_len a.wsSend a.key.destination_len a.wsRecv = ok w ∧
                         resModel (fun _ : Unit => (a.key.source_len.val, a.key.destination_len.val)) w =
-                          some (T.check s (before s))) ∧
+                          some ((rankSetting T batch s).check s (before s))) ∧
                       (hit = false →
                         ∃ r1, exchange_requirements a.key a.segs a.chk a.cmax a.wsSend a.wsRecv = ok r1 ∧
                         (∀ e, r1 = .Err e →
                           resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                            (.Err e) = some (T.check s (before s))) ∧
+                            (.Err e) = some ((rankSetting T batch s).check s (before s))) ∧
                         (∀ r', r1 = .Ok r' → a.allocates = false →
                           resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                            (.Err .PreparationFailed) = some (T.check s (before s))) ∧
+                            (.Err .PreparationFailed) = some ((rankSetting T batch s).check s (before s))) ∧
                         (∀ r', r1 = .Ok r' → a.allocates = true →
                           ∀ sc sd rc rd, a.ResetCounts sc sd rc rd →
                           ∃ r2,
@@ -2774,7 +3216,7 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
                               a.selfIndex sc sd rc rd = ok r2 ∧
                             (∀ e2, r2.1 = .Err e2 →
                               resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                (.Err e2) = some (T.check s (before s))) ∧
+                                (.Err e2) = some ((rankSetting T batch s).check s (before s))) ∧
                             (r2.1 = .Ok () →
                               ∃ r3,
                                 check_peer_regions a.segs a.send a.recv a.sourceRanges a.sourceShape a.sourcePerm
@@ -2782,10 +3224,10 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
                                   a.destinationPerm a.destinationLocalLen a.key.destination_len a.key.extra_count = ok r3 ∧
                                 (∀ e3, r3 = .Err e3 →
                                   resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                    (.Err e3) = some (T.check s (before s))) ∧
+                                    (.Err e3) = some ((rankSetting T batch s).check s (before s))) ∧
                                 (r3 = .Ok () →
                                   resModel (fun req : ExchangeRequirements => (req.send_len.val, req.receive_len.val))
-                                    (.Ok r') = some (T.check s (before s))))))))) ∧
+                                    (.Ok r') = some ((rankSetting T batch s).check s (before s))))))))) ∧
             ∀ (tailPairs : Std.Usize)
               (chunkValues chunkPaired : ℕ → Fin k → Slice Std.U64)
               (tailPrefix : Fin k → Fin 1 → Std.U64)
@@ -2797,7 +3239,7 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
                 ((chunkValues c s).val[i]!).val = (calls s).words.getD (c * 64 + i) 0) →
               (∀ c < descriptorChunks (calls r).words.length, ∀ s,
                 (chunkPaired c s).length = 128) →
-              (∀ s, (tailPrefix s 0).val = indicator (!(T.check s (before s)).isOk)) →
+              (∀ s, (tailPrefix s 0).val = indicator (!((rankSetting T batch s).check s (before s)).isOk)) →
               (∀ s, (tailValues s).length = tailPairs.val) →
               (∀ s i, i < tailPairs.val →
                 ((tailValues s).val[i]!).val =
@@ -2830,9 +3272,9 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
                           then tailWireReduced.val[0]! else 0#u64)
                         0#u64 true = ok o ∧
                     (finishOneBit .collectiveDescriptorMismatch .collectivePreconditionFailed o
-                        (T.check r (before r))).map (fun _ => ()) =
-                      ((T.program calls before r).run (before r)).1)) ∧
-      (((T.program calls before r).run (before r)).1 = .ok () →
+                        ((rankSetting T batch r).check r (before r))).map (fun _ => ()) =
+                      (rankRun T batch calls before r).1)) ∧
+      ((rankRun T batch calls before r).1 = .ok () →
         ∀ (dstIndex : Std.Usize) (hdstIdx : dstIndex.val = (T.locals r).planDestination)
           (hdstReg : dstIndex.val < (count r).val)
           (w : Equiv.Perm (Fin (n + 1)))
@@ -2866,8 +3308,10 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
               rw [← Slice.length, hsegsLen _]; exact j.isLt)).coordinate =
               selfCoord ↔ j.val = T.coords r T.axis)) →
           (∀ s, ((segs s).val[(selfIndex s).val]'(by rw [← Slice.length]; exact hself s)).rank.val = s.val) →
-          (∀ s, fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
-              (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s)) →
+          (∀ s, LiveCounts (before (subRank T r s)).cache (keys s)
+          (CountLayout T.source T.destination T.axis (T.coords r) T.extra s (sc' s) (sd' s) (rc' s) (rd' s))
+          (fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s)
+            (selfIndex s) (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))) →
           (T.source.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
           (T.destination.layout (T.coords r)).localLen * T.extra ≤ Usize.max →
           sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ Usize.max →
@@ -2879,24 +3323,15 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
             poisoned = .Poisoned ∧ layoutActive poisoned = none) ∧
           (∃ committed, commit_layout dstIndex (count r) = ok (.Ok committed) ∧
             committed = .Valid dstIndex ∧
-            layoutActive committed = ((T.program calls before r).run (before r)).2.data.active) ∧
-          (∀ (sendBeforeR : List α) (sendBuf : Fin (T.source.parts T.axis) → List α)
+            layoutActive committed = (rankRun T batch calls before r).2.data.active) ∧
+          (∀ (pack : FibrePacking T r w before extra_count
+               (fun s p => (segs s).val[p.val]'(by rw [← Slice.length, hsegsLen s]; exact p.isLt)) inst)
              (recvBefore : Fin (T.source.parts T.axis) → List α)
              (dstBuf : Fin (T.source.parts T.axis + 1) → List α),
-            let recvAfter := semSub.alltoallv sendBuf
-              (fun s p => ((sc' s).val[p.val]!).val.toNat)
-              (fun s p => ((sd' s).val[p.val]!).val.toNat)
-              (fun s p => ((rc' s).val[p.val]!).val.toNat)
-              (fun s p => ((rd' s).val[p.val]!).val.toNat)
-              recvBefore
-            (sendBuf rSub).length = sendBeforeR.length →
-            (∀ i < sendBeforeR.length, sendBeforeR[i]? = some ((before r).data.send i)) →
-            (∀ s, sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (sendBuf s).length) →
-            (∀ s (i : Fin (sendLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra)),
-              (sendBuf s)[(wireSendEquiv T.source T.destination T.axis w (subCoord T.source T.axis (T.coords r) s) T.extra i).val]? =
-                some (sendBuffer T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra (T.sources before) i)) →
-            (∀ idx, sendLen T.source T.destination T.axis (T.coords r) T.extra ≤ idx →
-              (sendBuf rSub)[idx]? = sendBeforeR[idx]?) →
+            let sendBuf := fun s => pack.steps s (Fin.last (T.source.parts T.axis))
+            let sendBeforeR := pack.steps rSub 0
+            let exchanged := executePayloadExchange T r semSub (calls r).words.length sendBuf recvBefore sc' sd' rc' rd'
+            let recvAfter := exchanged.receive
             (∀ s, recvLen T.source T.destination T.axis (subCoord T.source T.axis (T.coords r) s) T.extra ≤ (recvBefore s).length) →
             (∀ i < (recvBefore rSub).length, (recvBefore rSub)[i]? = some ((before r).data.receive i)) →
             (T.destination.layout (T.coords r)).localLen * T.extra ≤ (dstBuf 0).length →
@@ -2968,9 +3403,17 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
                               pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                               peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                             ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) →
+            let sn := sendLen T.source T.destination T.axis (T.coords r) T.extra
+            let rn := recvLen T.source T.destination T.axis (T.coords r) T.extra
+            let dn := (T.destination.layout (T.coords r)).localLen * T.extra
+            let dst := dstBuf (Fin.last (T.source.parts T.axis))
+            let done := commitPayload dstIndex.val
+              (unpackInPlacePayload sn rn dn dst (beginWritePayload exchanged))
+            done.trace = alltoallvInPlaceTrace (calls r).words.length sn (fibreRanks T r)
+              (T.coords r T.axis) rn dn (T.locals r).planDestination ∧
             (∀ slot < (dstBuf 0).length,
-              (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? =
-                some (((T.program calls before r).run (before r)).2.data.storage slot)) ∧
+              done.storage[slot]? =
+                some ((rankRun T batch calls before r).2.data.storage slot)) ∧
             (∀ slot, (T.destination.layout (T.coords r)).localLen * T.extra ≤ slot →
               (dstBuf (Fin.last (T.source.parts T.axis)))[slot]? = (dstBuf 0)[slot]?) ∧
             (∀ i : Fin (recvLen T.source T.destination T.axis (T.coords r) T.extra),
@@ -2980,49 +3423,29 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
                 some ((before r).data.receive (wireRecvEquiv T.source T.destination T.axis w (T.coords r) T.extra i).val)))) := by
   let tr : List AlltoallvEvent :=
     if ¬ headersEqual (fun s => (calls s).header) then headerMismatchTrace
-    else if (T.agreed calls before r).isOk then
-      alltoallvInPlaceTrace (calls r).words.length
-        (sendLen T.source T.destination T.axis (T.coords r) T.extra)
-        (T.source.parts T.axis)
-        (recvLen T.source T.destination T.axis (T.coords r) T.extra)
-        ((T.destination.layout (T.coords r)).localLen * T.extra)
-        (T.locals r).planDestination
     else preflightAgreedTrace (calls r).words.length
-  obtain ⟨-, hpre, hpay⟩ :=
-    setting_run_in_place_state_final (inst := inst) T sem semSub calls before r hmode hinPlace
+  obtain ⟨hprogram, -, hpre, hpay⟩ :=
+    setting_run_in_place_state_final (inst := inst) T sem semSub batch calls before r hbounded hplan hbatch hroot hmode hinPlace
       state count sourceMatches hact hstate hs header headerPaired hhLen hhEq hhPairLen
-  refine ⟨tr, fun hne => ?_, fun heq e herr => ?_, fun hok => ?_, ?_, ?_⟩
-  · have hag : T.agreed calls before r = .error .collectiveDescriptorMismatch := by
-      unfold Setting.agreed agreement; rw [hmode]; exact ite_eq_left hne
-    have hrun := T.run_error calls before r hag
-    have hcache : T.cached calls before r = (before r).cache := by
-      unfold Setting.cached; simp [hne]
+  refine ⟨hprogram, tr, fun hne => ?_, fun heq e herr => ?_, fun hok => ?_, ?_, ?_⟩
+  · have hag : rankAgreed T batch calls before r = .error .collectiveDescriptorMismatch := by
+      unfold rankAgreed agreement; rw [hmode]; exact ite_eq_left hne
+    have hrun := rankRun_error T batch calls before r hag
+    have hcache : rankCached T batch calls before r = (before r).cache := by
+      unfold rankCached Setting.cached; simp [hne]
     refine ⟨by simp [tr, hne], by simp [tr, hne, headerMismatchTrace_no_local],
       by simpa [tr, hne] using headerMismatchTrace_no_payload, ?_⟩
-    change T.run calls before r = _
+    change rankRun T batch calls before r = _
     rw [hrun, hcache]
-  · have hnotOk : (T.agreed calls before r).isOk = false := by
-      cases hag : T.agreed calls before r with
-      | error _ => rfl
-      | ok v =>
-        have hok := T.run_ok calls before r hag
-        change T.run calls before r = _ at herr
-        rw [hok] at herr; cases herr
-    exact ⟨by simp [tr, heq, hnotOk],
-      by simpa [tr, heq, hnotOk] using preflightAgreedTrace_no_payload (calls r).words.length⟩
-  · have hrun1 : (T.run calls before r).1 = .ok () := congrArg Prod.fst hok
-    cases hag : T.agreed calls before r with
-    | error e => rw [T.run_error calls before r hag] at hrun1; cases hrun1
+  · exact ⟨by simp [tr, heq],
+      by simpa [tr, heq] using preflightAgreedTrace_no_payload (calls r).words.length⟩
+  · have hrun1 : (rankRun T batch calls before r).1 = .ok () := congrArg Prod.fst hok
+    cases hag : rankAgreed T batch calls before r with
+    | error e => rw [rankRun_error T batch calls before r hag] at hrun1; cases hrun1
     | ok v =>
-      have heq : headersEqual (fun s => (calls s).header) := by
-        by_contra hne
-        have : T.agreed calls before r = .error .collectiveDescriptorMismatch := by
-          unfold Setting.agreed agreement; rw [hmode]; exact ite_eq_left hne
-        rw [this] at hag; cases hag
-      refine ⟨by simp [tr, heq, hag, Except.isOk, Except.toBool], ?_⟩
-      change (T.run calls before r).2.cache = _
-      rw [run_cache_eq_cached]
-      exact setting_cached_of_agreed_ok T calls before r hmode hag
+      change (rankRun T batch calls before r).2.cache = _
+      rw [rankRun_cache]
+      simpa only [hroot] using rankCached_of_agreed_ok T batch calls before r hmode hag
   · obtain ⟨headerSent, hhOk, hhCont⟩ := hpre
     refine ⟨headerSent, hhOk, fun headerReduced hhRed => ?_⟩
     obtain ⟨hpag, -, hmatch⟩ := hhCont headerReduced hhRed
@@ -3036,13 +3459,11 @@ theorem setting_program_in_place_final (T : Setting (n + 1) M k) (sem : MpiSeman
         selfCoord segs keys extent cmax sreq rreq selfIndex sc sd rc rd sc' sd' rc' rd'
         hex hsrcLoc hdstLoc hsegsLen hscLen hrcLen hsdLen hrdLen hself hcmax hnodup hkeyExtra
         hsegGeo hselfCoord hselfRank hfill hsrcFit hdstFit hsendFit hrecvFit
-    refine ⟨hbw, hcm, fun sendBeforeR sendBuf recvBefore dstBuf
-        hsbLen hsbBind hsendLen hsendVal hsendTail hrecvLen hrecvBind hdstLen hdstVal hbLen
-        hpeerSteps => ?_⟩
-    have hr := hrest sendBeforeR sendBuf recvBefore dstBuf
-      hsbLen hsbBind hsendLen hsendVal hsendTail hrecvLen hrecvBind hdstLen hdstVal hbLen
-      hpeerSteps
-    exact ⟨hr.2.2.2.2.1, hr.2.2.2.2.2.1, hr.2.2.1⟩
+    refine ⟨hbw, hcm, fun pack recvBefore dstBuf hrecvLen hrecvBind hdstLen hdstVal hbLen hpeerSteps => ?_⟩
+    have hr := hrest pack recvBefore dstBuf hrecvLen hrecvBind hdstLen hdstVal hbLen hpeerSteps
+    refine ⟨?_, hr.2.2.2.2.1, hr.2.2.2.2.2.1, hr.2.2.1⟩
+    simp [executePayloadExchange, packPayload, exchangePayload, beginWritePayload, unpackInPlacePayload,
+      commitPayload, alltoallvInPlaceTrace, hinPlace, hdstIdx, List.append_assoc]
 
 end SettingProgram
 

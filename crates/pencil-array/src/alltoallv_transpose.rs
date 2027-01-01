@@ -15,6 +15,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use crate::preflight::record_protocol_stage as record_stage;
+
 /// Checked distributed transpose using one `MPI_Alltoallv`.
 ///
 /// [`Self::new`], [`Self::execute_views`], and [`Self::execute_in_place`] are
@@ -131,11 +134,6 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared.exchange, workspace);
         });
-        #[cfg(test)]
-        record_stage(AllToAllvStage::FinishInPlace {
-            send_len,
-            receive_len: prepared.exchange.requirements.receive_len,
-        });
         self.core
             .timed_finish_in_place(array, &prepared, workspace, timing, unpack);
         Ok(())
@@ -157,23 +155,6 @@ fn execute_exchange<T, const N: usize, const M: usize>(
         prepared.requirements.send_len,
         prepared.requirements.receive_len,
     );
-    #[cfg(test)]
-    {
-        use mpi::raw::AsRaw;
-        let comm = subcommunicator.as_raw();
-        crate::preflight::record_protocol_wire_call(
-            "Alltoallv",
-            "-",
-            std::any::type_name::<T>(),
-            Some(send_len),
-            comm,
-        );
-        record_stage(AllToAllvStage::Exchange {
-            comm,
-            send_len,
-            receive_len,
-        });
-    }
     let counts = &prepared.counts;
     let (send_counts, send_displacements) = (
         counts.send_counts.as_slice(),
@@ -185,6 +166,24 @@ fn execute_exchange<T, const N: usize, const M: usize>(
     );
     let send = &workspace.send_buffer[..send_len];
     let receive = &mut workspace.receive_buffer[..receive_len];
+    #[cfg(test)]
+    {
+        use mpi::{raw::AsRaw, traits::Communicator};
+        record_stage(AllToAllvStage::Exchange {
+            comm: subcommunicator.as_raw(),
+            cart: plan.source.topology().cartesian().as_raw(),
+            axis: plan.changed_topology_axis,
+            coords: plan.source.topology().local_coords().to_vec(),
+            sub_rank: subcommunicator.rank(),
+            dtype: std::any::type_name::<T>(),
+            send_len: send.len(),
+            receive_len: receive.len(),
+            send_counts: send_counts.to_vec(),
+            send_displacements: send_displacements.to_vec(),
+            receive_counts: receive_counts.to_vec(),
+            receive_displacements: receive_displacements.to_vec(),
+        });
+    }
     // An empty side needs a real buffer address: some MPI implementations
     // reject a dangling one, and an unallocated Vec<u8> points at address 1,
     // Open MPI's MPI_IN_PLACE. This dummy storage is never exposed as a T
@@ -220,8 +219,9 @@ fn execute_exchange<T, const N: usize, const M: usize>(
 }
 
 #[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum AllToAllvStage {
+    Wire(crate::preflight::ProtocolWireCall),
     PreflightOk,
     Pack {
         skip_self: bool,
@@ -229,33 +229,28 @@ pub(crate) enum AllToAllvStage {
     },
     Exchange {
         comm: mpi::ffi::MPI_Comm,
+        cart: mpi::ffi::MPI_Comm,
+        axis: usize,
+        coords: Vec<usize>,
+        sub_rank: mpi::Rank,
+        dtype: &'static str,
         send_len: usize,
         receive_len: usize,
+        send_counts: Vec<mpi::Count>,
+        send_displacements: Vec<mpi::Count>,
+        receive_counts: Vec<mpi::Count>,
+        receive_displacements: Vec<mpi::Count>,
     },
     UnpackViews {
         receive_len: usize,
         destination_len: usize,
     },
-    FinishInPlace {
+    BeginWrite,
+    UnpackInPlace {
         send_len: usize,
         receive_len: usize,
     },
-}
-
-#[cfg(test)]
-thread_local! {
-    static ALLTOALLV_STAGE_TRACE: std::cell::RefCell<Vec<AllToAllvStage>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-#[cfg(test)]
-pub(crate) fn take_alltoallv_stage_trace() -> Vec<AllToAllvStage> {
-    ALLTOALLV_STAGE_TRACE.with(|trace| trace.take())
-}
-
-#[cfg(test)]
-fn record_stage(stage: AllToAllvStage) {
-    ALLTOALLV_STAGE_TRACE.with(|trace| trace.borrow_mut().push(stage));
+    Commit(usize),
 }
 
 #[cfg(test)]

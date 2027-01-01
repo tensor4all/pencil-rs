@@ -48,9 +48,10 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   /-- When every rank sends `n` elements, every rank receives all ranks' buffers in rank order. -/
   allgather_concat : ∀ {α : Type} (n : ℕ) (send : Fin k → List α), (∀ s, (send s).length = n) →
     ∀ r, allgather send r = (List.ofFn send).flatten
-  /-- `MPI_Alltoallv`: rank `r`'s receive buffer after pairwise variable-count exchange.
-  Supports uneven per-rank send totals (`sendCounts s r = recvCounts r s` pairwise, never
-  requiring uniform total send lengths across ranks). -/
+  /-- `MPI_Alltoallv` with full typemaps: rank `r`'s receive buffer after pairwise
+  variable-count exchange. The datatype covers every value-bearing field of `α`.
+  Partial typemaps instead retain omitted fields of the old receive value and do not
+  satisfy this whole-value law. Matching is per peer, not per-rank total. -/
   alltoallv : ∀ {α : Type},
     (Fin k → List α) →
     (Fin k → Fin k → ℕ) → (Fin k → Fin k → ℕ) →

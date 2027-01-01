@@ -495,6 +495,17 @@ section CoverageFinals
 
 variable {n M : ℕ} {T : Type} {inst : core.marker.Copy T}
 
+/-- Contents and lengths of the four count/displacement vectors installed for one peer table. -/
+def CountLayout (PS PD : Pencil (n + 1) M) (t : Fin M) (c : Fin M → ℕ) (batch : ℕ)
+    (s : Fin (PS.parts t)) (sc sd rc rd : Slice Std.I32) : Prop :=
+  sc.length = PS.parts t ∧ sd.length = PS.parts t ∧
+    rc.length = PS.parts t ∧ rd.length = PS.parts t ∧
+    ∀ p : Fin (PS.parts t),
+      (sc.val[p.val]!).val = (a2aSendCounts PS PD t c batch s p : ℤ) ∧
+      (sd.val[p.val]!).val = (a2aSendDisps PS PD t c batch s p : ℤ) ∧
+      (rc.val[p.val]!).val = (a2aRecvCounts PS PD t c batch s p : ℤ) ∧
+      (rd.val[p.val]!).val = (a2aRecvDisps PS PD t c batch s p : ℤ)
+
 /-- **`TransposeExchange.exchangedBuffer`** (`AllToAllvTransposePlan::execute_views`):
 On the 1-D subcommunicator along changed axis `t`, for every rank `s` whose `fill_exchange_counts`
 (`chk = true`) produces the Alltoallv count/displacement slices (zeroing self counts) and whose
@@ -509,6 +520,7 @@ theorem exchangedBuffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
     (src : (Fin M → ℕ) → ℕ → T)
     (segs : Fin (PS.parts t) → Slice PeerSegment)
     (keys : Fin (PS.parts t) → ExchangeKey)
+    (cached : Fin (PS.parts t) → Option ExchangeKey)
     (extent cmax : Std.Usize)
     (sreq rreq selfIndex local_len : Fin (PS.parts t) → Std.Usize)
     (sc sd rc rd : Fin (PS.parts t) → Slice Std.I32)
@@ -530,7 +542,9 @@ theorem exchangedBuffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       seg.send_displacement.val = sendDisp PS PD t (subCoord PS t c₀ s) p.val ∧
       seg.receive_displacement.val = recvDisp PS PD t (subCoord PS t c₀ s) p.val)
     (hfill : ∀ s : Fin (PS.parts t),
-      fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
+      if (cached s).map keyModel = some (keyModel (keys s)) then
+        CountLayout PS PD t c₀ extra_count.val s (sc' s) (sd' s) (rc' s) (rd' s)
+      else fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
         (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))
     (hloc : ∀ s, (local_len s).val = (PS.layout (subCoord PS t c₀ s)).localLen)
     (hsendFit : ∀ s, sendLen PS PD t (subCoord PS t c₀ s) extra_count.val ≤ Usize.max)
@@ -577,8 +591,8 @@ theorem exchangedBuffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       (∀ r, recvLen PS PD t (subCoord PS t c₀ r) extra_count.val ≤ (recvBefore r).length) →
       let sendFinal := fun s => sendSteps s (Fin.last (PS.parts t))
       let recvAfter := semSub.alltoallv sendFinal
-        (a2aSendCounts PS PD t c₀ extra_count.val) (a2aSendDisps PS PD t c₀ extra_count.val)
-        (a2aRecvCounts PS PD t c₀ extra_count.val) (a2aRecvDisps PS PD t c₀ extra_count.val)
+        (fun s p => ((sc' s).val[p.val]!).val.toNat) (fun s p => ((sd' s).val[p.val]!).val.toNat)
+        (fun s p => ((rc' s).val[p.val]!).val.toNat) (fun s p => ((rd' s).val[p.val]!).val.toNat)
         recvBefore
       ∀ r : Fin (PS.parts t),
         (recvAfter r).length = (recvBefore r).length ∧
@@ -614,12 +628,18 @@ theorem exchangedBuffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       ((sd' s).val[p.val]!).val = (a2aSendDisps PS PD t c₀ extra_count.val s p : ℤ) ∧
       ((rd' s).val[p.val]!).val = (a2aRecvDisps PS PD t c₀ extra_count.val s p : ℤ) := by
     intro s p
+    have hcounts := hfill s
+    by_cases hh : (cached s).map keyModel = some (keyModel (keys s))
+    · rw [ite_eq_left hh] at hcounts
+      obtain ⟨hsc, hsd, hrc, hrd⟩ := hcounts.2.2.2.2 p
+      exact ⟨hsc, hrc, hsd, hrd⟩
+    rw [ite_eq_right hh] at hcounts
     have hselfLt : (selfIndex s).val < (segs s).length := by rw [hsegsLen s, hselfIdx s]; exact s.isLt
     obtain ⟨_, _, _, _, hvals⟩ := fill_exchange_counts_alltoallv_values (segs s) (keys s) extent
       cmax (sreq s) (rreq s) (selfIndex s) (sc s) (sd s) (rc s) (rd s)
       (by rw [hscLen s, hsegsLen s]) (by rw [hrcLen s, hsegsLen s])
       (by rw [hsdLen s, hsegsLen s]) (by rw [hrdLen s, hsegsLen s])
-      hselfLt hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) (hfill s)
+      hselfLt hcmax (hnodup s) (sc' s) (sd' s) (rc' s) (rd' s) hcounts
     obtain ⟨_, hscV, hrcV, hsdV, hrdV⟩ := hvals p.val (by simpa [Slice.length, hsegsLen s] using p.isLt)
     have hpF := hsegFields s p
     have hsF := hsegFields s s
@@ -671,6 +691,23 @@ theorem exchangedBuffer_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       dsimp only [peers, selfCoord] at hcoordEq h1 h2
       exact hne (Fin.ext (by omega))
     simpa [hnotSelf] using h
+  have hSendCounts : (fun s (p : Fin (PS.parts t)) => ((sc' s).val[p.val]!).val.toNat) =
+      a2aSendCounts PS PD t c₀ extra_count.val := by
+    funext s p
+    rw [(hcounts s p).1, Int.toNat_natCast]
+  have hSendDisps : (fun s (p : Fin (PS.parts t)) => ((sd' s).val[p.val]!).val.toNat) =
+      a2aSendDisps PS PD t c₀ extra_count.val := by
+    funext s p
+    rw [(hcounts s p).2.2.1, Int.toNat_natCast]
+  have hRecvCounts : (fun s (p : Fin (PS.parts t)) => ((rc' s).val[p.val]!).val.toNat) =
+      a2aRecvCounts PS PD t c₀ extra_count.val := by
+    funext s p
+    rw [(hcounts s p).2.1, Int.toNat_natCast]
+  have hRecvDisps : (fun s (p : Fin (PS.parts t)) => ((rd' s).val[p.val]!).val.toNat) =
+      a2aRecvDisps PS PD t c₀ extra_count.val := by
+    funext s p
+    rw [(hcounts s p).2.2.2, Int.toNat_natCast]
+  simp only [hSendCounts, hSendDisps, hRecvCounts, hRecvDisps]
   exact alltoallv_exchange_wire_bridge PS PD t semSub w c₀ extra_count.val src
     (fun s => sendSteps s (Fin.last (PS.parts t))) recvBefore hfinalLen hsendPacked hrecvLen
 
@@ -687,6 +724,7 @@ theorem unpackSlot_final (PS PD : Pencil (n + 1) M) (t : Fin M)
     (src : (Fin M → ℕ) → ℕ → T)
     (segs : Fin (PS.parts t) → Slice PeerSegment)
     (keys : Fin (PS.parts t) → ExchangeKey)
+    (cached : Fin (PS.parts t) → Option ExchangeKey)
     (extent cmax : Std.Usize)
     (sreq rreq selfIndex src_local_len dst_local_len : Fin (PS.parts t) → Std.Usize)
     (sc sd rc rd : Fin (PS.parts t) → Slice Std.I32)
@@ -708,7 +746,9 @@ theorem unpackSlot_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       seg.send_displacement.val = sendDisp PS PD t (subCoord PS t c₀ s) p.val ∧
       seg.receive_displacement.val = recvDisp PS PD t (subCoord PS t c₀ s) p.val)
     (hfill : ∀ s : Fin (PS.parts t),
-      fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
+      if (cached s).map keyModel = some (keyModel (keys s)) then
+        CountLayout PS PD t c₀ extra_count.val s (sc' s) (sd' s) (rc' s) (rd' s)
+      else fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
         (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))
     (hsrcLoc : ∀ s, (src_local_len s).val = (PS.layout (subCoord PS t c₀ s)).localLen)
     (hdstLoc : ∀ r, (dst_local_len r).val = (PD.layout (subCoord PS t c₀ r)).localLen)
@@ -750,8 +790,8 @@ theorem unpackSlot_final (PS PD : Pencil (n + 1) M) (t : Fin M)
       (∀ r, recvLen PS PD t (subCoord PS t c₀ r) extra_count.val ≤ (recvBefore r).length) →
       let sendFinal := fun s => sendSteps s (Fin.last (PS.parts t))
       let recvAfter := semSub.alltoallv sendFinal
-        (a2aSendCounts PS PD t c₀ extra_count.val) (a2aSendDisps PS PD t c₀ extra_count.val)
-        (a2aRecvCounts PS PD t c₀ extra_count.val) (a2aRecvDisps PS PD t c₀ extra_count.val)
+        (fun s p => ((sc' s).val[p.val]!).val.toNat) (fun s p => ((sd' s).val[p.val]!).val.toNat)
+        (fun s p => ((rc' s).val[p.val]!).val.toNat) (fun s p => ((rd' s).val[p.val]!).val.toNat)
         recvBefore
       ∀ (r j : Fin (PS.parts t)) (hne : j ≠ r) (e : Fin extra_count.val)
         (g : Fin (n + 1) → ℕ) (hg : g ∈ (recvRegion PS PD t (subCoord PS t c₀ r) j.val).toSet),
@@ -827,7 +867,7 @@ theorem unpackSlot_final (PS PD : Pencil (n + 1) M) (t : Fin M)
   intro src_buf sendSteps recvBefore hsrcLen hsrcVal hstepLen hfinalLen hsteps hrecvLen
     sendFinal recvAfter r j hne e g hg hdstMax seg selfCoord
   have hexch := (exchangedBuffer_final (inst := inst) PS PD t semSub w c₀ extra_count src
-    segs keys extent cmax sreq rreq selfIndex src_local_len sc sd rc rd sc' sd' rc' rd'
+    segs keys cached extent cmax sreq rreq selfIndex src_local_len sc sd rc rd sc' sd' rc' rd'
     hsegsLen hkeyExtra hscLen hrcLen hsdLen hrdLen hselfIdx hcmax hsegFields hfill hsrcLoc
     hsendFit hsrcFit).2 src_buf sendSteps recvBefore hsrcLen hsrcVal hstepLen hfinalLen hsteps
     hrecvLen r
@@ -898,6 +938,7 @@ theorem skipSelfDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : DecompC
     (src : (Fin M → ℕ) → ℕ → T) (fallback : T)
     (segs : Fin (PS.parts t) → Slice PeerSegment)
     (keys : Fin (PS.parts t) → ExchangeKey)
+    (cached : Fin (PS.parts t) → Option ExchangeKey)
     (extent cmax : Std.Usize)
     (sreq rreq selfIndex src_local_len dst_local_len : Fin (PS.parts t) → Std.Usize)
     (self_ranges : Fin (PS.parts t) → Slice AxisRange)
@@ -920,7 +961,9 @@ theorem skipSelfDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : DecompC
       seg.send_displacement.val = sendDisp PS PD t (subCoord PS t c₀ s) p.val ∧
       seg.receive_displacement.val = recvDisp PS PD t (subCoord PS t c₀ s) p.val)
     (hfill : ∀ s : Fin (PS.parts t),
-      fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
+      if (cached s).map keyModel = some (keyModel (keys s)) then
+        CountLayout PS PD t c₀ extra_count.val s (sc' s) (sd' s) (rc' s) (rd' s)
+      else fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
         (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))
     (hstarts : ∀ r, starts (self_ranges r) =
       List.ofFn (sendRegion PS PD t (subCoord PS t c₀ r) (subCoord PS t c₀ r t)).lo)
@@ -968,8 +1011,8 @@ theorem skipSelfDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : DecompC
       (∀ r, recvLen PS PD t (subCoord PS t c₀ r) extra_count.val ≤ (recvBefore r).length) →
       let sendFinal := fun s => sendSteps s (Fin.last (PS.parts t))
       let recvAfter := semSub.alltoallv sendFinal
-        (a2aSendCounts PS PD t c₀ extra_count.val) (a2aSendDisps PS PD t c₀ extra_count.val)
-        (a2aRecvCounts PS PD t c₀ extra_count.val) (a2aRecvDisps PS PD t c₀ extra_count.val)
+        (fun s p => ((sc' s).val[p.val]!).val.toNat) (fun s p => ((sd' s).val[p.val]!).val.toNat)
+        (fun s p => ((rc' s).val[p.val]!).val.toNat) (fun s p => ((rd' s).val[p.val]!).val.toNat)
         recvBefore
       ∀ (r : Fin (PS.parts t)) (dstBefore dstAfterSelf : List T)
         (dstBuf : Fin (PS.parts t + 1) → List T),
@@ -1126,7 +1169,7 @@ theorem skipSelfDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : DecompC
     sendFinal recvAfter r dstBefore dstAfterSelf dstBuf peers selfCoord hd0 hdstB hbufLen hex0
     hselfStep hpeerSteps
   have hexch := (exchangedBuffer_final (inst := inst) PS PD t semSub w c₀ extra_count src
-    segs keys extent cmax sreq rreq selfIndex src_local_len sc sd rc rd sc' sd' rc' rd'
+    segs keys cached extent cmax sreq rreq selfIndex src_local_len sc sd rc rd sc' sd' rc' rd'
     hsegsLen hkeyExtra hscLen hrcLen hsdLen hrdLen hselfIdx hcmax hsegFields hfill hsrcLoc
     hsendFit hsrcFit).2 src_buf sendSteps recvBefore hsrcLen hsrcVal hstepLen hfinalLen hsteps
     hrecvLen r
@@ -1151,8 +1194,8 @@ theorem skipSelfDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : DecompC
     (hsrcFit r) (hdstFit r) (hrecvFit r)
   obtain ⟨hvals, htail⟩ := hup.2.2 (src_buf r)
     (semSub.alltoallv (fun s => sendSteps s (Fin.last (PS.parts t)))
-      (a2aSendCounts PS PD t c₀ extra_count.val) (a2aSendDisps PS PD t c₀ extra_count.val)
-      (a2aRecvCounts PS PD t c₀ extra_count.val) (a2aRecvDisps PS PD t c₀ extra_count.val)
+      (fun s p => ((sc' s).val[p.val]!).val.toNat) (fun s p => ((sd' s).val[p.val]!).val.toNat)
+      (fun s p => ((rc' s).val[p.val]!).val.toNat) (fun s p => ((rd' s).val[p.val]!).val.toNat)
       recvBefore r)
     dstBefore dstAfterSelf dstBuf hd0 (hsrcLen r) (hsrcVal r)
     (by rw [hexch.1]; exact hrecvLen r)
@@ -1190,6 +1233,7 @@ theorem distributedDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : Deco
     (src : (Fin M → ℕ) → ℕ → T) (fallback : T)
     (segs : Fin (PS.parts t) → Slice PeerSegment)
     (keys : Fin (PS.parts t) → ExchangeKey)
+    (cached : Fin (PS.parts t) → Option ExchangeKey)
     (extent cmax : Std.Usize)
     (sreq rreq selfIndex src_local_len dst_local_len : Fin (PS.parts t) → Std.Usize)
     (self_ranges : Fin (PS.parts t) → Slice AxisRange)
@@ -1212,7 +1256,9 @@ theorem distributedDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : Deco
       seg.send_displacement.val = sendDisp PS PD t (subCoord PS t c₀ s) p.val ∧
       seg.receive_displacement.val = recvDisp PS PD t (subCoord PS t c₀ s) p.val)
     (hfill : ∀ s : Fin (PS.parts t),
-      fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
+      if (cached s).map keyModel = some (keyModel (keys s)) then
+        CountLayout PS PD t c₀ extra_count.val s (sc' s) (sd' s) (rc' s) (rd' s)
+      else fill_exchange_counts (segs s) (keys s) extent true cmax (sreq s) (rreq s) (selfIndex s)
         (sc s) (sd s) (rc s) (rd s) = ok (.Ok (), sc' s, sd' s, rc' s, rd' s))
     (hstarts : ∀ r, starts (self_ranges r) =
       List.ofFn (sendRegion PS PD t (subCoord PS t c₀ r) (subCoord PS t c₀ r t)).lo)
@@ -1260,8 +1306,8 @@ theorem distributedDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : Deco
       (∀ r, recvLen PS PD t (subCoord PS t c₀ r) extra_count.val ≤ (recvBefore r).length) →
       let sendFinal := fun s => sendSteps s (Fin.last (PS.parts t))
       let recvAfter := semSub.alltoallv sendFinal
-        (a2aSendCounts PS PD t c₀ extra_count.val) (a2aSendDisps PS PD t c₀ extra_count.val)
-        (a2aRecvCounts PS PD t c₀ extra_count.val) (a2aRecvDisps PS PD t c₀ extra_count.val)
+        (fun s p => ((sc' s).val[p.val]!).val.toNat) (fun s p => ((sd' s).val[p.val]!).val.toNat)
+        (fun s p => ((rc' s).val[p.val]!).val.toNat) (fun s p => ((rd' s).val[p.val]!).val.toNat)
         recvBefore
       ∀ (r : Fin (PS.parts t)) (dstBefore dstAfterSelf : List T)
         (dstBuf : Fin (PS.parts t + 1) → List T),
@@ -1417,7 +1463,7 @@ theorem distributedDstBuf_final (PS PD : Pencil (n + 1) M) (t : Fin M) (h : Deco
     sendFinal recvAfter r dstBefore dstAfterSelf dstBuf peers selfCoord hd0 hdstB hbufLen hex0
     hselfStep hpeerSteps
   obtain ⟨hvals, htail⟩ := skipSelfDstBuf_final (inst := inst) PS PD t h semSub w c₀ hvalid
-    extra_count src fallback segs keys extent cmax sreq rreq selfIndex src_local_len dst_local_len
+    extra_count src fallback segs keys cached extent cmax sreq rreq selfIndex src_local_len dst_local_len
     self_ranges sc sd rc rd sc' sd' rc' rd' hsegsLen hkeyExtra hscLen hrcLen hsdLen hrdLen
     hselfIdx hcmax hsegFields hfill hstarts hends hszFit hsrcLoc hdstLoc hsendFit hsrcFit
     hdstFit hrecvFit src_buf sendSteps recvBefore hsrcLen hsrcVal hstepLen hfinalLen hsteps

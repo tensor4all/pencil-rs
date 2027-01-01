@@ -9,9 +9,7 @@ use mpi::{
 use super::*;
 use crate::{
     ArrayError, AxisPermutation, ExtraShape, ManyPencilArray, MpiTopology, Pencil, PencilArray,
-    preflight::{
-        HEADER_WORDS, ProtocolWireCall, WORD_CHUNK, take_protocol_wire_trace, take_wire_trace,
-    },
+    preflight::{HEADER_WORDS, WORD_CHUNK, take_protocol_trace, take_wire_trace},
     transpose::TransposeError,
     transpose_kernel::{self, ExchangeKey},
 };
@@ -75,8 +73,7 @@ unsafe impl Equivalence for LastWordB {
 
 fn clear_traces() {
     let _ = take_wire_trace();
-    let _ = take_protocol_wire_trace();
-    let _ = take_alltoallv_stage_trace();
+    let _ = take_protocol_trace();
 }
 
 fn expected_descriptor_len<T: Equivalence, const N: usize, const M: usize>(
@@ -96,7 +93,7 @@ fn expected_descriptor_len<T: Equivalence, const N: usize, const M: usize>(
 fn expected_preflight_wire_calls(
     cart: mpi::ffi::MPI_Comm,
     descriptor_len: usize,
-) -> Vec<ProtocolWireCall> {
+) -> Vec<AllToAllvStage> {
     let mut calls = vec![("Allreduce", "MAX", "u64", Some(2 * HEADER_WORDS), cart)];
     let prefix_chunks = (descriptor_len - 1) / WORD_CHUNK;
     for _ in 0..prefix_chunks {
@@ -104,7 +101,182 @@ fn expected_preflight_wire_calls(
     }
     let tail_len = descriptor_len - prefix_chunks * WORD_CHUNK;
     calls.push(("Allreduce", "MAX", "u64", Some(1 + 2 * tail_len), cart));
-    calls
+    calls.into_iter().map(AllToAllvStage::Wire).collect()
+}
+
+fn assert_payload_trace(
+    plan: &AllToAllvTransposePlan<2, 1>,
+    src: &Pencil<2, 1>,
+    dst: &Pencil<2, 1>,
+    extra: &ExtraShape,
+    in_place: bool,
+) {
+    let topology = src.topology();
+    let [rank] = *topology.local_coords();
+    let [size] = *topology.process_grid();
+    let batch = extra.element_count();
+    let send_len = src.local_len() * batch;
+    let receive_len = dst.local_len() * batch;
+    let partition = |sending: bool| {
+        let mut total = 0;
+        (0..size)
+            .map(|peer| {
+                let len = if sending {
+                    src.local_ranges()[0].len() * dst.ranges_at([peer]).unwrap()[1].len()
+                } else {
+                    dst.local_ranges()[1].len() * src.ranges_at([peer]).unwrap()[0].len()
+                } * batch;
+                let count = if peer == rank { 0 } else { len };
+                let displacement = total;
+                total += len;
+                (
+                    mpi::Count::try_from(count).unwrap(),
+                    mpi::Count::try_from(displacement).unwrap(),
+                )
+            })
+            .unzip()
+    };
+    let (send_counts, send_displacements) = partition(true);
+    let (receive_counts, receive_displacements) = partition(false);
+    let cart = plan.cart_comm_raw();
+    let mut expected =
+        expected_preflight_wire_calls(cart, expected_descriptor_len::<u64, 2, 1>(extra, extra));
+    expected.extend([
+        AllToAllvStage::PreflightOk,
+        AllToAllvStage::Pack {
+            skip_self: !in_place,
+            send_len,
+        },
+        AllToAllvStage::Exchange {
+            comm: plan.subcomm_raw(),
+            cart,
+            axis: 0,
+            coords: vec![rank],
+            sub_rank: mpi::Rank::try_from(rank).unwrap(),
+            dtype: "u64",
+            send_len,
+            receive_len,
+            send_counts,
+            send_displacements,
+            receive_counts,
+            receive_displacements,
+        },
+    ]);
+    if in_place {
+        expected.extend([
+            AllToAllvStage::BeginWrite,
+            AllToAllvStage::UnpackInPlace {
+                send_len,
+                receive_len,
+            },
+            AllToAllvStage::Commit(1),
+        ]);
+    } else {
+        expected.push(AllToAllvStage::UnpackViews {
+            receive_len,
+            destination_len: receive_len,
+        });
+    }
+    assert_eq!(take_protocol_trace(), expected);
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Partial(u64, u64, u64);
+
+// SAFETY: offsets 0 and 16 are the first and last u64 fields; the datatype's
+// extent is 24, matching the stride of this repr(C) triple. The middle field is omitted.
+unsafe impl Equivalence for Partial {
+    type Out = UserDatatype;
+    fn equivalent_datatype() -> Self::Out {
+        UserDatatype::structured(&[1, 1], &[0, 16], &[u64::equivalent_datatype(); 2])
+    }
+}
+
+fn assert_two_rank_contracts(topology: &Arc<MpiTopology<1>>, in_place: bool) {
+    if topology.process_grid() != &[2] {
+        return;
+    }
+    let [rank] = *topology.local_coords();
+    let src = Pencil::new(Arc::clone(topology), [2, 2], [0]).unwrap();
+    let dst = Pencil::new(Arc::clone(topology), [2, 2], [1]).unwrap();
+    let plan = AllToAllvTransposePlan::new(Arc::clone(&src), Arc::clone(&dst)).unwrap();
+    let batch = rank + 2;
+    let extra = ExtraShape::new([batch]).unwrap();
+    let mut ws = TransposeWorkspace::from_vecs(vec![-1; 2 * batch], vec![-2; 2 * batch]);
+    clear_traces();
+    let result = if in_place {
+        let mut array = ManyPencilArray::from_elem(
+            vec![Arc::clone(&src), Arc::clone(&dst)],
+            0,
+            extra.clone(),
+            8,
+        )
+        .unwrap();
+        let result = plan.execute_in_place(&mut array, &mut ws);
+        assert_eq!(array.active_index().unwrap(), 0);
+        assert_eq!(array.active_view().unwrap().as_slice(), vec![8; 2 * batch]);
+        result
+    } else {
+        let source = PencilArray::from_elem(Arc::clone(&src), extra.clone(), 8).unwrap();
+        let mut dest = PencilArray::from_elem(Arc::clone(&dst), extra.clone(), 9).unwrap();
+        let result = plan.execute_views(source.view(), dest.view_mut(), &mut ws);
+        assert_eq!(dest.as_slice(), vec![9; 2 * batch]);
+        result
+    };
+    assert_eq!(result, Err(TransposeError::CollectiveDescriptorMismatch));
+    assert_eq!(
+        plan.validated_key(),
+        Some(ExchangeKey {
+            extra_count: batch,
+            source_len: 2 * batch,
+            destination_len: 2 * batch,
+        })
+    );
+    assert_eq!(
+        take_protocol_trace(),
+        expected_preflight_wire_calls(
+            plan.cart_comm_raw(),
+            expected_descriptor_len::<i32, 2, 1>(&extra, &extra),
+        )
+    );
+    assert_eq!(ws.send_buffer, vec![-1; 2 * batch]);
+    assert_eq!(ws.receive_buffer, vec![-2; 2 * batch]);
+
+    let extra = ExtraShape::scalar();
+    let source = Partial(10 + rank as u64, 42, rank as u64);
+    let before = [
+        Partial(0, 300 + 2 * rank as u64, 0),
+        Partial(0, 301 + 2 * rank as u64, 0),
+    ];
+    let tail = Partial(0, 999, 0);
+    let mut ws = TransposeWorkspace::from_vecs(vec![tail; 3], vec![before[0], before[1], tail]);
+    let mut expected = before;
+    let remote = 1 - rank;
+    expected[rank] = source;
+    expected[remote] = Partial(10 + remote as u64, before[remote].1, remote as u64);
+    if in_place {
+        let mut array = ManyPencilArray::from_elem(vec![src, dst], 0, extra, source).unwrap();
+        plan.execute_in_place(&mut array, &mut ws).unwrap();
+        assert_eq!(array.active_index().unwrap(), 1);
+        let view = array.active_view().unwrap();
+        for (g0, value) in expected.into_iter().enumerate() {
+            assert_eq!(view.get_global(&[], [g0, rank]), Some(&value));
+        }
+    } else {
+        let source = PencilArray::from_elem(src, extra.clone(), source).unwrap();
+        let mut dest = PencilArray::from_elem(dst, extra, tail).unwrap();
+        plan.execute_views(source.view(), dest.view_mut(), &mut ws)
+            .unwrap();
+        for (g0, value) in expected.into_iter().enumerate() {
+            assert_eq!(dest.view().get_global(&[], [g0, rank]), Some(&value));
+        }
+    }
+    assert_eq!(ws.receive_buffer[rank], before[rank]);
+    assert_eq!(ws.receive_buffer[remote], expected[remote]);
+    assert_eq!(ws.receive_buffer[2], tail);
+    assert_eq!(ws.send_buffer[rank], if in_place { source } else { tail });
+    assert_eq!(ws.send_buffer[2], tail);
 }
 
 fn encode_point(g0: usize, g1: usize, batch: usize) -> u64 {
@@ -202,6 +374,7 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
     let size = world.size() as usize;
     let root = world.rank() == 0;
     let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    assert_two_rank_contracts(&topology, false);
 
     // 1. Uneven 4-rank send totals ([14, 10] on 4 ranks -> local lengths [40, 40, 30, 30])
     //    with permuted destination layout [1, 0].
@@ -247,16 +420,15 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
         let err = plan.execute_views(s_m.view(), d_m.view_mut(), &mut ws);
         assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
         assert_eq!(
-            take_protocol_wire_trace(),
-            vec![(
+            take_protocol_trace(),
+            [AllToAllvStage::Wire((
                 "Allreduce",
                 "MAX",
                 "u64",
                 Some(2 * HEADER_WORDS),
                 plan.cart_comm_raw()
-            )]
+            ))]
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         assert!(d_m.as_slice().iter().all(|&v| v == dst_sentinel));
         assert_eq!(plan.validated_key(), None);
 
@@ -278,10 +450,9 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
         let err = plan.execute_views(s_long.view(), d_long.view_mut(), &mut ws);
         assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_long)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         assert!(d_long.as_slice().iter().all(|&v| v == dst_sentinel));
 
         // 1c. Tail descriptor mismatch (`i64` vs `u64` in element_name).
@@ -305,10 +476,9 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
         };
         assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_u64)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
 
         // 1d. Exact LAST-WORD boundary mismatch (`OutLastA` vs `OutLastB` differ only in the final
         //     byte of `output_name`, index `descriptor_len - 1`).
@@ -343,10 +513,9 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
         };
         assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_last)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         // Local preflight ran before the fused tail (`Setting.cached`).
         assert_eq!(
             plan.validated_key(),
@@ -379,14 +548,22 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
             plan.execute_views(wrong_src.view(), dst_arr.view_mut(), &mut ws),
             Err(TransposeError::SourceLayoutMismatch)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
+        assert!(
+            take_protocol_trace()
+                .into_iter()
+                .all(|event| matches!(event, AllToAllvStage::Wire(_)))
+        );
 
         clear_traces();
         assert_eq!(
             plan.execute_views(src_arr.view(), wrong_dst.view_mut(), &mut ws),
             Err(TransposeError::DestinationLayoutMismatch)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
+        assert!(
+            take_protocol_trace()
+                .into_iter()
+                .all(|event| matches!(event, AllToAllvStage::Wire(_)))
+        );
 
         let mut wrong_dst_extra_mut = wrong_dst_extra;
         clear_traces();
@@ -394,7 +571,11 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
             plan.execute_views(src_arr.view(), wrong_dst_extra_mut.view_mut(), &mut ws),
             Err(TransposeError::ExtraShapeMismatch)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
+        assert!(
+            take_protocol_trace()
+                .into_iter()
+                .all(|event| matches!(event, AllToAllvStage::Wire(_)))
+        );
 
         // Peer failure: rank 0 passes undersized send workspace, others pass valid workspace.
         let mut short_send = TransposeWorkspace::from_vecs(
@@ -422,10 +603,9 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
             assert_eq!(res, Err(TransposeError::CollectivePreconditionFailed));
         }
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_u64)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         assert!(dst_arr.as_slice().iter().all(|&v| v == dst_sentinel));
         assert!(ws.send_buffer.iter().all(|&v| v == send_sentinel));
         assert!(ws.receive_buffer.iter().all(|&v| v == recv_sentinel));
@@ -448,7 +628,6 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
     let plan =
         AllToAllvTransposePlan::new(Arc::clone(&src_pencil), Arc::clone(&dst_pencil)).unwrap();
     assert_eq!(plan.validated_key(), None);
-    let desc_len_u64 = expected_descriptor_len::<u64, 2, 1>(&extra2, &extra2);
     let key2 = ExchangeKey {
         extra_count: 2,
         source_len: src_arr.as_slice().len(),
@@ -457,34 +636,7 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
     clear_traces();
     plan.execute_views(src_arr.view(), dst_arr.view_mut(), &mut ws)
         .unwrap();
-    let mut expected_wire = expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_u64);
-    expected_wire.push((
-        "Alltoallv",
-        "-",
-        "u64",
-        Some(req2.send_len),
-        plan.subcomm_raw(),
-    ));
-    assert_eq!(take_protocol_wire_trace(), expected_wire);
-    assert_eq!(
-        take_alltoallv_stage_trace(),
-        vec![
-            AllToAllvStage::PreflightOk,
-            AllToAllvStage::Pack {
-                skip_self: true,
-                send_len: req2.send_len,
-            },
-            AllToAllvStage::Exchange {
-                comm: plan.subcomm_raw(),
-                send_len: req2.send_len,
-                receive_len: req2.receive_len,
-            },
-            AllToAllvStage::UnpackViews {
-                receive_len: req2.receive_len,
-                destination_len: dst_arr.as_slice().len(),
-            },
-        ]
-    );
+    assert_payload_trace(&plan, &src_pencil, &dst_pencil, &extra2, false);
     assert_destination_2d(&dst_arr.view());
     assert_self_segment_sentinel(&plan, &ws, 2, recv_sentinel, false, false);
     {
@@ -510,8 +662,10 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
 
     // 1g. Cache hit + undersized workspace on cached key (kills skipping ensure_workspace on hit).
     dst_arr.as_mut_slice().fill(dst_sentinel);
+    clear_traces();
     plan.execute_views(src_arr.view(), dst_arr.view_mut(), &mut ws)
         .unwrap();
+    assert_payload_trace(&plan, &src_pencil, &dst_pencil, &extra2, false);
     assert_destination_2d(&dst_arr.view());
     assert_eq!(plan.validated_key(), Some(key2));
 
@@ -572,24 +726,12 @@ fn alltoallv_views_protocol_wire_cache_and_exchange() {
             destination_len: 0,
         })
     );
-    assert_eq!(
-        take_alltoallv_stage_trace(),
-        vec![
-            AllToAllvStage::PreflightOk,
-            AllToAllvStage::Pack {
-                skip_self: true,
-                send_len: 0,
-            },
-            AllToAllvStage::Exchange {
-                comm: plan.subcomm_raw(),
-                send_len: 0,
-                receive_len: 0,
-            },
-            AllToAllvStage::UnpackViews {
-                receive_len: 0,
-                destination_len: 0,
-            },
-        ]
+    assert_payload_trace(
+        &plan,
+        &src_pencil,
+        &dst_pencil,
+        &ExtraShape::new([0]).unwrap(),
+        false,
     );
 
     // 2. Empty peers (`[2, 6]` on 4 ranks: ranks 2,3 own empty source boxes).
@@ -666,6 +808,7 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
     let size = world.size() as usize;
     let root = world.rank() == 0;
     let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    assert_two_rank_contracts(&topology, true);
 
     // 1. Uneven 4-rank send totals ([14, 10] on 4 ranks -> local lengths [40, 40, 30, 30])
     //    with permuted destination layout [1, 0] and excess storage tail via a 3rd layout.
@@ -718,16 +861,15 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             Err(TransposeError::CollectiveDescriptorMismatch)
         );
         assert_eq!(
-            take_protocol_wire_trace(),
-            vec![(
+            take_protocol_trace(),
+            [AllToAllvStage::Wire((
                 "Allreduce",
                 "MAX",
                 "u64",
                 Some(2 * HEADER_WORDS),
                 plan.cart_comm_raw()
-            )]
+            ))]
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         assert_eq!(am.active_index().unwrap(), 0);
         assert_eq!(plan.validated_key(), None);
 
@@ -752,10 +894,9 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             Err(TransposeError::CollectiveDescriptorMismatch)
         );
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_long)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         assert_eq!(a_long.active_index().unwrap(), 0);
 
         // Exact last-word boundary mismatch (`OutLastA` vs `OutLastB`).
@@ -794,10 +935,9 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
         };
         assert_eq!(err, Err(TransposeError::CollectiveDescriptorMismatch));
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_last)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         // Local preflight ran before the fused tail (`Setting.cached`).
         assert_eq!(
             plan.validated_key(),
@@ -832,7 +972,11 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             plan.execute_in_place(&mut poisoned, &mut ws),
             Err(TransposeError::Array(ArrayError::Poisoned))
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
+        assert!(
+            take_protocol_trace()
+                .into_iter()
+                .all(|event| matches!(event, AllToAllvStage::Wire(_)))
+        );
 
         let mut wrong_active = ManyPencilArray::from_elem(
             vec![Arc::clone(&src_pencil), Arc::clone(&dst_pencil)],
@@ -846,7 +990,11 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             plan.execute_in_place(&mut wrong_active, &mut ws),
             Err(TransposeError::SourceLayoutMismatch)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
+        assert!(
+            take_protocol_trace()
+                .into_iter()
+                .all(|event| matches!(event, AllToAllvStage::Wire(_)))
+        );
 
         let mut no_dst =
             ManyPencilArray::from_elem(vec![Arc::clone(&src_pencil)], 0, extra2.clone(), 0u64)
@@ -856,7 +1004,11 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             plan.execute_in_place(&mut no_dst, &mut ws),
             Err(TransposeError::DestinationLayoutMismatch)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
+        assert!(
+            take_protocol_trace()
+                .into_iter()
+                .all(|event| matches!(event, AllToAllvStage::Wire(_)))
+        );
 
         // Peer failure: rank 0 passes undersized send workspace.
         let mut short_send = TransposeWorkspace::from_vecs(
@@ -884,10 +1036,9 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             assert_eq!(res, Err(TransposeError::CollectivePreconditionFailed));
         }
         assert_eq!(
-            take_protocol_wire_trace(),
+            take_protocol_trace(),
             expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_u64)
         );
-        assert!(take_alltoallv_stage_trace().is_empty());
         assert_eq!(array.active_index().unwrap(), 0);
         assert_eq!(array.active_view().unwrap().as_slice(), initial_snapshot);
         assert!(ws.send_buffer.iter().all(|&v| v == send_sentinel));
@@ -912,7 +1063,6 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
     let plan =
         AllToAllvTransposePlan::new(Arc::clone(&src_pencil), Arc::clone(&dst_pencil)).unwrap();
     assert_eq!(plan.validated_key(), None);
-    let desc_len_u64 = expected_descriptor_len::<u64, 2, 1>(&extra2, &extra2);
     let key2 = ExchangeKey {
         extra_count: 2,
         source_len: src_pencil.local_len() * 2,
@@ -920,34 +1070,7 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
     };
     clear_traces();
     plan.execute_in_place(&mut array, &mut ws).unwrap();
-    let mut expected_wire = expected_preflight_wire_calls(plan.cart_comm_raw(), desc_len_u64);
-    expected_wire.push((
-        "Alltoallv",
-        "-",
-        "u64",
-        Some(req2.send_len),
-        plan.subcomm_raw(),
-    ));
-    assert_eq!(take_protocol_wire_trace(), expected_wire);
-    assert_eq!(
-        take_alltoallv_stage_trace(),
-        vec![
-            AllToAllvStage::PreflightOk,
-            AllToAllvStage::Pack {
-                skip_self: false,
-                send_len: req2.send_len,
-            },
-            AllToAllvStage::Exchange {
-                comm: plan.subcomm_raw(),
-                send_len: req2.send_len,
-                receive_len: req2.receive_len,
-            },
-            AllToAllvStage::FinishInPlace {
-                send_len: req2.send_len,
-                receive_len: req2.receive_len,
-            },
-        ]
-    );
+    assert_payload_trace(&plan, &src_pencil, &dst_pencil, &extra2, true);
     assert_eq!(array.active_index().unwrap(), 1);
     assert_destination_2d(&array.active_view().unwrap());
     assert_self_segment_sentinel(&plan, &ws, 2, recv_sentinel, false, true);
@@ -988,7 +1111,9 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
     assert_eq!(array_hit.active_index().unwrap(), 0);
     assert_eq!(plan.validated_key(), Some(key2));
 
+    clear_traces();
     plan.execute_in_place(&mut array_hit, &mut ws).unwrap();
+    assert_payload_trace(&plan, &src_pencil, &dst_pencil, &extra2, true);
     assert_eq!(array_hit.active_index().unwrap(), 1);
     assert_destination_2d(&array_hit.active_view().unwrap());
 
@@ -1041,24 +1166,12 @@ fn alltoallv_in_place_protocol_wire_cache_and_exchange() {
             destination_len: 0,
         })
     );
-    assert_eq!(
-        take_alltoallv_stage_trace(),
-        vec![
-            AllToAllvStage::PreflightOk,
-            AllToAllvStage::Pack {
-                skip_self: false,
-                send_len: 0,
-            },
-            AllToAllvStage::Exchange {
-                comm: plan.subcomm_raw(),
-                send_len: 0,
-                receive_len: 0,
-            },
-            AllToAllvStage::FinishInPlace {
-                send_len: 0,
-                receive_len: 0,
-            },
-        ]
+    assert_payload_trace(
+        &plan,
+        &src_pencil,
+        &dst_pencil,
+        &ExtraShape::new([0]).unwrap(),
+        true,
     );
 
     // 2. Single-batch parallel Exec slab-split (`>= 32768` elements per peer) across both
