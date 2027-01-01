@@ -56,7 +56,18 @@ where
             } else {
                 k[..key.len()].copy_from_slice(key);
                 v[..value.len()].copy_from_slice(value);
-                ffi::MPI_Info_set(info, k.as_ptr().cast(), v.as_ptr().cast())
+                #[cfg(test)]
+                {
+                    if FAIL_INFO_SET.with(|flag| flag.replace(false)) {
+                        ffi::MPI_ERR_OTHER as c_int
+                    } else {
+                        ffi::MPI_Info_set(info, k.as_ptr().cast(), v.as_ptr().cast())
+                    }
+                }
+                #[cfg(not(test))]
+                {
+                    ffi::MPI_Info_set(info, k.as_ptr().cast(), v.as_ptr().cast())
+                }
             };
             if code != ffi::MPI_SUCCESS as c_int {
                 require_cleanup(
@@ -1046,6 +1057,7 @@ mod test_hooks {
         pub(crate) static AT_CALLS: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
         pub(crate) static FILE_CALLS: Cell<[usize; 4]> = const { Cell::new([0; 4]) };
         pub(crate) static FAIL_FILE_SYNC: Cell<bool> = const { Cell::new(false) };
+        pub(crate) static FAIL_INFO_SET: Cell<bool> = const { Cell::new(false) };
         pub(crate) static FAIL_BYTE_RESET: Cell<usize> = const { Cell::new(0) };
         pub(crate) static FAIL_SESSION_CLEANUP: Cell<u8> = const { Cell::new(0) };
         pub(crate) static FAIL_GET_SIZE: Cell<u8> = const { Cell::new(0) };
