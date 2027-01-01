@@ -4860,7 +4860,7 @@ fn named_scan_file_bounded_direct() {
     let comm = topology.communicator();
     let directory = owned_temp_dir(&world, "pencil-io-11b1-scan-bounded-direct");
 
-    let run_scan = |path: &Path, max_records: usize| {
+    let run_scan = |path: &std::path::Path, max_records: usize| {
         let cpath = CString::new(path.to_str().expect("utf8 path")).expect("cstr path");
         let mut file =
             ffi::file_open(comm.as_raw(), &cpath, FileOpenMode::Read, None).expect("raw MPI open");
