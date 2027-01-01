@@ -196,8 +196,12 @@ where
     ///
     /// Requires matching communicator context, `T`, `N`, `M`, call order, and
     /// `Equivalence`. Rejects ZSTs (`size_of::<T>() == 0`); fills payload
-    /// buffers from `buffer_init` (`Default` not required). Peer counts and
-    /// displacements must fit `mpi::Count` (no chunking; totals use checked `usize`).
+    /// buffers from `buffer_init` (`Default` not required). Datatype validation
+    /// checks extent and true bounds; whole-value transfer requires `T`'s MPI
+    /// typemap to cover every value-bearing field (bytes omitted by a partial
+    /// typemap retain `buffer_init` or a value from an earlier `apply_views`).
+    /// Peer counts and displacements must fit `mpi::Count` (no chunking; totals
+    /// use checked `usize`).
     pub fn prepare(
         source: Arc<Pencil<N, M>>,
         destination: Arc<Pencil<N, M>>,
@@ -242,7 +246,7 @@ where
             communicator,
             filled_vec(communicator_size, 0, "request receive counts"),
         )?;
-        communicator.all_to_all_into(&routes.counts[..], &mut receive_counts[..]);
+        all_to_all_counts(communicator, &routes.counts[..], &mut receive_counts[..]);
 
         let receive_layout = agree_stage(
             communicator,
@@ -263,7 +267,7 @@ where
             receive_counts.as_slice(),
             receive_layout.displacements.as_slice(),
         );
-        communicator.all_to_all_varcount_into(&send_partition, &mut receive_partition);
+        all_to_all_varcount_requests(communicator, &send_partition, &mut receive_partition);
 
         let source_offsets = agree_stage(
             communicator,
@@ -398,10 +402,11 @@ where
                     &self.datatype,
                 )
             };
-            self.source
-                .topology()
-                .communicator()
-                .all_to_all_varcount_into(&send_partition, &mut receive_partition);
+            all_to_all_varcount_payload(
+                self.source.topology().communicator(),
+                &send_partition,
+                &mut receive_partition,
+            );
         }
         spatial_remap_kernel::unpack_payload(
             extra_count,
@@ -441,6 +446,47 @@ where
     C: CommunicatorCollectives,
 {
     agree_preflight(comm, local, SpatialRemapError::CollectivePreconditionFailed)
+}
+
+#[inline]
+fn all_to_all_counts<C: CommunicatorCollectives>(comm: &C, send: &[Count], receive: &mut [Count]) {
+    #[cfg(test)]
+    {
+        crate::preflight::record_protocol_wire_call(
+            "Alltoall",
+            "-",
+            "Count",
+            Some(1),
+            comm.as_raw(),
+        );
+    }
+    comm.all_to_all_into(send, receive);
+}
+
+#[inline]
+fn all_to_all_varcount_requests<C: CommunicatorCollectives>(
+    comm: &C,
+    send: &CheckedPartition<'_, u64>,
+    receive: &mut CheckedPartitionMut<'_, u64>,
+) {
+    #[cfg(test)]
+    {
+        crate::preflight::record_protocol_wire_call("Alltoallv", "-", "u64", None, comm.as_raw());
+    }
+    comm.all_to_all_varcount_into(send, receive);
+}
+
+#[inline]
+fn all_to_all_varcount_payload<C: CommunicatorCollectives, T: Equivalence>(
+    comm: &C,
+    send: &DatatypePartition<'_, T>,
+    receive: &mut DatatypePartitionMut<'_, T>,
+) {
+    #[cfg(test)]
+    {
+        crate::preflight::record_protocol_wire_call("Alltoallv", "-", "T", None, comm.as_raw());
+    }
+    comm.all_to_all_varcount_into(send, receive);
 }
 
 fn agree_or<C: CommunicatorCollectives, const CHUNK: usize>(
@@ -618,6 +664,10 @@ fn build_descriptor<T: Equivalence, const N: usize, const M: usize>(
 }
 
 fn reserve_vec<T>(elements: usize, stage: &'static str) -> Result<Vec<T>, SpatialRemapError> {
+    #[cfg(test)]
+    if crate::preflight::take_fail_remap_reserve_stage(stage) {
+        return Err(SpatialRemapError::Allocation { stage, elements });
+    }
     try_reserve_vec(elements, |elements| SpatialRemapError::Allocation {
         stage,
         elements,
