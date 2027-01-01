@@ -229,6 +229,19 @@ pub(crate) fn duplicate_comm(
     Ok(duplicate)
 }
 
+#[cfg(test)]
+thread_local! {
+    static COLLECTIVE_STATE_WIRE_TRACE: std::cell::RefCell<
+        Vec<(&'static str, &'static str, usize, ffi::MPI_Comm)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_collective_state_wire_trace()
+-> Vec<(&'static str, &'static str, usize, ffi::MPI_Comm)> {
+    COLLECTIVE_STATE_WIRE_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
+}
+
 /// Returns `(all_succeeded, mixed)`: `(true, false)` for all-success,
 /// `(false, false)` for all-failure, and `(false, true)` for mixed results.
 /// Uses a minimum reduction followed by a maximum reduction.
@@ -239,7 +252,13 @@ pub(crate) fn collective_state<C: CommunicatorCollectives>(
     let local = crate::mpi_protocol_kernel::phase_word(local_ok);
     let mut minimum = 0;
     let mut maximum = 0;
+    #[cfg(test)]
+    COLLECTIVE_STATE_WIRE_TRACE
+        .with(|trace| trace.borrow_mut().push(("MIN", "i32", 1, comm.as_raw())));
     comm.all_reduce_into(&local, &mut minimum, SystemOperation::min());
+    #[cfg(test)]
+    COLLECTIVE_STATE_WIRE_TRACE
+        .with(|trace| trace.borrow_mut().push(("MAX", "i32", 1, comm.as_raw())));
     comm.all_reduce_into(&local, &mut maximum, SystemOperation::max());
     crate::mpi_protocol_kernel::collective_state_flags(minimum, maximum)
 }
