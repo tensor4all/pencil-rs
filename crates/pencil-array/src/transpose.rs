@@ -1658,5 +1658,19 @@ pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid
 }
 
 #[cfg(test)]
+impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
+    pub(crate) fn validated_key(&self) -> Option<ExchangeKey> {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .validated
+    }
+
+    pub(crate) fn self_peer_segment(&self) -> PeerSegment {
+        self.segments[self.self_peer_index]
+    }
+}
+
+#[cfg(test)]
 #[path = "tests/transpose.rs"]
 mod tests;
