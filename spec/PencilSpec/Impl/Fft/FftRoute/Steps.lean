@@ -6,16 +6,18 @@ import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Array.Transpose.LocalTranspose
 import PencilSpec.Impl.Array.Transpose.ExecutionSteps
 import PencilSpec.Impl.Fft.FftRoute.Axis
+import PencilSpec.Impl.Fft.FftRoute.Fold
 import PencilSpec.Impl.Fft.FftRoute.Stage
 import PencilSpec.Impl.Fft.FftRoute.Storage
 import PencilSpec.Impl.Fft.FftRoute.Run
 import PencilSpec.Impl.Fft.FftRoute.MoveLocal
 
 /-! Staged kernel-effect predicates `MoveStep` (Identity, local parallel `fused_copy` chunks /
-`fused_copy_block` outer slabs, distributed in-place / overlap-callback unpack, and distributed
-views/direct-self-copy unpack) and `StageStep` (`fold_strides` + `fft_stage_op`/`effective_kind` +
-1-D strided-view transform), together with their genuine derivations `moveStep_eq_moveBuf` and
-`stageStep_eq_foldStage`. -/
+`fused_copy_block` outer slabs, distributed pack via `ExchangeBuffers.pack_loop_refines` + native
+MPI wire delivery + in-place / overlap-callback / views unpack) and `StageStep` (`fold_len`
+empty-fold no-write branch before view construction, and non-empty `fold_strides` +
+`fft_stage_op`/`effective_kind` + 1-D strided-view transform), parameterized explicitly by the
+extracted kernel functions so composed final theorems expose every value-computing kernel. -/
 namespace PencilSpec.Impl.Fft.FftRoute.Steps
 
 open Aeneas Aeneas.Std Result
@@ -27,10 +29,12 @@ open PencilSpec.Impl.Array.Transpose.LocalCopy (CloneFromValid)
 open PencilSpec.Impl.Array.Transpose.LocalTranspose (FusedPlanOf)
 open PencilSpec.Impl.Array.Transpose.ExecutionSteps (unpack_from_in_place_final
   unpack_from_views_final)
-open PencilSpec.Impl.Array.Transpose.ExchangeBuffers (UnpackPeerInputs SelfCopyInputs)
+open PencilSpec.Impl.Array.Transpose.ExchangeBuffers (PackPeerInputs UnpackPeerInputs
+  SelfCopyInputs pack_loop_refines)
 open PencilSpec.Impl.Array.Transpose.SlabCopy (CoversSlabs)
 open PencilSpec.Impl.Array.Transpose.TransferBounds (wireSendEquiv wireRecvEquiv)
 open PencilSpec.Impl.Fft.FftRoute.Axis (avals)
+open PencilSpec.Impl.Fft.FftRoute.Fold (fold_len_spec checkedProd_eq_prod)
 open PencilSpec.Impl.Fft.FftRoute.Stage (r2r_stages_run_stageFor_final)
 open PencilSpec.Impl.Fft.FftRoute.Storage (fold_strides_foldStage_final)
 open PencilSpec.Impl.Fft.FftRoute.Run (realOrientation toStageOp toMathDir fftScaleOf
@@ -41,7 +45,7 @@ open PencilSpec.Algorithm.Array.Transpose.LayoutAndLocal (Layout SameBox localTr
 open PencilSpec.Algorithm.Array.TransposeDistributed (Pencil DecompChange sendSize sendDisp
   recvSize recvDisp sendLen recvLen sendRegion recvRegion unpackWriter unpackWriter_spec)
 open PencilSpec.Algorithm.Array.TransposeExchange (sendBuffer exchangedBuffer distributedDstBuf
-  unpackSlot_value valid_of_change)
+  exchangeSlot unpackSlot_value valid_of_change)
 open PencilSpec.Algorithm.Array.TransposeExecution (unpackFrom selfPacked selfPacked_eq selfCopy)
 open PencilSpec.Algorithm.Array.TransposeBuffer (PeerSlot)
 open PencilSpec.Algorithm.Array.RegionWalk.Distributed (permuteRegion)
@@ -55,6 +59,51 @@ open PencilSpec.Algorithm.Fft.DistributedFftRoute.StageFold (stageFold foldDims 
 open PencilSpec.Algorithm.Fft.DistributedFftRoute.RouteExecution (stageFor)
 open PencilSpec.Algorithm.Fft.DistributedFftRoute.StorageRun (moveBuf foldStage lineOp lineLens
   LineShape)
+
+/-! ## Explicit value-kernel parameter bundles -/
+
+/-- Value-computing transpose kernels used on in-place / overlap transitions (`run_transition`,
+`run_in_place`). Passing this bundle inline exposes every kernel syntactically in final theorem
+types without hiding them behind opaque definitions. -/
+structure MoveInPlaceKernels where
+  fusedCopy : core.clone.Clone ℂ → Std.Usize → Std.Usize → Slice Std.Usize → Slice Std.Usize →
+    Slice Std.Usize → Option Std.Usize → Slice Std.Usize → Slice ℂ → Slice ℂ → Std.Usize →
+    Result ((Slice Std.Usize) × (Slice ℂ))
+  fusedCopyBlock : core.clone.Clone ℂ → Std.Usize → Slice Std.Usize → Slice Std.Usize →
+    Slice Std.Usize → Option Std.Usize → Slice Std.Usize → Slice ℂ → Slice ℂ → Std.Usize →
+    Result ((Slice Std.Usize) × (Slice ℂ))
+  peerTransfer : PeerSegment → Bool → Option Std.Usize → Option Std.Usize → Std.Usize →
+    Result (core.result.Result (Option PeerTransferSlice) TransposeKernelError)
+  batchBounds : Std.Usize → Std.Usize → Std.Usize → Std.Usize → Std.Usize → Std.Usize →
+    Result (core.result.Result BatchBlockBounds TransposeKernelError)
+  copyRegion : core.marker.Copy ℂ → Slice Std.Usize → Std.Usize → Bool → Std.Usize → Std.Usize →
+    Slice Std.Usize → Slice Std.Usize → Bool → Std.Usize → Std.Usize → Slice Std.Usize →
+    Slice Std.Usize → Slice ℂ → Slice ℂ →
+    Result ((core.result.Result Unit TransposeKernelError) × (Slice Std.Usize) × (Slice Std.Usize) ×
+      (Slice ℂ))
+  slabSplit : Slice Std.Usize → Slice Std.Usize → Std.Usize →
+    Result (core.result.Result (Option SlabSplit) TransposeKernelError)
+  packedStrides : Slice Std.Usize → Slice Std.Usize →
+    Result ((core.result.Result Std.Usize TransposeKernelError) × (Slice Std.Usize))
+  slabWalk : Slice Std.Usize → Slice Std.Usize → Std.Usize → Std.Usize → Std.Usize → Std.Usize →
+    Std.Usize → Std.Usize → Std.Usize → Std.Usize → Std.Usize →
+    Result ((core.result.Result RegionWalkSummary TransposeKernelError) × (Slice Std.Usize))
+
+/-- Value-computing transpose kernels used on out-of-place routes (adds `region_spatial_len` for
+`unpack_views` -> `copy_self_region_regions`). -/
+structure MoveOutOfPlaceKernels extends MoveInPlaceKernels where
+  regionSpatialLen : Slice AxisRange → Result (core.result.Result Std.Usize TransposeKernelError)
+
+/-- Value-computing stage kernels used on real plans (`rfftn`, `irfftn`). -/
+structure StageRealKernels where
+  foldLen : Array Std.Usize 3#usize → Result (core.result.Result Std.Usize RouteKernelError)
+  foldStrides : Array Std.Usize 3#usize →
+    Result (core.result.Result (Array Std.Isize 3#usize) RouteKernelError)
+  fftStageOp : Option FftRouteKernel.Orientation → Bool → Bool → Result FftStageOp
+
+/-- Value-computing stage kernels used on same-type plans (`fftn`, `r2rn`, `dhtn`). -/
+structure StageSameTypeKernels extends StageRealKernels where
+  effectiveKind : Bool → Std.Usize → Result Std.Usize
 
 /-! ## Distributed unpack agreement lemmas -/
 
@@ -119,6 +168,32 @@ lemma decompChange_unique_axis {N M : ℕ} {P Q : Pencil N M} {t₁ t₂ : Fin M
 def bufFn {M : ℕ} (bufs : (Fin M → ℕ) → List ℂ) (c : Fin M → ℕ) (i : ℕ) : ℂ :=
   (bufs c)[i]?.getD 0
 
+/-- For receiver `c` and receive slot `i : Fin (recvLen P Q t c E)`, the sender slot on peer
+`Function.update c t u.1.val` that native MPI delivers into `i`. -/
+noncomputable def peerSendSlot {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (hct : c t < P.parts t) (E : ℕ) (i : Fin (recvLen P Q t c E)) :
+    Fin (sendLen P Q t (Function.update c t
+      ((PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i).1.val) E) :=
+  let u := (PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i
+  PeerSlot.peerEquiv (P.parts t) E (sendSize P Q t (Function.update c t u.1.val))
+    ⟨⟨c t, hct⟩, u.2.1, exchangeSlot P Q t c u.1 u.2.2⟩
+
+lemma sendBuffer_peerSendSlot_eq_exchangedBuffer {N M : ℕ} {α : Type}
+    (P Q : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (hct : c t < P.parts t) (E : ℕ)
+    (src : (Fin M → ℕ) → ℕ → α) (i : Fin (recvLen P Q t c E)) :
+    sendBuffer P Q t (Function.update c t
+      ((PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i).1.val) E src
+      (peerSendSlot P Q t c hct E i) =
+      exchangedBuffer P Q t c hct E src i := rfl
+
+lemma peerSendSlot_peer_val {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (c : Fin M → ℕ)
+    (hct : c t < P.parts t) (E : ℕ) (i : Fin (recvLen P Q t c E)) :
+    ((PeerSlot.peerEquiv (P.parts t) E (sendSize P Q t (Function.update c t
+      ((PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i).1.val))).symm
+      (peerSendSlot P Q t c hct E i)).1.val = c t := by
+  unfold peerSendSlot
+  rw [Equiv.symm_apply_apply]
+
 lemma sendBuffer_congr {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (c : Fin M → ℕ) (E : ℕ)
     (b₁ b₂ : (Fin M → ℕ) → ℕ → ℂ)
     (hb : ∀ i < (P.layout c).localLen * E, b₁ c i = b₂ c i)
@@ -154,22 +229,6 @@ lemma sendBuffer_congr {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (c : Fin M →
     Nat.mul_le_mul_right _ (Nat.succ_le_of_lt he)
   rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm E] at hmul
   omega
-
-lemma exchangedBuffer_congr {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (h : DecompChange P Q t)
-    (c : Fin M → ℕ) (hc : Q.Valid c) (E : ℕ)
-    (b₁ b₂ : (Fin M → ℕ) → ℕ → ℂ)
-    (hb : ∀ c', P.Valid c' → ∀ i < (P.layout c').localLen * E, b₁ c' i = b₂ c' i)
-    (i : Fin (recvLen P Q t c E)) :
-    exchangedBuffer P Q t c (valid_of_change h hc t) E b₁ i =
-      exchangedBuffer P Q t c (valid_of_change h hc t) E b₂ i := by
-  unfold exchangedBuffer
-  set p := (PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i
-  have hval : P.Valid (Function.update c t p.1.val) := by
-    intro s
-    by_cases hs : s = t
-    · subst hs; rw [Function.update_self]; exact p.1.isLt
-    · rw [Function.update_of_ne hs, h.parts]; exact hc s
-  exact sendBuffer_congr P Q t (Function.update c t p.1.val) E b₁ b₂ (hb _ hval) _
 
 lemma distributedDstBuf_congr {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (h : DecompChange P Q t)
     (E : ℕ) (b₁ b₂ : (Fin M → ℕ) → ℕ → ℂ) (fallback : ℂ) (c : Fin M → ℕ) (hc : Q.Valid c)
@@ -207,12 +266,13 @@ lemma distributedDstBuf_congr {N M : ℕ} (P Q : Pencil N M) (t : Fin M) (h : De
   rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm E] at hmul
   omega
 
-/-! ## `MoveStep`: Identity, Local (`fused_copy` chunks / `fused_copy_block` slabs), and Distributed (`unpack_in_place` / `unpack_views`) -/
+/-! ## `MoveStep`: Identity, Local (`fused_copy` chunks / `fused_copy_block` slabs), and Distributed
+(`pack_source` via `pack_loop_refines` + MPI wire delivery + `unpack_in_place` / `unpack_views`) -/
 
 /-- Local transpose execution on rank `c` (`FusedPlan::copy_with_exec`): either empty active slice,
 whole-slice / multi-batch `fused_copy` chunks over `CoversSlabs E chunks`, or single-batch parallel
 outer-axis slabs via `fused_copy_block` over `CoversSlabs ((vals ext')[rank - 1]!) slabs`. -/
-def LocalMoveExec {N M : ℕ} (E : ℕ) (P Q : Pencil N M) (c : Fin M → ℕ)
+def LocalMoveExec (mk : MoveInPlaceKernels) {N M : ℕ} (E : ℕ) (P Q : Pencil N M) (c : Fin M → ℕ)
     (srcBuf dstBefore dstFinal : List ℂ) : Prop :=
   (Q.layout c).localLen * E ≤ dstFinal.length ∧
   (∀ x, (Q.layout c).localLen * E ≤ x → dstFinal[x]? = dstBefore[x]?) ∧
@@ -231,7 +291,7 @@ def LocalMoveExec {N M : ℕ} (E : ℕ) (P Q : Pencil N M) (c : Fin M → ℕ)
            req_ch.val ≤ src_s.length → dst_s.length = req_ch.val →
            (∀ i < req_ch.val, src_s.val[i]? = srcBuf[ch.1 * (P.layout c).localLen + i]?) →
          ∀ counter' dst_s',
-           fused_copy instClone local_len summary.rank ext' ss' ds' summary.src_unit_axis
+           mk.fusedCopy instClone local_len summary.rank ext' ss' ds' summary.src_unit_axis
              counter src_s dst_s req_ch = ok (counter', dst_s') →
            ∀ y < req_ch.val, dstFinal[ch.1 * (P.layout c).localLen + y]? = dst_s'.val[y]?)
      ∨
@@ -251,19 +311,111 @@ def LocalMoveExec {N M : ℕ} (E : ℕ) (P Q : Pencil N M) (c : Fin M → ℕ)
            dst_s.length = s.2 * slab_len →
            (∀ i < (P.layout c).localLen - s.1 * outer_ss, src_s.val[i]? = srcBuf[s.1 * outer_ss + i]?) →
          ∀ counter' dst_s',
-           fused_copy_block instClone summary.rank ext_slab ss' ds' summary.src_unit_axis
+           mk.fusedCopyBlock instClone summary.rank ext_slab ss' ds' summary.src_unit_axis
              counter src_s dst_s 0#usize = ok (counter', dst_s') →
            ∀ y < s.2 * slab_len, dstFinal[s.1 * slab_len + y]? = dst_s'.val[y]?))
 
-/-- Distributed in-place unpack execution on rank `c` (`TransposePlanCore::unpack_in_place`, also
-used inside `execute_in_place_with_callback` on the overlap path). -/
-def DistInPlaceMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
-    (hch : DecompChange P Q t) (c : Fin M → ℕ) (hc : Q.Valid c)
+/-- Distributed pack execution on rank `cS` (`TransposePlanCore::pack_source`, composing
+`peer_transfer_slice`, `batch_block_bounds`, and `copy_region` across all peers `0 .. P.parts t`).
+When `skipSelf = false` (`inPlace` / `overlapCallback`), `skip_coord = none` so self IS packed into
+`sendFinal`; when `skipSelf = true` (`views`), `skip_coord = some selfCoord` so self is skipped
+and only non-self peers are packed into `sendFinal`. -/
+def DistPackExec (mk : MoveInPlaceKernels) (skipSelf : Bool) {n M : ℕ} (E : ℕ)
+    (P Q : Pencil (n + 1) M) (t : Fin M) (w : Equiv.Perm (Fin (n + 1))) (cS : Fin M → ℕ)
+    (instCopy : core.marker.Copy ℂ) (extra_count : Std.Usize)
+    (srcBuf sendFinal : List ℂ) : Prop :=
+  ∃ (src_local_len selfCoord : Std.Usize)
+    (peers : Fin (P.parts t) → PeerSegment)
+    (packBuf : Fin (P.parts t + 1) → List ℂ),
+    let skip_coord : Option Std.Usize := if skipSelf then some selfCoord else none
+    extra_count.val = E ∧
+    src_local_len.val = (P.layout cS).localLen ∧
+    (∀ k : Fin (P.parts t),
+      (peers k).send_len.val = sendSize P Q t cS k.val ∧
+      (peers k).send_displacement.val = sendDisp P Q t cS k.val ∧
+      ((peers k).coordinate = selfCoord ↔ k.val = cS t)) ∧
+    sendLen P Q t cS E ≤ Usize.max ∧
+    (P.layout cS).localLen * E ≤ Usize.max ∧
+    (∀ k : Fin (P.parts t), sendLen P Q t cS E ≤ (packBuf k.castSucc).length) ∧
+    (∀ k : Fin (P.parts t),
+      (mk.peerTransfer (peers k) true skip_coord none extra_count = ok (.Ok none) →
+        packBuf k.succ = packBuf k.castSucc) ∧
+      (∀ sl, mk.peerTransfer (peers k) true skip_coord none extra_count = ok (.Ok (some sl)) →
+        ∃ (inp : PackPeerInputs n), inp.Valid P Q t w cS k ∧
+          (∀ x, x < sl.segment_start.val ∨ sl.segment_end.val ≤ x →
+            (packBuf k.succ)[x]? = (packBuf k.castSucc)[x]?) ∧
+          ∀ (batch : Std.Usize), batch.val < E →
+            ∀ b, mk.batchBounds batch 0#usize src_local_len batch sl.segment_start
+                sl.spatial_len = ok (.Ok b) →
+            ∀ (src_s dst_s : Slice ℂ),
+              src_s.length = (P.layout cS).localLen →
+              dst_s.length = sl.spatial_len.val →
+              (∀ i < src_s.length, src_s.val[i]? = srcBuf[b.src_start.val + i]?) →
+              (∀ i < dst_s.length, dst_s.val[i]? = (packBuf k.castSucc)[b.dst_start.val + i]?) →
+              ∀ c1 c2 dst',
+                mk.copyRegion instCopy inp.extent inp.outer_len false inp.start
+                  inp.rs inp.stride inp.sc true 0#usize 1#usize
+                  inp.stride inp.dc src_s dst_s = ok (.Ok (), c1, c2, dst') →
+                ∀ i < sl.spatial_len.val, (packBuf k.succ)[b.dst_start.val + i]? = dst'.val[i]?)) ∧
+    sendFinal = packBuf (Fin.last (P.parts t)) ∧
+    sendLen P Q t cS E ≤ sendFinal.length
+
+/-- **`DistPackExec` genuinely derives `sendBuffer` via `ExchangeBuffers.pack_loop_refines`**:
+on `skipSelf = false` (`inPlace` / `overlapCallback`) every slot (including self) equals
+`sendBuffer`; on `skipSelf = true` (`views`) every non-self slot equals `sendBuffer`. -/
+lemma distPackExec_refines {n M : ℕ} (skipSelf : Bool) (E : ℕ) (P Q : Pencil (n + 1) M)
+    (t : Fin M) (w : Equiv.Perm (Fin (n + 1))) (cS : Fin M → ℕ)
+    (instCopy : core.marker.Copy ℂ) (extra_count : Std.Usize)
+    (srcBufs : (Fin M → ℕ) → List ℂ) (sendFinal : List ℂ)
+    (hsrcLen : (P.layout cS).localLen * E ≤ (srcBufs cS).length)
+    (hpack : DistPackExec
+      ⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+       select_slab_split, packed_walk_strides, slab_walk⟩
+      skipSelf E P Q t w cS instCopy extra_count (srcBufs cS) sendFinal) :
+    sendLen P Q t cS E ≤ sendFinal.length ∧
+    (∀ i : Fin (sendLen P Q t cS E),
+      (skipSelf = false ∨
+        ((PeerSlot.peerEquiv (P.parts t) E (sendSize P Q t cS)).symm i).1.val ≠ cS t) →
+      sendFinal[(wireSendEquiv P Q t w cS E i).val]? =
+        some (sendBuffer P Q t cS E (bufFn srcBufs) i)) := by
+  obtain ⟨src_local_len, selfCoord, peers, packBuf, hex, hsrcLoc, hpeers, hsendFit, hsrcFit,
+    hpackLen, hpackSteps, hfin, hfinLen⟩ := hpack
+  subst hex
+  refine ⟨hfinLen, fun i hmode => ?_⟩
+  let skip_coord : Option Std.Usize := if skipSelf then some selfCoord else none
+  have hRef := (pack_loop_refines (inst := instCopy) P Q t w cS peers skip_coord extra_count
+    src_local_len (bufFn srcBufs)
+    (fun k => ⟨(hpeers k).1, (hpeers k).2.1⟩) hsrcLoc hsendFit hsrcFit).2
+    (srcBufs cS) packBuf hsrcLen
+    (fun idx hidx => by
+      have hlt : idx < (srcBufs cS).length := lt_of_lt_of_le hidx hsrcLen
+      simp [bufFn, List.getElem?_eq_getElem hlt])
+    hpackLen hpackSteps
+  have hi := hRef.1 i
+  dsimp only at hi
+  rw [hfin]
+  have hneq : skip_coord ≠ some (peers ((PeerSlot.peerEquiv (P.parts t) extra_count.val
+      (sendSize P Q t cS)).symm i).1).coordinate := by
+    cases skipSelf with
+    | false => simp [skip_coord]
+    | true =>
+      rcases hmode with hfalse | hne
+      · cases hfalse
+      · simp only [skip_coord, ↓reduceIte, ne_eq, Option.some.injEq]
+        intro heq
+        exact hne ((hpeers _).2.2.mp heq.symm)
+  rwa [ite_eq_right hneq] at hi
+
+/-- Distributed in-place / overlap-callback execution on rank `c` (`pack_source` with
+`skip_self = false` across all row peers -> native MPI non-self wire delivery ->
+`TransposePlanCore::unpack_in_place` taking self from rank `c`'s own packed `sendBufs c`). -/
+def DistInPlaceMoveExec (mk : MoveInPlaceKernels) {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M)
+    (t : Fin M) (hch : DecompChange P Q t) (c : Fin M → ℕ) (hc : Q.Valid c)
     (srcBufs : (Fin M → ℕ) → List ℂ) (dstFinal : List ℂ) : Prop :=
   ∃ (instCopy : core.marker.Copy ℂ) (w : Equiv.Perm (Fin (n + 1)))
     (extra_count dst_local_len selfCoord : Std.Usize)
     (peers : Fin (P.parts t) → PeerSegment) (before : ℕ → ℂ)
-    (send_buf recv_buf : List ℂ) (dstBuf : Fin (P.parts t + 1) → List ℂ),
+    (sendBufs : (Fin M → ℕ) → List ℂ) (recv_buf : List ℂ) (dstBuf : Fin (P.parts t + 1) → List ℂ),
     extra_count.val = E ∧
     dst_local_len.val = (Q.layout c).localLen ∧
     (∀ j : Fin (P.parts t),
@@ -275,22 +427,25 @@ def DistInPlaceMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin 
     (Q.layout c).localLen * E ≤ Usize.max ∧
     sendLen P Q t c E ≤ Usize.max ∧
     recvLen P Q t c E ≤ Usize.max ∧
-    sendLen P Q t c E ≤ send_buf.length ∧
-    (∀ i : Fin (sendLen P Q t c E),
-      send_buf[(wireSendEquiv P Q t w c E i).val]? = some (sendBuffer P Q t c E (bufFn srcBufs) i)) ∧
+    (∀ p : Fin (P.parts t),
+      DistPackExec mk false E P Q t w (Function.update c t p.val) instCopy extra_count
+        (srcBufs (Function.update c t p.val)) (sendBufs (Function.update c t p.val))) ∧
     recvLen P Q t c E ≤ recv_buf.length ∧
     (∀ i : Fin (recvLen P Q t c E),
-      ((PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i).1.val ≠ c t →
+      let u := (PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i
+      u.1.val ≠ c t →
+      let cp := Function.update c t u.1.val
       recv_buf[(wireRecvEquiv P Q t w c E i).val]? =
-        some (exchangedBuffer P Q t c (valid_of_change hch hc t) E (bufFn srcBufs) i)) ∧
+        (sendBufs cp)[(wireSendEquiv P Q t w cp E
+            (peerSendSlot P Q t c (valid_of_change hch hc t) E i)).val]?) ∧
     (∀ x < (dstBuf 0).length, (dstBuf 0)[x]? = some (before x)) ∧
     (∀ j : Fin (P.parts t), (Q.layout c).localLen * E ≤ (dstBuf j.castSucc).length) ∧
     (∀ j : Fin (P.parts t),
-      (peer_transfer_slice (peers j) false none (some selfCoord) extra_count = ok (.Ok none) →
+      (mk.peerTransfer (peers j) false none (some selfCoord) extra_count = ok (.Ok none) →
         dstBuf j.succ = dstBuf j.castSucc) ∧
-      (∀ sl, peer_transfer_slice (peers j) false none (some selfCoord) extra_count =
+      (∀ sl, mk.peerTransfer (peers j) false none (some selfCoord) extra_count =
           ok (.Ok (some sl)) →
-        let src_eff := if sl.use_send_source then send_buf else recv_buf
+        let src_eff := if sl.use_send_source then sendBufs c else recv_buf
         ∃ (peerInp : UnpackPeerInputs n), peerInp.Valid P Q t w c j ∧
           (((∀ x, (Q.layout c).localLen * E ≤ x → (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
             ∃ chunks : List (ℕ × ℕ),
@@ -298,7 +453,7 @@ def DistInPlaceMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin 
               ∀ ch ∈ chunks, ∀ (i : ℕ), i < ch.2 →
                 ∀ (src_batch dst_batch : Std.Usize),
                   src_batch.val = ch.1 + i → dst_batch.val = i →
-                  ∀ b, batch_block_bounds src_batch sl.segment_start sl.spatial_len dst_batch
+                  ∀ b, mk.batchBounds src_batch sl.segment_start sl.spatial_len dst_batch
                     0#usize dst_local_len = ok (.Ok b) →
                   ∀ (src_s dst_s : Slice ℂ),
                     src_s.length = sl.spatial_len.val → dst_s.length = (Q.layout c).localLen →
@@ -306,7 +461,7 @@ def DistInPlaceMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin 
                     (∀ y < dst_s.length, dst_s.val[y]? =
                       (dstBuf j.castSucc)[ch.1 * (Q.layout c).localLen + b.dst_start.val + y]?) →
                     ∀ c1 c2 dst',
-                      copy_region instCopy peerInp.extent peerInp.outer_len true peerInp.start
+                      mk.copyRegion instCopy peerInp.extent peerInp.outer_len true peerInp.start
                         peerInp.rs peerInp.stride peerInp.sc false peerInp.start
                         peerInp.rs peerInp.stride peerInp.dc src_s dst_s =
                         ok (.Ok (), c1, c2, dst') →
@@ -316,11 +471,11 @@ def DistInPlaceMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin 
           ∨
           (E = 1 ∧
             (∀ x, (Q.layout c).localLen ≤ x → (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-            ∃ split, select_slab_split peerInp.extent peerInp.stride peerInp.start =
+            ∃ split, mk.slabSplit peerInp.extent peerInp.stride peerInp.start =
                 ok (.Ok (some split)) ∧
-            ∀ b, batch_block_bounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
+            ∀ b, mk.batchBounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
               dst_local_len = ok (.Ok b) →
-            ∀ pmax pstride, packed_walk_strides peerInp.extent peerInp.pstride_buf =
+            ∀ pmax pstride, mk.packedStrides peerInp.extent peerInp.pstride_buf =
               ok (.Ok pmax, pstride) →
             ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
             ∃ slabs : List (ℕ × ℕ),
@@ -338,29 +493,31 @@ def DistInPlaceMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin 
                   part.length = s.2 * split.slab.val →
                   (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
                   ∀ ssum sext dsum dext c1 c2 part',
-                    slab_walk peerInp.extent pstride 0#usize peerInp.outer_len
+                    mk.slabWalk peerInp.extent pstride 0#usize peerInp.outer_len
                       peerInp.run_len 1#usize pmax split.axis first count 0#usize =
                       ok (.Ok ssum, sext) →
-                    slab_walk peerInp.extent peerInp.stride peerInp.start
+                    mk.slabWalk peerInp.extent peerInp.stride peerInp.start
                       peerInp.outer_len peerInp.run_len peerInp.rs
                       peerInp.max_off split.axis first count base = ok (.Ok dsum, dext) →
-                    copy_region instCopy sext ssum.outer_len false ssum.start ssum.run_stride
+                    mk.copyRegion instCopy sext ssum.outer_len false ssum.start ssum.run_stride
                       pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                       peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                     ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) ∧
     dstFinal = dstBuf (Fin.last (P.parts t)) ∧
     (Q.layout c).localLen * E ≤ dstFinal.length
 
-/-- Distributed out-of-place views unpack execution on rank `c` (`run_transition_into` ->
-`TransposePlanCore::unpack_views`, composing direct self-region copy via `region_spatial_len` +
-`copy_self_region_regions` and non-self peer unpack via `transfer_region_regions`). -/
-def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
-    (hch : DecompChange P Q t) (c : Fin M → ℕ) (hc : Q.Valid c)
+/-- Distributed out-of-place views execution on rank `c` (`pack_source` with `skip_self = true`
+across all row peers -> native MPI non-self wire delivery -> `TransposePlanCore::unpack_views`,
+composing direct self-region copy via `region_spatial_len` + `copy_self_region_regions` and
+non-self peer unpack via `transfer_region_regions`). -/
+def DistViewsMoveExec (mk : MoveOutOfPlaceKernels) {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M)
+    (t : Fin M) (hch : DecompChange P Q t) (c : Fin M → ℕ) (hc : Q.Valid c)
     (srcBufs : (Fin M → ℕ) → List ℂ) (dstFinal : List ℂ) : Prop :=
   ∃ (instCopy : core.marker.Copy ℂ) (w : Equiv.Perm (Fin (n + 1)))
     (extra_count src_local_len dst_local_len : Std.Usize)
     (self_ranges : Slice AxisRange) (selfCoord : Std.Usize)
     (peers : Fin (P.parts t) → PeerSegment) (before : ℕ → ℂ)
+    (sendBufs : (Fin M → ℕ) → List ℂ)
     (recv_buf dstBefore dstAfterSelf : List ℂ) (dstBuf : Fin (P.parts t + 1) → List ℂ),
     extra_count.val = E ∧
     starts self_ranges = List.ofFn (sendRegion P Q t c (c t)).lo ∧
@@ -376,16 +533,22 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
     (Q.layout c).localLen * E ≤ Usize.max ∧
     recvLen P Q t c E ≤ Usize.max ∧
     dstBuf 0 = dstAfterSelf ∧
+    (∀ p : Fin (P.parts t),
+      DistPackExec mk.toMoveInPlaceKernels true E P Q t w (Function.update c t p.val) instCopy
+        extra_count (srcBufs (Function.update c t p.val)) (sendBufs (Function.update c t p.val))) ∧
     recvLen P Q t c E ≤ recv_buf.length ∧
     (∀ i : Fin (recvLen P Q t c E),
-      ((PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i).1.val ≠ c t →
+      let u := (PeerSlot.peerEquiv (P.parts t) E (recvSize P Q t c)).symm i
+      u.1.val ≠ c t →
+      let cp := Function.update c t u.1.val
       recv_buf[(wireRecvEquiv P Q t w c E i).val]? =
-        some (exchangedBuffer P Q t c (valid_of_change hch hc t) E (bufFn srcBufs) i)) ∧
+        (sendBufs cp)[(wireSendEquiv P Q t w cp E
+            (peerSendSlot P Q t c (valid_of_change hch hc t) E i)).val]?) ∧
     (Q.layout c).localLen * E ≤ dstBefore.length ∧
     (∀ x < dstBefore.length, dstBefore[x]? = some (before x)) ∧
     (∀ j : Fin (P.parts t), (Q.layout c).localLen * E ≤ (dstBuf j.castSucc).length) ∧
     (E = 0 → dstAfterSelf = dstBefore) ∧
-    (∀ spU, 0 < E → region_spatial_len self_ranges = ok (.Ok spU) →
+    (∀ spU, 0 < E → mk.regionSpatialLen self_ranges = ok (.Ok spU) →
       (spU.val = 0 → dstAfterSelf = dstBefore) ∧
       (0 < spU.val →
         ∃ (selfInp : SelfCopyInputs n), selfInp.Valid P Q t c ∧
@@ -395,7 +558,7 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
               ∀ ch ∈ chunks, ∀ (i : ℕ), i < ch.2 →
                 ∀ (src_batch dst_batch : Std.Usize),
                   src_batch.val = ch.1 + i → dst_batch.val = i →
-                  ∀ b, batch_block_bounds src_batch 0#usize src_local_len dst_batch 0#usize
+                  ∀ b, mk.batchBounds src_batch 0#usize src_local_len dst_batch 0#usize
                     dst_local_len = ok (.Ok b) →
                   ∀ (src_s dst_s : Slice ℂ),
                     src_s.length = (P.layout c).localLen → dst_s.length = (Q.layout c).localLen →
@@ -403,7 +566,7 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
                     (∀ y < dst_s.length, dst_s.val[y]? =
                       dstBefore[ch.1 * (Q.layout c).localLen + b.dst_start.val + y]?) →
                     ∀ c1 c2 dst',
-                      copy_region instCopy selfInp.extent selfInp.outer_len false selfInp.sstart
+                      mk.copyRegion instCopy selfInp.extent selfInp.outer_len false selfInp.sstart
                         selfInp.srs selfInp.sstride selfInp.sc false selfInp.dstart selfInp.drs
                         selfInp.dstride selfInp.dc src_s dst_s = ok (.Ok (), c1, c2, dst') →
                       ∀ y < (Q.layout c).localLen,
@@ -412,9 +575,9 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
           ∨
           (E = 1 ∧
             (∀ x, (Q.layout c).localLen ≤ x → dstAfterSelf[x]? = dstBefore[x]?) ∧
-            ∃ split, select_slab_split selfInp.extent selfInp.dstride selfInp.dstart =
+            ∃ split, mk.slabSplit selfInp.extent selfInp.dstride selfInp.dstart =
                 ok (.Ok (some split)) ∧
-            ∀ b, batch_block_bounds 0#usize 0#usize src_local_len 0#usize 0#usize dst_local_len =
+            ∀ b, mk.batchBounds 0#usize 0#usize src_local_len 0#usize 0#usize dst_local_len =
               ok (.Ok b) →
             ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
             ∃ slabs : List (ℕ × ℕ),
@@ -432,20 +595,20 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
                   part.length = s.2 * split.slab.val →
                   (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
                   ∀ ssum sext dsum dext c1 c2 part',
-                    slab_walk selfInp.extent selfInp.sstride selfInp.sstart selfInp.outer_len
+                    mk.slabWalk selfInp.extent selfInp.sstride selfInp.sstart selfInp.outer_len
                       selfInp.run_len selfInp.srs selfInp.smax split.axis first count 0#usize =
                       ok (.Ok ssum, sext) →
-                    slab_walk selfInp.extent selfInp.dstride selfInp.dstart selfInp.outer_len
+                    mk.slabWalk selfInp.extent selfInp.dstride selfInp.dstart selfInp.outer_len
                       selfInp.run_len selfInp.drs selfInp.dmax split.axis first count base =
                       ok (.Ok dsum, dext) →
-                    copy_region instCopy sext ssum.outer_len false ssum.start ssum.run_stride
+                    mk.copyRegion instCopy sext ssum.outer_len false ssum.start ssum.run_stride
                       selfInp.sstride selfInp.sc false dsum.start dsum.run_stride selfInp.dstride
                       selfInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                     ∀ y < part.length, dstAfterSelf[base.val + y]? = part'.val[y]?)))) ∧
     (∀ j : Fin (P.parts t),
-      (peer_transfer_slice (peers j) false (some selfCoord) none extra_count = ok (.Ok none) →
+      (mk.peerTransfer (peers j) false (some selfCoord) none extra_count = ok (.Ok none) →
         dstBuf j.succ = dstBuf j.castSucc) ∧
-      (∀ sl, peer_transfer_slice (peers j) false (some selfCoord) none extra_count =
+      (∀ sl, mk.peerTransfer (peers j) false (some selfCoord) none extra_count =
           ok (.Ok (some sl)) →
         ∃ (peerInp : UnpackPeerInputs n), peerInp.Valid P Q t w c j ∧
           (((∀ x, (Q.layout c).localLen * E ≤ x → (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
@@ -454,7 +617,7 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
               ∀ ch ∈ chunks, ∀ (i : ℕ), i < ch.2 →
                 ∀ (src_batch dst_batch : Std.Usize),
                   src_batch.val = ch.1 + i → dst_batch.val = i →
-                  ∀ b, batch_block_bounds src_batch sl.segment_start sl.spatial_len dst_batch
+                  ∀ b, mk.batchBounds src_batch sl.segment_start sl.spatial_len dst_batch
                     0#usize dst_local_len = ok (.Ok b) →
                   ∀ (src_s dst_s : Slice ℂ),
                     src_s.length = sl.spatial_len.val → dst_s.length = (Q.layout c).localLen →
@@ -462,7 +625,7 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
                     (∀ y < dst_s.length, dst_s.val[y]? =
                       (dstBuf j.castSucc)[ch.1 * (Q.layout c).localLen + b.dst_start.val + y]?) →
                     ∀ c1 c2 dst',
-                      copy_region instCopy peerInp.extent peerInp.outer_len true peerInp.start
+                      mk.copyRegion instCopy peerInp.extent peerInp.outer_len true peerInp.start
                         peerInp.rs peerInp.stride peerInp.sc false peerInp.start
                         peerInp.rs peerInp.stride peerInp.dc src_s dst_s =
                         ok (.Ok (), c1, c2, dst') →
@@ -472,11 +635,11 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
           ∨
           (E = 1 ∧
             (∀ x, (Q.layout c).localLen ≤ x → (dstBuf j.succ)[x]? = (dstBuf j.castSucc)[x]?) ∧
-            ∃ split, select_slab_split peerInp.extent peerInp.stride peerInp.start =
+            ∃ split, mk.slabSplit peerInp.extent peerInp.stride peerInp.start =
                 ok (.Ok (some split)) ∧
-            ∀ b, batch_block_bounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
+            ∀ b, mk.batchBounds 0#usize sl.segment_start sl.spatial_len 0#usize 0#usize
               dst_local_len = ok (.Ok b) →
-            ∀ pmax pstride, packed_walk_strides peerInp.extent peerInp.pstride_buf =
+            ∀ pmax pstride, mk.packedStrides peerInp.extent peerInp.pstride_buf =
               ok (.Ok pmax, pstride) →
             ∀ (ax : Fin (n + 1)), split.axis.val = ax.val →
             ∃ slabs : List (ℕ × ℕ),
@@ -494,177 +657,348 @@ def DistViewsMoveExec {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M) (t : Fin M)
                   part.length = s.2 * split.slab.val →
                   (∀ y < part.length, part.val[y]? = dst_s.val[base.val + y]?) →
                   ∀ ssum sext dsum dext c1 c2 part',
-                    slab_walk peerInp.extent pstride 0#usize peerInp.outer_len
+                    mk.slabWalk peerInp.extent pstride 0#usize peerInp.outer_len
                       peerInp.run_len 1#usize pmax split.axis first count 0#usize =
                       ok (.Ok ssum, sext) →
-                    slab_walk peerInp.extent peerInp.stride peerInp.start
+                    mk.slabWalk peerInp.extent peerInp.stride peerInp.start
                       peerInp.outer_len peerInp.run_len peerInp.rs
                       peerInp.max_off split.axis first count base = ok (.Ok dsum, dext) →
-                    copy_region instCopy sext ssum.outer_len false ssum.start ssum.run_stride
+                    mk.copyRegion instCopy sext ssum.outer_len false ssum.start ssum.run_stride
                       pstride peerInp.sc false dsum.start dsum.run_stride peerInp.stride
                       peerInp.dc src_s part = ok (.Ok (), c1, c2, part') →
                     ∀ y < part.length, (dstBuf j.succ)[base.val + y]? = part'.val[y]?)))) ∧
     dstFinal = dstBuf (Fin.last (P.parts t)) ∧
     (Q.layout c).localLen * E ≤ dstFinal.length
 
-/-- Which Rust transition target executed a move step: in-place (`run_transition`), out-of-place
-direct into `dst` (`run_transition_into`, enabling direct self-copy via `unpack_views`), or
-overlapped point-to-point callback (`run_transition_and_stage` -> `execute_in_place_with_callback`). -/
-inductive MoveTarget
+/-- Which transport target executes a `MoveStep`:
+- `inPlace`: `run_transition` (`TransitionTarget::InPlace`, `pack_source(skip_self=false)` + `unpack_in_place`)
+- `views`: `run_transition_into` (`TransitionTarget::Views`, `pack_source(skip_self=true)` + `unpack_views` with direct self-copy)
+- `overlapCallback`: `run_transition_and_stage` (`PointToPointTransposePlan::execute_in_place_with_callback`, `pack_source(skip_self=false)` + `unpack_in_place`). -/
+inductive MoveTarget where
   | inPlace
   | views
   | overlapCallback
   deriving DecidableEq
 
 open Classical in
-/-- One genuine transition step from finite rank buffers `srcBufs` (on `P`) to `dstBufs` (on `Q`),
-referencing only the extracted `TransposeKernel` operations (never `moveBuf`, `localTransposeAt`,
-or `distributedDstBuf`). -/
-noncomputable def MoveStep {N M : ℕ} (target : MoveTarget) (E : ℕ) (P Q : Pencil N M)
-    (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
+/-- In-place / overlap-only move step (`run_in_place`, `run_transition`): uses only
+`MoveInPlaceKernels` (no `region_spatial_len`). -/
+noncomputable def MoveStepInPlace (mk : MoveInPlaceKernels) {N M : ℕ} (E : ℕ)
+    (P Q : Pencil N M) (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
   if P = Q then
     ∀ c, Q.Valid c → (Q.layout c).localLen * E ≤ (dstBufs c).length ∧
       ∀ slot < (Q.layout c).localLen * E, (dstBufs c)[slot]? = (srcBufs c)[slot]?
   else if P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec then
-    target ≠ .overlapCallback ∧
-    ∀ c, Q.Valid c → ∃ dstBefore, LocalMoveExec E P Q c (srcBufs c) dstBefore (dstBufs c)
+    ∀ c, Q.Valid c → ∃ dstBefore, LocalMoveExec mk E P Q c (srcBufs c) dstBefore (dstBufs c)
   else
-    ∃ (n : ℕ) (hN : N = n + 1) (t : Fin M) (hch : DecompChange (hN ▸ P) (hN ▸ Q) t),
-      ∀ c (hc : (hN ▸ Q).Valid c),
-        match target with
-        | .inPlace | .overlapCallback =>
-          DistInPlaceMoveExec E (hN ▸ P) (hN ▸ Q) t hch c hc srcBufs (dstBufs c)
-        | .views =>
-          DistViewsMoveExec E (hN ▸ P) (hN ▸ Q) t hch c hc srcBufs (dstBufs c)
+    ∃ (n : ℕ) (hN : N = n + 1),
+      let P' : Pencil (n + 1) M := hN ▸ P
+      let Q' : Pencil (n + 1) M := hN ▸ Q
+      ∃ (t : Fin M) (hch : DecompChange P' Q' t),
+        ∀ c (hc : Q'.Valid c), DistInPlaceMoveExec mk E P' Q' t hch c hc srcBufs (dstBufs c)
 
-/-- **`MoveStep` genuinely derives `StorageRun.moveBuf`.** -/
-theorem moveStep_eq_moveBuf {N M : ℕ} (target : MoveTarget) (E : ℕ) (P Q : Pencil N M)
+open Classical in
+/-- General move step (`execute_into`, `execute_real`, `forward_into`, `inverse_into`): allows
+`inPlace`, `overlapCallback`, and `views` (`MoveOutOfPlaceKernels`). -/
+noncomputable def MoveStep (mk : MoveOutOfPlaceKernels) (target : MoveTarget) {N M : ℕ} (E : ℕ)
+    (P Q : Pencil N M) (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
+  if P = Q then
+    ∀ c, Q.Valid c → (Q.layout c).localLen * E ≤ (dstBufs c).length ∧
+      ∀ slot < (Q.layout c).localLen * E, (dstBufs c)[slot]? = (srcBufs c)[slot]?
+  else if P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec then
+    ∀ c, Q.Valid c → ∃ dstBefore, LocalMoveExec mk.toMoveInPlaceKernels E P Q c (srcBufs c) dstBefore (dstBufs c)
+  else
+    ∃ (n : ℕ) (hN : N = n + 1),
+      let P' : Pencil (n + 1) M := hN ▸ P
+      let Q' : Pencil (n + 1) M := hN ▸ Q
+      ∃ (t : Fin M) (hch : DecompChange P' Q' t),
+        ∀ c (hc : Q'.Valid c),
+          match target with
+          | .inPlace | .overlapCallback =>
+              DistInPlaceMoveExec mk.toMoveInPlaceKernels E P' Q' t hch c hc srcBufs (dstBufs c)
+          | .views => DistViewsMoveExec mk E P' Q' t hch c hc srcBufs (dstBufs c)
+
+private lemma moveStep_local_eq {N M : ℕ} (E : ℕ) (P Q : Pencil N M)
+    (heq : P ≠ Q) (hsame : P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec)
     (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
     (hsrc : ∀ c, P.Valid c → (P.layout c).localLen * E ≤ (srcBufs c).length ∧
       ∀ slot < (P.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
-    (hmove : MoveStep target E P Q srcBufs dstBufs) :
+    (hlocAll : ∀ c, Q.Valid c → ∃ dstBefore,
+      LocalMoveExec
+        ⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+         select_slab_split, packed_walk_strides, slab_walk⟩
+        E P Q c (srcBufs c) dstBefore (dstBufs c)) :
     ∀ c, Q.Valid c → (Q.layout c).localLen * E ≤ (dstBufs c).length ∧
       ∀ slot < (Q.layout c).localLen * E, (dstBufs c)[slot]? = some (moveBuf E P Q b c slot) := by
+  classical
+  intro c hc
+  have hcP : P.Valid c := fun t => hsame.2.1 ▸ hc t
+  obtain ⟨hsrcLen, hsrcVal⟩ := hsrc c hcP
+  obtain ⟨dstBefore, hdstLen, htail, hloc⟩ := hlocAll c hc
+  refine ⟨hdstLen, fun slot hlt => ?_⟩
+  have hbox : SameBox (P.layout c) (Q.layout c) := by
+    refine ⟨fun a => ?_, fun a => ?_⟩ <;>
+      simp [Pencil.layout, PencilSpec.Algorithm.Array.TransposeDistributed.Region.layout,
+        Pencil.box, Pencil.axisParts, Pencil.axisCoord, hsame.1, hsame.2.1, hsame.2.2]
+  have hLL := hbox.localLen_eq
+  rcases hloc with h0 | ⟨instClone, hclone, hfit, local_len, hlen, summary, ext', ss', ds',
+      hplan, hcases⟩
+  · rw [hLL] at h0; omega
+  · rcases hcases with ⟨hEpos, chunks, hcov, hchunks⟩ | ⟨hE1, h2, hpos, slabs, hcov, hslabs⟩
+    · obtain ⟨hact, -⟩ := fused_copy_chunks_localTransposeAt (inst := instClone) hclone
+        (P.layout c) (Q.layout c) hbox E hEpos hfit local_len hlen summary ext' ss' ds' hplan
+        (srcBufs c) dstBefore (dstBufs c) (b c) hsrcLen hsrcVal hdstLen htail chunks hcov hchunks
+      rw [hact slot hlt]
+      unfold moveBuf; rw [ite_eq_right heq, dite_eq_left hsame, dite_eq_left hlt]
+    · subst hE1
+      have hmax : (P.layout c).localLen ≤ Usize.max := by simpa using hfit
+      obtain ⟨hact, -⟩ := fused_copy_block_slabs_localTransposeAt (inst := instClone) hclone
+        (P.layout c) (Q.layout c) hbox hpos hmax summary ext' ss' ds' hplan h2 (srcBufs c)
+        dstBefore (dstBufs c) (b c) (by simpa using hsrcLen) (by simpa using hsrcVal)
+        (by simpa using hdstLen) (by simpa using htail) slabs hcov hslabs
+      rw [hact slot hlt]
+      unfold moveBuf; rw [ite_eq_right heq, dite_eq_left hsame, dite_eq_left hlt]
+
+private lemma row_peer_valid {N M : ℕ} {P Q : Pencil N M} {t : Fin M}
+    (hch : DecompChange P Q t) {c : Fin M → ℕ} (hc : Q.Valid c) (p : Fin (P.parts t)) :
+    P.Valid (Function.update c t p.val) := by
+  intro s
+  by_cases hs : s = t
+  · subst hs; rw [Function.update_self]; exact p.isLt
+  · rw [Function.update_of_ne hs, hch.parts]; exact hc s
+
+private lemma distInPlaceMoveExec_eq_moveBuf {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M)
+    (heq : P ≠ Q) (hsame : ¬ (P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec))
+    (t : Fin M) (hch : DecompChange P Q t) (c : Fin M → ℕ) (hc : Q.Valid c)
+    (srcBufs : (Fin M → ℕ) → List ℂ) (dstFinal : List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (hsrc : ∀ c', P.Valid c' → (P.layout c').localLen * E ≤ (srcBufs c').length ∧
+      ∀ slot < (P.layout c').localLen * E, (srcBufs c')[slot]? = some (b c' slot))
+    (htarget : DistInPlaceMoveExec
+      ⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+       select_slab_split, packed_walk_strides, slab_walk⟩
+      E P Q t hch c hc srcBufs dstFinal) :
+    (Q.layout c).localLen * E ≤ dstFinal.length ∧
+    ∀ slot < (Q.layout c).localLen * E, dstFinal[slot]? = some (moveBuf E P Q b c slot) := by
+  classical
+  have hbuf_eq : ∀ c', P.Valid c' → ∀ i < (P.layout c').localLen * E,
+      bufFn srcBufs c' i = b c' i := by
+    intro c' hc' i hi
+    simp [bufFn, (hsrc c' hc').2 i hi]
+  obtain ⟨instCopy, w, extra_count, dst_local_len, selfCoord, peers, before, sendBufs,
+    recv_buf, dstBuf, hex, hdstLoc, hpeers, hdstFit, hsendFit, hrecvFit, hpacks,
+    hrLen, hmpi, h0, hbLen, hsteps, hfin, hfinLen⟩ := htarget
+  subst hex
+  have hct : c t < P.parts t := valid_of_change hch hc t
+  have hcSelf : Function.update c t (c t) = c := Function.update_eq_self t c
+  have hpackSelf : DistPackExec
+      ⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+       select_slab_split, packed_walk_strides, slab_walk⟩
+      false extra_count.val P Q t w c instCopy extra_count (srcBufs c) (sendBufs c) := by
+    simpa only [hcSelf] using hpacks ⟨c t, hct⟩
+  obtain ⟨hsLen, hsValAll⟩ := distPackExec_refines false extra_count.val P Q t w c instCopy
+    extra_count srcBufs (sendBufs c) (hsrc c (valid_of_change hch hc)).1 hpackSelf
+  have hsVal : ∀ i : Fin (sendLen P Q t c extra_count.val),
+      (sendBufs c)[(wireSendEquiv P Q t w c extra_count.val i).val]? =
+        some (sendBuffer P Q t c extra_count.val (bufFn srcBufs) i) :=
+    fun i => hsValAll i (Or.inl rfl)
+  have hrVal : ∀ i : Fin (recvLen P Q t c extra_count.val),
+      ((PeerSlot.peerEquiv (P.parts t) extra_count.val (recvSize P Q t c)).symm i).1.val ≠ c t →
+      recv_buf[(wireRecvEquiv P Q t w c extra_count.val i).val]? =
+        some (exchangedBuffer P Q t c hct extra_count.val (bufFn srcBufs) i) := by
+    intro i hne
+    set u := (PeerSlot.peerEquiv (P.parts t) extra_count.val (recvSize P Q t c)).symm i
+    set cp := Function.update c t u.1.val
+    have hcpVal : P.Valid cp := row_peer_valid hch hc u.1
+    obtain ⟨-, hcpSend⟩ := distPackExec_refines false extra_count.val P Q t w cp instCopy
+      extra_count srcBufs (sendBufs cp) (hsrc cp hcpVal).1 (hpacks u.1)
+    rw [hmpi i hne, hcpSend (peerSendSlot P Q t c hct extra_count.val i) (Or.inl rfl),
+      sendBuffer_peerSendSlot_eq_exchangedBuffer]
+  have hUnpack := (unpack_from_in_place_final (inst := instCopy) P Q t hch w c hc
+    extra_count dst_local_len selfCoord peers (bufFn srcBufs)
+    (exchangedBuffer P Q t c hct extra_count.val (bufFn srcBufs))
+    before hdstLoc hpeers hdstFit hsendFit hrecvFit).2
+    (sendBufs c) recv_buf dstBuf hsLen hsVal hrLen hrVal h0 hbLen hsteps
+  refine ⟨hfinLen, fun slot hlt => ?_⟩
+  have hle0 : (Q.layout c).localLen * extra_count.val ≤ (dstBuf 0).length :=
+    hbLen ⟨0, P.parts_pos t⟩
+  rw [hfin, hUnpack.1 slot (lt_of_lt_of_le hlt hle0),
+    unpackFrom_selfPacked_exchanged_eq_distributedDstBuf P Q t hch extra_count.val
+      (bufFn srcBufs) 0 before c hc slot hlt,
+    distributedDstBuf_congr P Q t hch extra_count.val (bufFn srcBufs) b 0 c hc hbuf_eq slot hlt]
+  congr 1
+  unfold moveBuf
+  have hexist : ∃ t', DecompChange P Q t' := ⟨t, hch⟩
+  rw [ite_eq_right heq, dite_eq_right hsame, dite_eq_left hexist]
+  have ht_eq : hexist.choose = t := decompChange_unique_axis hexist.choose_spec hch
+  subst ht_eq; rfl
+
+private lemma distViewsMoveExec_eq_moveBuf {n M : ℕ} (E : ℕ) (P Q : Pencil (n + 1) M)
+    (heq : P ≠ Q) (hsame : ¬ (P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec))
+    (t : Fin M) (hch : DecompChange P Q t) (c : Fin M → ℕ) (hc : Q.Valid c)
+    (srcBufs : (Fin M → ℕ) → List ℂ) (dstFinal : List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (hsrc : ∀ c', P.Valid c' → (P.layout c').localLen * E ≤ (srcBufs c').length ∧
+      ∀ slot < (P.layout c').localLen * E, (srcBufs c')[slot]? = some (b c' slot))
+    (htarget : DistViewsMoveExec
+      ⟨⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+        select_slab_split, packed_walk_strides, slab_walk⟩, region_spatial_len⟩
+      E P Q t hch c hc srcBufs dstFinal) :
+    (Q.layout c).localLen * E ≤ dstFinal.length ∧
+    ∀ slot < (Q.layout c).localLen * E, dstFinal[slot]? = some (moveBuf E P Q b c slot) := by
+  classical
+  have hbuf_eq : ∀ c', P.Valid c' → ∀ i < (P.layout c').localLen * E,
+      bufFn srcBufs c' i = b c' i := by
+    intro c' hc' i hi
+    simp [bufFn, (hsrc c' hc').2 i hi]
+  obtain ⟨instCopy, w, extra_count, src_local_len, dst_local_len, self_ranges, selfCoord,
+    peers, before, sendBufs, recv_buf, dstBefore, dstAfterSelf, dstBuf, hex, hstarts, hends, hszFit,
+    hsrcLoc, hdstLoc, hpeers, hsrcFit, hdstFit, hrecvFit, hdb0, hpacks, hrLen, hmpi, hdbLen, hdbVal,
+    hbLen, hE0, hselfSteps, hpeerSteps, hfin, hfinLen⟩ := htarget
+  subst hex
+  have hcP : P.Valid c := valid_of_change hch hc
+  have hct : c t < P.parts t := hcP t
+  have hrVal : ∀ i : Fin (recvLen P Q t c extra_count.val),
+      ((PeerSlot.peerEquiv (P.parts t) extra_count.val (recvSize P Q t c)).symm i).1.val ≠ c t →
+      recv_buf[(wireRecvEquiv P Q t w c extra_count.val i).val]? =
+        some (exchangedBuffer P Q t c hct extra_count.val (bufFn srcBufs) i) := by
+    intro i hne
+    set u := (PeerSlot.peerEquiv (P.parts t) extra_count.val (recvSize P Q t c)).symm i
+    set cp := Function.update c t u.1.val
+    have hcpVal : P.Valid cp := row_peer_valid hch hc u.1
+    obtain ⟨-, hcpSend⟩ := distPackExec_refines true extra_count.val P Q t w cp instCopy
+      extra_count srcBufs (sendBufs cp) (hsrc cp hcpVal).1 (hpacks u.1)
+    have hnotSelf :
+        ((PeerSlot.peerEquiv (P.parts t) extra_count.val (sendSize P Q t cp)).symm
+          (peerSendSlot P Q t c hct extra_count.val i)).1.val ≠ cp t := by
+      rw [peerSendSlot_peer_val]
+      simpa [cp, Function.update_self] using hne.symm
+    rw [hmpi i hne, hcpSend (peerSendSlot P Q t c hct extra_count.val i) (Or.inr hnotSelf),
+      sendBuffer_peerSendSlot_eq_exchangedBuffer]
+  have hUnpack := (unpack_from_views_final (inst := instCopy) P Q t hch w c hc extra_count
+    src_local_len dst_local_len self_ranges selfCoord peers (bufFn srcBufs)
+    (exchangedBuffer P Q t c hct extra_count.val (bufFn srcBufs)) before hstarts hends hszFit
+    hsrcLoc hdstLoc hpeers hsrcFit hdstFit hrecvFit).2.2
+    (srcBufs c) recv_buf dstBefore dstAfterSelf dstBuf hdb0 (hsrc c hcP).1
+    (fun i hi => by rw [(hsrc c hcP).2 i hi, hbuf_eq c hcP i hi])
+    hrLen hrVal hdbLen hdbVal hbLen hE0 hselfSteps hpeerSteps
+  refine ⟨hfinLen, fun slot hlt => ?_⟩
+  rw [hfin, hUnpack.1 slot (lt_of_lt_of_le hlt hdbLen),
+    unpackFrom_selfCopy_exchanged_eq_distributedDstBuf P Q t hch extra_count.val
+      (bufFn srcBufs) 0 before c hc slot hlt,
+    distributedDstBuf_congr P Q t hch extra_count.val (bufFn srcBufs) b 0 c hc hbuf_eq slot hlt]
+  congr 1
+  unfold moveBuf
+  have hexist : ∃ t', DecompChange P Q t' := ⟨t, hch⟩
+  rw [ite_eq_right heq, dite_eq_right hsame, dite_eq_left hexist]
+  have ht_eq : hexist.choose = t := decompChange_unique_axis hexist.choose_spec hch
+  subst ht_eq; rfl
+
+/-- **`MoveStepInPlace` genuinely derives `StorageRun.moveBuf`**. -/
+theorem moveStepInPlace_eq_moveBuf {N M : ℕ} (E : ℕ) (P Q : Pencil N M)
+    (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (hsrc : ∀ c, P.Valid c → (P.layout c).localLen * E ≤ (srcBufs c).length ∧
+      ∀ slot < (P.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
+    (hmove : MoveStepInPlace
+      ⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+       select_slab_split, packed_walk_strides, slab_walk⟩
+      E P Q srcBufs dstBufs) :
+    ∀ c, Q.Valid c → (Q.layout c).localLen * E ≤ (dstBufs c).length ∧
+      ∀ slot < (Q.layout c).localLen * E, (dstBufs c)[slot]? = some (moveBuf E P Q b c slot) := by
+  classical
+  unfold MoveStepInPlace at hmove
+  by_cases heq : P = Q
+  · subst heq
+    rw [ite_eq_left rfl] at hmove
+    intro c hc
+    refine ⟨(hmove c hc).1, fun slot hlt => ?_⟩
+    rw [(hmove c hc).2 slot hlt, (hsrc c hc).2 slot hlt]
+    simp [moveBuf]
+  · rw [ite_eq_right heq] at hmove
+    by_cases hsame : P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec
+    · rw [ite_eq_left hsame] at hmove
+      exact moveStep_local_eq E P Q heq hsame srcBufs dstBufs b hsrc hmove
+    · rw [ite_eq_right hsame] at hmove
+      obtain ⟨n, hN, t, hch, hdist⟩ := hmove
+      subst hN
+      intro c hc
+      exact distInPlaceMoveExec_eq_moveBuf E P Q heq hsame t hch c hc srcBufs (dstBufs c) b hsrc
+        (hdist c hc)
+
+/-- **`MoveStep` genuinely derives `StorageRun.moveBuf`** across Identity, local parallel
+`fused_copy` chunks / `fused_copy_block` outer slabs, distributed `pack_source` (`pack_loop_refines`)
++ MPI wire delivery + `unpack_in_place` / overlap callback, and distributed `pack_source(skip_self)`
++ MPI wire delivery + `unpack_views` with direct self-copy. -/
+theorem moveStep_eq_moveBuf (target : MoveTarget) {N M : ℕ} (E : ℕ) (P Q : Pencil N M)
+    (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (hsrc : ∀ c, P.Valid c → (P.layout c).localLen * E ≤ (srcBufs c).length ∧
+      ∀ slot < (P.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
+    (hmove : MoveStep
+      ⟨⟨fused_copy, fused_copy_block, peer_transfer_slice, batch_block_bounds, copy_region,
+        select_slab_split, packed_walk_strides, slab_walk⟩, region_spatial_len⟩
+      target E P Q srcBufs dstBufs) :
+    ∀ c, Q.Valid c → (Q.layout c).localLen * E ≤ (dstBufs c).length ∧
+      ∀ slot < (Q.layout c).localLen * E, (dstBufs c)[slot]? = some (moveBuf E P Q b c slot) := by
+  classical
   unfold MoveStep at hmove
   by_cases heq : P = Q
   · subst heq
     rw [ite_eq_left rfl] at hmove
     intro c hc
-    obtain ⟨hlen, hcopy⟩ := hmove c hc
-    refine ⟨hlen, fun slot hlt => ?_⟩
-    rw [hcopy slot hlt, (hsrc c hc).2 slot hlt]
-    unfold moveBuf; rw [ite_eq_left rfl]
+    refine ⟨(hmove c hc).1, fun slot hlt => ?_⟩
+    rw [(hmove c hc).2 slot hlt, (hsrc c hc).2 slot hlt]
+    simp [moveBuf]
   · rw [ite_eq_right heq] at hmove
     by_cases hsame : P.globalShape = Q.globalShape ∧ P.parts = Q.parts ∧ P.dec = Q.dec
     · rw [ite_eq_left hsame] at hmove
-      intro c hc
-      have hcP : P.Valid c := fun t => hsame.2.1 ▸ hc t
-      obtain ⟨hsrcLen, hsrcVal⟩ := hsrc c hcP
-      obtain ⟨dstBefore, hdstLen, htail, hloc⟩ := hmove.2 c hc
-      refine ⟨hdstLen, fun slot hlt => ?_⟩
-      have hbox : SameBox (P.layout c) (Q.layout c) := by
-        refine ⟨fun a => ?_, fun a => ?_⟩ <;>
-          simp [Pencil.layout, PencilSpec.Algorithm.Array.TransposeDistributed.Region.layout,
-            Pencil.box, Pencil.axisParts, Pencil.axisCoord, hsame.1, hsame.2.1, hsame.2.2]
-      have hLL := hbox.localLen_eq
-      rcases hloc with h0 | ⟨instClone, hclone, hfit, local_len, hlen, summary, ext', ss', ds',
-          hplan, hcases⟩
-      · rw [hLL] at h0; omega
-      · rcases hcases with ⟨hEpos, chunks, hcov, hchunks⟩ | ⟨hE1, h2, hpos, slabs, hcov, hslabs⟩
-        · obtain ⟨hact, -⟩ := fused_copy_chunks_localTransposeAt (inst := instClone) hclone
-            (P.layout c) (Q.layout c) hbox E hEpos hfit local_len hlen summary ext' ss' ds' hplan
-            (srcBufs c) dstBefore (dstBufs c) (b c) hsrcLen hsrcVal hdstLen htail chunks hcov hchunks
-          rw [hact slot hlt]
-          unfold moveBuf; rw [ite_eq_right heq, dite_eq_left hsame, dite_eq_left hlt]
-        · subst hE1
-          have hmax : (P.layout c).localLen ≤ Usize.max := by simpa using hfit
-          obtain ⟨hact, -⟩ := fused_copy_block_slabs_localTransposeAt (inst := instClone) hclone
-            (P.layout c) (Q.layout c) hbox hpos hmax summary ext' ss' ds' hplan h2 (srcBufs c)
-            dstBefore (dstBufs c) (b c) (by simpa using hsrcLen) (by simpa using hsrcVal)
-            (by simpa using hdstLen) (by simpa using htail) slabs hcov hslabs
-          rw [hact slot hlt]
-          unfold moveBuf; rw [ite_eq_right heq, dite_eq_left hsame, dite_eq_left hlt]
+      exact moveStep_local_eq E P Q heq hsame srcBufs dstBufs b hsrc hmove
     · rw [ite_eq_right hsame] at hmove
       obtain ⟨n, hN, t, hch, hdist⟩ := hmove
       subst hN
       intro c hc
-      have hbuf_eq : ∀ c', P.Valid c' → ∀ i < (P.layout c').localLen * E,
-          bufFn srcBufs c' i = b c' i := by
-        intro c' hc' i hi
-        simp [bufFn, (hsrc c' hc').2 i hi]
-      have htarget := hdist c hc
       cases target with
       | inPlace | overlapCallback =>
-        dsimp only at htarget
-        obtain ⟨instCopy, w, extra_count, dst_local_len, selfCoord, peers, before, send_buf,
-          recv_buf, dstBuf, hex, hdstLoc, hpeers, hdstFit, hsendFit, hrecvFit, hsLen, hsVal,
-          hrLen, hrVal, h0, hbLen, hsteps, hfin, hfinLen⟩ := htarget
-        subst hex
-        have hUnpack := (unpack_from_in_place_final (inst := instCopy) P Q t hch w c hc
-          extra_count dst_local_len selfCoord peers (bufFn srcBufs)
-          (exchangedBuffer P Q t c (valid_of_change hch hc t) extra_count.val (bufFn srcBufs))
-          before hdstLoc hpeers hdstFit hsendFit hrecvFit).2
-          send_buf recv_buf dstBuf hsLen hsVal hrLen hrVal h0 hbLen hsteps
-        refine ⟨hfinLen, fun slot hlt => ?_⟩
-        have hle0 : (Q.layout c).localLen * extra_count.val ≤ (dstBuf 0).length :=
-          hbLen ⟨0, P.parts_pos t⟩
-        rw [hfin, hUnpack.1 slot (lt_of_lt_of_le hlt hle0),
-          unpackFrom_selfPacked_exchanged_eq_distributedDstBuf P Q t hch extra_count.val
-            (bufFn srcBufs) 0 before c hc slot hlt,
-          distributedDstBuf_congr P Q t hch extra_count.val (bufFn srcBufs) b 0 c hc hbuf_eq slot hlt]
-        congr 1
-        unfold moveBuf
-        have hexist : ∃ t', DecompChange P Q t' := ⟨t, hch⟩
-        rw [ite_eq_right heq, dite_eq_right hsame, dite_eq_left hexist]
-        have ht_eq : hexist.choose = t := decompChange_unique_axis hexist.choose_spec hch
-        subst ht_eq; rfl
+        exact distInPlaceMoveExec_eq_moveBuf E P Q heq hsame t hch c hc srcBufs (dstBufs c) b hsrc
+          (hdist c hc)
       | views =>
-        dsimp only at htarget
-        obtain ⟨instCopy, w, extra_count, src_local_len, dst_local_len, self_ranges, selfCoord,
-          peers, before, recv_buf, dstBefore, dstAfterSelf, dstBuf, hex, hstarts, hends, hszFit,
-          hsrcLoc, hdstLoc, hpeers, hsrcFit, hdstFit, hrecvFit, hdb0, hrLen, hrVal, hdbLen, hdbVal,
-          hbLen, hE0, hselfSteps, hpeerSteps, hfin, hfinLen⟩ := htarget
-        subst hex
-        have hcP : P.Valid c := valid_of_change hch hc
-        have hUnpack := (unpack_from_views_final (inst := instCopy) P Q t hch w c hc extra_count
-          src_local_len dst_local_len self_ranges selfCoord peers (bufFn srcBufs)
-          (exchangedBuffer P Q t c (valid_of_change hch hc t) extra_count.val (bufFn srcBufs)) before hstarts hends hszFit
-          hsrcLoc hdstLoc hpeers hsrcFit hdstFit hrecvFit).2.2
-          (srcBufs c) recv_buf dstBefore dstAfterSelf dstBuf hdb0 (hsrc c hcP).1
-          (fun i hi => by rw [(hsrc c hcP).2 i hi, hbuf_eq c hcP i hi])
-          hrLen hrVal hdbLen hdbVal hbLen hE0 hselfSteps hpeerSteps
-        refine ⟨hfinLen, fun slot hlt => ?_⟩
-        rw [hfin, hUnpack.1 slot (lt_of_lt_of_le hlt hdbLen),
-          unpackFrom_selfCopy_exchanged_eq_distributedDstBuf P Q t hch extra_count.val
-            (bufFn srcBufs) 0 before c hc slot hlt,
-          distributedDstBuf_congr P Q t hch extra_count.val (bufFn srcBufs) b 0 c hc hbuf_eq slot hlt]
-        congr 1
-        unfold moveBuf
-        have hexist : ∃ t', DecompChange P Q t' := ⟨t, hch⟩
-        rw [ite_eq_right heq, dite_eq_right hsame, dite_eq_left hexist]
-        have ht_eq : hexist.choose = t := decompChange_unique_axis hexist.choose_spec hch
-        subst ht_eq; rfl
+        exact distViewsMoveExec_eq_moveBuf E P Q heq hsame t hch c hc srcBufs (dstBufs c) b hsrc
+          (hdist c hc)
 
-/-! ## `StageStep`: `fold_strides` + `fft_stage_op`/`effective_kind` + strided 1-D line write -/
+/-! ## `StageStep`: empty-fold no-write branch (`fold_len = Ok 0`) + non-empty `fold_strides` +
+`fft_stage_op`/`effective_kind` + strided 1-D line write -/
 
-/-- The 1-D line transform selected by the extracted stage-operation kernels (`fft_stage_op` for
-FFT/real stages, `effective_kind` for R2R stages, and the fixed Hartley kernel for DHT stages). -/
-def SelectedLineOp {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind) (d : ApiDir) (a : Fin N)
+/-- The 1-D line transform selected by `fft_stage_op` on real plans (`rfftn` / `irfftn`). -/
+def SelectedLineOpReal
+    (kFftOp : Option FftRouteKernel.Orientation → Bool → Bool → Result FftStageOp)
+    {N : ℕ} (p : Plan N) (d : ApiDir) (a : Fin N) (line : (ℕ → ℂ) → ℕ → ℂ) : Prop :=
+  match p.transform with
+  | .r2c r norm =>
+    ∃ op, kFftOp (some .R2c) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
+      line = lineOp (p.full a) (toStageOp p a op) (fftScaleOf p norm (toMathDir op) a)
+  | .c2r r norm =>
+    ∃ op, kFftOp (some .C2r) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
+      line = lineOp (p.full a) (toStageOp p a op) (fftScaleOf p norm (toMathDir op) a)
+  | _ => False
+
+/-- The 1-D line transform selected on same-type plans (`fft_stage_op` for C2C, `effective_kind`
+for R2R, fixed Hartley kernel for DHT; falls back to `fft_stage_op` for real transforms). -/
+def SelectedLineOpSameType
+    (kFftOp : Option FftRouteKernel.Orientation → Bool → Bool → Result FftStageOp)
+    (kEffKind : Bool → Std.Usize → Result Std.Usize)
+    {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind) (d : ApiDir) (a : Fin N)
     (line : (ℕ → ℂ) → ℕ → ℂ) : Prop :=
   match p.transform with
   | .c2c norm =>
-    ∃ op, fft_stage_op none (decide (d = .inverse)) false = ok op ∧
+    ∃ op, kFftOp none (decide (d = .inverse)) false = ok op ∧
       line = lineOp (p.full a) (toStageOp p a op) (fftScaleOf p norm (toMathDir op) a)
   | .r2c r norm =>
-    ∃ op, fft_stage_op (some .R2c) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
+    ∃ op, kFftOp (some .R2c) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
       line = lineOp (p.full a) (toStageOp p a op) (fftScaleOf p norm (toMathDir op) a)
   | .c2r r norm =>
-    ∃ op, fft_stage_op (some .C2r) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
+    ∃ op, kFftOp (some .C2r) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
       line = lineOp (p.full a) (toStageOp p a op) (fftScaleOf p norm (toMathDir op) a)
   | .r2r _ norm =>
     ∃ (kind e : Std.Usize) (K : R2rKind),
       kind.val = kindWord ((bound a).getD .dctI) ∧
-      effective_kind (decide (d = .inverse)) kind = ok e ∧
+      kEffKind (decide (d = .inverse)) kind = ok e ∧
       e.val = kindWord K ∧
       line = lineOp (p.full a) (.line fun j m => ↑(r2rCoeff K (p.full a) j m))
         (norm.scale (K.normalizationFactor (p.full a)))
@@ -676,13 +1010,35 @@ def SelectedLineOp {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind) (d 
 private lemma kindWord_inj {k₁ k₂ : R2rKind} (h : kindWord k₁ = kindWord k₂) : k₁ = k₂ := by
   cases k₁ <;> cases k₂ <;> simp [kindWord] at h ⊢
 
-lemma selectedLineOp_eq_stageFor {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
+lemma selectedLineOpReal_eq_stageFor {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
     (d : ApiDir) (a : Fin N) (line : (ℕ → ℂ) → ℕ → ℂ)
-    (hsel : SelectedLineOp p bound d a line) :
+    (hsel : SelectedLineOpReal fft_stage_op p d a line) :
+    line = lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale := by
+  cases ht : p.transform with
+  | r2c r norm =>
+    simp only [SelectedLineOpReal, ht] at hsel
+    obtain ⟨op, hop, rfl⟩ := hsel
+    obtain ⟨_, _, _, op', hop', -, hsf⟩ :=
+      execute_real_stageFor_final p bound d a .r2c r norm ht 1#usize
+    obtain rfl : op = op' := by simpa using hop.symm.trans hop'
+    rw [hsf]
+  | c2r r norm =>
+    simp only [SelectedLineOpReal, ht] at hsel
+    obtain ⟨op, hop, rfl⟩ := hsel
+    obtain ⟨_, _, _, op', hop', -, hsf⟩ :=
+      execute_real_stageFor_final p bound d a .c2r r norm ht 1#usize
+    obtain rfl : op = op' := by simpa using hop.symm.trans hop'
+    rw [hsf]
+  | c2c _ | r2r _ _ | dht _ =>
+    simp [SelectedLineOpReal, ht] at hsel
+
+lemma selectedLineOpSameType_eq_stageFor {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
+    (d : ApiDir) (a : Fin N) (line : (ℕ → ℂ) → ℕ → ℂ)
+    (hsel : SelectedLineOpSameType fft_stage_op effective_kind p bound d a line) :
     line = lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale := by
   cases ht : p.transform with
   | c2c norm =>
-    simp only [SelectedLineOp, ht] at hsel
+    simp only [SelectedLineOpSameType, ht] at hsel
     obtain ⟨op, hop, rfl⟩ := hsel
     obtain ⟨op', hop', -, hsf⟩ := (run_c2c_stage_stageFor_final p bound d a).1 norm ht
     have hdir : decide (p.transform.direction d = .backward) = decide (d = .inverse) := by
@@ -691,21 +1047,21 @@ lemma selectedLineOp_eq_stageFor {N : ℕ} (p : Plan N) (bound : Fin N → Optio
     obtain rfl : op = op' := by simpa using hop.symm.trans hop'
     rw [hsf]
   | r2c r norm =>
-    simp only [SelectedLineOp, ht] at hsel
+    simp only [SelectedLineOpSameType, ht] at hsel
     obtain ⟨op, hop, rfl⟩ := hsel
     obtain ⟨_, _, _, op', hop', -, hsf⟩ :=
       execute_real_stageFor_final p bound d a .r2c r norm ht 1#usize
     obtain rfl : op = op' := by simpa using hop.symm.trans hop'
     rw [hsf]
   | c2r r norm =>
-    simp only [SelectedLineOp, ht] at hsel
+    simp only [SelectedLineOpSameType, ht] at hsel
     obtain ⟨op, hop, rfl⟩ := hsel
     obtain ⟨_, _, _, op', hop', -, hsf⟩ :=
       execute_real_stageFor_final p bound d a .c2r r norm ht 1#usize
     obtain rfl : op = op' := by simpa using hop.symm.trans hop'
     rw [hsf]
   | r2r kinds norm =>
-    simp only [SelectedLineOp, ht] at hsel
+    simp only [SelectedLineOpSameType, ht] at hsel
     obtain ⟨kind, e, K, hkind, he, hK, rfl⟩ := hsel
     obtain ⟨e', he', hev'⟩ :=
       PencilSpec.Impl.Fft.FftRoute.Stage.effective_kind_effectiveKind_final d
@@ -716,37 +1072,67 @@ lemma selectedLineOp_eq_stageFor {N : ℕ} (p : Plan N) (bound : Fin N → Optio
     subst hKeq
     unfold stageFor; rw [ht]
   | dht norm =>
-    simp only [SelectedLineOp, ht] at hsel
+    simp only [SelectedLineOpSameType, ht] at hsel
     rw [hsel]
     obtain ⟨-, hdht⟩ := r2r_stages_run_stageFor_final p bound d a
     rw [hdht norm ht]
 
 /-- One genuine folded 1-D stage step on finite rank buffers `srcBufs` (on `P_in`) to `dstBufs`
-(on `P_out`): calls extracted `fold_strides` on both folds, selects the 1-D operation via
-`SelectedLineOp` (`fft_stage_op` / `effective_kind`), and applies the strided-view 1-D line
-transform (`trusted:tenferro`) along view axis 1 using the exact strides returned by `fold_strides`
-(never referencing `foldStage` or `stageFor`). -/
-def StageStep {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind) (d : ApiDir) (a : Fin N)
-    (E : ℕ) (P_in P_out : Pencil N M) (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
+(on `P_out`), starting from `dstBefore`:
+- **Empty-fold no-write branch** (`check_stage` -> `fold_len = Ok 0`, returning `Ok(())` before
+  `fold_strides` / view construction, preserving `dstBufs c = dstBefore c`): covers empty batches
+  (`E = 0`, including large axes such as `[isize::MAX + 1, 1]` whose `fold_strides` would fail)
+  and empty ranks (`localLen = 0`).
+- **Non-empty branch**: `fold_len` succeeds with `0 < dst_len`, `fold_strides` succeeds on both
+  folds, `sel` selects the 1-D operation, and the strided-view 1-D line transform
+  (`trusted:tenferro`) writes every slot using the exact strides returned by `fold_strides`. -/
+def StageStepCore
+    (kFoldLen : Array Std.Usize 3#usize → Result (core.result.Result Std.Usize RouteKernelError))
+    (kFoldStrides : Array Std.Usize 3#usize →
+      Result (core.result.Result (Array Std.Isize 3#usize) RouteKernelError))
+    (sel : ((ℕ → ℂ) → ℕ → ℂ) → Prop)
+    {N M : ℕ} (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
+    (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
   ∀ c, P_out.Valid c →
     let d_f := stageFold (P_out.layout c) a E
     (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
-    ∃ (src_fold dst_fold : Array Std.Usize 3#usize)
-      (s_str d_str : Array Std.Isize 3#usize)
-      (line : (ℕ → ℂ) → ℕ → ℂ),
+    ∃ (src_fold dst_fold : Array Std.Usize 3#usize),
       avals src_fold = [d_f.1, P_in.globalShape a, d_f.2.2] ∧
       avals dst_fold = [d_f.1, d_f.2.1, d_f.2.2] ∧
-      fold_strides src_fold = ok (.Ok s_str) ∧
-      fold_strides dst_fold = ok (.Ok d_str) ∧
-      SelectedLineOp p bound d a line ∧
-      ∀ p_i k_i q_i, p_i < d_f.1 → k_i < d_f.2.1 → q_i < d_f.2.2 →
-        let dst_idx := ((p_i : ℤ) * (d_str.val[0]!).val + (k_i : ℤ) * (d_str.val[1]!).val +
-          (q_i : ℤ) * (d_str.val[2]!).val).toNat
-        (dstBufs c)[dst_idx]? =
-          some (line (fun j =>
-            let src_idx := ((p_i : ℤ) * (s_str.val[0]!).val + (j : ℤ) * (s_str.val[1]!).val +
-              (q_i : ℤ) * (s_str.val[2]!).val).toNat
-            ((srcBufs c)[src_idx]?).getD 0) k_i)
+      ((kFoldLen src_fold = ok (.Ok 0#usize) ∧
+        kFoldLen dst_fold = ok (.Ok 0#usize) ∧
+        dstBufs c = dstBefore c)
+       ∨
+       (∃ (src_len dst_len : Std.Usize)
+          (s_str d_str : Array Std.Isize 3#usize)
+          (line : (ℕ → ℂ) → ℕ → ℂ),
+         kFoldLen src_fold = ok (.Ok src_len) ∧
+         kFoldLen dst_fold = ok (.Ok dst_len) ∧
+         0 < dst_len.val ∧
+         kFoldStrides src_fold = ok (.Ok s_str) ∧
+         kFoldStrides dst_fold = ok (.Ok d_str) ∧
+         sel line ∧
+         ∀ p_i k_i q_i, p_i < d_f.1 → k_i < d_f.2.1 → q_i < d_f.2.2 →
+           let dst_idx := ((p_i : ℤ) * (d_str.val[0]!).val + (k_i : ℤ) * (d_str.val[1]!).val +
+             (q_i : ℤ) * (d_str.val[2]!).val).toNat
+           (dstBufs c)[dst_idx]? =
+             some (line (fun j =>
+               let src_idx := ((p_i : ℤ) * (s_str.val[0]!).val + (j : ℤ) * (s_str.val[1]!).val +
+                 (q_i : ℤ) * (s_str.val[2]!).val).toNat
+               ((srcBufs c)[src_idx]?).getD 0) k_i)))
+
+/-- Same-type stage step (`StageSameTypeKernels`). -/
+def StageStepSameType (sk : StageSameTypeKernels) {N M : ℕ} (p : Plan N)
+    (bound : Fin N → Option R2rKind) (d : ApiDir) (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
+    (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
+  StageStepCore sk.foldLen sk.foldStrides (SelectedLineOpSameType sk.fftStageOp sk.effectiveKind p bound d a)
+    a E P_in P_out srcBufs dstBefore dstBufs
+
+/-- Real-plan stage step (`StageRealKernels`, no `effective_kind`). -/
+def StageStepReal (sk : StageRealKernels) {N M : ℕ} (p : Plan N) (d : ApiDir) (a : Fin N)
+    (E : ℕ) (P_in P_out : Pencil N M) (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
+  StageStepCore sk.foldLen sk.foldStrides (SelectedLineOpReal sk.fftStageOp p d a)
+    a E P_in P_out srcBufs dstBefore dstBufs
 
 private lemma layout_memExt_prod {N : ℕ} (L : Layout N) :
     (∏ q, L.memExt q) = L.localLen := by
@@ -817,17 +1203,39 @@ private lemma lineOp_congr_local (n : ℕ) (op : PencilSpec.Algorithm.Fft.Distri
     simp only [lineOp, PencilSpec.Spec.Fft.R2cNd.c2r]
     rw [Finset.sum_congr rfl fun j hj => by rw [ext j hj]]
 
-/-- **`StageStep` genuinely derives `StorageRun.foldStage` (composing 9b1 `fold_strides_foldStage_final`
-and `r2r_stages_run_stageFor_final` with `run_c2c_stage_stageFor_final` / `execute_real_stageFor_final`).** -/
-theorem stageStep_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
+private lemma fold_len_zero_implies_prod_zero (dims : Array Std.Usize 3#usize) (a b c : ℕ)
+    (hav : avals dims = [a, b, c]) (h0 : fold_len dims = ok (.Ok 0#usize)) :
+    a * b * c = 0 := by
+  obtain ⟨r, hr, hspec⟩ := fold_len_spec dims
+  obtain rfl : r = .Ok 0#usize := by simpa using hr.symm.trans h0
+  rw [hav] at hspec
+  cases hcp : PencilSpec.Impl.Fft.FftRoute.Fold.checkedProd 1 [a, b, c] with
+  | none => rw [hcp] at hspec; cases hspec
+  | some n =>
+    rw [hcp] at hspec
+    obtain ⟨len, hlen, hval⟩ := hspec
+    cases hlen
+    have hprod := checkedProd_eq_prod hcp
+    simp only [List.prod_cons, List.prod_nil, mul_one] at hprod
+    have hval0 : n = 0 := by simpa using hval.symm
+    rw [← Nat.mul_assoc] at hprod
+    omega
+
+/-- **`StageStepCore` genuinely derives `StorageRun.foldStage`** on both empty folds (via
+`fold_len_spec`, without requiring `fold_strides`) and non-empty folds (composing
+`fold_strides_foldStage_final` with `hselEq`). -/
+theorem stageStepCore_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
     (d : ApiDir) (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
     (hline : LineShape a P_in P_out)
     (hlens : (P_in.globalShape a, P_out.globalShape a) =
       lineLens (p.full a) (stageFor p bound d a).op)
-    (srcBufs dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (sel : ((ℕ → ℂ) → ℕ → ℂ) → Prop)
+    (hselEq : ∀ line, sel line →
+      line = lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
+    (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
     (hsrc : ∀ c, P_in.Valid c → (P_in.layout c).localLen * E ≤ (srcBufs c).length ∧
       ∀ slot < (P_in.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
-    (hstage : StageStep p bound d a E P_in P_out srcBufs dstBufs) :
+    (hstage : StageStepCore fold_len fold_strides sel a E P_in P_out srcBufs dstBefore dstBufs) :
     ∀ c, P_out.Valid c → (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
       ∀ slot < (P_out.layout c).localLen * E,
         (dstBufs c)[slot]? = some (let d_f := stageFold (P_out.layout c) a E
@@ -836,94 +1244,138 @@ theorem stageStep_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → Optio
             (b c) slot) := by
   intro c hc
   have hcIn : P_in.Valid c := fun t => hline.parts ▸ hc t
-  obtain ⟨hdstLen, src_fold, dst_fold, s_str, d_str, line, hsf, hdf, hrs_call, hrd_call, hsel, hwrite⟩ :=
-    hstage c hc
+  obtain ⟨hdstLen, src_fold, dst_fold, hsf, hdf, hbranch⟩ := hstage c hc
   refine ⟨hdstLen, fun slot hlt => ?_⟩
   set d_f := stageFold (P_out.layout c) a E with hdf_def
   obtain ⟨hprod_out, hprod_in⟩ := lineShape_fold_len hline c E
-  obtain ⟨rs, rd, hrs, hrd, hps, hpd, hcov, hfoldEq⟩ :=
-    fold_strides_foldStage_final src_fold dst_fold d_f.1 (P_in.globalShape a) d_f.2.1 d_f.2.2 hsf hdf
-  obtain rfl : rs = .Ok s_str := by simpa using hrs.symm.trans hrs_call
-  obtain rfl : rd = .Ok d_str := by simpa using hrd.symm.trans hrd_call
-  have hs_vals : s_str.val.map (fun x : Std.Isize => x.val) =
-      [1, (d_f.1 : ℤ), (d_f.1 * P_in.globalShape a : ℤ)] := by
-    by_cases hbad : Isize.max < (d_f.1 : ℤ) ∨ Isize.max < (P_in.globalShape a : ℤ) ∨
-        Isize.max < (d_f.1 * P_in.globalShape a : ℤ)
-    · rw [ite_eq_left hbad] at hps; cases hps
-    · rw [ite_eq_right hbad] at hps
-      obtain ⟨s', hs', hv⟩ := hps
-      cases hs'
-      exact hv
-  have hd_vals : d_str.val.map (fun x : Std.Isize => x.val) =
-      [1, (d_f.1 : ℤ), (d_f.1 * d_f.2.1 : ℤ)] := by
-    by_cases hbad : Isize.max < (d_f.1 : ℤ) ∨ Isize.max < (d_f.2.1 : ℤ) ∨
-        Isize.max < (d_f.1 * d_f.2.1 : ℤ)
-    · rw [ite_eq_left hbad] at hpd; cases hpd
-    · rw [ite_eq_right hbad] at hpd
-      obtain ⟨t', ht', hv⟩ := hpd
-      cases ht'
-      exact hv
-  have hs_at : ∀ k (hk : k < 3), (s_str.val[k]!).val =
-      ([1, (d_f.1 : ℤ), (d_f.1 * P_in.globalShape a : ℤ)] : List ℤ)[k]! := by
-    intro k hk
-    have hlen : s_str.val.length = 3 := s_str.property
-    have hk' : k < s_str.val.length := by omega
-    have hget := congrArg (fun l => l[k]!) hs_vals
-    have hmap : (s_str.val.map (fun x : Std.Isize => x.val))[k]! = (s_str.val[k]!).val := by
-      simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hk']
-    rw [← hmap, hget]
-  have hd_at : ∀ k (hk : k < 3), (d_str.val[k]!).val =
-      ([1, (d_f.1 : ℤ), (d_f.1 * d_f.2.1 : ℤ)] : List ℤ)[k]! := by
-    intro k hk
-    have hlen : d_str.val.length = 3 := d_str.property
-    have hk' : k < d_str.val.length := by omega
-    have hget := congrArg (fun l => l[k]!) hd_vals
-    have hmap : (d_str.val.map (fun x : Std.Isize => x.val))[k]! = (d_str.val[k]!).val := by
-      simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hk']
-    rw [← hmap, hget]
-  obtain ⟨p_i, k_i, q_i, hp, hk, hq, hslot⟩ := hcov slot (by rw [hprod_out]; exact hlt)
-  have hdst_idx : ((p_i : ℤ) * (d_str.val[0]!).val + (k_i : ℤ) * (d_str.val[1]!).val +
-      (q_i : ℤ) * (d_str.val[2]!).val).toNat = slot := by
-    rw [hd_at 0 (by decide), hd_at 1 (by decide), hd_at 2 (by decide)]
-    simp only [List.getElem!_cons_zero, List.getElem!_cons_succ]
-    have hcast : (p_i : ℤ) * 1 + (k_i : ℤ) * (d_f.1 : ℤ) + (q_i : ℤ) * ((d_f.1 : ℤ) * (d_f.2.1 : ℤ)) =
-        ((p_i + k_i * d_f.1 + q_i * (d_f.1 * d_f.2.1) : ℕ) : ℤ) := by push_cast; ring
-    rw [hcast, Int.toNat_natCast, ← hslot]
-  have hw := hwrite p_i k_i q_i hp hk hq
-  dsimp only at hw
-  rw [hdst_idx] at hw
-  rw [hw, hslot, hfoldEq (lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
-    (b c) p_i k_i q_i hp hk hq]
-  congr 1
-  rw [selectedLineOp_eq_stageFor p bound d a line hsel]
-  apply lineOp_congr_local
-  intro j hj
-  have hj' : j < P_in.globalShape a := by
-    have := congrArg Prod.fst hlens
+  rcases hbranch with ⟨_, hlen0, _⟩ | ⟨src_len, dst_len, s_str, d_str, line, _, _, _,
+      hrs_call, hrd_call, hsel, hwrite⟩
+  · have hzero := fold_len_zero_implies_prod_zero dst_fold d_f.1 d_f.2.1 d_f.2.2 hdf hlen0
+    rw [hprod_out] at hzero
     omega
-  have hsrc_idx : ((p_i : ℤ) * (s_str.val[0]!).val + (j : ℤ) * (s_str.val[1]!).val +
-      (q_i : ℤ) * (s_str.val[2]!).val).toNat = p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) := by
-    rw [hs_at 0 (by decide), hs_at 1 (by decide), hs_at 2 (by decide)]
-    simp only [List.getElem!_cons_zero, List.getElem!_cons_succ]
-    have hcast : (p_i : ℤ) * 1 + (j : ℤ) * (d_f.1 : ℤ) +
-        (q_i : ℤ) * ((d_f.1 : ℤ) * (P_in.globalShape a : ℤ)) =
-        ((p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) : ℕ) : ℤ) := by push_cast; ring
-    rw [hcast, Int.toNat_natCast]
-  rw [hsrc_idx]
-  have hsrc_lt : p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) < (P_in.layout c).localLen * E := by
-    rw [← hprod_in]
-    have h1 : (j + 1) * d_f.1 ≤ P_in.globalShape a * d_f.1 :=
-      Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hj')
-    have h2 : (q_i + 1) * (d_f.1 * P_in.globalShape a) ≤ d_f.2.2 * (d_f.1 * P_in.globalShape a) :=
-      Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hq)
-    rw [Nat.add_mul, Nat.one_mul] at h1 h2
-    have h3 : d_f.2.2 * (d_f.1 * P_in.globalShape a) = d_f.1 * P_in.globalShape a * d_f.2.2 := by ring
-    have h4 : P_in.globalShape a * d_f.1 = d_f.1 * P_in.globalShape a := Nat.mul_comm _ _
-    have h5 : p_i + j * d_f.1 < d_f.1 * P_in.globalShape a := by omega
-    have h6 : p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) <
-        d_f.1 * P_in.globalShape a * d_f.2.2 := by omega
-    exact h6
-  rw [(hsrc c hcIn).2 _ hsrc_lt]
-  rfl
+  · obtain ⟨rs, rd, hrs, hrd, hps, hpd, hcov, hfoldEq⟩ :=
+      fold_strides_foldStage_final src_fold dst_fold d_f.1 (P_in.globalShape a) d_f.2.1 d_f.2.2 hsf hdf
+    obtain rfl : rs = .Ok s_str := by simpa using hrs.symm.trans hrs_call
+    obtain rfl : rd = .Ok d_str := by simpa using hrd.symm.trans hrd_call
+    have hs_vals : s_str.val.map (fun x : Std.Isize => x.val) =
+        [1, (d_f.1 : ℤ), (d_f.1 * P_in.globalShape a : ℤ)] := by
+      by_cases hbad : Isize.max < (d_f.1 : ℤ) ∨ Isize.max < (P_in.globalShape a : ℤ) ∨
+          Isize.max < (d_f.1 * P_in.globalShape a : ℤ)
+      · rw [ite_eq_left hbad] at hps; cases hps
+      · rw [ite_eq_right hbad] at hps
+        obtain ⟨s', hs', hv⟩ := hps
+        cases hs'
+        exact hv
+    have hd_vals : d_str.val.map (fun x : Std.Isize => x.val) =
+        [1, (d_f.1 : ℤ), (d_f.1 * d_f.2.1 : ℤ)] := by
+      by_cases hbad : Isize.max < (d_f.1 : ℤ) ∨ Isize.max < (d_f.2.1 : ℤ) ∨
+          Isize.max < (d_f.1 * d_f.2.1 : ℤ)
+      · rw [ite_eq_left hbad] at hpd; cases hpd
+      · rw [ite_eq_right hbad] at hpd
+        obtain ⟨t', ht', hv⟩ := hpd
+        cases ht'
+        exact hv
+    have hs_at : ∀ k (hk : k < 3), (s_str.val[k]!).val =
+        ([1, (d_f.1 : ℤ), (d_f.1 * P_in.globalShape a : ℤ)] : List ℤ)[k]! := by
+      intro k hk
+      have hlen : s_str.val.length = 3 := s_str.property
+      have hk' : k < s_str.val.length := by omega
+      have hget := congrArg (fun l => l[k]!) hs_vals
+      have hmap : (s_str.val.map (fun x : Std.Isize => x.val))[k]! = (s_str.val[k]!).val := by
+        simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hk']
+      rw [← hmap, hget]
+    have hd_at : ∀ k (hk : k < 3), (d_str.val[k]!).val =
+        ([1, (d_f.1 : ℤ), (d_f.1 * d_f.2.1 : ℤ)] : List ℤ)[k]! := by
+      intro k hk
+      have hlen : d_str.val.length = 3 := d_str.property
+      have hk' : k < d_str.val.length := by omega
+      have hget := congrArg (fun l => l[k]!) hd_vals
+      have hmap : (d_str.val.map (fun x : Std.Isize => x.val))[k]! = (d_str.val[k]!).val := by
+        simp [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hk']
+      rw [← hmap, hget]
+    obtain ⟨p_i, k_i, q_i, hp, hk, hq, hslot⟩ := hcov slot (by rw [hprod_out]; exact hlt)
+    have hdst_idx : ((p_i : ℤ) * (d_str.val[0]!).val + (k_i : ℤ) * (d_str.val[1]!).val +
+        (q_i : ℤ) * (d_str.val[2]!).val).toNat = slot := by
+      rw [hd_at 0 (by decide), hd_at 1 (by decide), hd_at 2 (by decide)]
+      simp only [List.getElem!_cons_zero, List.getElem!_cons_succ]
+      have hcast : (p_i : ℤ) * 1 + (k_i : ℤ) * (d_f.1 : ℤ) + (q_i : ℤ) * ((d_f.1 : ℤ) * (d_f.2.1 : ℤ)) =
+          ((p_i + k_i * d_f.1 + q_i * (d_f.1 * d_f.2.1) : ℕ) : ℤ) := by push_cast; ring
+      rw [hcast, Int.toNat_natCast, ← hslot]
+    have hw := hwrite p_i k_i q_i hp hk hq
+    dsimp only at hw
+    rw [hdst_idx] at hw
+    rw [hw, hslot, hfoldEq (lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
+      (b c) p_i k_i q_i hp hk hq]
+    congr 1
+    rw [hselEq line hsel]
+    apply lineOp_congr_local
+    intro j hj
+    have hj' : j < P_in.globalShape a := by
+      have := congrArg Prod.fst hlens
+      omega
+    have hsrc_idx : ((p_i : ℤ) * (s_str.val[0]!).val + (j : ℤ) * (s_str.val[1]!).val +
+        (q_i : ℤ) * (s_str.val[2]!).val).toNat = p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) := by
+      rw [hs_at 0 (by decide), hs_at 1 (by decide), hs_at 2 (by decide)]
+      simp only [List.getElem!_cons_zero, List.getElem!_cons_succ]
+      have hcast : (p_i : ℤ) * 1 + (j : ℤ) * (d_f.1 : ℤ) +
+          (q_i : ℤ) * ((d_f.1 : ℤ) * (P_in.globalShape a : ℤ)) =
+          ((p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) : ℕ) : ℤ) := by push_cast; ring
+      rw [hcast, Int.toNat_natCast]
+    rw [hsrc_idx]
+    have hsrc_lt : p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) < (P_in.layout c).localLen * E := by
+      rw [← hprod_in]
+      have h1 : (j + 1) * d_f.1 ≤ P_in.globalShape a * d_f.1 :=
+        Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hj')
+      have h2 : (q_i + 1) * (d_f.1 * P_in.globalShape a) ≤ d_f.2.2 * (d_f.1 * P_in.globalShape a) :=
+        Nat.mul_le_mul_right _ (Nat.succ_le_of_lt hq)
+      rw [Nat.add_mul, Nat.one_mul] at h1 h2
+      have h3 : d_f.2.2 * (d_f.1 * P_in.globalShape a) = d_f.1 * P_in.globalShape a * d_f.2.2 := by ring
+      have h4 : P_in.globalShape a * d_f.1 = d_f.1 * P_in.globalShape a := Nat.mul_comm _ _
+      have h5 : p_i + j * d_f.1 < d_f.1 * P_in.globalShape a := by omega
+      have h6 : p_i + j * d_f.1 + q_i * (d_f.1 * P_in.globalShape a) <
+          d_f.1 * P_in.globalShape a * d_f.2.2 := by omega
+      exact h6
+    rw [(hsrc c hcIn).2 _ hsrc_lt]
+    rfl
+
+theorem stageStepSameType_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
+    (d : ApiDir) (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
+    (hline : LineShape a P_in P_out)
+    (hlens : (P_in.globalShape a, P_out.globalShape a) =
+      lineLens (p.full a) (stageFor p bound d a).op)
+    (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (hsrc : ∀ c, P_in.Valid c → (P_in.layout c).localLen * E ≤ (srcBufs c).length ∧
+      ∀ slot < (P_in.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
+    (hstage : StageStepSameType ⟨⟨fold_len, fold_strides, fft_stage_op⟩, effective_kind⟩
+      p bound d a E P_in P_out srcBufs dstBefore dstBufs) :
+    ∀ c, P_out.Valid c → (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
+      ∀ slot < (P_out.layout c).localLen * E,
+        (dstBufs c)[slot]? = some (let d_f := stageFold (P_out.layout c) a E
+          foldStage d_f.1 (P_in.globalShape a) d_f.2.1
+            (lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
+            (b c) slot) :=
+  stageStepCore_eq_foldStage p bound d a E P_in P_out hline hlens
+    (SelectedLineOpSameType fft_stage_op effective_kind p bound d a)
+    (selectedLineOpSameType_eq_stageFor p bound d a) srcBufs dstBefore dstBufs b hsrc hstage
+
+theorem stageStepReal_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
+    (d : ApiDir) (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
+    (hline : LineShape a P_in P_out)
+    (hlens : (P_in.globalShape a, P_out.globalShape a) =
+      lineLens (p.full a) (stageFor p bound d a).op)
+    (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
+    (hsrc : ∀ c, P_in.Valid c → (P_in.layout c).localLen * E ≤ (srcBufs c).length ∧
+      ∀ slot < (P_in.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
+    (hstage : StageStepReal ⟨fold_len, fold_strides, fft_stage_op⟩
+      p d a E P_in P_out srcBufs dstBefore dstBufs) :
+    ∀ c, P_out.Valid c → (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
+      ∀ slot < (P_out.layout c).localLen * E,
+        (dstBufs c)[slot]? = some (let d_f := stageFold (P_out.layout c) a E
+          foldStage d_f.1 (P_in.globalShape a) d_f.2.1
+            (lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
+            (b c) slot) :=
+  stageStepCore_eq_foldStage p bound d a E P_in P_out hline hlens
+    (SelectedLineOpReal fft_stage_op p d a)
+    (selectedLineOpReal_eq_stageFor p bound d a) srcBufs dstBefore dstBufs b hsrc hstage
 
 end PencilSpec.Impl.Fft.FftRoute.Steps

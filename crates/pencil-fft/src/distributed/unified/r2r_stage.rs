@@ -112,7 +112,7 @@ impl R2rOp {
     }
 }
 
-pub(super) struct R2rStages {
+pub struct R2rStages {
     operations: Box<[R2rOp]>,
     norm: R2rNorm,
 }
@@ -310,17 +310,7 @@ fn build<T: R2rScalar + TensorScalar + Equivalence, const N: usize, const M: usi
             R2rStages::prepare::<T>(exec, operations, *norm, required)
         },
     )?;
-    Ok(
-        MpiFftPlan::from_core(core).with_stage(move |core, stage, direction, buffers, engine| {
-            #[cfg(test)]
-            if super::consume_stage_failure() {
-                return Err(crate::FftError::PreparationFailed.into());
-            }
-            core.with_local(engine, |exec| {
-                local.run(exec, stage, core.stages[stage].fold, direction, buffers)
-            })
-        }),
-    )
+    Ok(MpiFftPlan::from_core(core).with_same_type(super::same_type::SameTypeStage::R2r(local)))
 }
 
 /// The operation of each axis: `kinds` binds R2R kinds to the listed axes (one shared kind or one

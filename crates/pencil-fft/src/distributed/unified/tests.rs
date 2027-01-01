@@ -2654,457 +2654,1586 @@ fn run_transition_moves_identity_local_and_distributed_buffers() {
     drop(universe);
 }
 
-/// Same-type route execution (`MpiFftPlan::{execute_into, forward_into, inverse_into}` via
-/// `route_kernel::run_action`): verifies 2-D `fftn` `forward_into` against the exact 2-D DFT
-/// oracle and `inverse_into` round trip (plus in-place agreement), 2-D `r2rn` (DCT-II)
-/// out-of-place round trip, and 2-D `dhtn` in-place round trip.
+fn on_world_funneled(
+    check: impl FnOnce(
+        &mpi::topology::SimpleCommunicator,
+        &Arc<MpiTopology<1>>,
+        &mut CpuEngine,
+        &mut CpuEngine,
+    ),
+) {
+    let _lock = MPI_TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap();
+    let (universe, provided) =
+        mpi::initialize_with_threading(mpi::Threading::Funneled).expect("MPI funneled init");
+    assert!(provided >= mpi::Threading::Funneled);
+    {
+        let world = universe.world();
+        let ranks = usize::try_from(world.size()).expect("MPI size fits usize");
+        let topology = MpiTopology::<1>::new(&world, [ranks]).expect("1D topology");
+        let mut serial = CpuEngine::serial();
+        let pool = tenferro_cpu::Pool::builder()
+            .threads(2)
+            .build()
+            .expect("2-thread pool");
+        let mut team = CpuEngine::try_new(pool).expect("team engine");
+        check(&world, &topology, &mut serial, &mut team);
+    }
+    drop(universe);
+}
+
+fn route_for_each_2d(p: &Pencil<2, 1>, mut f: impl FnMut([usize; 2])) {
+    let [r0, r1] = p.local_ranges().clone();
+    for i0 in r0 {
+        for i1 in r1.clone() {
+            f([i0, i1]);
+        }
+    }
+}
+
+fn route_for_each_3d(p: &Pencil<3, 1>, mut f: impl FnMut([usize; 3])) {
+    let [r0, r1, r2] = p.local_ranges().clone();
+    for i0 in r0 {
+        for i1 in r1.clone() {
+            for i2 in r2.clone() {
+                f([i0, i1, i2]);
+            }
+        }
+    }
+}
+
+/// Exact 2-D DFT of two asymmetric impulses `c0 * delta(p) + c1 * delta(q)` on `shape`.
+fn two_impulse_dft_2d(
+    shape: [usize; 2],
+    g: [usize; 2],
+    p: [usize; 2],
+    c0: Complex<f64>,
+    q: [usize; 2],
+    c1: Complex<f64>,
+    sign: f64,
+) -> Complex<f64> {
+    let phase = |pos: [usize; 2]| {
+        let a0 = sign * 2.0 * std::f64::consts::PI * (pos[0] * g[0]) as f64 / shape[0] as f64;
+        let a1 = sign * 2.0 * std::f64::consts::PI * (pos[1] * g[1]) as f64 / shape[1] as f64;
+        Complex::new((a0 + a1).cos(), (a0 + a1).sin())
+    };
+    c0 * phase(p) + c1 * phase(q)
+}
+
+/// Same-type forward route execution (`MpiFftPlan::{execute_into, forward_into}`): calls ONLY
+/// `forward_into`, exercising 2-D C2C multi-batch DFT oracle, 3-D serial multi-batch (`fused_copy`)
+/// and 2-thread single-batch (`fused_copy_block`) local transitions, 2-D 2-thread distributed slab
+/// split (`select_slab_split`, `packed_walk_strides`, `slab_walk`), 2-D DCT-II (`effective_kind`),
+/// and the empty-batch `[isize::MAX + 1, 1]` no-write path (`fold_len == 0` where
+/// `fold_strides` would overflow `isize`).
 #[test]
 #[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
 fn same_type_route_execution_follows_run_action() {
-    on_world(|_, topology| {
+    on_world_funneled(|_, topology, serial, team| {
         let ranks = topology.process_grid()[0];
-        let shape = [4, 2 * ranks.max(2)];
-        let extra = ExtraShape::scalar();
-        let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
-        let mut engine = CpuEngine::serial();
         let run = MpiFftRunOptions::default();
 
-        fn for_each_2d(p: &Pencil<2, 1>, mut f: impl FnMut([usize; 2])) {
-            let [r0, r1] = p.local_ranges().clone();
-            for i0 in r0 {
-                for i1 in r1.clone() {
-                    f([i0, i1]);
-                }
-            }
-        }
-
-        // 2-D C2C fftn: out-of-place and in-place against exact 2-D DFT oracle.
-        let c2c = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-            Arc::clone(&input),
-            extra.clone(),
-            &FftnOptions::default(),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("fftn plan");
-        let mut ws = c2c.allocate_workspace().expect("ws");
-        let val = |g: [usize; 2]| {
-            Complex::new(
-                (g[0] as f64 + 1.0) * 0.5 - (g[1] as f64) * 0.25,
-                (g[0] as f64) * 0.3 + (g[1] as f64 + 1.0) * 0.1,
+        // 1. 2-D C2C multi-batch forward_into against exact 2-D DFT oracle.
+        {
+            let shape = [4, 2 * ranks.max(2)];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
+            let c2c = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
             )
-        };
-        let mut src =
-            PencilArray::from_elem(Arc::clone(&input), extra.clone(), Complex::new(0.0, 0.0))
-                .expect("src");
-        for_each_2d(&input, |g| {
-            *src.get_global_mut(&[], g).expect("owned") = val(g);
-        });
-        let mut dst = PencilArray::from_elem(
-            Arc::clone(c2c.output_pencil()),
-            extra.clone(),
-            Complex::new(0.0, 0.0),
-        )
-        .expect("dst");
-        let mut back =
-            PencilArray::from_elem(Arc::clone(&input), extra.clone(), Complex::new(0.0, 0.0))
-                .expect("back");
-
-        c2c.forward_into(&src, &mut dst, &mut ws, &run, &mut engine)
-            .expect("fftn forward_into");
-        for_each_2d(c2c.output_pencil(), |g| {
-            let mut sum = Complex::new(0.0, 0.0);
-            for j0 in 0..shape[0] {
-                for j1 in 0..shape[1] {
-                    let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
-                    let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
-                    let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
-                    sum += val([j0, j1]) * w;
+            .expect("fftn plan");
+            let mut ws = c2c.allocate_workspace().expect("ws");
+            let val = |e: usize, g: [usize; 2]| {
+                Complex::new(
+                    (e as f64 + 1.0) * ((g[0] as f64 + 1.0) * 0.5 - (g[1] as f64) * 0.25),
+                    (g[0] as f64) * 0.3 + (g[1] as f64 + 1.0) * 0.1 - (e as f64) * 0.2,
+                )
+            };
+            let mut src =
+                PencilArray::from_elem(Arc::clone(&input), extra.clone(), Complex::new(0.0, 0.0))
+                    .expect("src");
+            route_for_each_2d(&input, |g| {
+                for e in 0..2 {
+                    *src.get_global_mut(&[e], g).expect("owned") = val(e, g);
                 }
+            });
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(c2c.output_pencil()),
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst");
+            c2c.forward_into(&src, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("fftn forward_into");
+            route_for_each_2d(c2c.output_pencil(), |g| {
+                for e in 0..2 {
+                    let mut sum = Complex::new(0.0, 0.0);
+                    for j0 in 0..shape[0] {
+                        for j1 in 0..shape[1] {
+                            let a0 =
+                                -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
+                            let a1 =
+                                -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
+                            let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
+                            sum += val(e, [j0, j1]) * w;
+                        }
+                    }
+                    let got = *dst.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - sum).norm() < 1e-10,
+                        "fftn forward_into mismatch at ({e}, {g:?}): got {got:?}, expected {sum:?}"
+                    );
+                }
+            });
+        }
+
+        // 2. 3-D C2C local multi-batch (`fused_copy`) and 2-thread single-batch (`fused_copy_block`).
+        {
+            let opts = FftnOptions::default().axes(vec![0, 1]);
+            // (a) Serial multi-batch 3-D local transition.
+            let shape = [4, 6, ranks];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let input = Pencil::<3, 1>::new_default(Arc::clone(topology), shape).expect("in3");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("3d serial plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut src =
+                PencilArray::from_elem(Arc::clone(&input), extra.clone(), Complex::new(0.0, 0.0))
+                    .expect("src");
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+            route_for_each_3d(&input, |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    if g[0] == 1 && g[1] == 2 {
+                        *src.get_global_mut(&[e], g).expect("owned") = c0 * s;
+                    } else if g[0] == 3 && g[1] == 5 {
+                        *src.get_global_mut(&[e], g).expect("owned") = c1 * s;
+                    }
+                }
+            });
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst");
+            plan.forward_into(&src, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("3d serial forward_into");
+            route_for_each_3d(plan.output_pencil(), |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    let expected = two_impulse_dft_2d(
+                        [4, 6],
+                        [g[0], g[1]],
+                        [1, 2],
+                        c0 * s,
+                        [3, 5],
+                        c1 * s,
+                        -1.0,
+                    );
+                    let got = *dst.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-10,
+                        "3d serial local mismatch at {g:?}"
+                    );
+                }
+            });
+
+            // (b) 2-thread single-batch 3-D local transition (`fused_copy_block`, 192*176=33792>=32768).
+            let shape_p = [192, 176, ranks];
+            let extra_s = ExtraShape::scalar();
+            let input_p = Pencil::<3, 1>::new_default(Arc::clone(topology), shape_p).expect("in3p");
+            let plan_p = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+                Arc::clone(&input_p),
+                extra_s.clone(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("3d parallel plan");
+            let mut ws_p = plan_p.allocate_workspace().expect("ws_p");
+            let mut src_p = PencilArray::from_elem(
+                Arc::clone(&input_p),
+                extra_s.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("src_p");
+            route_for_each_3d(&input_p, |g| {
+                if g[0] == 1 && g[1] == 2 {
+                    *src_p.get_global_mut(&[], g).expect("owned") = c0;
+                } else if g[0] == 3 && g[1] == 5 {
+                    *src_p.get_global_mut(&[], g).expect("owned") = c1;
+                }
+            });
+            let mut dst_p = PencilArray::from_elem(
+                Arc::clone(plan_p.output_pencil()),
+                extra_s,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst_p");
+            plan_p
+                .forward_into(&src_p, &mut dst_p, &mut ws_p, &run, &mut *team)
+                .expect("3d parallel forward_into");
+            route_for_each_3d(plan_p.output_pencil(), |g| {
+                let expected =
+                    two_impulse_dft_2d([192, 176], [g[0], g[1]], [1, 2], c0, [3, 5], c1, -1.0);
+                let got = *dst_p.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).norm() < 1e-8,
+                    "3d parallel local mismatch at {g:?}: got {got:?}, expected {expected:?}"
+                );
+            });
+        }
+
+        // 3. 2-D C2C 2-thread distributed slab split (`select_slab_split`, `packed_walk_strides`,
+        //    `slab_walk`: per-peer elements = 192 * 176 = 33792 >= 32768).
+        {
+            let shape = [192 * ranks, 176 * ranks];
+            let extra = ExtraShape::scalar();
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("in2p");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("2d parallel plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut src =
+                PencilArray::from_elem(Arc::clone(&input), extra.clone(), Complex::new(0.0, 0.0))
+                    .expect("src");
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+            let p1 = [shape[0] - 3, shape[1] - 5];
+            if let Some(slot) = src.get_global_mut(&[], [1, 2]) {
+                *slot = c0;
             }
-            let got = *dst.get_global(&[], g).expect("owned");
-            assert!(
-                (got - sum).norm() < 1e-10,
-                "fftn forward_into mismatch at {g:?}: got {got:?}, expected {sum:?}"
-            );
-        });
-        c2c.inverse_into(&dst, &mut back, &mut ws, &run, &mut engine)
-            .expect("fftn inverse_into");
-        for (a, e) in back.as_slice().iter().zip(src.as_slice()) {
-            assert!((*a - *e).norm() < 1e-10, "fftn round-trip mismatch");
+            if let Some(slot) = src.get_global_mut(&[], p1) {
+                *slot = c1;
+            }
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst");
+            plan.forward_into(&src, &mut dst, &mut ws, &run, &mut *team)
+                .expect("2d parallel forward_into");
+            route_for_each_2d(plan.output_pencil(), |g| {
+                let expected = two_impulse_dft_2d(shape, g, [1, 2], c0, p1, c1, -1.0);
+                let got = *dst.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).norm() < 1e-8,
+                    "2d parallel dist mismatch at {g:?}: got {got:?}, expected {expected:?}"
+                );
+            });
         }
 
-        // In-place forward and inverse match out-of-place exactly.
-        let mut carrier = c2c.allocate_in_place().expect("carrier");
-        carrier
-            .view_mut()
-            .expect("carrier mut")
-            .as_mut_slice()
-            .copy_from_slice(src.as_slice());
-        c2c.forward_in_place(&mut carrier, &mut ws, &run, &mut engine)
-            .expect("fftn forward_in_place");
-        for (a, e) in carrier
-            .view()
-            .expect("view")
-            .as_slice()
-            .iter()
-            .zip(dst.as_slice())
+        // 4. 2-D R2R (DCT-II) forward_into against exact 2-D DCT-II oracle (`effective_kind`).
         {
-            assert!((*a - *e).norm() < 1e-10, "fftn forward_in_place mismatch");
-        }
-        c2c.inverse_in_place(&mut carrier, &mut ws, &run, &mut engine)
-            .expect("fftn inverse_in_place");
-        for (a, e) in carrier
-            .view()
-            .expect("view")
-            .as_slice()
-            .iter()
-            .zip(src.as_slice())
-        {
-            assert!((*a - *e).norm() < 1e-10, "fftn inverse_in_place mismatch");
-        }
-
-        // 2-D R2R (DCT-II) and DHT round trips out-of-place and in-place.
-        let r2r = MpiFftPlan::<f64, f64, 2, 1>::r2rn(
-            Arc::clone(&input),
-            extra.clone(),
-            &R2rnOptions::default().kinds(vec![R2rKind::DctII]),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("r2rn plan");
-        let mut r2r_ws = r2r.allocate_workspace().expect("r2r ws");
-        let mut rsrc =
-            PencilArray::from_elem(Arc::clone(&input), extra.clone(), 0.0).expect("rsrc");
-        for_each_2d(&input, |g| {
-            *rsrc.get_global_mut(&[], g).expect("owned") =
-                (g[0] as f64 + 1.0) * 1.25 - (g[1] as f64) * 0.4;
-        });
-        let mut rdst = PencilArray::from_elem(Arc::clone(r2r.output_pencil()), extra.clone(), 0.0)
-            .expect("rdst");
-        let mut rback =
-            PencilArray::from_elem(Arc::clone(&input), extra.clone(), 0.0).expect("rback");
-        r2r.forward_into(&rsrc, &mut rdst, &mut r2r_ws, &run, &mut engine)
-            .expect("r2rn forward_into");
-        r2r.inverse_into(&rdst, &mut rback, &mut r2r_ws, &run, &mut engine)
-            .expect("r2rn inverse_into");
-        let r2r_scale = (4 * shape[0] * shape[1]) as f64;
-        for (a, e) in rback.as_slice().iter().zip(rsrc.as_slice()) {
-            assert!(
-                (a / r2r_scale - e).abs() < 1e-10,
-                "r2rn round-trip mismatch"
-            );
+            let shape = [4, 2 * ranks.max(2)];
+            let extra = ExtraShape::scalar();
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("r2r in");
+            let r2r = MpiFftPlan::<f64, f64, 2, 1>::r2rn(
+                Arc::clone(&input),
+                extra.clone(),
+                &R2rnOptions::default().kinds(vec![R2rKind::DctII]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("r2rn plan");
+            let mut r2r_ws = r2r.allocate_workspace().expect("r2r ws");
+            let rval = |g: [usize; 2]| (g[0] as f64 + 1.0) * 1.25 - (g[1] as f64) * 0.4;
+            let mut rsrc =
+                PencilArray::from_elem(Arc::clone(&input), extra.clone(), 0.0).expect("rsrc");
+            route_for_each_2d(&input, |g| {
+                *rsrc.get_global_mut(&[], g).expect("owned") = rval(g);
+            });
+            let mut rdst =
+                PencilArray::from_elem(Arc::clone(r2r.output_pencil()), extra, 0.0).expect("rdst");
+            r2r.forward_into(&rsrc, &mut rdst, &mut r2r_ws, &run, &mut *serial)
+                .expect("r2rn forward_into");
+            route_for_each_2d(r2r.output_pencil(), |g| {
+                let mut sum = 0.0;
+                for n0 in 0..shape[0] {
+                    for n1 in 0..shape[1] {
+                        let c0 = (std::f64::consts::PI * (n0 as f64 + 0.5) * g[0] as f64
+                            / shape[0] as f64)
+                            .cos();
+                        let c1 = (std::f64::consts::PI * (n1 as f64 + 0.5) * g[1] as f64
+                            / shape[1] as f64)
+                            .cos();
+                        sum += rval([n0, n1]) * c0 * c1;
+                    }
+                }
+                let expected = 4.0 * sum;
+                let got = *rdst.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).abs() < 1e-10,
+                    "r2rn DCT-II forward_into mismatch at {g:?}: got {got}, expected {expected}"
+                );
+            });
         }
 
-        let dht = MpiFftPlan::<f64, f64, 2, 1>::dhtn(
-            Arc::clone(&input),
-            extra.clone(),
-            &DhtnOptions::default(),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("dhtn plan");
-        let mut dht_ws = dht.allocate_workspace().expect("dht ws");
-        let mut dht_carrier = dht.allocate_in_place().expect("dht carrier");
-        dht_carrier
-            .view_mut()
-            .expect("dht mut")
-            .as_mut_slice()
-            .copy_from_slice(rsrc.as_slice());
-        dht.forward_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut engine)
-            .expect("dhtn forward_in_place");
-        dht.inverse_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut engine)
-            .expect("dhtn inverse_in_place");
-        let dht_scale = (shape[0] * shape[1]) as f64;
-        for (a, e) in dht_carrier
-            .view()
-            .expect("dht view")
-            .as_slice()
-            .iter()
-            .zip(rsrc.as_slice())
+        // 5. Empty-batch counterexample to mandatory `fold_strides`: `[isize::MAX + 1, 1]`,
+        //    axes `[0]`, `extra = [0]`, succeeds with zero-length slices and no large allocation.
         {
-            assert!(
-                (a / dht_scale - e).abs() < 1e-10,
-                "dhtn in-place round-trip mismatch"
-            );
+            let big = isize::MAX as usize + 1;
+            let extra0 = ExtraShape::new([0]).expect("empty extra");
+            let empty_in = Pencil::<2, 1>::new_default(Arc::clone(topology), [big, 1])
+                .expect("empty big pencil");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&empty_in),
+                extra0.clone(),
+                &FftnOptions::default().axes(vec![0]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("empty big fftn plan");
+            let mut ws = plan.allocate_workspace().expect("empty big ws");
+            let src = PencilArray::from_elem(
+                Arc::clone(&empty_in),
+                extra0.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("empty src");
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra0,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("empty dst");
+            plan.forward_into(&src, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("empty big fftn forward_into succeeds without calling fold_strides");
+            assert!(dst.as_slice().is_empty());
         }
     });
 }
 
-/// In-place-only same-type route execution (`MpiFftPlan::run_in_place` via
-/// `route_kernel::run_action`): calls only `forward_in_place` and `inverse_in_place` (never
-/// out-of-place `forward_into`/`inverse_into`), verifying 2-D `fftn` `forward_in_place` against
-/// the exact 2-D DFT oracle and `inverse_in_place` round trip, plus 2-D `r2rn` (DCT-II) and
-/// `dhtn` in-place round trips.
+/// Same-type inverse route execution (`MpiFftPlan::inverse_into`): calls ONLY `inverse_into`,
+/// exercising 2-D C2C multi-batch IDFT oracle, 3-D serial multi-batch (`fused_copy`) and 2-thread
+/// single-batch (`fused_copy_block`) local transitions, 2-D 2-thread distributed slab split
+/// (`select_slab_split`, `packed_walk_strides`, `slab_walk`), 2-D DCT-II inverse (`effective_kind`
+/// swapping DCT-II -> DCT-III), and the empty-batch `[isize::MAX + 1, 1]` no-write path.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn same_type_inverse_into_route_execution() {
+    on_world_funneled(|_, topology, serial, team| {
+        let ranks = topology.process_grid()[0];
+        let run = MpiFftRunOptions::default();
+
+        // 1. 2-D C2C multi-batch inverse_into against exact 2-D IDFT oracle.
+        {
+            let shape = [4, 2 * ranks.max(2)];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
+            let c2c = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("fftn plan");
+            let mut ws = c2c.allocate_workspace().expect("ws");
+            let spec_val = |e: usize, g: [usize; 2]| {
+                Complex::new(
+                    (e as f64 + 1.0) * ((g[0] as f64 + 1.0) * 0.4 - (g[1] as f64) * 0.2),
+                    (g[0] as f64) * 0.25 + (g[1] as f64 + 1.0) * 0.15 - (e as f64) * 0.3,
+                )
+            };
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(c2c.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            route_for_each_2d(c2c.output_pencil(), |g| {
+                for e in 0..2 {
+                    *spec.get_global_mut(&[e], g).expect("owned") = spec_val(e, g);
+                }
+            });
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), extra, Complex::new(0.0, 0.0))
+                .expect("dst");
+            c2c.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("fftn inverse_into");
+            let scale = (shape[0] * shape[1]) as f64;
+            route_for_each_2d(&input, |g| {
+                for e in 0..2 {
+                    let mut sum = Complex::new(0.0, 0.0);
+                    for k0 in 0..shape[0] {
+                        for k1 in 0..shape[1] {
+                            let a0 =
+                                2.0 * std::f64::consts::PI * (k0 * g[0]) as f64 / shape[0] as f64;
+                            let a1 =
+                                2.0 * std::f64::consts::PI * (k1 * g[1]) as f64 / shape[1] as f64;
+                            let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
+                            sum += spec_val(e, [k0, k1]) * w;
+                        }
+                    }
+                    let expected = sum / scale;
+                    let got = *dst.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-10,
+                        "fftn inverse_into mismatch at ({e}, {g:?}): got {got:?}, expected {expected:?}"
+                    );
+                }
+            });
+        }
+
+        // 2. 3-D C2C local multi-batch (`fused_copy`) and 2-thread single-batch (`fused_copy_block`).
+        {
+            let opts = FftnOptions::default().axes(vec![0, 1]);
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+
+            // (a) Serial multi-batch 3-D local inverse_into.
+            let shape = [4, 6, ranks];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let input = Pencil::<3, 1>::new_default(Arc::clone(topology), shape).expect("in3");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("3d serial plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            route_for_each_3d(plan.output_pencil(), |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    if g[0] == 1 && g[1] == 2 {
+                        *spec.get_global_mut(&[e], g).expect("owned") = c0 * s;
+                    } else if g[0] == 3 && g[1] == 5 {
+                        *spec.get_global_mut(&[e], g).expect("owned") = c1 * s;
+                    }
+                }
+            });
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), extra, Complex::new(0.0, 0.0))
+                .expect("dst");
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("3d serial inverse_into");
+            let scale = 24.0;
+            route_for_each_3d(&input, |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    let expected = two_impulse_dft_2d(
+                        [4, 6],
+                        [g[0], g[1]],
+                        [1, 2],
+                        c0 * s,
+                        [3, 5],
+                        c1 * s,
+                        1.0,
+                    ) / scale;
+                    let got = *dst.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-10,
+                        "3d serial inverse_into mismatch at {g:?}"
+                    );
+                }
+            });
+
+            // (b) 2-thread single-batch 3-D local inverse_into (`fused_copy_block`).
+            let shape_p = [192, 176, ranks];
+            let extra_s = ExtraShape::scalar();
+            let input_p = Pencil::<3, 1>::new_default(Arc::clone(topology), shape_p).expect("in3p");
+            let plan_p = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+                Arc::clone(&input_p),
+                extra_s.clone(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("3d parallel plan");
+            let mut ws_p = plan_p.allocate_workspace().expect("ws_p");
+            let mut spec_p = PencilArray::from_elem(
+                Arc::clone(plan_p.output_pencil()),
+                extra_s.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec_p");
+            route_for_each_3d(plan_p.output_pencil(), |g| {
+                if g[0] == 1 && g[1] == 2 {
+                    *spec_p.get_global_mut(&[], g).expect("owned") = c0;
+                } else if g[0] == 3 && g[1] == 5 {
+                    *spec_p.get_global_mut(&[], g).expect("owned") = c1;
+                }
+            });
+            let mut dst_p =
+                PencilArray::from_elem(Arc::clone(&input_p), extra_s, Complex::new(0.0, 0.0))
+                    .expect("dst_p");
+            plan_p
+                .inverse_into(&spec_p, &mut dst_p, &mut ws_p, &run, &mut *team)
+                .expect("3d parallel inverse_into");
+            let scale_p = (192 * 176) as f64;
+            route_for_each_3d(&input_p, |g| {
+                let expected =
+                    two_impulse_dft_2d([192, 176], [g[0], g[1]], [1, 2], c0, [3, 5], c1, 1.0)
+                        / scale_p;
+                let got = *dst_p.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).norm() < 1e-10,
+                    "3d parallel inverse_into mismatch at {g:?}: got {got:?}, expected {expected:?}"
+                );
+            });
+        }
+
+        // 3. 2-D C2C 2-thread distributed slab split inverse_into.
+        {
+            let shape = [192 * ranks, 176 * ranks];
+            let extra = ExtraShape::scalar();
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("in2p");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("2d parallel plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+            let p1 = [shape[0] - 3, shape[1] - 5];
+            if let Some(slot) = spec.get_global_mut(&[], [1, 2]) {
+                *slot = c0;
+            }
+            if let Some(slot) = spec.get_global_mut(&[], p1) {
+                *slot = c1;
+            }
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), extra, Complex::new(0.0, 0.0))
+                .expect("dst");
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *team)
+                .expect("2d parallel inverse_into");
+            let scale = (shape[0] * shape[1]) as f64;
+            route_for_each_2d(&input, |g| {
+                let expected = two_impulse_dft_2d(shape, g, [1, 2], c0, p1, c1, 1.0) / scale;
+                let got = *dst.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).norm() < 1e-10,
+                    "2d parallel dist inverse_into mismatch at {g:?}: got {got:?}, expected {expected:?}"
+                );
+            });
+        }
+
+        // 4. 2-D R2R (DCT-II) inverse_into (= DCT-III) against exact analytical DCT-II spectrum.
+        {
+            let shape = [4, 2 * ranks.max(2)];
+            let extra = ExtraShape::scalar();
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("r2r in");
+            let r2r = MpiFftPlan::<f64, f64, 2, 1>::r2rn(
+                Arc::clone(&input),
+                extra.clone(),
+                &R2rnOptions::default().kinds(vec![R2rKind::DctII]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("r2rn plan");
+            let mut r2r_ws = r2r.allocate_workspace().expect("r2r ws");
+            let rval = |g: [usize; 2]| (g[0] as f64 + 1.0) * 1.25 - (g[1] as f64) * 0.4;
+            let mut spec =
+                PencilArray::from_elem(Arc::clone(r2r.output_pencil()), extra.clone(), 0.0)
+                    .expect("spec");
+            route_for_each_2d(r2r.output_pencil(), |g| {
+                let mut sum = 0.0;
+                for n0 in 0..shape[0] {
+                    for n1 in 0..shape[1] {
+                        let c0 = (std::f64::consts::PI * (n0 as f64 + 0.5) * g[0] as f64
+                            / shape[0] as f64)
+                            .cos();
+                        let c1 = (std::f64::consts::PI * (n1 as f64 + 0.5) * g[1] as f64
+                            / shape[1] as f64)
+                            .cos();
+                        sum += rval([n0, n1]) * c0 * c1;
+                    }
+                }
+                *spec.get_global_mut(&[], g).expect("owned") = 4.0 * sum;
+            });
+            let mut rdst = PencilArray::from_elem(Arc::clone(&input), extra, 0.0).expect("rdst");
+            r2r.inverse_into(&spec, &mut rdst, &mut r2r_ws, &run, &mut *serial)
+                .expect("r2rn inverse_into");
+            let r2r_scale = (4 * shape[0] * shape[1]) as f64;
+            route_for_each_2d(&input, |g| {
+                let got = *rdst.get_global(&[], g).expect("owned");
+                assert!(
+                    (got / r2r_scale - rval(g)).abs() < 1e-10,
+                    "r2rn DCT-II inverse_into mismatch at {g:?}"
+                );
+            });
+        }
+
+        // 5. Empty-batch `[isize::MAX + 1, 1]`, axes `[0]`, `extra = [0]` inverse_into.
+        {
+            let big = isize::MAX as usize + 1;
+            let extra0 = ExtraShape::new([0]).expect("empty extra");
+            let empty_in = Pencil::<2, 1>::new_default(Arc::clone(topology), [big, 1])
+                .expect("empty big pencil");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&empty_in),
+                extra0.clone(),
+                &FftnOptions::default().axes(vec![0]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("empty big fftn plan");
+            let mut ws = plan.allocate_workspace().expect("empty big ws");
+            let spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra0.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("empty spec");
+            let mut dst =
+                PencilArray::from_elem(Arc::clone(&empty_in), extra0, Complex::new(0.0, 0.0))
+                    .expect("empty dst");
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("empty big fftn inverse_into succeeds without calling fold_strides");
+            assert!(dst.as_slice().is_empty());
+        }
+    });
+}
+
+/// In-place-only same-type route execution (`MpiFftPlan::run_in_place`): calls ONLY
+/// `forward_in_place` and `inverse_in_place`, exercising 2-D C2C multi-batch DFT oracle and round
+/// trip, 3-D serial multi-batch (`fused_copy`) and 2-thread single-batch (`fused_copy_block`) local
+/// transitions, 2-D 2-thread distributed slab split (`select_slab_split`, `packed_walk_strides`,
+/// `slab_walk`), 2-D R2R (DCT-II) and DHT in-place round trips, and the empty-batch
+/// `[isize::MAX + 1, 1]` no-write path.
 #[test]
 #[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
 fn same_type_in_place_route_execution_follows_run_action() {
-    on_world(|_, topology| {
+    on_world_funneled(|_, topology, serial, team| {
         let ranks = topology.process_grid()[0];
-        let shape = [4, 2 * ranks.max(2)];
-        let extra = ExtraShape::scalar();
-        let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
-        let mut engine = CpuEngine::serial();
         let run = MpiFftRunOptions::default();
 
-        fn for_each_2d(p: &Pencil<2, 1>, mut f: impl FnMut([usize; 2])) {
-            let [r0, r1] = p.local_ranges().clone();
-            for i0 in r0 {
-                for i1 in r1.clone() {
-                    f([i0, i1]);
-                }
+        // 1. 2-D C2C multi-batch forward_in_place oracle + inverse_in_place round trip, plus 2-D
+        //    R2R (DCT-II) and DHT in-place round trips.
+        {
+            let shape = [4, 2 * ranks.max(2)];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
+            let c2c = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("fftn plan");
+            let mut ws = c2c.allocate_workspace().expect("ws");
+            let val = |e: usize, g: [usize; 2]| {
+                Complex::new(
+                    (e as f64 + 1.0) * ((g[0] as f64 + 1.0) * 0.5 - (g[1] as f64) * 0.25),
+                    (g[0] as f64) * 0.3 + (g[1] as f64 + 1.0) * 0.1 - (e as f64) * 0.2,
+                )
+            };
+            let mut carrier = c2c.allocate_in_place().expect("carrier");
+            {
+                let mut v = carrier.view_mut().expect("carrier mut");
+                route_for_each_2d(&input, |g| {
+                    for e in 0..2 {
+                        *v.get_global_mut(&[e], g).expect("owned") = val(e, g);
+                    }
+                });
+            }
+            c2c.forward_in_place(&mut carrier, &mut ws, &run, &mut *serial)
+                .expect("fftn forward_in_place");
+            {
+                let view = carrier.view().expect("after forward_in_place");
+                route_for_each_2d(c2c.output_pencil(), |g| {
+                    for e in 0..2 {
+                        let mut sum = Complex::new(0.0, 0.0);
+                        for j0 in 0..shape[0] {
+                            for j1 in 0..shape[1] {
+                                let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64
+                                    / shape[0] as f64;
+                                let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64
+                                    / shape[1] as f64;
+                                let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
+                                sum += val(e, [j0, j1]) * w;
+                            }
+                        }
+                        let got = *view.get_global(&[e], g).expect("owned");
+                        assert!(
+                            (got - sum).norm() < 1e-10,
+                            "fftn forward_in_place mismatch at ({e}, {g:?}): got {got:?}, expected {sum:?}"
+                        );
+                    }
+                });
+            }
+            c2c.inverse_in_place(&mut carrier, &mut ws, &run, &mut *serial)
+                .expect("fftn inverse_in_place");
+            {
+                let view = carrier.view().expect("after inverse_in_place");
+                route_for_each_2d(&input, |g| {
+                    for e in 0..2 {
+                        let got = *view.get_global(&[e], g).expect("owned");
+                        let expected = val(e, g);
+                        assert!(
+                            (got - expected).norm() < 1e-10,
+                            "fftn inverse_in_place round-trip mismatch at ({e}, {g:?})"
+                        );
+                    }
+                });
+            }
+
+            // 2-D R2R (DCT-II) in-place round trip.
+            let extra_s = ExtraShape::scalar();
+            let r2r = MpiFftPlan::<f64, f64, 2, 1>::r2rn(
+                Arc::clone(&input),
+                extra_s.clone(),
+                &R2rnOptions::default().kinds(vec![R2rKind::DctII]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("r2rn plan");
+            let mut r2r_ws = r2r.allocate_workspace().expect("r2r ws");
+            let rval = |g: [usize; 2]| (g[0] as f64 + 1.0) * 1.25 - (g[1] as f64) * 0.4;
+            let mut r2r_carrier = r2r.allocate_in_place().expect("r2r carrier");
+            {
+                let mut v = r2r_carrier.view_mut().expect("r2r mut");
+                route_for_each_2d(&input, |g| {
+                    *v.get_global_mut(&[], g).expect("owned") = rval(g);
+                });
+            }
+            r2r.forward_in_place(&mut r2r_carrier, &mut r2r_ws, &run, &mut *serial)
+                .expect("r2rn forward_in_place");
+            {
+                let view = r2r_carrier.view().expect("r2r fwd view");
+                route_for_each_2d(r2r.output_pencil(), |g| {
+                    let mut sum = 0.0;
+                    for n0 in 0..shape[0] {
+                        for n1 in 0..shape[1] {
+                            let c0 = (std::f64::consts::PI * (n0 as f64 + 0.5) * g[0] as f64
+                                / shape[0] as f64)
+                                .cos();
+                            let c1 = (std::f64::consts::PI * (n1 as f64 + 0.5) * g[1] as f64
+                                / shape[1] as f64)
+                                .cos();
+                            sum += rval([n0, n1]) * c0 * c1;
+                        }
+                    }
+                    let expected = 4.0 * sum;
+                    let got = *view.get_global(&[], g).expect("owned");
+                    assert!(
+                        (got - expected).abs() < 1e-10,
+                        "r2rn DCT-II forward_in_place mismatch at {g:?}: got {got}, expected {expected}"
+                    );
+                });
+            }
+            r2r.inverse_in_place(&mut r2r_carrier, &mut r2r_ws, &run, &mut *serial)
+                .expect("r2rn inverse_in_place");
+            let r2r_scale = (4 * shape[0] * shape[1]) as f64;
+            {
+                let view = r2r_carrier.view().expect("r2r view");
+                route_for_each_2d(&input, |g| {
+                    let got = *view.get_global(&[], g).expect("owned");
+                    assert!(
+                        (got / r2r_scale - rval(g)).abs() < 1e-10,
+                        "r2rn in-place round-trip mismatch at {g:?}"
+                    );
+                });
+            }
+
+            // 2-D DHT in-place round trip.
+            let dht = MpiFftPlan::<f64, f64, 2, 1>::dhtn(
+                Arc::clone(&input),
+                extra_s,
+                &DhtnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("dhtn plan");
+            let mut dht_ws = dht.allocate_workspace().expect("dht ws");
+            let mut dht_carrier = dht.allocate_in_place().expect("dht carrier");
+            {
+                let mut v = dht_carrier.view_mut().expect("dht mut");
+                route_for_each_2d(&input, |g| {
+                    *v.get_global_mut(&[], g).expect("owned") = rval(g);
+                });
+            }
+            dht.forward_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut *serial)
+                .expect("dhtn forward_in_place");
+            dht.inverse_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut *serial)
+                .expect("dhtn inverse_in_place");
+            let dht_scale = (shape[0] * shape[1]) as f64;
+            {
+                let view = dht_carrier.view().expect("dht view");
+                route_for_each_2d(&input, |g| {
+                    let got = *view.get_global(&[], g).expect("owned");
+                    assert!(
+                        (got / dht_scale - rval(g)).abs() < 1e-10,
+                        "dhtn in-place round-trip mismatch at {g:?}"
+                    );
+                });
             }
         }
 
-        // 2-D C2C fftn: forward_in_place against exact 2-D DFT oracle, then inverse_in_place.
-        let c2c = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
-            Arc::clone(&input),
-            extra.clone(),
-            &FftnOptions::default(),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("fftn plan");
-        let mut ws = c2c.allocate_workspace().expect("ws");
-        let val = |g: [usize; 2]| {
-            Complex::new(
-                (g[0] as f64 + 1.0) * 0.5 - (g[1] as f64) * 0.25,
-                (g[0] as f64) * 0.3 + (g[1] as f64 + 1.0) * 0.1,
+        // 2. 3-D C2C local multi-batch (`fused_copy`) and 2-thread single-batch (`fused_copy_block`).
+        {
+            let opts = FftnOptions::default().axes(vec![0, 1]);
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+
+            // (a) Serial multi-batch 3-D local in-place.
+            let input =
+                Pencil::<3, 1>::new_default(Arc::clone(topology), [4, 6, ranks]).expect("in3");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+                Arc::clone(&input),
+                ExtraShape::new([2]).expect("extra"),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
             )
-        };
-        let mut carrier = c2c.allocate_in_place().expect("carrier");
-        {
-            let mut v = carrier.view_mut().expect("carrier mut");
-            for_each_2d(&input, |g| {
-                *v.get_global_mut(&[], g).expect("owned") = val(g);
-            });
+            .expect("3d serial in-place plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut carrier = plan.allocate_in_place().expect("carrier");
+            {
+                let mut v = carrier.view_mut().expect("v mut");
+                route_for_each_3d(&input, |g| {
+                    for e in 0..2 {
+                        let s = (e + 1) as f64;
+                        if g[0] == 1 && g[1] == 2 {
+                            *v.get_global_mut(&[e], g).expect("owned") = c0 * s;
+                        } else if g[0] == 3 && g[1] == 5 {
+                            *v.get_global_mut(&[e], g).expect("owned") = c1 * s;
+                        }
+                    }
+                });
+            }
+            plan.forward_in_place(&mut carrier, &mut ws, &run, &mut *serial)
+                .expect("3d serial forward_in_place");
+            {
+                let v = carrier.view().expect("v");
+                route_for_each_3d(plan.output_pencil(), |g| {
+                    for e in 0..2 {
+                        let s = (e + 1) as f64;
+                        let expected = two_impulse_dft_2d(
+                            [4, 6],
+                            [g[0], g[1]],
+                            [1, 2],
+                            c0 * s,
+                            [3, 5],
+                            c1 * s,
+                            -1.0,
+                        );
+                        let got = *v.get_global(&[e], g).expect("owned");
+                        assert!(
+                            (got - expected).norm() < 1e-10,
+                            "3d serial in-place mismatch at {g:?}"
+                        );
+                    }
+                });
+            }
+
+            // (b) 2-thread single-batch 3-D local in-place (`fused_copy_block`).
+            let input_p =
+                Pencil::<3, 1>::new_default(Arc::clone(topology), [192, 176, ranks]).expect("in3p");
+            let plan_p = MpiFftPlan::<Complex<f64>, Complex<f64>, 3, 1>::fftn(
+                Arc::clone(&input_p),
+                ExtraShape::scalar(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("3d parallel in-place plan");
+            let mut ws_p = plan_p.allocate_workspace().expect("ws_p");
+            let mut carrier_p = plan_p.allocate_in_place().expect("carrier_p");
+            {
+                let mut v = carrier_p.view_mut().expect("v mut");
+                route_for_each_3d(&input_p, |g| {
+                    if g[0] == 1 && g[1] == 2 {
+                        *v.get_global_mut(&[], g).expect("owned") = c0;
+                    } else if g[0] == 3 && g[1] == 5 {
+                        *v.get_global_mut(&[], g).expect("owned") = c1;
+                    }
+                });
+            }
+            plan_p
+                .forward_in_place(&mut carrier_p, &mut ws_p, &run, &mut *team)
+                .expect("3d parallel forward_in_place");
+            {
+                let v = carrier_p.view().expect("v");
+                route_for_each_3d(plan_p.output_pencil(), |g| {
+                    let expected =
+                        two_impulse_dft_2d([192, 176], [g[0], g[1]], [1, 2], c0, [3, 5], c1, -1.0);
+                    let got = *v.get_global(&[], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-8,
+                        "3d parallel in-place mismatch at {g:?}"
+                    );
+                });
+            }
         }
-        c2c.forward_in_place(&mut carrier, &mut ws, &run, &mut engine)
-            .expect("fftn forward_in_place");
+
+        // 3. 2-D C2C 2-thread distributed slab split in-place.
         {
-            let view = carrier.view().expect("after forward_in_place");
-            for_each_2d(c2c.output_pencil(), |g| {
+            let shape = [192 * ranks, 176 * ranks];
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("in2p");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&input),
+                ExtraShape::scalar(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("2d parallel in-place plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut carrier = plan.allocate_in_place().expect("carrier");
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+            {
+                let mut v = carrier.view_mut().expect("v mut");
+                if let Some(slot) = v.get_global_mut(&[], [1, 2]) {
+                    *slot = c0;
+                }
+                if let Some(slot) = v.get_global_mut(&[], [3, 5]) {
+                    *slot = c1;
+                }
+            }
+            plan.forward_in_place(&mut carrier, &mut ws, &run, &mut *team)
+                .expect("2d parallel forward_in_place");
+            {
+                let v = carrier.view().expect("v");
+                route_for_each_2d(plan.output_pencil(), |g| {
+                    let expected = two_impulse_dft_2d(shape, g, [1, 2], c0, [3, 5], c1, -1.0);
+                    let got = *v.get_global(&[], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-8,
+                        "2d parallel dist in-place mismatch at {g:?}"
+                    );
+                });
+            }
+        }
+
+        // 4. Empty-batch `[isize::MAX + 1, 1]`, axes `[0]`, `extra = [0]` in-place.
+        {
+            let big = isize::MAX as usize + 1;
+            let extra0 = ExtraShape::new([0]).expect("empty extra");
+            let empty_in = Pencil::<2, 1>::new_default(Arc::clone(topology), [big, 1])
+                .expect("empty big pencil");
+            let plan = MpiFftPlan::<Complex<f64>, Complex<f64>, 2, 1>::fftn(
+                Arc::clone(&empty_in),
+                extra0,
+                &FftnOptions::default().axes(vec![0]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("empty big in-place plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut carrier = plan.allocate_in_place().expect("carrier");
+            plan.forward_in_place(&mut carrier, &mut ws, &run, &mut *serial)
+                .expect("empty big forward_in_place");
+            plan.inverse_in_place(&mut carrier, &mut ws, &run, &mut *serial)
+                .expect("empty big inverse_in_place");
+            assert!(carrier.view().expect("view").as_slice().is_empty());
+        }
+    });
+}
+
+/// Real forward route execution (`real::execute_real` and `real::MpiFftPlan::forward_into`): calls
+/// ONLY `forward_into` (both `rfftn` R2C and `irfftn` C2R), exercising 2-D multi-batch oracles,
+/// 3-D serial multi-batch (`fused_copy`) and 2-thread single-batch (`fused_copy_block`) local
+/// transitions, 2-D 2-thread distributed slab split (`select_slab_split`, `packed_walk_strides`,
+/// `slab_walk`), and the empty-batch `[isize::MAX + 1, 1]` no-write path.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn real_route_execution_follows_run_kernels() {
+    on_world_funneled(|_, topology, serial, team| {
+        let ranks = topology.process_grid()[0];
+        let run = MpiFftRunOptions::default();
+
+        // 1. 2-D multi-batch rfftn::forward_into (R2C) and irfftn::forward_into (C2R) against
+        //    exact 2-D R2C DFT oracles.
+        {
+            let shape = [4, 2 * ranks.max(2)];
+            let half_shape = [4, shape[1] / 2 + 1];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let real_input =
+                Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("real in");
+            let c2r_input =
+                Pencil::<2, 1>::new_default(Arc::clone(topology), half_shape).expect("c2r in");
+            let real_val = |e: usize, g: [usize; 2]| {
+                (e as f64 + 1.0) * ((g[0] as f64 + 1.0) * 0.7 - (g[1] as f64) * 0.35 + 0.1)
+            };
+            let exact_r2c = |e: usize, g: [usize; 2]| {
                 let mut sum = Complex::new(0.0, 0.0);
                 for j0 in 0..shape[0] {
                     for j1 in 0..shape[1] {
                         let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
                         let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
                         let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
-                        sum += val([j0, j1]) * w;
+                        sum += Complex::new(real_val(e, [j0, j1]), 0.0) * w;
                     }
                 }
-                let got = *view.get_global(&[], g).expect("owned");
-                assert!(
-                    (got - sum).norm() < 1e-10,
-                    "fftn forward_in_place mismatch at {g:?}: got {got:?}, expected {sum:?}"
-                );
+                sum
+            };
+
+            let r2c = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&real_input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("rfftn plan");
+            let mut ws = r2c.allocate_workspace().expect("r2c ws");
+            let mut rsrc =
+                PencilArray::from_elem(Arc::clone(&real_input), extra.clone(), 0.0).expect("rsrc");
+            route_for_each_2d(&real_input, |g| {
+                for e in 0..2 {
+                    *rsrc.get_global_mut(&[e], g).expect("owned") = real_val(e, g);
+                }
+            });
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(r2c.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            r2c.forward_into(&rsrc, &mut spec, &mut ws, &run, &mut *serial)
+                .expect("rfftn forward_into");
+            route_for_each_2d(r2c.output_pencil(), |g| {
+                for e in 0..2 {
+                    let expected = exact_r2c(e, g);
+                    let got = *spec.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-10,
+                        "rfftn forward_into mismatch at ({e}, {g:?}): got {got:?}, expected {expected:?}"
+                    );
+                }
+            });
+
+            // Standalone 2-D irfftn::forward_into (C2R) from analytical Hermitian spectrum.
+            let c2r_opts = FftnOptions::default().shape(Some(shape.to_vec()));
+            let c2r = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
+                Arc::clone(&c2r_input),
+                extra.clone(),
+                &c2r_opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("irfftn plan");
+            let mut c2r_ws = c2r.allocate_workspace().expect("c2r ws");
+            let mut c2r_half = PencilArray::from_elem(
+                Arc::clone(&c2r_input),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("c2r half");
+            route_for_each_2d(&c2r_input, |g| {
+                for e in 0..2 {
+                    *c2r_half.get_global_mut(&[e], g).expect("owned") = exact_r2c(e, g);
+                }
+            });
+            let mut c2r_out = PencilArray::from_elem(Arc::clone(c2r.output_pencil()), extra, 0.0)
+                .expect("c2r out");
+            c2r.forward_into(&c2r_half, &mut c2r_out, &mut c2r_ws, &run, &mut *serial)
+                .expect("irfftn forward_into");
+            route_for_each_2d(c2r.output_pencil(), |g| {
+                for e in 0..2 {
+                    let expected = real_val(e, g);
+                    let got = *c2r_out.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).abs() < 1e-10,
+                        "irfftn forward_into mismatch at ({e}, {g:?}): got {got}, expected {expected}"
+                    );
+                }
             });
         }
-        c2c.inverse_in_place(&mut carrier, &mut ws, &run, &mut engine)
-            .expect("fftn inverse_in_place");
+
+        // 2. 3-D rfftn local multi-batch (`fused_copy`) and 2-thread single-batch (`fused_copy_block`).
         {
-            let view = carrier.view().expect("after inverse_in_place");
-            for_each_2d(&input, |g| {
-                let got = *view.get_global(&[], g).expect("owned");
-                let expected = val(g);
+            let opts = FftnOptions::default().axes(vec![0, 1]);
+            // (a) Serial multi-batch 3-D local.
+            let input =
+                Pencil::<3, 1>::new_default(Arc::clone(topology), [4, 6, ranks]).expect("in3");
+            let extra = ExtraShape::new([2]).expect("extra");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("3d rfftn serial plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut src =
+                PencilArray::from_elem(Arc::clone(&input), extra.clone(), 0.0).expect("src");
+            route_for_each_3d(&input, |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    if g[0] == 1 && g[1] == 2 {
+                        *src.get_global_mut(&[e], g).expect("owned") = 1.5 * s;
+                    } else if g[0] == 3 && g[1] == 5 {
+                        *src.get_global_mut(&[e], g).expect("owned") = -0.75 * s;
+                    }
+                }
+            });
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst");
+            plan.forward_into(&src, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("3d rfftn serial forward_into");
+            route_for_each_3d(plan.output_pencil(), |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    let expected = two_impulse_dft_2d(
+                        [4, 6],
+                        [g[0], g[1]],
+                        [1, 2],
+                        Complex::new(1.5 * s, 0.0),
+                        [3, 5],
+                        Complex::new(-0.75 * s, 0.0),
+                        -1.0,
+                    );
+                    let got = *dst.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-10,
+                        "3d rfftn serial local mismatch"
+                    );
+                }
+            });
+
+            // (b) 2-thread single-batch 3-D local (`fused_copy_block`: 192 * 177 = 33984 >= 32768).
+            let input_p =
+                Pencil::<3, 1>::new_default(Arc::clone(topology), [192, 352, ranks]).expect("in3p");
+            let plan_p = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+                Arc::clone(&input_p),
+                ExtraShape::scalar(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("3d rfftn parallel plan");
+            let mut ws_p = plan_p.allocate_workspace().expect("ws_p");
+            let mut src_p = PencilArray::from_elem(Arc::clone(&input_p), ExtraShape::scalar(), 0.0)
+                .expect("src_p");
+            route_for_each_3d(&input_p, |g| {
+                if g[0] == 1 && g[1] == 2 {
+                    *src_p.get_global_mut(&[], g).expect("owned") = 1.5;
+                } else if g[0] == 3 && g[1] == 5 {
+                    *src_p.get_global_mut(&[], g).expect("owned") = -0.75;
+                }
+            });
+            let mut dst_p = PencilArray::from_elem(
+                Arc::clone(plan_p.output_pencil()),
+                ExtraShape::scalar(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst_p");
+            plan_p
+                .forward_into(&src_p, &mut dst_p, &mut ws_p, &run, &mut *team)
+                .expect("3d rfftn parallel forward_into");
+            route_for_each_3d(plan_p.output_pencil(), |g| {
+                let expected = two_impulse_dft_2d(
+                    [192, 352],
+                    [g[0], g[1]],
+                    [1, 2],
+                    Complex::new(1.5, 0.0),
+                    [3, 5],
+                    Complex::new(-0.75, 0.0),
+                    -1.0,
+                );
+                let got = *dst_p.get_global(&[], g).expect("owned");
                 assert!(
-                    (got - expected).norm() < 1e-10,
-                    "fftn inverse_in_place round-trip mismatch at {g:?}: got {got:?}, expected {expected:?}"
+                    (got - expected).norm() < 1e-8,
+                    "3d rfftn parallel local mismatch"
                 );
             });
         }
 
-        // 2-D R2R (DCT-II) in-place round trip.
-        let r2r = MpiFftPlan::<f64, f64, 2, 1>::r2rn(
-            Arc::clone(&input),
-            extra.clone(),
-            &R2rnOptions::default().kinds(vec![R2rKind::DctII]),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("r2rn plan");
-        let mut r2r_ws = r2r.allocate_workspace().expect("r2r ws");
-        let rval = |g: [usize; 2]| (g[0] as f64 + 1.0) * 1.25 - (g[1] as f64) * 0.4;
-        let mut r2r_carrier = r2r.allocate_in_place().expect("r2r carrier");
+        // 3. 2-D rfftn 2-thread distributed slab split (`select_slab_split`, `packed_walk_strides`,
+        //    `slab_walk`: per-peer complex elements >= 192 * 176 = 33792 >= 32768).
         {
-            let mut v = r2r_carrier.view_mut().expect("r2r mut");
-            for_each_2d(&input, |g| {
-                *v.get_global_mut(&[], g).expect("owned") = rval(g);
-            });
-        }
-        r2r.forward_in_place(&mut r2r_carrier, &mut r2r_ws, &run, &mut engine)
-            .expect("r2rn forward_in_place");
-        r2r.inverse_in_place(&mut r2r_carrier, &mut r2r_ws, &run, &mut engine)
-            .expect("r2rn inverse_in_place");
-        let r2r_scale = (4 * shape[0] * shape[1]) as f64;
-        {
-            let view = r2r_carrier.view().expect("r2r view");
-            for_each_2d(&input, |g| {
-                let got = *view.get_global(&[], g).expect("owned");
+            let shape = [192 * ranks, 352 * ranks];
+            let extra = ExtraShape::scalar();
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("in2p");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("2d rfftn parallel plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut src =
+                PencilArray::from_elem(Arc::clone(&input), extra.clone(), 0.0).expect("src");
+            if let Some(slot) = src.get_global_mut(&[], [1, 2]) {
+                *slot = 1.5;
+            }
+            if let Some(slot) = src.get_global_mut(&[], [3, 5]) {
+                *slot = -0.75;
+            }
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("dst");
+            plan.forward_into(&src, &mut dst, &mut ws, &run, &mut *team)
+                .expect("2d rfftn parallel forward_into");
+            route_for_each_2d(plan.output_pencil(), |g| {
+                let expected = two_impulse_dft_2d(
+                    shape,
+                    g,
+                    [1, 2],
+                    Complex::new(1.5, 0.0),
+                    [3, 5],
+                    Complex::new(-0.75, 0.0),
+                    -1.0,
+                );
+                let got = *dst.get_global(&[], g).expect("owned");
                 assert!(
-                    (got / r2r_scale - rval(g)).abs() < 1e-10,
-                    "r2rn in-place round-trip mismatch at {g:?}"
+                    (got - expected).norm() < 1e-8,
+                    "2d rfftn parallel dist mismatch"
                 );
             });
         }
 
-        // 2-D DHT in-place round trip.
-        let dht = MpiFftPlan::<f64, f64, 2, 1>::dhtn(
-            Arc::clone(&input),
-            extra.clone(),
-            &DhtnOptions::default(),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("dhtn plan");
-        let mut dht_ws = dht.allocate_workspace().expect("dht ws");
-        let mut dht_carrier = dht.allocate_in_place().expect("dht carrier");
+        // 4. Empty-batch `[isize::MAX + 1, 1]`, axes `[0]`, `extra = [0]` rfftn::forward_into.
         {
-            let mut v = dht_carrier.view_mut().expect("dht mut");
-            for_each_2d(&input, |g| {
-                *v.get_global_mut(&[], g).expect("owned") = rval(g);
-            });
-        }
-        dht.forward_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut engine)
-            .expect("dhtn forward_in_place");
-        dht.inverse_in_place(&mut dht_carrier, &mut dht_ws, &run, &mut engine)
-            .expect("dhtn inverse_in_place");
-        let dht_scale = (shape[0] * shape[1]) as f64;
-        {
-            let view = dht_carrier.view().expect("dht view");
-            for_each_2d(&input, |g| {
-                let got = *view.get_global(&[], g).expect("owned");
-                assert!(
-                    (got / dht_scale - rval(g)).abs() < 1e-10,
-                    "dhtn in-place round-trip mismatch at {g:?}"
-                );
-            });
+            let big = isize::MAX as usize + 1;
+            let extra0 = ExtraShape::new([0]).expect("empty extra");
+            let empty_in = Pencil::<2, 1>::new_default(Arc::clone(topology), [big, 1])
+                .expect("empty big pencil");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&empty_in),
+                extra0.clone(),
+                &FftnOptions::default().axes(vec![0]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("empty big rfftn plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let src = PencilArray::from_elem(Arc::clone(&empty_in), extra0.clone(), 0.0)
+                .expect("empty src");
+            let mut dst = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra0,
+                Complex::new(0.0, 0.0),
+            )
+            .expect("empty dst");
+            plan.forward_into(&src, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("empty big rfftn forward_into");
+            assert!(dst.as_slice().is_empty());
         }
     });
 }
 
-/// Real route execution (`real::execute_real` and `real::MpiFftPlan::{forward_into, inverse_into}`
-/// via `route_kernel::{boundary_stage, fft_stage_op, run_action}`): verifies two-axis 2-D `rfftn`
-/// and standalone 2-D `irfftn` against exact 2-D R2C DFT values and round trips.
+/// Real inverse route execution (`real::MpiFftPlan::inverse_into`): calls ONLY `inverse_into`
+/// (both `rfftn` C2R and `irfftn` R2C), exercising 2-D multi-batch oracles, 3-D serial multi-batch
+/// (`fused_copy`) and 2-thread single-batch (`fused_copy_block`) local transitions, 2-D 2-thread
+/// distributed slab split (`select_slab_split`, `packed_walk_strides`, `slab_walk`), and the
+/// empty-batch `[isize::MAX + 1, 1]` no-write path.
 #[test]
 #[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
-fn real_route_execution_follows_run_kernels() {
-    on_world(|_, topology| {
+fn real_inverse_into_route_execution() {
+    on_world_funneled(|_, topology, serial, team| {
         let ranks = topology.process_grid()[0];
-        let shape = [4, 2 * ranks.max(2)];
-        let half_shape = [4, shape[1] / 2 + 1];
-        let extra = ExtraShape::scalar();
-        let real_input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("real in");
-        let c2r_input =
-            Pencil::<2, 1>::new_default(Arc::clone(topology), half_shape).expect("c2r in");
-        let mut engine = CpuEngine::serial();
         let run = MpiFftRunOptions::default();
 
-        fn for_each_2d(p: &Pencil<2, 1>, mut f: impl FnMut([usize; 2])) {
-            let [r0, r1] = p.local_ranges().clone();
-            for i0 in r0 {
-                for i1 in r1.clone() {
-                    f([i0, i1]);
+        // 1. 2-D multi-batch rfftn::inverse_into (C2R) and irfftn::inverse_into (R2C).
+        {
+            let shape = [4, 2 * ranks.max(2)];
+            let half_shape = [4, shape[1] / 2 + 1];
+            let extra = ExtraShape::new([2]).expect("extra");
+            let real_input =
+                Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("real in");
+            let c2r_input =
+                Pencil::<2, 1>::new_default(Arc::clone(topology), half_shape).expect("c2r in");
+            let real_val = |e: usize, g: [usize; 2]| {
+                (e as f64 + 1.0) * ((g[0] as f64 + 1.0) * 0.7 - (g[1] as f64) * 0.35 + 0.1)
+            };
+            let exact_r2c = |e: usize, g: [usize; 2]| {
+                let mut sum = Complex::new(0.0, 0.0);
+                for j0 in 0..shape[0] {
+                    for j1 in 0..shape[1] {
+                        let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
+                        let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
+                        let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
+                        sum += Complex::new(real_val(e, [j0, j1]), 0.0) * w;
+                    }
                 }
-            }
-        }
-        let real_val = |g: [usize; 2]| (g[0] as f64 + 1.0) * 0.7 - (g[1] as f64) * 0.35 + 0.1;
+                sum
+            };
 
-        // 2-D rfftn: forward_into against exact 2-D R2C DFT, inverse_into round-trip.
-        let r2c = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
-            Arc::clone(&real_input),
-            extra.clone(),
-            &FftnOptions::default(),
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("rfftn plan");
-        let mut ws = r2c.allocate_workspace().expect("r2c ws");
-        let mut rsrc =
-            PencilArray::from_elem(Arc::clone(&real_input), extra.clone(), 0.0).expect("rsrc");
-        for_each_2d(&real_input, |g| {
-            *rsrc.get_global_mut(&[], g).expect("owned") = real_val(g);
-        });
-        let mut spec = PencilArray::from_elem(
-            Arc::clone(r2c.output_pencil()),
-            extra.clone(),
-            Complex::new(0.0, 0.0),
-        )
-        .expect("spec");
-        let mut rback =
-            PencilArray::from_elem(Arc::clone(&real_input), extra.clone(), 0.0).expect("rback");
-        r2c.forward_into(&rsrc, &mut spec, &mut ws, &run, &mut engine)
-            .expect("rfftn forward_into");
-        for_each_2d(r2c.output_pencil(), |g| {
-            let mut sum = Complex::new(0.0, 0.0);
-            for j0 in 0..shape[0] {
-                for j1 in 0..shape[1] {
-                    let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
-                    let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
-                    let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
-                    sum += Complex::new(real_val([j0, j1]), 0.0) * w;
+            let r2c = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&real_input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("rfftn plan");
+            let mut ws = r2c.allocate_workspace().expect("ws");
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(r2c.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            route_for_each_2d(r2c.output_pencil(), |g| {
+                for e in 0..2 {
+                    *spec.get_global_mut(&[e], g).expect("owned") = exact_r2c(e, g);
                 }
-            }
-            let got = *spec.get_global(&[], g).expect("owned");
-            assert!(
-                (got - sum).norm() < 1e-10,
-                "rfftn forward_into mismatch at {g:?}: got {got:?}, expected {sum:?}"
-            );
-        });
-        r2c.inverse_into(&spec, &mut rback, &mut ws, &run, &mut engine)
-            .expect("rfftn inverse_into");
-        for (a, e) in rback.as_slice().iter().zip(rsrc.as_slice()) {
-            assert!((a - e).abs() < 1e-10, "rfftn round-trip mismatch");
+            });
+            let mut rback =
+                PencilArray::from_elem(Arc::clone(&real_input), extra.clone(), 0.0).expect("rback");
+            r2c.inverse_into(&spec, &mut rback, &mut ws, &run, &mut *serial)
+                .expect("rfftn inverse_into");
+            route_for_each_2d(&real_input, |g| {
+                for e in 0..2 {
+                    let expected = real_val(e, g);
+                    let got = *rback.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).abs() < 1e-10,
+                        "rfftn inverse_into mismatch at ({e}, {g:?}): got {got}, expected {expected}"
+                    );
+                }
+            });
+
+            // Standalone 2-D irfftn::inverse_into (R2C).
+            let c2r_opts = FftnOptions::default().shape(Some(shape.to_vec()));
+            let c2r = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
+                Arc::clone(&c2r_input),
+                extra.clone(),
+                &c2r_opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("irfftn plan");
+            let mut c2r_ws = c2r.allocate_workspace().expect("c2r ws");
+            let mut c2r_real =
+                PencilArray::from_elem(Arc::clone(c2r.output_pencil()), extra.clone(), 0.0)
+                    .expect("c2r real");
+            route_for_each_2d(c2r.output_pencil(), |g| {
+                for e in 0..2 {
+                    *c2r_real.get_global_mut(&[e], g).expect("owned") = real_val(e, g);
+                }
+            });
+            let mut c2r_half =
+                PencilArray::from_elem(Arc::clone(&c2r_input), extra, Complex::new(0.0, 0.0))
+                    .expect("c2r half");
+            c2r.inverse_into(&c2r_real, &mut c2r_half, &mut c2r_ws, &run, &mut *serial)
+                .expect("irfftn inverse_into");
+            route_for_each_2d(&c2r_input, |g| {
+                for e in 0..2 {
+                    let expected = exact_r2c(e, g);
+                    let got = *c2r_half.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).norm() < 1e-10,
+                        "irfftn inverse_into mismatch at ({e}, {g:?}): got {got:?}, expected {expected:?}"
+                    );
+                }
+            });
         }
 
-        // Standalone 2-D irfftn: inverse_into (R2C) then forward_into (C2R) round-trip.
-        let c2r_opts = FftnOptions::default().shape(Some(shape.to_vec()));
-        let c2r = MpiFftPlan::<Complex<f64>, f64, 2, 1>::irfftn(
-            Arc::clone(&c2r_input),
-            extra.clone(),
-            &c2r_opts,
-            DistributedLayout::default(),
-            Ok(&mut engine),
-        )
-        .expect("irfftn plan");
-        let mut c2r_ws = c2r.allocate_workspace().expect("c2r ws");
-        let mut c2r_real =
-            PencilArray::from_elem(Arc::clone(c2r.output_pencil()), extra.clone(), 0.0)
-                .expect("c2r real");
-        for_each_2d(c2r.output_pencil(), |g| {
-            *c2r_real.get_global_mut(&[], g).expect("owned") = real_val(g);
-        });
-        let mut c2r_half = PencilArray::from_elem(
-            Arc::clone(&c2r_input),
-            extra.clone(),
-            Complex::new(0.0, 0.0),
-        )
-        .expect("c2r half");
-        let mut c2r_out =
-            PencilArray::from_elem(Arc::clone(c2r.output_pencil()), extra.clone(), 0.0)
-                .expect("c2r out");
-        c2r.inverse_into(&c2r_real, &mut c2r_half, &mut c2r_ws, &run, &mut engine)
-            .expect("irfftn inverse_into");
-        for_each_2d(&c2r_input, |g| {
-            let mut sum = Complex::new(0.0, 0.0);
-            for j0 in 0..shape[0] {
-                for j1 in 0..shape[1] {
-                    let a0 = -2.0 * std::f64::consts::PI * (j0 * g[0]) as f64 / shape[0] as f64;
-                    let a1 = -2.0 * std::f64::consts::PI * (j1 * g[1]) as f64 / shape[1] as f64;
-                    let w = Complex::new((a0 + a1).cos(), (a0 + a1).sin());
-                    sum += Complex::new(real_val([j0, j1]), 0.0) * w;
+        // 2. 3-D rfftn::inverse_into (C2R) local multi-batch (`fused_copy`) and 2-thread
+        //    single-batch (`fused_copy_block`).
+        {
+            let opts = FftnOptions::default().axes(vec![0, 1]);
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+
+            // (a) Serial multi-batch 3-D local C2R.
+            let input =
+                Pencil::<3, 1>::new_default(Arc::clone(topology), [4, 6, ranks]).expect("in3");
+            let extra = ExtraShape::new([2]).expect("extra");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("3d rfftn serial plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            route_for_each_3d(plan.output_pencil(), |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    if g[0] == 1 && g[1] == 1 {
+                        *spec.get_global_mut(&[e], g).expect("owned") = c0 * s;
+                    } else if g[0] == 3 && g[1] == 2 {
+                        *spec.get_global_mut(&[e], g).expect("owned") = c1 * s;
+                    }
                 }
+            });
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), extra, 0.0).expect("dst");
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("3d rfftn serial inverse_into");
+            route_for_each_3d(&input, |g| {
+                for e in 0..2 {
+                    let s = (e + 1) as f64;
+                    let expected =
+                        2.0 * two_impulse_dft_2d(
+                            [4, 6],
+                            [g[0], g[1]],
+                            [1, 1],
+                            c0 * s,
+                            [3, 2],
+                            c1 * s,
+                            1.0,
+                        )
+                        .re / 24.0;
+                    let got = *dst.get_global(&[e], g).expect("owned");
+                    assert!(
+                        (got - expected).abs() < 1e-10,
+                        "3d rfftn serial inverse mismatch"
+                    );
+                }
+            });
+
+            // (b) 2-thread single-batch 3-D local C2R (`fused_copy_block`).
+            let input_p =
+                Pencil::<3, 1>::new_default(Arc::clone(topology), [192, 352, ranks]).expect("in3p");
+            let plan_p = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+                Arc::clone(&input_p),
+                ExtraShape::scalar(),
+                &opts,
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("3d rfftn parallel plan");
+            let mut ws_p = plan_p.allocate_workspace().expect("ws_p");
+            let mut spec_p = PencilArray::from_elem(
+                Arc::clone(plan_p.output_pencil()),
+                ExtraShape::scalar(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec_p");
+            route_for_each_3d(plan_p.output_pencil(), |g| {
+                if g[0] == 1 && g[1] == 2 {
+                    *spec_p.get_global_mut(&[], g).expect("owned") = c0;
+                } else if g[0] == 3 && g[1] == 5 {
+                    *spec_p.get_global_mut(&[], g).expect("owned") = c1;
+                }
+            });
+            let mut dst_p = PencilArray::from_elem(Arc::clone(&input_p), ExtraShape::scalar(), 0.0)
+                .expect("dst_p");
+            plan_p
+                .inverse_into(&spec_p, &mut dst_p, &mut ws_p, &run, &mut *team)
+                .expect("3d rfftn parallel inverse_into");
+            let scale_p = (192 * 352) as f64;
+            route_for_each_3d(&input_p, |g| {
+                let expected = 2.0
+                    * two_impulse_dft_2d([192, 352], [g[0], g[1]], [1, 2], c0, [3, 5], c1, 1.0).re
+                    / scale_p;
+                let got = *dst_p.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).abs() < 1e-10,
+                    "3d rfftn parallel inverse mismatch"
+                );
+            });
+        }
+
+        // 3. 2-D rfftn::inverse_into (C2R) 2-thread distributed slab split.
+        {
+            let shape = [192 * ranks, 352 * ranks];
+            let extra = ExtraShape::scalar();
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("in2p");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default(),
+                DistributedLayout::default(),
+                Ok(&mut *team),
+            )
+            .expect("2d rfftn parallel plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            let c0 = Complex::new(1.5, -0.5);
+            let c1 = Complex::new(-0.75, 1.25);
+            if let Some(slot) = spec.get_global_mut(&[], [1, 2]) {
+                *slot = c0;
             }
-            let got = *c2r_half.get_global(&[], g).expect("owned");
-            assert!(
-                (got - sum).norm() < 1e-10,
-                "irfftn inverse_into mismatch at {g:?}: got {got:?}, expected {sum:?}"
-            );
-        });
-        c2r.forward_into(&c2r_half, &mut c2r_out, &mut c2r_ws, &run, &mut engine)
-            .expect("irfftn forward_into");
-        for (a, e) in c2r_out.as_slice().iter().zip(c2r_real.as_slice()) {
-            assert!((a - e).abs() < 1e-10, "irfftn round-trip mismatch");
+            if let Some(slot) = spec.get_global_mut(&[], [3, 5]) {
+                *slot = c1;
+            }
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), extra, 0.0).expect("dst");
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *team)
+                .expect("2d rfftn parallel inverse_into");
+            let scale = (shape[0] * shape[1]) as f64;
+            route_for_each_2d(&input, |g| {
+                let expected =
+                    2.0 * two_impulse_dft_2d(shape, g, [1, 2], c0, [3, 5], c1, 1.0).re / scale;
+                let got = *dst.get_global(&[], g).expect("owned");
+                assert!(
+                    (got - expected).abs() < 1e-10,
+                    "2d rfftn parallel dist inverse mismatch"
+                );
+            });
+        }
+
+        // 4. Empty-batch `[isize::MAX + 1, 1]`, axes `[0]`, `extra = [0]` rfftn::inverse_into.
+        {
+            let big = isize::MAX as usize + 1;
+            let extra0 = ExtraShape::new([0]).expect("empty extra");
+            let empty_in = Pencil::<2, 1>::new_default(Arc::clone(topology), [big, 1])
+                .expect("empty big pencil");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&empty_in),
+                extra0.clone(),
+                &FftnOptions::default().axes(vec![0]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("empty big rfftn plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra0.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("empty spec");
+            let mut dst =
+                PencilArray::from_elem(Arc::clone(&empty_in), extra0, 0.0).expect("empty dst");
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("empty big rfftn inverse_into");
+            assert!(dst.as_slice().is_empty());
         }
     });
 }

@@ -260,7 +260,7 @@ fn installed_backend(_engine: &CpuEngine) -> Option<BackendSpec> {
 /// `execute_in_place` with one of these values, so the public method set can be
 /// reshaped in this file alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RunDirection {
+pub enum RunDirection {
     Forward,
     Inverse,
 }
@@ -370,7 +370,7 @@ impl<'a> LocalExec<'a> {
 /// stage of a standalone C2R plan, whose output endpoint is the real side of
 /// the boundary. Every stage's `output` and fold describe its complex side, so
 /// every transition between stages is complex.
-struct UnifiedCore<const N: usize, const M: usize> {
+pub struct UnifiedCore<const N: usize, const M: usize> {
     stages: Box<[UnifiedStage<N, M>]>,
     initial_transition: StageTransition<N, M>,
     transitions: Box<[StageTransition<N, M>]>,
@@ -517,7 +517,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 pub struct MpiFftPlan<Tin, Tout, const N: usize, const M: usize> {
     core: Arc<UnifiedCore<N, M>>,
     values: PhantomData<fn(Tin) -> Tout>,
-    same_type: Option<Box<same_type::StageFn<Tin, N, M>>>,
+    same_type: Option<same_type::SameTypeStage>,
 }
 
 /// Plan-private reusable execution storage (`allocate_workspace` includes
@@ -1467,7 +1467,7 @@ where
                 warm_complex_stages::<R, N, M>(exec, stages, None, norm, required).map(|_| ())
             },
         )
-        .map(|core| Self::from_core(core).with_stage(same_type::c2c::<R, N, M>))
+        .map(|core| Self::from_core(core).with_same_type(same_type::SameTypeStage::C2c))
     }
 }
 
@@ -1972,9 +1972,9 @@ failure_hook!(
 );
 
 pub(super) mod collections;
-mod r2r_stage;
+pub mod r2r_stage;
 mod real;
-mod same_type;
+pub mod same_type;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]

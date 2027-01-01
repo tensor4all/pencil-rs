@@ -195,7 +195,7 @@ pub enum FftError {
 }
 
 pub use unified::collections::CollectionError;
-mod unified;
+pub mod unified;
 
 #[cfg(test)]
 pub(crate) static MPI_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =

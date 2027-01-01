@@ -14,20 +14,18 @@ use std::sync::Arc;
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::TensorScalar;
 
-pub(super) enum StageBuffers<'a, T> {
+pub enum StageBuffers<'a, T> {
     Split(&'a [T], &'a mut [T]),
     InPlace(&'a mut [T]),
 }
 
-pub(super) type StageFn<T, const N: usize, const M: usize> = dyn Fn(
-    &UnifiedCore<N, M>,
-    usize,
-    RunDirection,
-    StageBuffers<'_, T>,
-    &mut CpuEngine,
-) -> Result<(), MpiFftError>;
+pub(crate) enum SameTypeStage {
+    C2c,
+    R2r(super::r2r_stage::R2rStages),
+}
 
-pub(super) fn c2c<R: FftReal, const N: usize, const M: usize>(
+#[inline(never)]
+pub(crate) fn c2c<R: FftReal, const N: usize, const M: usize>(
     core: &UnifiedCore<N, M>,
     index: usize,
     direction: RunDirection,
@@ -48,19 +46,27 @@ where
     })
 }
 
+#[inline(never)]
+pub(crate) fn r2r<T: TensorScalar, const N: usize, const M: usize>(
+    stages: &super::r2r_stage::R2rStages,
+    core: &UnifiedCore<N, M>,
+    index: usize,
+    direction: RunDirection,
+    buffers: StageBuffers<'_, T>,
+    engine: &mut CpuEngine,
+) -> Result<(), MpiFftError> {
+    #[cfg(test)]
+    if super::consume_stage_failure() {
+        return Err(FftError::PreparationFailed.into());
+    }
+    core.with_local(engine, |exec| {
+        stages.run(exec, index, core.stages[index].fold, direction, buffers)
+    })
+}
+
 impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T, N, M> {
-    pub(super) fn with_stage(
-        mut self,
-        stages: impl Fn(
-            &UnifiedCore<N, M>,
-            usize,
-            RunDirection,
-            StageBuffers<'_, T>,
-            &mut CpuEngine,
-        ) -> Result<(), MpiFftError>
-        + 'static,
-    ) -> Self {
-        self.same_type = Some(Box::new(stages));
+    pub(super) fn with_same_type(mut self, stages: SameTypeStage) -> Self {
+        self.same_type = Some(stages);
         self
     }
 
@@ -71,11 +77,16 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         buffers: StageBuffers<'_, T>,
         engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError> {
-        self.same_type
+        match self
+            .same_type
             .as_ref()
-            .expect("same-type plan has local stages")(
-            &self.core, index, direction, buffers, engine,
-        )
+            .expect("same-type plan has local stages")
+        {
+            SameTypeStage::C2c => T::run_c2c_stage(&self.core, index, direction, buffers, engine),
+            SameTypeStage::R2r(stages) => {
+                T::run_r2r_stage(stages, &self.core, index, direction, buffers, engine)
+            }
+        }
     }
 
     fn stage_on(
