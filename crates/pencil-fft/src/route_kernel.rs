@@ -1078,3 +1078,97 @@ pub fn stage_lengths(
     }
     Ok(required)
 }
+
+/// The 1-D Fourier operation a stage runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FftStageOp {
+    ComplexForward,
+    ComplexBackward,
+    RealToComplex,
+    ComplexToReal,
+}
+
+/// One rank-local action of a route run: a transition (`Move`) or a 1-D stage (`Stage`).
+///
+/// Transition index `0` is `initial_transition`; transition index `k` (`1 <= k < stage_count`) is
+/// `transitions[k - 1]`. `backward` selects the backward direction of that transition. Stage index
+/// `stage` (`0 <= stage < stage_count`) is `stages[stage]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunAction {
+    Move { transition: usize, backward: bool },
+    Stage { stage: usize },
+}
+
+/// Selects the 1-D Fourier operation for a route stage: `orientation` is `None` for a complex
+/// plan, `Some(Orientation::R2c)` for `rfftn`, and `Some(Orientation::C2r)` for `irfftn`;
+/// `inverse` is `true` for an inverse API call; `is_boundary` is `true` on the real-axis stage
+/// of a real plan.
+pub fn fft_stage_op(
+    orientation: Option<Orientation>,
+    inverse: bool,
+    is_boundary: bool,
+) -> FftStageOp {
+    let backward = match orientation {
+        Some(Orientation::C2r) => !inverse,
+        _ => inverse,
+    };
+    match (orientation, is_boundary, backward) {
+        (Some(_), true, false) => FftStageOp::RealToComplex,
+        (Some(_), true, true) => FftStageOp::ComplexToReal,
+        (_, _, false) => FftStageOp::ComplexForward,
+        (_, _, true) => FftStageOp::ComplexBackward,
+    }
+}
+
+/// The route stage index of the real boundary: `0` for `R2c` and `stage_count - 1` for `C2r`.
+pub fn boundary_stage(
+    orientation: Orientation,
+    stage_count: usize,
+) -> Result<usize, RouteKernelError> {
+    if stage_count == 0 {
+        return Err(RouteKernelError::PreparationFailed);
+    }
+    match orientation {
+        Orientation::R2c => Ok(0),
+        Orientation::C2r => Ok(stage_count - 1),
+    }
+}
+
+/// The `step`-th rank-local action (`0 <= step < 2 * stage_count`) of a route run over
+/// `stage_count` stages:
+/// - Forward (`!inverse`): `Move(0, false), Stage(0), ..., Move(n - 1, false), Stage(n - 1)`
+/// - Inverse (`inverse`): `Stage(n - 1), Move(n - 1, true), ..., Stage(0), Move(0, true)`
+pub fn run_action(
+    stage_count: usize,
+    inverse: bool,
+    step: usize,
+) -> Result<RunAction, RouteKernelError> {
+    if stage_count == 0 {
+        return Err(RouteKernelError::PreparationFailed);
+    }
+    let pair = step / 2;
+    if pair >= stage_count {
+        return Err(RouteKernelError::LengthMismatch);
+    }
+    let odd = step % 2 == 1;
+    if !inverse {
+        if !odd {
+            Ok(RunAction::Move {
+                transition: pair,
+                backward: false,
+            })
+        } else {
+            Ok(RunAction::Stage { stage: pair })
+        }
+    } else {
+        let stage = stage_count - 1 - pair;
+        if !odd {
+            Ok(RunAction::Stage { stage })
+        } else {
+            Ok(RunAction::Move {
+                transition: stage,
+                backward: true,
+            })
+        }
+    }
+}

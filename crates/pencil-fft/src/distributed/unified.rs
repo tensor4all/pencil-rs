@@ -27,8 +27,8 @@ use super::{
     initialized_vec, pencil_column, registered_pencils, zero_complex,
 };
 use crate::route_kernel::{
-    self, AxisTransform, BackendSpec, DescriptorOptions, EngineKernelError, Orientation,
-    RequestedBoundary, RouteKernelError, RunOptionsKernelError,
+    self, AxisTransform, BackendSpec, DescriptorOptions, EngineKernelError, FftStageOp,
+    Orientation, RequestedBoundary, RouteKernelError, RunAction, RunOptionsKernelError,
 };
 use crate::{Complex, FftReal};
 
@@ -800,12 +800,15 @@ where
     let view = TypedTensorViewMut::from_slice(stage.fold.dims, stage.fold.strides()?, 0, data)
         .map_err(map_backend)?;
     let write = TypedTensorWrite::from_view(view).into_tensor_write();
-    match direction {
-        RunDirection::Forward => {
+    match route_kernel::fft_stage_op(None, direction == RunDirection::Inverse, false) {
+        FftStageOp::ComplexForward => {
             FftExecutor::fft_in_place(exec.executor, write, &options, exec.engine)
         }
-        RunDirection::Inverse => {
+        FftStageOp::ComplexBackward => {
             FftExecutor::ifft_in_place(exec.executor, write, &options, exec.engine)
+        }
+        FftStageOp::RealToComplex | FftStageOp::ComplexToReal => {
+            unreachable!("c2c stage never selects a real boundary operation")
         }
     }
     .map_err(map_backend)
@@ -928,10 +931,23 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             &mut CpuEngine,
         ) -> Result<(), MpiFftError>,
     ) -> Result<(), MpiFftError> {
-        let last = self.stages.len() - 1;
-        for (index, step) in self.transitions.iter().enumerate() {
-            let next = index + 1;
-            let step = &step.forward;
+        let stage_count = self.stages.len();
+        let last = stage_count - 1;
+        for pair in 1..stage_count {
+            let RunAction::Move {
+                transition,
+                backward: false,
+            } = map_fold_err(route_kernel::run_action(stage_count, false, 2 * pair))?
+            else {
+                return Err(FftError::PreparationFailed.into());
+            };
+            let RunAction::Stage { stage: next } =
+                map_fold_err(route_kernel::run_action(stage_count, false, 2 * pair + 1))?
+            else {
+                return Err(FftError::PreparationFailed.into());
+            };
+            let index = transition - 1;
+            let step = &self.transitions[index].forward;
             if next == last && !(outcome.overlap && matches!(step, Transition::PointToPoint(_))) {
                 run_transition_into(
                     outcome,
@@ -942,9 +958,9 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     Some(index),
                     engine,
                 )?;
-                outcome.stage(last, || {
+                outcome.stage(next, || {
                     run_stage(
-                        last,
+                        next,
                         same_type::StageBuffers::InPlace(dst.as_mut_slice()),
                         engine,
                     )
@@ -987,19 +1003,38 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         mut first_stage: impl FnMut(&mut [T], &mut CpuEngine) -> Result<(), MpiFftError>,
         mut rest_stage: impl FnMut(usize, &mut [T], &mut CpuEngine) -> Result<(), MpiFftError>,
     ) -> Result<(), MpiFftError> {
-        let last = self.stages.len() - 1;
+        let stage_count = self.stages.len();
+        let last = stage_count - 1;
         let has_init = !matches!(self.initial_transition.backward, Transition::Identity);
+        let RunAction::Stage { stage: first } =
+            map_fold_err(route_kernel::run_action(stage_count, true, 0))?
+        else {
+            return Err(FftError::PreparationFailed.into());
+        };
         if last == 0 && !has_init {
-            outcome.stage(0, || first_stage(dst.as_mut_slice(), engine));
+            outcome.stage(first, || first_stage(dst.as_mut_slice(), engine));
             return Ok(());
         }
-        outcome.stage(last, || {
-            write_stage_and_commit_layout(intermediate, &self.stages[last].output, |target| {
+        outcome.stage(first, || {
+            write_stage_and_commit_layout(intermediate, &self.stages[first].output, |target| {
                 first_stage(target, engine)
             })
         });
         let mut wrote_dst = false;
-        for index in (0..self.transitions.len()).rev() {
+        for pair in 0..last {
+            let RunAction::Move {
+                transition,
+                backward: true,
+            } = map_fold_err(route_kernel::run_action(stage_count, true, 2 * pair + 1))?
+            else {
+                return Err(FftError::PreparationFailed.into());
+            };
+            let RunAction::Stage { stage: next } =
+                map_fold_err(route_kernel::run_action(stage_count, true, 2 * pair + 2))?
+            else {
+                return Err(FftError::PreparationFailed.into());
+            };
+            let index = transition - 1;
             let step = &self.transitions[index].backward;
             if index == 0
                 && !has_init
@@ -1014,7 +1049,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     Some(index),
                     engine,
                 )?;
-                outcome.stage(0, || rest_stage(0, dst.as_mut_slice(), engine));
+                outcome.stage(next, || rest_stage(next, dst.as_mut_slice(), engine));
                 wrote_dst = true;
             } else {
                 run_transition_and_stage(
@@ -1023,12 +1058,23 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     intermediate,
                     transpose,
                     Some(index),
-                    index,
+                    next,
                     engine,
-                    |d, engine| rest_stage(index, d, engine),
+                    |d, engine| rest_stage(next, d, engine),
                 )?;
             }
         }
+        let RunAction::Move {
+            transition: 0,
+            backward: true,
+        } = map_fold_err(route_kernel::run_action(
+            stage_count,
+            true,
+            2 * stage_count - 1,
+        ))?
+        else {
+            return Err(FftError::PreparationFailed.into());
+        };
         if has_init {
             run_transition_into(
                 outcome,
