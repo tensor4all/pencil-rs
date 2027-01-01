@@ -876,4 +876,32 @@ def norm_edge
               then ok NormEdgeOutcome.Zero
               else ok NormEdgeOutcome.Scaled
 
+/-- [array_control_kernel::DimensionCountOutcome]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 397:0-402:1
+    Visibility: public -/
+@[discriminant isize]
+inductive DimensionCountOutcome where
+| Ok : DimensionCountOutcome
+| InconsistentDimensions : DimensionCountOutcome
+| ZeroDimensions : DimensionCountOutcome
+| CountOverflow : DimensionCountOutcome
+
+/-- [array_control_kernel::validate_dimension_count]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 407:0-421:1
+    Visibility: public -/
+def validate_dimension_count
+  (dimensions : Std.Usize) (minimum : Std.U64) (maximum : Std.U64) :
+  Result DimensionCountOutcome
+  := do
+  if minimum != maximum
+  then ok DimensionCountOutcome.InconsistentDimensions
+  else
+    if dimensions = 0#usize
+    then ok DimensionCountOutcome.ZeroDimensions
+    else
+      let i ← lift (IScalar.hcast .Usize core.num.I32.MAX)
+      if dimensions > i
+      then ok DimensionCountOutcome.CountOverflow
+      else ok DimensionCountOutcome.Ok
+
 end PencilSpec.Impl.ArrayControlKernel

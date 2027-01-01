@@ -12,7 +12,7 @@ use crate::{
 };
 
 #[cfg(test)]
-type WireCall = (&'static str, &'static str, usize, mpi::ffi::MPI_Comm);
+pub(crate) type WireCall = (&'static str, &'static str, usize, mpi::ffi::MPI_Comm);
 
 #[cfg(test)]
 thread_local! {
@@ -20,10 +20,15 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Issues every `Allreduce` of this module; test builds record its operator, element type, count
-/// and communicator at the call itself.
+#[cfg(test)]
+pub(crate) fn take_wire_trace() -> Vec<WireCall> {
+    WIRE_TRACE.with(|trace| trace.take())
+}
+
+/// Issues every `Allreduce` routed through preflight; test builds record its operator, element
+/// type, count and communicator at the call itself.
 #[inline]
-fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
+pub(crate) fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
     comm: &C,
     send: &[T],
     receive: &mut [T],
@@ -36,6 +41,8 @@ fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
             "MAX"
         } else if op.as_raw() == SystemOperation::min().as_raw() {
             "MIN"
+        } else if op.as_raw() == SystemOperation::sum().as_raw() {
+            "SUM"
         } else {
             "other"
         };
@@ -43,6 +50,28 @@ fn all_reduce<C: CommunicatorCollectives, T: Equivalence>(
         WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
     }
     comm.all_reduce_into(send, receive, op);
+}
+
+/// Issues an `Allgather` routed through preflight; test builds record the element type, total
+/// receive-buffer length (`k * per_sender_count`, not MPI's per-sender receive count), and
+/// communicator at the call itself.
+#[inline]
+pub(crate) fn all_gather<C: CommunicatorCollectives, T: Equivalence>(
+    comm: &C,
+    send: &T,
+    receive: &mut [T],
+) {
+    #[cfg(test)]
+    {
+        let call = (
+            "ALLGATHER",
+            std::any::type_name::<T>(),
+            receive.len(),
+            comm.as_raw(),
+        );
+        WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
+    }
+    comm.all_gather_into(send, receive);
 }
 
 /// Words in the fixed header agreed before any variable-length metadata.
@@ -284,7 +313,7 @@ mod tests {
     const HEADER: (&str, &str, usize) = ("MAX", "u64", 2 * HEADER_WORDS);
 
     fn take_trace() -> Vec<WireCall> {
-        WIRE_TRACE.with(|trace| trace.take())
+        take_wire_trace()
     }
 
     fn on(call: (&'static str, &'static str, usize), comm: mpi::ffi::MPI_Comm) -> WireCall {
@@ -321,12 +350,27 @@ mod tests {
             source_text.matches(concat!("all_reduce", "_into(")).count(),
             1
         );
+        assert_eq!(
+            source_text.matches(concat!("all_gather", "_into(")).count(),
+            1
+        );
+        assert_eq!(
+            include_str!("topology.rs")
+                .matches(concat!("all_reduce", "_into("))
+                .count(),
+            0
+        );
 
         let universe = mpi::initialize().unwrap();
         let world = universe.world();
         let size = usize::try_from(world.size()).unwrap();
         let rank0 = world.rank() == 0;
-        let world_gate = on(GATE, world.as_raw());
+        let world_raw = world.as_raw();
+        let world_gate = on(GATE, world_raw);
+        let world_dim_min = ("MIN", "u64", 1, world_raw);
+        let world_dim_max = ("MAX", "u64", 1, world_raw);
+        let world_grid_min = ("MIN", "i32", 2, world_raw);
+        let world_grid_max = ("MAX", "i32", 2, world_raw);
 
         take_trace();
         let topology = MpiTopology::<2>::new(&world, [1, size]).unwrap();
@@ -334,7 +378,19 @@ mod tests {
         let (header, gate) = (on(HEADER, cart), on(GATE, cart));
         assert_eq!(
             take_trace(),
-            [world_gate, world_gate, gate, gate, gate, gate, gate]
+            [
+                world_dim_min,
+                world_dim_max,
+                world_gate,
+                world_grid_min,
+                world_grid_max,
+                world_gate,
+                gate,
+                gate,
+                gate,
+                gate,
+                gate,
+            ]
         );
         let comm = topology.communicator();
         assert_eq!(agree_preflight(comm, Ok::<u8, u8>(5), 9), Ok(5));
@@ -350,7 +406,7 @@ mod tests {
             TopologyError::CollectivePreconditionFailed
         };
         assert_eq!(rejected, Err(error));
-        assert_eq!(take_trace(), [world_gate]);
+        assert_eq!(take_trace(), [world_dim_min, world_dim_max, world_gate]);
 
         let pencil = || Pencil::<3, 2>::new(Arc::clone(&topology), [4, 5, 6], [1, 2]).unwrap();
         let (source, destination) = (pencil(), pencil());

@@ -30,8 +30,8 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   allreduceMax : (Fin k → List ℤ) → Fin k → List ℤ
   /-- `MPI_Allreduce` with `MPI_MIN`: the words rank `r` receives. -/
   allreduceMin : (Fin k → List ℤ) → Fin k → List ℤ
-  /-- `MPI_Allgather`: the elements rank `r` receives. -/
-  allgather : (Fin k → List ℤ) → Fin k → List ℤ
+  /-- `MPI_Allgather`: the elements rank `r` receives when each rank sends a buffer of `α`. -/
+  allgather : ∀ {α : Type}, (Fin k → List α) → Fin k → List α
   /-- Every rank receives `n` lanes, lane `i` being the maximum over the ranks of lane `i`. -/
   allreduceMax_lanes : ∀ (n : ℕ) (send : Fin k → List ℤ), (∀ s, (send s).length = n) →
     ∀ r, allreduceMax send r =
@@ -41,8 +41,21 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
     ∀ r, allreduceMin send r =
       List.ofFn fun i : Fin n => univ.inf' univ_nonempty fun s => (send s).getD i 0
   /-- When every rank sends `n` elements, every rank receives all ranks' buffers in rank order. -/
-  allgather_concat : ∀ (n : ℕ) (send : Fin k → List ℤ), (∀ s, (send s).length = n) →
+  allgather_concat : ∀ {α : Type} (n : ℕ) (send : Fin k → List α), (∀ s, (send s).length = n) →
     ∀ r, allgather send r = (List.ofFn send).flatten
+
+/-- Single-element specialization of `allgather_concat`: when each rank sends one value, every
+rank receives `List.ofFn send` in rank order. -/
+lemma allgather_single {k : ℕ} [NeZero k] (sem : PencilSpec.Algorithm.MpiSemantics k)
+    {α : Type} (send : Fin k → α) (r : Fin k) :
+    sem.allgather (fun s => [send s]) r = List.ofFn send := by
+  rw [sem.allgather_concat 1 (fun s => [send s]) (fun _ => rfl) r]
+  have hmap : (List.ofFn fun s => [send s]) = (List.ofFn send).map (fun x => [x]) := by
+    simp [List.map_ofFn, Function.comp_def]
+  rw [hmap]
+  induction List.ofFn send with
+  | nil => rfl
+  | cons x xs ih => simp [ih]
 
 /-- The hypotheses are consistent: the lane-wise reductions and concatenation satisfy them. -/
 example (k : ℕ) [NeZero k] : PencilSpec.Algorithm.MpiSemantics k where
