@@ -2619,3 +2619,10 @@ pub fn batch_block_bounds(
         dst_end,
     })
 }
+
+/// Whether a rank's local preflight passed while its request-vector reservation failed, so the
+/// local reservation stage turns `Ok(_)` into `Err(local_reservation_error)`.
+#[inline(always)]
+pub fn local_reservation_failed(preflight_ok: bool, reserved: bool) -> bool {
+    preflight_ok && !reserved
+}
