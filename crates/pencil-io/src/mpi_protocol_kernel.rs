@@ -2328,7 +2328,7 @@ pub struct CatalogEntryHeader {
 }
 
 /// Reads one little-endian `u64` word at `at` and returns `(word, at + 8)`.
-#[inline]
+#[inline(always)]
 pub fn catalog_get_u64(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     if bytes.len() < 8 || at > bytes.len() - 8 {
         return None;
@@ -2605,8 +2605,9 @@ pub enum ScanInspectOutcome {
     },
 }
 
-/// Host callbacks for `named_scan_root`: independent reads, duplicate-name tracking, record
-/// validation (`named_mpi::check_record`), and index storage.
+/// Host callbacks for `named_scan_root`: independent reads, duplicate-name tracking, host-owned
+/// dimension storage (`prepare_dims` + `push_dim`), record validation (`named_mpi::check_record`),
+/// and index storage.
 pub trait NamedScanHost {
     fn read_container_header(&mut self, buf: &mut [u8; 32]) -> bool;
     fn read_record_header(&mut self, offset: usize, buf: &mut [u8; 72]) -> bool;
@@ -2616,6 +2617,7 @@ pub trait NamedScanHost {
     fn record_body(&self) -> &[u8];
     fn seen_name(&self, name_len: usize) -> bool;
     fn prepare_dims(&mut self, rank: usize) -> bool;
+    fn push_dim(&mut self, value: usize);
     #[allow(clippy::too_many_arguments)]
     fn check_record(
         &self,
@@ -2624,8 +2626,8 @@ pub trait NamedScanHost {
         width: usize,
         metadata_len: usize,
         payload: usize,
-        global: &[usize],
-        extra: &[usize],
+        spatial: usize,
+        extra_rank: usize,
     ) -> Option<NamedRecordScalar>;
     fn read_commit_marker(&mut self, offset: usize, buf: &mut [u8; 8]) -> bool;
     fn push_record(
@@ -2633,8 +2635,8 @@ pub trait NamedScanHost {
         name_len: usize,
         typ: u64,
         width: usize,
-        global: &[usize],
-        extra: &[usize],
+        spatial: usize,
+        extra_rank: usize,
         payload_offset: usize,
     ) -> bool;
 }
@@ -2673,15 +2675,41 @@ fn parse_named_record_ranks(body: &[u8], nl: usize, ml: usize) -> Option<(usize,
     Some((nr, er, rank))
 }
 
+#[inline(always)]
+fn read_named_record_dims<H: NamedScanHost>(host: &mut H, nl: usize, rank: usize) -> bool {
+    let mut dim_idx = 0;
+    let mut dim_off = 16;
+    let mut ok = true;
+    while ok && dim_idx < rank {
+        let body = host.record_body();
+        if nl > body.len() {
+            ok = false;
+        } else {
+            match catalog_get_u64(&body[nl..], dim_off) {
+                Some((word, next)) => {
+                    if word <= usize::MAX as u64 {
+                        host.push_dim(word as usize);
+                        dim_off = next;
+                        dim_idx += 1;
+                    } else {
+                        ok = false;
+                    }
+                }
+                None => ok = false,
+            }
+        }
+    }
+    ok
+}
+
 /// Inspects one candidate record at offset `p` in a container of `size` bytes.
-#[inline]
+#[inline(always)]
 #[allow(clippy::collapsible_match)]
 pub fn named_scan_inspect<H: NamedScanHost>(
     host: &mut H,
     size: usize,
     p: usize,
     commit_marker: u64,
-    dims: &mut [usize],
 ) -> ScanInspectOutcome {
     if p > size || size - p < NAMED_RECORD_HEADER_BYTES as usize {
         return ScanInspectOutcome::Stop;
@@ -2713,13 +2741,10 @@ pub fn named_scan_inspect<H: NamedScanHost>(
         Some(ranks) => ranks,
         None => return ScanInspectOutcome::Stop,
     };
-    if rank > dims.len() {
-        return ScanInspectOutcome::Stop;
-    }
     if !host.prepare_dims(rank) {
         return ScanInspectOutcome::Fail(STATUS_DIMENSIONS_ALLOCATION);
     }
-    if catalog_read_usizes(&host.record_body()[nl..], 16, &mut dims[..rank]).is_none() {
+    if !read_named_record_dims(host, nl, rank) {
         return ScanInspectOutcome::Stop;
     }
     let typ = match catalog_get_u64(&rh, 48) {
@@ -2736,8 +2761,7 @@ pub fn named_scan_inspect<H: NamedScanHost>(
         }
         None => return ScanInspectOutcome::Stop,
     };
-    let scalar = match host.check_record(nl, typ, width, ml, payload, &dims[..nr], &dims[nr..rank])
-    {
+    let scalar = match host.check_record(nl, typ, width, ml, payload, nr, er) {
         Some(scalar) => scalar,
         None => return ScanInspectOutcome::Stop,
     };
@@ -2767,15 +2791,14 @@ pub fn named_scan_inspect<H: NamedScanHost>(
 
 /// Runs one step of `scan_root`: inspects `p`, and on `Advance` pushes the record to `host` and
 /// returns `Ok(Some(next_offset))`.
-#[inline]
+#[inline(always)]
 pub fn named_scan_step<H: NamedScanHost>(
     host: &mut H,
     size: usize,
     p: usize,
     commit_marker: u64,
-    dims: &mut [usize],
 ) -> Result<Option<usize>, u64> {
-    match named_scan_inspect(host, size, p, commit_marker, dims) {
+    match named_scan_inspect(host, size, p, commit_marker) {
         ScanInspectOutcome::Stop => Ok(None),
         ScanInspectOutcome::Fail(status) => Err(status),
         ScanInspectOutcome::Advance {
@@ -2787,14 +2810,7 @@ pub fn named_scan_step<H: NamedScanHost>(
             payload_offset,
             next_offset,
         } => {
-            if !host.push_record(
-                name_len,
-                typ,
-                width,
-                &dims[..spatial],
-                &dims[spatial..spatial + extra_rank],
-                payload_offset,
-            ) {
+            if !host.push_record(name_len, typ, width, spatial, extra_rank, payload_offset) {
                 return Err(STATUS_INDEX_ALLOCATION);
             }
             Ok(Some(next_offset))
@@ -2803,6 +2819,7 @@ pub fn named_scan_step<H: NamedScanHost>(
 }
 
 /// Scans committed records from `start_p` up to `max_records`, returning the committed tail offset.
+#[inline(always)]
 pub fn named_scan_loop<H: NamedScanHost>(
     host: &mut H,
     size: usize,
@@ -2812,12 +2829,11 @@ pub fn named_scan_loop<H: NamedScanHost>(
 ) -> Result<usize, u64> {
     let mut p = start_p;
     let mut remaining = max_records;
-    let mut dims = [0usize; MAX_PROTOCOL_RANK];
     while p < size {
         if remaining == 0 {
             return Err(STATUS_RECORD_LIMIT);
         }
-        match named_scan_step(host, size, p, commit_marker, &mut dims) {
+        match named_scan_step(host, size, p, commit_marker) {
             Ok(Some(next)) => {
                 p = next;
                 remaining -= 1;
@@ -2830,6 +2846,7 @@ pub fn named_scan_loop<H: NamedScanHost>(
 }
 
 /// Validates the container header and runs `named_scan_loop` from `NAMED_CONTAINER_BYTES` (32).
+#[inline(always)]
 pub fn named_scan_root<H: NamedScanHost>(
     host: &mut H,
     size: usize,

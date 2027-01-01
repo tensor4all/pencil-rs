@@ -120,40 +120,6 @@ private theorem rangeFrom_index_ok {α : Type} (s : Slice α) (i : Std.Usize) (h
   rw [ite_eq_left (by scalar_tac)]
   exact ⟨_, rfl, by simp [Slice.length], by simp⟩
 
-private theorem rangeTo_index_ok {α : Type} (s : Slice α) (e : Std.Usize) (h : e.val ≤ s.length) :
-    ∃ sub, core.slice.index.Slice.index
-      (core.slice.index.SliceIndexRangeToUsizeSlice α) s { «end» := e } = ok sub ∧
-      sub.length = e.val ∧ sub.val = s.val.take e.val := by
-  simp only [core.slice.index.Slice.index, core.slice.index.SliceIndexRangeToUsizeSlice.index]
-  rw [ite_eq_left (by scalar_tac)]
-  exact ⟨_, rfl, by simp [Slice.length, Slice.from_val, List.slice]; omega,
-    by simp [Slice.from_val, List.slice]⟩
-
-private theorem range_index_ok {α : Type} (s : Slice α) (a b : Std.Usize)
-    (hab : a.val ≤ b.val) (hb : b.val ≤ s.length) :
-    ∃ sub, core.slice.index.Slice.index
-      (core.slice.index.SliceIndexRangeUsizeSlice α) s { start := a, «end» := b } = ok sub ∧
-      sub.length = b.val - a.val ∧ sub.val = (s.val.drop a.val).take (b.val - a.val) := by
-  simp only [core.slice.index.Slice.index, core.slice.index.SliceIndexRangeUsizeSlice.index]
-  rw [ite_eq_left (by scalar_tac)]
-  refine ⟨_, rfl, ?_, by simp [Slice.from_val, List.slice]⟩
-  simp only [Slice.length, Slice.from_val, List.slice, List.length_take, List.length_drop] at hb ⊢
-  omega
-
-private theorem rangeTo_index_mut_ok' {α : Type} (s : Slice α) (e : Std.Usize) (h : e.val ≤ s.length) :
-    ∃ sub back, core.slice.index.Slice.index_mut
-      (core.slice.index.SliceIndexRangeToUsizeSlice α) s { «end» := e } = ok (sub, back) ∧
-      sub.length = e.val ∧ sub.val = s.val.take e.val ∧
-      ∀ d : Slice α, d.length = e.val →
-        (back d).length = s.length ∧ (back d).val.take e.val = d.val := by
-  simp only [core.slice.index.Slice.index_mut, core.slice.index.SliceIndexRangeToUsizeSlice.index_mut]
-  rw [ite_eq_left (by scalar_tac)]
-  refine ⟨_, _, rfl, by simp [Slice.length, Slice.from_val, List.slice]; omega,
-    by simp [Slice.from_val, List.slice], fun d hd => ?_⟩
-  have hdl : d.val.length = e.val := hd
-  refine ⟨by simp [Slice.length, Slice.from_val, List.setSlice!, hdl], ?_⟩
-  simpa [Slice.from_val] using take_setSlice s.val d.val 0 e.val hdl (by simp only [Slice.length] at h; omega)
-
 private theorem catalog_get_u64_spec' (s : Slice Std.U8) (o : Std.Usize) :
     ∃ r, catalog_get_u64 s o = ok r ∧
       match r with
@@ -317,19 +283,22 @@ private theorem parse_named_record_ranks_spec (buf : Slice Std.U8) (nl ml : Std.
 /-! ## Host model (`RootScanHost`) and 32-bit dimension-conversion stop -/
 
 /-- Callback glue for `RootScanHost`: connects `NamedScanHost` callbacks to a `NamedScan.Container`
-`c`, tracking only the accepted record list, currently buffered body slice, and staged allocation
-outcomes (`bodyAllocOk`, `dimsAllocOk`, `indexAllocOk`). Read callbacks are stateless with respect
-to file position (matching `RootScanHost`, which returns `self` unchanged on header/marker reads),
-and slice-indexing callbacks (`seen_name`, `check_record`, `push_record`) are specified only for
-in-bounds `name_len ≤ (bodySlice h).length` (never requiring total callbacks on unreachable inputs
-where Rust's `&self.body[..name_len]` would panic). -/
+`c`, tracking the accepted record list, currently buffered body slice, host-owned dimensions buffer
+(`dimsSlice`, `dimsCap`), and staged allocation outcomes (`bodyAllocOk`, `dimsAllocOk`,
+`indexAllocOk`). Read callbacks are stateless with respect to file position (matching
+`RootScanHost`, which returns `self` unchanged on header/marker reads); slice-indexing callbacks
+(`seen_name`, `check_record`, `push_record`) are specified only for in-bounds `name_len` and
+prepared dimensions (`nr + er ≤ dimsSlice.length ≤ dimsCap`); and `indexAllocOk` is parameterized
+by the actual `name_len` and `extra_rank` reserved by `RootScanHost::push_record`. -/
 structure ScanHostModel {H : Type} (inst : NamedScanHost H) (c : NamedScan.Container)
     (commit_marker : Std.U64) where
   accepted : H → List NamedScan.Record
   bodySlice : H → Slice Std.U8
+  dimsSlice : H → List ℕ
+  dimsCap : H → ℕ
   bodyAllocOk : H → Std.Usize → Bool
   dimsAllocOk : H → Std.Usize → Bool
-  indexAllocOk : H → Bool
+  indexAllocOk : H → Std.Usize → Std.Usize → Bool
   record_body_eq : ∀ h, inst.record_body h = ok (bodySlice h)
   read_container_header_ok : ∀ h buf,
     32 ≤ c.size →
@@ -384,15 +353,21 @@ structure ScanHostModel {H : Type} (inst : NamedScanHost H) (c : NamedScan.Conta
       ok (decide (((toBytes (bodySlice h)).take nl.val) ∈ (accepted h).map (·.fields.name)))
   prepare_dims_ok : ∀ h (rank : Std.Usize),
     ∃ h', inst.prepare_dims h rank = ok (dimsAllocOk h rank, h') ∧
-      accepted h' = accepted h ∧ bodySlice h' = bodySlice h
-  check_record_ok : ∀ h (nl : Std.Usize) (typ : Std.U64) (width ml pl : Std.Usize)
-      (global extra : Slice Std.Usize),
+      accepted h' = accepted h ∧ bodySlice h' = bodySlice h ∧
+      (dimsAllocOk h rank = true → dimsSlice h' = [] ∧ rank.val ≤ dimsCap h')
+  push_dim_ok : ∀ h (value : Std.Usize),
+    (dimsSlice h).length < dimsCap h →
+    ∃ h', inst.push_dim h value = ok h' ∧
+      accepted h' = accepted h ∧ bodySlice h' = bodySlice h ∧
+      dimsCap h' = dimsCap h ∧ dimsSlice h' = dimsSlice h ++ [value.val]
+  check_record_ok : ∀ h (nl : Std.Usize) (typ : Std.U64) (width ml pl nr er : Std.Usize),
     nl.val ≤ (bodySlice h).length →
-    ∃ r, inst.check_record h nl typ width ml pl global extra = ok r ∧
+    nr.val + er.val ≤ (dimsSlice h).length →
+    ∃ r, inst.check_record h nl typ width ml pl nr er = ok r ∧
       (r.map fun s => s == .Supported) =
         (NamedScan.checkRecord
           ⟨(toBytes (bodySlice h)).take nl.val, typ.val, width.val,
-            global.val.map (·.val), extra.val.map (·.val)⟩
+            (dimsSlice h).take nr.val, ((dimsSlice h).drop nr.val).take er.val⟩
           ml.val (some pl.val)).map Prod.snd
   read_commit_marker_ok : ∀ h (p : ℕ) (off : Std.Usize) buf,
     let a := c.atOffset p
@@ -400,16 +375,21 @@ structure ScanHostModel {H : Type} (inst : NamedScanHost H) (c : NamedScan.Conta
     off.val + 8 = p + a.total →
     ∃ h' m, inst.read_commit_marker h off buf = ok (a.markerRead, h', m) ∧
       accepted h' = accepted h ∧ bodySlice h' = bodySlice h ∧
+      dimsSlice h' = dimsSlice h ∧ dimsCap h' = dimsCap h ∧
       (a.markerRead = true → decide (core.num.U64.from_le_bytes m = commit_marker) = a.committed)
-  push_record_ok : ∀ h (nl : Std.Usize) (typ : Std.U64) (width : Std.Usize)
-      (global extra : Slice Std.Usize) (payload_offset : Std.Usize),
+  push_record_ok : ∀ h (nl : Std.Usize) (typ : Std.U64) (width nr er payload_offset : Std.Usize),
     nl.val ≤ (bodySlice h).length →
-    ∃ h', inst.push_record h nl typ width global extra payload_offset =
-        ok (indexAllocOk h, h') ∧
-      (indexAllocOk h = true →
+    nr.val + er.val ≤ (dimsSlice h).length →
+    (dimsSlice h).length ≤ dimsCap h →
+    ∃ h', inst.push_record h nl typ width nr er payload_offset =
+        ok (indexAllocOk h nl er, h') ∧
+      (indexAllocOk h nl er = false →
+        accepted h' = accepted h ∧ bodySlice h' = bodySlice h ∧ dimsSlice h' = dimsSlice h) ∧
+      (indexAllocOk h nl er = true →
         accepted h' = accepted h ++
           [⟨⟨(toBytes (bodySlice h)).take nl.val, typ.val, width.val,
-              global.val.map (·.val), extra.val.map (·.val)⟩, payload_offset.val⟩])
+              (dimsSlice h).take nr.val, ((dimsSlice h).drop nr.val).take er.val⟩,
+            payload_offset.val⟩])
 
 /-- Whether every dimension in candidate `a` fits `usize` (automatic on 64-bit targets, where
 every stored `u64` word satisfies `d ≤ wordMax = Usize.max`). -/
@@ -584,25 +564,196 @@ def NoAllocFailure {H : Type} {inst : NamedScanHost H} {c : NamedScan.Container}
     {cm : Std.U64} (model : ScanHostModel inst c cm) : Prop :=
   (∀ h len, model.bodyAllocOk h len = true) ∧
   (∀ h rank, model.dimsAllocOk h rank = true) ∧
-  (∀ h, model.indexAllocOk h = true)
+  (∀ h nl er, model.indexAllocOk h nl er = true)
+
+private theorem get_eight_rest {bs : Bytes} {w : ℕ} {rest : Bytes}
+    (h : NamedScan.get 8 bs = some (w, rest)) : rest = bs.drop 8 := by
+  rcases bs with _|⟨b0,_|⟨b1,_|⟨b2,_|⟨b3,_|⟨b4,_|⟨b5,_|⟨b6,_|⟨b7,tl⟩⟩⟩⟩⟩⟩⟩⟩
+  all_goals simp [NamedScan.get] at h
+  exact h.2.symm
+
+private theorem readWords_drop_step {k : ℕ} {bs : Bytes} {ws : List ℕ} {rem : Bytes}
+    (h : NamedScan.readWords k bs = some (ws, rem)) :
+    ∃ (hlen : ws.length = k),
+      ∀ i (hi : i < k),
+        NamedScan.get 8 (bs.drop (8 * i)) = some (ws[i]'(by omega), bs.drop (8 * (i + 1))) := by
+  induction k generalizing bs ws with
+  | zero =>
+    simp [NamedScan.readWords] at h
+    rcases h with ⟨rfl, _⟩
+    exact ⟨rfl, fun i hi => by omega⟩
+  | succ k ih =>
+    unfold NamedScan.readWords at h
+    cases hg : NamedScan.get 8 bs with
+    | none => simp [hg] at h
+    | some p =>
+      obtain ⟨w, rest⟩ := p
+      simp only [hg, Bind.bind, Option.bind] at h
+      cases hr : NamedScan.readWords k rest with
+      | none => simp [hr] at h
+      | some q =>
+        obtain ⟨tl, rem'⟩ := q
+        simp only [hr, Pure.pure, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl⟩
+        have hrest : rest = bs.drop 8 := get_eight_rest hg
+        obtain ⟨hlen, hstep⟩ := ih hr
+        refine ⟨by simp [hlen], fun i hi => ?_⟩
+        cases i with
+        | zero =>
+          simpa [hrest] using hg
+        | succ j =>
+          have h1 := hstep j (by omega)
+          rw [hrest, List.drop_drop, List.drop_drop] at h1
+          have ha : 8 + 8 * j = 8 * (j + 1) := by omega
+          have hb : 8 + 8 * (j + 1) = 8 * (j + 1 + 1) := by omega
+          rw [ha, hb] at h1
+          simpa using h1
+
+private theorem read_named_record_dims_spec {H : Type} (inst : NamedScanHost H)
+    {c : NamedScan.Container} {commit_marker : Std.U64}
+    (model : ScanHostModel inst c commit_marker)
+    (h : H) (nl rank : Std.Usize) (ws : List ℕ)
+    (hnl : nl.val ≤ (model.bodySlice h).length)
+    (hdims_empty : model.dimsSlice h = [])
+    (hcap : rank.val ≤ model.dimsCap h)
+    (hwords : NamedScan.readWords rank.val ((toBytes (model.bodySlice h)).drop (nl.val + 16)) =
+      some (ws, [])) :
+    ∃ ok_res h',
+      read_named_record_dims inst h nl rank = ok (ok_res, h') ∧
+      model.accepted h' = model.accepted h ∧
+      model.bodySlice h' = model.bodySlice h ∧
+      model.dimsCap h' = model.dimsCap h ∧
+      (ok_res = true ↔ ∀ w ∈ ws, w ≤ Usize.max) ∧
+      (ok_res = true → model.dimsSlice h' = ws) := by
+  have hU := usize_max_ge
+  obtain ⟨hws_len, hws_step⟩ := readWords_drop_step hwords
+  have hspec : read_named_record_dims inst h nl rank ⦃ res =>
+      model.accepted res.2 = model.accepted h ∧
+      model.bodySlice res.2 = model.bodySlice h ∧
+      model.dimsCap res.2 = model.dimsCap h ∧
+      (res.1 = true ↔ ∀ w ∈ ws, w ≤ Usize.max) ∧
+      (res.1 = true → model.dimsSlice res.2 = ws) ⦄ := by
+    unfold read_named_record_dims read_named_record_dims_loop
+    apply loop.spec_decr_nat
+      (fun st : H × Std.Usize × Std.Usize × Bool =>
+        if st.2.2.2 then (rank.val - st.2.1.val) + 1 else 0)
+      (fun st =>
+        model.accepted st.1 = model.accepted h ∧
+        model.bodySlice st.1 = model.bodySlice h ∧
+        model.dimsCap st.1 = model.dimsCap h ∧
+        st.2.1.val ≤ rank.val ∧
+        st.2.2.1.val = 16 + 8 * st.2.1.val ∧
+        (st.2.2.2 = true →
+          model.dimsSlice st.1 = ws.take st.2.1.val ∧
+          ∀ w ∈ ws.take st.2.1.val, w ≤ Usize.max) ∧
+        (st.2.2.2 = false → ∃ w ∈ ws, Usize.max < w))
+    · rintro ⟨hk, idx, off, ok1⟩ ⟨hacc, hbody, hcap_k, hidx_le, hoff_eq, hok_t, hok_f⟩
+      dsimp only at *
+      unfold read_named_record_dims_loop.body
+      cases ok1 with
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        obtain ⟨w, hw, hwgt⟩ := hok_f rfl
+        exact ⟨hacc, hbody, hcap_k,
+          ⟨(fun hc => by cases hc), fun hall => absurd (hall w hw) (by omega)⟩,
+          (fun hc => by cases hc)⟩
+      | true =>
+        simp only [↓reduceIte]
+        obtain ⟨hdims_k, hfit_k⟩ := hok_t rfl
+        by_cases hlt : idx < rank
+        · simp only [hlt, ↓reduceIte]
+          have hidx_lt : idx.val < rank.val := hlt
+          rw [model.record_body_eq hk, bind_ok]
+          have hnl_k : nl.val ≤ (model.bodySlice hk).length := by rw [hbody]; exact hnl
+          have hnl_not_gt : ¬ nl > (model.bodySlice hk).len := by scalar_tac
+          simp only [hnl_not_gt, ↓reduceIte]
+          obtain ⟨m, hm, hml, hmv⟩ := rangeFrom_index_ok (model.bodySlice hk) nl hnl_k
+          rw [hm, bind_ok]
+          obtain ⟨r, hr, hrv⟩ := catalog_get_u64_final m off
+          rw [hr, bind_ok]
+          have hdrop_eq : (toBytes m).drop off.val =
+              ((toBytes (model.bodySlice h)).drop (nl.val + 16)).drop (8 * idx.val) := by
+            simp only [toBytes, hmv, hbody, List.map_drop, List.drop_drop, hoff_eq]
+            congr 1; omega
+          have hget := hws_step idx.val hidx_lt
+          rw [← hdrop_eq] at hget
+          cases r with
+          | none =>
+            rw [hget] at hrv; cases hrv
+          | some p =>
+            obtain ⟨word, next⟩ := p
+            obtain ⟨hnext_v, _, hget_r⟩ := hrv
+            rw [hget] at hget_r
+            simp only [Option.some.injEq, Prod.mk.injEq] at hget_r
+            have hword_val : word.val = ws[idx.val]'(by omega) := hget_r.1.symm
+            simp only [uncurry_apply_pair, lift, bind_ok]
+            by_cases hfit : word ≤ UScalar.cast .U64 core.num.Usize.MAX
+            · simp only [hfit, ↓reduceIte]
+              have hw_le : word.val ≤ Usize.max := by
+                have := cast_u64_usize_max
+                have : word.val ≤ (UScalar.cast .U64 core.num.Usize.MAX).val := hfit
+                omega
+              have hw_cast : (UScalar.cast .Usize word).val = ws[idx.val]'(by omega) := by
+                rw [cast_to_usize_val word hw_le, hword_val]
+              have hlen_lt : (model.dimsSlice hk).length < model.dimsCap hk := by
+                rw [hdims_k, List.length_take, hws_len, hcap_k]; omega
+              obtain ⟨hk1, hpush, h1acc, h1body, h1cap, h1dims⟩ :=
+                model.push_dim_ok hk (UScalar.cast .Usize word) hlen_lt
+              rw [hpush, bind_ok]
+              obtain ⟨idx1, hidx1, hidx1v⟩ := wp_spec_to_exists
+                (Usize.add_spec (x := idx) (y := 1#usize) (by
+                  have := usize_val_le_max rank; simp only [UScalar.ofNatCore_val_eq]; omega))
+              have hidx1v' : idx1.val = idx.val + 1 := by
+                simp only [UScalar.ofNatCore_val_eq] at hidx1v; omega
+              rw [hidx1, bind_ok, WP.spec_ok]
+              dsimp only
+              have htake_succ : ws.take (idx.val + 1) =
+                  ws.take idx.val ++ [ws[idx.val]'(by omega)] :=
+                List.take_add_one (l := ws) (i := idx.val) |>.trans
+                  (by simp [List.getElem?_eq_getElem (show idx.val < ws.length by omega)])
+              refine ⟨⟨h1acc.trans hacc, h1body.trans hbody, h1cap.trans hcap_k,
+                by omega, by omega, fun _ => ⟨?_, ?_⟩, (fun hc => by cases hc)⟩, by simp; omega⟩
+              · rw [h1dims, hdims_k, hw_cast, hidx1v', htake_succ]
+              · intro w hw
+                rw [hidx1v', htake_succ, List.mem_append, List.mem_singleton] at hw
+                rcases hw with hw | rfl
+                · exact hfit_k w hw
+                · omega
+            · simp only [hfit, ↓reduceIte, WP.spec_ok]
+              have hw_gt : Usize.max < ws[idx.val]'(by omega) := by
+                have := cast_u64_usize_max
+                have : ¬ word.val ≤ (UScalar.cast .U64 core.num.Usize.MAX).val := hfit
+                omega
+              refine ⟨⟨hacc, hbody, hcap_k, hidx_le, hoff_eq, (fun hc => by cases hc),
+                fun _ => ⟨ws[idx.val]'(by omega), List.getElem_mem _, hw_gt⟩⟩, by simp⟩
+        · simp only [hlt, ↓reduceIte, WP.spec_ok]
+          have hidx_eq : idx.val = rank.val := by
+            have : ¬ idx.val < rank.val := hlt; omega
+          have htake_all : ws.take idx.val = ws := by
+            rw [hidx_eq, ← hws_len, List.take_length]
+          rw [htake_all] at hdims_k hfit_k
+          exact ⟨hacc, hbody, hcap_k, ⟨fun _ => hfit_k, fun _ => trivial⟩, fun _ => hdims_k⟩
+    · refine ⟨rfl, rfl, rfl, by simp, by simp, fun _ => ⟨by simp [hdims_empty], by simp⟩,
+        fun hc => by cases hc⟩
+  obtain ⟨⟨ok_res, h'⟩, hres, hv⟩ := wp_spec_to_exists hspec
+  exact ⟨ok_res, h', hres, hv⟩
 
 /-! ## `NamedScan.inspect` -/
 
 /-- **`NamedScan.inspect`**: `named_scan_inspect` refines `NamedScan.inspect` on every container
 and offset for both 32-bit and 64-bit `usize`. On `.Advance`, the candidate's dimensions fit
-`usize` and `NamedScan.inspect c seen p` advances identically. On `.Fail`, either `NamedScan.inspect`
+`usize`, `host'` holds the prepared/populated dimensions (`sp + er ≤ dimsSlice.length ≤ dimsCap`),
+and `NamedScan.inspect c seen p` advances identically. On `.Fail`, either `NamedScan.inspect`
 fails with the matching status word or a host allocation gate (`bodyAllocOk`/`dimsAllocOk`) failed.
 On `.Stop`, `NamedScan.inspect (containerForUsize c) seen p = .stop`, which is either
 `NamedScan.inspect c seen p = .stop` or (on 32-bit only) the dimension-conversion stop after
 `prepare_dims` when `¬ CandidateDimsFitUsize (c.atOffset p)`. -/
 theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Container}
     {commit_marker : Std.U64} (model : ScanHostModel inst c commit_marker)
-    (host : H) (size p : Std.Usize) (dims : Slice Std.Usize)
-    (hsize : size.val = c.size) (hdims : 1024 ≤ dims.length) :
-    ∃ out host' dims',
-      named_scan_inspect inst host size p commit_marker dims = ok (out, host', dims') ∧
+    (host : H) (size p : Std.Usize) (hsize : size.val = c.size) :
+    ∃ out host',
+      named_scan_inspect inst host size p commit_marker = ok (out, host') ∧
       model.accepted host' = model.accepted host ∧
-      dims'.length = dims.length ∧
       let seen := ((model.accepted host).map (·.fields.name)).reverse
       match out with
       | .Stop =>
@@ -616,11 +767,12 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, model.dimsAllocOk h2 rank = false)
       | .Advance nl typ width sp er po next =>
           nl.val ≤ (model.bodySlice host').length ∧
-          sp.val + er.val ≤ dims'.length ∧
+          sp.val + er.val ≤ (model.dimsSlice host').length ∧
+          (model.dimsSlice host').length ≤ model.dimsCap host' ∧
           CandidateDimsFitUsize (c.atOffset p.val) ∧
           let nm := (toBytes (model.bodySlice host')).take nl.val
-          let g := (dims'.val.take sp.val).map (·.val)
-          let e := ((dims'.val.drop sp.val).take er.val).map (·.val)
+          let g := (model.dimsSlice host').take sp.val
+          let e := ((model.dimsSlice host').drop sp.val).take er.val
           NamedScan.inspect c seen p.val =
             .advance ⟨⟨nm, typ.val, width.val, g, e⟩, po.val⟩ next.val ∧
           NamedScan.inspect (containerForUsize c) seen p.val =
@@ -635,7 +787,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
   by_cases hpgt : p > size
   · simp only [hpgt, ↓reduceIte]
     have hlt : c.size - p.val < 72 := by have : size.val < p.val := hpgt; omega
-    refine ⟨.Stop, host, dims, rfl, rfl, rfl,
+    refine ⟨.Stop, host, rfl, rfl,
       inspect_containerForUsize_of_pre_check_stop hlt, .inl ?_⟩
     unfold NamedScan.inspect; simp [hlt]
   · simp only [hpgt, ↓reduceIte]
@@ -648,7 +800,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
     · simp only [hshort, ↓reduceIte]
       have hlt : c.size - p.val < 72 := by
         have : rem.val < (UScalar.cast .Usize NAMED_RECORD_HEADER_BYTES).val := hshort; omega
-      refine ⟨.Stop, host, dims, rfl, rfl, rfl,
+      refine ⟨.Stop, host, rfl, rfl,
         inspect_containerForUsize_of_pre_check_stop hlt, .inl ?_⟩
       unfold NamedScan.inspect; simp [hlt]
     · simp only [hshort, ↓reduceIte]
@@ -660,7 +812,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
       cases hHR : a.headerRead with
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
-        refine ⟨.Fail STATUS_METADATA_READ, h1, dims, rfl, h1acc, rfl,
+        refine ⟨.Fail STATUS_METADATA_READ, h1, rfl, h1acc,
           .inl ⟨.metadataRead, ?_, inspect_containerForUsize_of_headerRead_false hge72 hHR,
             status_metadata_read_val⟩⟩
         unfold NamedScan.inspect; simp [hge72, a, hHR]
@@ -674,7 +826,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
         | none =>
           have hnv : ¬ NamedScan.validHeader c.size p.val a := by
             rw [← hsize, ← hro_iff]; simp
-          refine ⟨.Stop, h1, dims, rfl, h1acc, rfl,
+          refine ⟨.Stop, h1, rfl, h1acc,
             inspect_containerForUsize_of_invalidHeader hge72 hHR hnv, .inl ?_⟩
           unfold NamedScan.inspect; simp [hge72, a, hHR, hnv]
         | some hdr =>
@@ -697,7 +849,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
           | false =>
             simp only [Bool.not_false, ↓reduceIte, bne_iff_ne, ne_eq,
               status_allocation_ne_zero, not_false_eq_true]
-            exact ⟨.Fail STATUS_ALLOCATION, h2, dims, rfl, h2acc.trans h1acc, rfl,
+            exact ⟨.Fail STATUS_ALLOCATION, h2, rfl, h2acc.trans h1acc,
               .inr (.inl ⟨rfl, h1, hdr.body_len, hba⟩)⟩
           | true =>
             simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
@@ -705,7 +857,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
             | false =>
               simp only [Bool.not_false, ↓reduceIte, bne_iff_ne, ne_eq,
                 status_metadata_read_ne_zero, not_false_eq_true]
-              refine ⟨.Fail STATUS_METADATA_READ, h2, dims, rfl, h2acc.trans h1acc, rfl,
+              refine ⟨.Fail STATUS_METADATA_READ, h2, rfl, h2acc.trans h1acc,
                 .inl ⟨.metadataRead, ?_,
                   inspect_containerForUsize_of_bodyRead_false hge72 hHR hvh hBR,
                   status_metadata_read_val⟩⟩
@@ -731,7 +883,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                     (model.accepted h2).map (·.fields.name)) = true := by
                   rw [hnm_eq]; exact decide_eq_true (hseen_iff.mpr hdup)
                 simp only [hmem, ↓reduceIte]
-                refine ⟨.Stop, h2, dims, rfl, h2acc.trans h1acc, rfl,
+                refine ⟨.Stop, h2, rfl, h2acc.trans h1acc,
                   inspect_containerForUsize_of_dup hge72 hHR hvh hBR hdup, .inl ?_⟩
                 unfold NamedScan.inspect; simp [hge72, a, hHR, hvh, hBR, hdup]
               · have hmem : decide ((toBytes (model.bodySlice h2)).take hdr.name_len.val ∈
@@ -748,7 +900,7 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                 | none =>
                   rw [hml_eq] at hrrv
                   have hcr_none := checkRecord_none_of_bad_layout (pl := some a.payload) hrrv
-                  refine ⟨.Stop, h2, dims, rfl, h2acc.trans h1acc, rfl,
+                  refine ⟨.Stop, h2, rfl, h2acc.trans h1acc,
                     inspect_containerForUsize_of_bad_layout hge72 hHR hvh hBR hdup hrrv, .inl ?_⟩
                   unfold NamedScan.inspect; simp [hge72, a, hHR, hvh, hBR, hdup, hcr_none]
                 | some ranks =>
@@ -756,57 +908,52 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                   obtain ⟨hlay_t, hnr_eq, her_eq, hrank_eq, hrank_1024⟩ := hrrv
                   rw [hml_eq] at hlay_t
                   simp only [uncurry_apply_pair]
-                  have hrank_le : ¬ rank > dims.len := by scalar_tac
-                  simp only [hrank_le, ↓reduceIte]
-                  obtain ⟨h3, hpd, h3acc, h3body⟩ := model.prepare_dims_ok h2 rank
+                  obtain ⟨h3, hpd, h3acc, h3body, h3dims_prep⟩ := model.prepare_dims_ok h2 rank
                   rw [hpd, bind_ok, uncurry_apply_pair]
                   cases hda : model.dimsAllocOk h2 rank with
                   | false =>
                     simp only [Bool.false_eq_true, ↓reduceIte]
-                    exact ⟨.Fail STATUS_DIMENSIONS_ALLOCATION, h3, dims, rfl,
-                      h3acc.trans (h2acc.trans h1acc), rfl,
+                    exact ⟨.Fail STATUS_DIMENSIONS_ALLOCATION, h3, rfl,
+                      h3acc.trans (h2acc.trans h1acc),
                       .inr (.inr ⟨rfl, h2, rank, hda⟩)⟩
                   | true =>
                     simp only [↓reduceIte]
-                    rw [model.record_body_eq h3, h3body, bind_ok]
-                    obtain ⟨ms, hms, hmsl, hmsv⟩ := rangeFrom_index_ok (model.bodySlice h2)
-                      hdr.name_len hnl_body
-                    rw [hms, bind_ok]
-                    obtain ⟨sub, back, hix, hsubl, _, hback⟩ :=
-                      rangeTo_index_mut_ok' dims rank (by omega)
-                    rw [hix, bind_ok, uncurry_apply_pair]
-                    obtain ⟨ro2, s4, hro2, hs4l, hro2v⟩ := catalog_read_usizes_final ms 16#usize sub
-                    rw [hro2, bind_ok, uncurry_apply_pair]
-                    have hms_drop : (toBytes ms).drop (16#usize).val =
-                        (toBytes (model.bodySlice h2)).drop (a.fields.name.length + 16) := by
-                      simp only [toBytes, hmsv, List.map_drop, List.drop_drop,
-                        UScalar.ofNatCore_val_eq, hnl_eq]
-                    have hdims_words := hbody_dims hlay_t
-                    have hsub_eq : sub.length = a.fields.global.length + a.fields.extra.length := by
-                      omega
-                    cases ro2 with
-                    | none =>
-                      -- 32-bit dimension-conversion stop branch: `catalog_read_usizes` rejected
+                    obtain ⟨h3dims_empty, h3cap⟩ := h3dims_prep hda
+                    have hdims_words : NamedScan.readWords rank.val
+                        ((toBytes (model.bodySlice h3)).drop (hdr.name_len.val + 16)) =
+                        some (a.fields.global ++ a.fields.extra, []) := by
+                      rw [h3body, hrank_eq, hnl_eq]
+                      exact hbody_dims hlay_t
+                    obtain ⟨ok_d, h3d, hrd, h3dacc, h3dbody, h3dcap, hok_iff, h3ddims⟩ :=
+                      read_named_record_dims_spec inst model h3 hdr.name_len rank
+                        (a.fields.global ++ a.fields.extra)
+                        (by rw [h3body]; exact hnl_body) h3dims_empty h3cap hdims_words
+                    rw [hrd, bind_ok, uncurry_apply_pair]
+                    cases ok_d with
+                    | false =>
+                      -- 32-bit dimension-conversion stop branch: `read_named_record_dims` rejected
                       -- a dimension word exceeding `Usize.max` after `prepare_dims` succeeded.
-                      rw [hsub_eq, hms_drop, hdims_words] at hro2v
-                      obtain ⟨x, hx, hxgt⟩ := hro2v
-                      have hnot_fit : ¬ CandidateDimsFitUsize a :=
-                        fun hfit => absurd (hfit x hx) (by omega)
-                      simp only [core.option.Option.is_none, Option.isNone, ↓reduceIte]
-                      obtain ⟨hbl', _⟩ := hback s4 (by omega)
-                      exact ⟨.Stop, h3, back s4, rfl, h3acc.trans (h2acc.trans h1acc), hbl',
+                      have hnot_fit : ¬ CandidateDimsFitUsize a := by
+                        intro hfit
+                        have : false = true := hok_iff.mpr hfit
+                        cases this
+                      simp only [Bool.false_eq_true, ↓reduceIte]
+                      exact ⟨.Stop, h3d, rfl, h3dacc.trans (h3acc.trans (h2acc.trans h1acc)),
                         inspect_containerForUsize_of_not_fit hge72 hHR hvh hBR hdup hnot_fit,
                         .inr hnot_fit⟩
-                    | some next2 =>
-                      obtain ⟨_, _, hread_s4⟩ := hro2v
-                      rw [hsub_eq, hms_drop, hdims_words] at hread_s4
-                      simp only [Option.some.injEq, Prod.mk.injEq] at hread_s4
-                      obtain ⟨hs4_map, _⟩ := hread_s4
-                      have hcand_fit : CandidateDimsFitUsize a := by
-                        intro d hd
-                        rw [hs4_map, List.mem_map] at hd
-                        obtain ⟨u, _, rfl⟩ := hd; exact usize_val_le_max u
-                      simp only [core.option.Option.is_none, Option.isNone, Bool.false_eq_true, ↓reduceIte]
+                    | true =>
+                      have hcand_fit : CandidateDimsFitUsize a := hok_iff.mp rfl
+                      have h3d_eq : model.dimsSlice h3d = a.fields.global ++ a.fields.extra :=
+                        h3ddims rfl
+                      have h3d_len : (model.dimsSlice h3d).length = rank.val := by
+                        rw [h3d_eq, List.length_append, hrank_eq]
+                      have h3d_cap_le : (model.dimsSlice h3d).length ≤ model.dimsCap h3d := by
+                        rw [h3d_len, h3dcap]; exact h3cap
+                      have h3d_glob : (model.dimsSlice h3d).take nr.val = a.fields.global := by
+                        rw [h3d_eq, hnr_eq, List.take_left]
+                      have h3d_ext : ((model.dimsSlice h3d).drop nr.val).take er.val = a.fields.extra := by
+                        rw [h3d_eq, hnr_eq, List.drop_left, her_eq, List.take_length]
+                      simp only [↓reduceIte]
                       obtain ⟨r_typ, hr_typ, hr_typv⟩ := catalog_get_u64_spec' rh1.to_slice 48#usize
                       rw [hr_typ, bind_ok]
                       cases r_typ with
@@ -833,7 +980,6 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                           simp only [uncurry_apply_pair]
                           have hx_wid_val : x_wid.val = a.fields.width := by
                             rw [hr_widv.2, Array.val_to_slice, hwid]; rfl
-                          obtain ⟨hbl', hbtake⟩ := hback s4 (by omega)
                           by_cases hwid_fit : x_wid ≤ UScalar.cast .U64 core.num.Usize.MAX
                           · simp only [hwid_fit, ↓reduceIte]
                             have hwid_u : x_wid.val ≤ Usize.max := by
@@ -842,44 +988,24 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                               omega
                             have hwid_cast : (UScalar.cast .Usize x_wid).val = a.fields.width := by
                               rw [cast_to_usize_val x_wid hwid_u, hx_wid_val]
-                            obtain ⟨gs, hgs, _, hgsv⟩ :=
-                              rangeTo_index_ok (back s4) nr (by omega)
-                            obtain ⟨es, hes, _, hesv⟩ :=
-                              range_index_ok (back s4) nr rank (by omega) (by omega)
-                            rw [hgs, bind_ok, hes, bind_ok]
-                            have hgs_eq : gs.val.map (·.val) = a.fields.global := by
-                              rw [hgsv]
-                              have ht : (back s4).val.take nr.val = s4.val.take nr.val := by
-                                rw [← hbtake, List.take_take, Nat.min_eq_left (by omega)]
-                              rw [ht, List.map_take, hs4_map.symm, hnr_eq, List.take_left]
-                            have hes_eq : es.val.map (·.val) = a.fields.extra := by
-                              rw [hesv]
-                              have hsub_rank : rank.val - nr.val = er.val := by omega
-                              rw [hsub_rank]
-                              have ht : ((back s4).val.drop nr.val).take er.val =
-                                  s4.val.drop nr.val := by
-                                have h1 : ((back s4).val.take (nr.val + er.val)).drop nr.val =
-                                    ((back s4).val.drop nr.val).take er.val := by
-                                  rw [List.drop_take, Nat.add_sub_cancel_left]
-                                rw [← h1, show nr.val + er.val = rank.val by omega, hbtake]
-                              rw [ht, List.map_drop, hs4_map.symm, hnr_eq, List.drop_left]
-                            obtain ⟨ocr, hocr, hocrv⟩ := model.check_record_ok h3 hdr.name_len
-                              x_typ (UScalar.cast .Usize x_wid) hdr.metadata_len hdr.payload_len gs es
-                              (by rw [h3body]; exact hnl_body)
+                            obtain ⟨ocr, hocr, hocrv⟩ := model.check_record_ok h3d hdr.name_len
+                              x_typ (UScalar.cast .Usize x_wid) hdr.metadata_len hdr.payload_len nr er
+                              (by rw [h3dbody, h3body]; exact hnl_body) (by omega)
                             rw [hocr, bind_ok]
                             have hfields_eq :
-                                (⟨(toBytes (model.bodySlice h3)).take hdr.name_len.val,
+                                (⟨(toBytes (model.bodySlice h3d)).take hdr.name_len.val,
                                   x_typ.val, (UScalar.cast .Usize x_wid).val,
-                                  gs.val.map (·.val), es.val.map (·.val)⟩ : NamedScan.Fields) =
+                                  (model.dimsSlice h3d).take nr.val,
+                                  ((model.dimsSlice h3d).drop nr.val).take er.val⟩ : NamedScan.Fields) =
                                 a.fields := by
                               cases ha_f : a.fields
                               simp only [NamedScan.Fields.mk.injEq]
                               refine ⟨?_, ?_, ?_, ?_, ?_⟩
-                              · rw [h3body, hnm_eq, ha_f]
+                              · rw [h3dbody, h3body, hnm_eq, ha_f]
                               · rw [hx_typ_val, ha_f]
                               · rw [hwid_cast, ha_f]
-                              · rw [hgs_eq, ha_f]
-                              · rw [hes_eq, ha_f]
+                              · rw [h3d_glob, ha_f]
+                              · rw [h3d_ext, ha_f]
                             rw [hfields_eq, hml_eq, hpl_eq] at hocrv
                             cases ocr with
                             | none =>
@@ -890,7 +1016,8 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                               have hinsp_stop : NamedScan.inspect c seen p.val = .stop := by
                                 unfold NamedScan.inspect
                                 simp [hge72, a, hHR, hvh, hBR, hdup, hcr_none]
-                              refine ⟨.Stop, h3, back s4, rfl, h3acc.trans (h2acc.trans h1acc), hbl',
+                              refine ⟨.Stop, h3d, rfl,
+                                h3dacc.trans (h3acc.trans (h2acc.trans h1acc)),
                                 (inspect_containerForUsize_of_fit hcand_fit).trans hinsp_stop, .inl hinsp_stop⟩
                             | some scalar =>
                               cases hcr_eq : NamedScan.checkRecord a.fields a.metadataLen (some a.payload) with
@@ -905,8 +1032,8 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                                 have hmoffv' : moff.val + 8 = p.val + a.total := by
                                   simp only [UScalar.ofNatCore_val_eq] at hmoffv; omega
                                 simp only [hmoff, bind_ok]
-                                obtain ⟨h4, m1, hrm, h4acc, h4body, h4cm⟩ :=
-                                  model.read_commit_marker_ok h3 p.val moff (Array.repeat 8#usize 0#u8)
+                                obtain ⟨h4, m1, hrm, h4acc, h4body, h4dims, h4cap, h4cm⟩ :=
+                                  model.read_commit_marker_ok h3d p.val moff (Array.repeat 8#usize 0#u8)
                                     hvh hmoffv'
                                 rw [hrm, bind_ok, uncurry_apply_pair, uncurry_apply_pair]
                                 cases hMR : a.markerRead with
@@ -915,8 +1042,8 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                                   have hinsp_mr : NamedScan.inspect c seen p.val = .fail .metadataRead := by
                                     unfold NamedScan.inspect
                                     simp [hge72, a, hHR, hvh, hBR, hdup, hcr_eq, hMR]
-                                  exact ⟨.Fail STATUS_METADATA_READ, h4, back s4, rfl,
-                                    h4acc.trans (h3acc.trans (h2acc.trans h1acc)), hbl',
+                                  exact ⟨.Fail STATUS_METADATA_READ, h4, rfl,
+                                    h4acc.trans (h3dacc.trans (h3acc.trans (h2acc.trans h1acc))),
                                     .inl ⟨.metadataRead, hinsp_mr,
                                       (inspect_containerForUsize_of_fit hcand_fit).trans hinsp_mr,
                                       status_metadata_read_val⟩⟩
@@ -933,8 +1060,8 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                                     have hinsp_stop : NamedScan.inspect c seen p.val = .stop := by
                                       unfold NamedScan.inspect
                                       simp [hge72, a, hHR, hvh, hBR, hdup, hcr_eq, hMR, hCM]
-                                    exact ⟨.Stop, h4, back s4, rfl,
-                                      h4acc.trans (h3acc.trans (h2acc.trans h1acc)), hbl',
+                                    exact ⟨.Stop, h4, rfl,
+                                      h4acc.trans (h3dacc.trans (h3acc.trans (h2acc.trans h1acc))),
                                       (inspect_containerForUsize_of_fit hcand_fit).trans hinsp_stop,
                                       .inl hinsp_stop⟩
                                   | true =>
@@ -952,8 +1079,8 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                                           NamedScan.inspect c seen p.val = .fail (.unsupportedScalar a.fields.typ) := by
                                         unfold NamedScan.inspect
                                         simp [hge72, a, hHR, hvh, hBR, hdup, hcr_eq, hMR, hCM, hsup_f]
-                                      refine ⟨.Fail st, h4, back s4, rfl,
-                                        h4acc.trans (h3acc.trans (h2acc.trans h1acc)), hbl',
+                                      refine ⟨.Fail st, h4, rfl,
+                                        h4acc.trans (h3dacc.trans (h3acc.trans (h2acc.trans h1acc))),
                                         .inl ⟨.unsupportedScalar a.fields.typ, hinsp_ret,
                                           (inspect_containerForUsize_of_fit hcand_fit).trans hinsp_ret, ?_⟩⟩
                                       rw [hstv, hx_typ_val]; rfl
@@ -969,25 +1096,24 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                                       have hrec_eq :
                                           (⟨⟨(toBytes (model.bodySlice h4)).take hdr.name_len.val,
                                             x_typ.val, (UScalar.cast .Usize x_wid).val,
-                                            ((back s4).val.take nr.val).map (·.val),
-                                            (((back s4).val.drop nr.val).take er.val).map (·.val)⟩,
+                                            (model.dimsSlice h4).take nr.val,
+                                            ((model.dimsSlice h4).drop nr.val).take er.val⟩,
                                             j3.val⟩ : NamedScan.Record) = a.record p.val := by
                                         unfold NamedScan.Candidate.record
-                                        rw [show ((back s4).val.take nr.val).map (·.val) = a.fields.global by
-                                            rw [← hgsv]; exact hgs_eq,
-                                          show (((back s4).val.drop nr.val).take er.val).map (·.val) = a.fields.extra by
-                                            rw [show er.val = rank.val - nr.val by omega, ← hesv]; exact hes_eq,
-                                          h4body, h3body, hnm_eq, hx_typ_val, hwid_cast,
+                                        rw [h4dims, h3d_glob, h3d_ext,
+                                          h4body, h3dbody, h3body, hnm_eq, hx_typ_val, hwid_cast,
                                           show j3.val = p.val + 72 + a.fields.name.length + a.metadataLen by omega]
                                       have hinsp_adv : NamedScan.inspect c seen p.val =
                                           .advance (a.record p.val) (p.val + a.total) := by
                                         unfold NamedScan.inspect
                                         simp [hge72, a, hHR, hvh, hBR, hdup, hcr_eq, hMR, hCM, hsup_t]
                                       refine ⟨.Advance hdr.name_len x_typ (UScalar.cast .Usize x_wid)
-                                        nr er j3 hdr.end_offset, h4, back s4, rfl,
-                                        h4acc.trans (h3acc.trans (h2acc.trans h1acc)), hbl',
-                                        by rw [h4body, h3body]; exact hnl_body,
-                                        by omega, hcand_fit, ?_, ?_⟩
+                                        nr er j3 hdr.end_offset, h4, rfl,
+                                        h4acc.trans (h3dacc.trans (h3acc.trans (h2acc.trans h1acc))),
+                                        by rw [h4body, h3dbody, h3body]; exact hnl_body,
+                                        by rw [h4dims, h3d_len]; omega,
+                                        by rw [h4dims, h4cap]; exact h3d_cap_le,
+                                        hcand_fit, ?_, ?_⟩
                                       · rw [hrec_eq, hend_eq]; exact hinsp_adv
                                       · rw [hrec_eq, hend_eq]
                                         exact (inspect_containerForUsize_of_fit hcand_fit).trans hinsp_adv
@@ -1005,7 +1131,8 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
                             have hinsp_stop : NamedScan.inspect c seen p.val = .stop := by
                               unfold NamedScan.inspect
                               simp [hge72, a, hHR, hvh, hBR, hdup, hcr_none]
-                            exact ⟨.Stop, h3, back s4, rfl, h3acc.trans (h2acc.trans h1acc), hbl',
+                            exact ⟨.Stop, h3d, rfl,
+                              h3dacc.trans (h3acc.trans (h2acc.trans h1acc)),
                               (inspect_containerForUsize_of_fit hcand_fit).trans hinsp_stop,
                               .inl hinsp_stop⟩
 
@@ -1013,14 +1140,13 @@ theorem inspect_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contain
 
 /-- **`ScanContracts.scanStep`**: `named_scan_step` refines `ScanContracts.scanStep` on every
 container and offset for both 32-bit and 64-bit `usize`, propagating both host allocation gates
-and the 32-bit dimension-conversion stop. -/
+(with `indexAllocOk` bound to the actual `name_len` and `extra_rank` after `prepare_dims`) and
+the 32-bit dimension-conversion stop. -/
 theorem scanStep_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Container}
     {commit_marker : Std.U64} (model : ScanHostModel inst c commit_marker)
-    (host : H) (size p : Std.Usize) (dims : Slice Std.Usize)
-    (hsize : size.val = c.size) (hdims : 1024 ≤ dims.length) :
-    ∃ r host' dims',
-      named_scan_step inst host size p commit_marker dims = ok (r, host', dims') ∧
-      dims'.length = dims.length ∧
+    (host : H) (size p : Std.Usize) (hsize : size.val = c.size) :
+    ∃ r host',
+      named_scan_step inst host size p commit_marker = ok (r, host') ∧
       match r with
       | .Ok none =>
           ScanContracts.scanStep (containerForUsize c) (model.accepted host) p.val =
@@ -1038,56 +1164,43 @@ theorem scanStep_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
             st.val = scanStatusWord e) ∨
           (st = STATUS_ALLOCATION ∧ ∃ h1 len, model.bodyAllocOk h1 len = false) ∨
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, model.dimsAllocOk h2 rank = false) ∨
-          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3, model.indexAllocOk h3 = false) := by
-  have hU := usize_max_ge
+          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3 nl er, model.indexAllocOk h3 nl er = false) := by
   unfold named_scan_step
-  obtain ⟨out, h1, d1, hout, h1acc, hd1l, houtv⟩ :=
-    inspect_final inst model host size p dims hsize hdims
-  rw [hout, bind_ok, uncurry_apply_pair, uncurry_apply_pair]
+  obtain ⟨out, h1, hout, h1acc, houtv⟩ := inspect_final inst model host size p hsize
+  rw [hout, bind_ok, uncurry_apply_pair]
   cases out with
   | Stop =>
     obtain ⟨hstop_u, hstop_c⟩ := houtv
-    refine ⟨.Ok none, h1, d1, rfl, hd1l, ?_, ?_⟩
+    refine ⟨.Ok none, h1, rfl, ?_, ?_⟩
     · unfold ScanContracts.scanStep; rw [hstop_u, h1acc]
     · rcases hstop_c with hc | hnot
       · left; unfold ScanContracts.scanStep; rw [hc, h1acc]
       · exact .inr ⟨h1acc, hnot⟩
   | Fail st =>
-    refine ⟨.Err st, h1, d1, rfl, hd1l, ?_⟩
+    refine ⟨.Err st, h1, rfl, ?_⟩
     rcases houtv with ⟨e, he, heu, hstv⟩ | hba | hda
     · left; refine ⟨e, ?_, ?_, hstv⟩ <;> (unfold ScanContracts.scanStep; simp [he, heu])
     · exact .inr (.inl hba)
     · exact .inr (.inr (.inl hda))
   | Advance nl typ width sp er po next =>
-    obtain ⟨hnl_body, hrank_le, _, hinsp_c, hinsp_u⟩ := houtv
-    obtain ⟨gs, hgs, _, hgsv⟩ := rangeTo_index_ok d1 sp (by omega)
-    obtain ⟨rk, hrk, hrkv⟩ := wp_spec_to_exists
-      (Usize.add_spec (x := sp) (y := er) (by have := slice_len_le_max d1; omega))
-    have hrkv' : rk.val = sp.val + er.val := by scalar_tac
-    obtain ⟨es, hes, _, hesv⟩ := range_index_ok d1 sp rk (by omega) (by omega)
-    simp only [hgs, bind_ok, hrk, hes]
-    obtain ⟨h2, hpush, h2acc⟩ := model.push_record_ok h1 nl typ width gs es po hnl_body
+    dsimp only
+    obtain ⟨hnl_body, hrank_le, hcap_le, _, hinsp_c, hinsp_u⟩ := houtv
+    obtain ⟨h2, hpush, _, h2acc⟩ :=
+      model.push_record_ok h1 nl typ width sp er po hnl_body hrank_le hcap_le
     rw [hpush, bind_ok, uncurry_apply_pair]
-    cases hia : model.indexAllocOk h1 with
+    cases hia : model.indexAllocOk h1 nl er with
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
-      exact ⟨.Err STATUS_INDEX_ALLOCATION, h2, d1, rfl, hd1l,
-        .inr (.inr (.inr ⟨rfl, h1, hia⟩))⟩
+      exact ⟨.Err STATUS_INDEX_ALLOCATION, h2, rfl,
+        .inr (.inr (.inr ⟨rfl, h1, nl, er, hia⟩))⟩
     | true =>
       simp only [↓reduceIte]
       have hacc2 := h2acc hia
-      have hrec_eq :
-          (⟨⟨(toBytes (model.bodySlice h1)).take nl.val, typ.val, width.val,
-            gs.val.map (·.val), es.val.map (·.val)⟩, po.val⟩ : NamedScan.Record) =
-          ⟨⟨(toBytes (model.bodySlice h1)).take nl.val, typ.val, width.val,
-            (d1.val.take sp.val).map (·.val),
-            ((d1.val.drop sp.val).take er.val).map (·.val)⟩, po.val⟩ := by
-        rw [hgsv, hesv, show rk.val - sp.val = er.val by omega]
-      refine ⟨.Ok (some next), h2, d1, rfl, hd1l, ?_, ?_⟩
+      refine ⟨.Ok (some next), h2, rfl, ?_, ?_⟩
       · unfold ScanContracts.scanStep
-        rw [hinsp_c, hacc2, h1acc, hrec_eq]
+        rw [hinsp_c, hacc2, h1acc]
       · unfold ScanContracts.scanStep
-        rw [hinsp_u, hacc2, h1acc, hrec_eq]
+        rw [hinsp_u, hacc2, h1acc]
 
 /-! ## `ScanContracts.scanLoop`, `NamedScan.scan`, and `NamedScan.scanRoot` -/
 
@@ -1113,7 +1226,7 @@ theorem scanLoop_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
             st.val = scanStatusWord e) ∨
           (st = STATUS_ALLOCATION ∧ ∃ h1 len, model.bodyAllocOk h1 len = false) ∨
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, model.dimsAllocOk h2 rank = false) ∨
-          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3, model.indexAllocOk h3 = false) := by
+          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3 nl er, model.indexAllocOk h3 nl er = false) := by
   have hspec : named_scan_loop inst host size max_records start_p commit_marker ⦃ res =>
       match res.1 with
       | .Ok tail =>
@@ -1127,16 +1240,16 @@ theorem scanLoop_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
             st.val = scanStatusWord e) ∨
           (st = STATUS_ALLOCATION ∧ ∃ h1 len, model.bodyAllocOk h1 len = false) ∨
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, model.dimsAllocOk h2 rank = false) ∨
-          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3, model.indexAllocOk h3 = false) ⦄ := by
+          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3 nl er, model.indexAllocOk h3 nl er = false) ⦄ := by
     unfold named_scan_loop named_scan_loop_loop
     apply loop.spec_decr_nat
-      (fun st : H × Std.Usize × Std.Usize × Array Std.Usize 1024#usize => st.2.2.1.val)
+      (fun st : H × Std.Usize × Std.Usize => st.2.2.val)
       (fun st =>
-        ScanContracts.scanLoop c st.2.2.1.val (model.accepted st.1) st.2.1.val =
+        ScanContracts.scanLoop c st.2.2.val (model.accepted st.1) st.2.1.val =
           ScanContracts.scanLoop c max_records.val (model.accepted host) start_p.val ∧
-        ScanContracts.scanLoop (containerForUsize c) st.2.2.1.val (model.accepted st.1) st.2.1.val =
+        ScanContracts.scanLoop (containerForUsize c) st.2.2.val (model.accepted st.1) st.2.1.val =
           ScanContracts.scanLoop (containerForUsize c) max_records.val (model.accepted host) start_p.val)
-    · rintro ⟨hk, pk, rem, dims⟩ ⟨hinv_c, hinv_u⟩
+    · rintro ⟨hk, pk, rem⟩ ⟨hinv_c, hinv_u⟩
       dsimp only at *
       unfold named_scan_loop_loop.body
       by_cases hlt : pk < size
@@ -1148,24 +1261,20 @@ theorem scanLoop_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
           refine ⟨.recordLimit, ?_, status_record_limit_val⟩
           rw [← hinv_c, hrem0]
           simp [ScanContracts.scanLoop, hlt_n]
-        · simp only [hrem0, ↓reduceIte, lift, bind_ok]
+        · simp only [hrem0, ↓reduceIte]
           have hrem_pos : 0 < rem.val := by
             have : rem.val ≠ 0 := fun e => hrem0 (UScalar.eq_of_val_eq e); omega
           obtain ⟨k, hk_eq⟩ : ∃ k, rem.val = k + 1 := ⟨rem.val - 1, by omega⟩
-          have hdims_len : (Array.to_slice_mut dims).1.length = 1024 := by
-            simp [Array.to_slice_mut, Slice.length]
-          obtain ⟨sr, h1, s1, hsr, hs1l, hsrv⟩ :=
-            scanStep_final inst model hk size pk (Array.to_slice_mut dims).1 hsize (by omega)
+          obtain ⟨sr, h1, hsr, hsrv⟩ := scanStep_final inst model hk size pk hsize
           change (do
-            let (r, host1, s1) ← named_scan_step inst hk size pk commit_marker (Array.to_slice_mut dims).1
+            let (r, host1) ← named_scan_step inst hk size pk commit_marker
             match r with
             | core.result.Result.Ok o =>
               match o with
               | none => ok (done (core.result.Result.Ok pk, host1))
               | some next => do
                 let remaining1 ← rem - 1#usize
-                let dims1 := (Array.to_slice_mut dims).2 s1
-                ok (cont (host1, next, remaining1, dims1))
+                ok (cont (host1, next, remaining1))
             | core.result.Result.Err status => ok (done (core.result.Result.Err status, host1))) ⦃ _ ⦄
           rw [hsr, bind_ok]
           cases sr with
@@ -1194,8 +1303,7 @@ theorem scanLoop_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
               obtain ⟨hstep_c, hstep_u⟩ := hsrv
               change (do
                 let remaining1 ← rem - 1#usize
-                let dims1 := (Array.to_slice_mut dims).2 s1
-                ok (cont (h1, next, remaining1, dims1))) ⦃ _ ⦄
+                ok (cont (h1, next, remaining1))) ⦃ _ ⦄
               obtain ⟨rem1, hrem1, hrem1v⟩ := wp_spec_to_exists
                 (Usize.sub_spec (x := rem) (y := 1#usize) (by scalar_tac))
               have hrem1v' : rem1.val = k := by simp only [UScalar.ofNatCore_val_eq] at hrem1v; omega
@@ -1242,7 +1350,7 @@ theorem scan_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Container}
             st.val = scanStatusWord e) ∨
           (st = STATUS_ALLOCATION ∧ ∃ h1 len, model.bodyAllocOk h1 len = false) ∨
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, model.dimsAllocOk h2 rank = false) ∨
-          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3, model.indexAllocOk h3 = false) := by
+          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3 nl er, model.indexAllocOk h3 nl er = false) := by
   obtain ⟨r, host', hr, hv⟩ := scanLoop_final inst model host size max_records start_p hsize
   refine ⟨r, host', hr, ?_⟩
   have hlink_c := ScanContracts.scanLoop_eq_scan c max_records.val (model.accepted host) start_p.val
@@ -1307,7 +1415,7 @@ theorem scanRoot_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
           (∃ e, NamedScan.scanRoot c max_records.val = .error e ∧ st.val = scanStatusWord e) ∨
           (st = STATUS_ALLOCATION ∧ ∃ h1 len, model.bodyAllocOk h1 len = false) ∨
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, model.dimsAllocOk h2 rank = false) ∨
-          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3, model.indexAllocOk h3 = false) := by
+          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3 nl er, model.indexAllocOk h3 nl er = false) := by
   have hU := usize_max_ge
   have h32 : (UScalar.cast .Usize NAMED_CONTAINER_BYTES).val = 32 := by
     have : NAMED_CONTAINER_BYTES.val = 32 := by unfold NAMED_CONTAINER_BYTES; rfl
@@ -1368,13 +1476,17 @@ theorem scanRoot_final {H : Type} (inst : NamedScanHost H) {c : NamedScan.Contai
 /-! ## Non-vacuous satisfiability witness matching production `RootScanHost` -/
 
 /-- A concrete stateless-read host mirroring production `named_mpi::RootScanHost`:
-- stores only `bodyBuf` and `out` (no ghost position `atPos` field),
-- returns the exact same host `h` on `read_container_header`, `read_record_header`, `prepare_dims`,
-  and `read_commit_marker`,
-- panics (`fail .panic`) on `seen_name`, `check_record`, and `push_record` whenever
-  `name_len > bodyBuf.length` (mirroring `&self.body[..name_len]` in `named_mpi.rs`). -/
+- stores `bodyBuf`, host-owned `dimsBuf` / `dimsCap`, and `out` (no ghost position `atPos` field),
+- returns the exact same host `h` on `read_container_header`, `read_record_header`, and
+  `read_commit_marker`,
+- panics (`fail .panic`) on `seen_name`, `push_dim`, `check_record`, and `push_record` whenever
+  slice bounds or prepared-dimension invariants fail (mirroring `&self.body[..name_len]` and
+  `&self.dims[..spatial]` / `&self.dims[spatial..spatial + extra_rank]` in `named_mpi.rs`),
+- parameterizes `indexAlloc` on `(h, name_len, extra_rank)` to cover size-dependent allocators. -/
 structure ConcreteRootScanHost where
   bodyBuf : Slice Std.U8
+  dimsBuf : List ℕ
+  dimsCap : ℕ
   out : List NamedScan.Record
 
 private def u8OfByte (b : UInt8) : Std.U8 :=
@@ -1503,11 +1615,14 @@ def fileContainer (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool) (commitMa
       committed := fileCommitOk fileBytes (p + wordInBytes fileBytes (p + 40) - 8) commitMarker }
 
 /-- Concrete `NamedScanHost` instance for `ConcreteRootScanHost`, matching `named_mpi::RootScanHost`:
-every read callback returns `h` unchanged, and `seen_name`/`check_record`/`push_record` panic
-(`fail .panic`) on out-of-bounds `name_len > h.bodyBuf.length`. -/
+every read callback returns `h` unchanged, `prepare_dims` resets `dimsBuf` and sets `dimsCap`,
+`push_dim` appends within `dimsCap`, `seen_name`/`check_record`/`push_record` panic (`fail .panic`)
+on out-of-bounds `name_len` or unprepared `dimsBuf`, and `indexAlloc` depends on
+`(h, name_len, extra_rank)`. -/
 def concreteRootScanHostInst (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool) : NamedScanHost ConcreteRootScanHost where
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) :
+    NamedScanHost ConcreteRootScanHost where
   read_container_header h buf :=
     let okRead := canRead 0 32
     ok (okRead, h, if okRead then arrayAt fileBytes 0 32#usize else buf)
@@ -1523,25 +1638,34 @@ def concreteRootScanHostInst (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool
     if nl.val ≤ h.bodyBuf.length then
       ok (decide (((toBytes h.bodyBuf).take nl.val) ∈ h.out.map (·.fields.name)))
     else fail .panic
-  prepare_dims h rank := ok (dimsAlloc h rank, h)
-  check_record h nl typ width ml pl global extra :=
-    if nl.val ≤ h.bodyBuf.length then
+  prepare_dims h rank :=
+    if dimsAlloc h rank then
+      ok (true, { h with dimsBuf := [], dimsCap := rank.val })
+    else
+      ok (false, { h with dimsBuf := [], dimsCap := 0 })
+  push_dim h v :=
+    if h.dimsBuf.length < h.dimsCap then
+      ok { h with dimsBuf := h.dimsBuf ++ [v.val] }
+    else fail .panic
+  check_record h nl typ width ml pl nr er :=
+    if nl.val ≤ h.bodyBuf.length ∧ nr.val + er.val ≤ h.dimsBuf.length then
       let f : NamedScan.Fields :=
         ⟨(toBytes h.bodyBuf).take nl.val, typ.val, width.val,
-         global.val.map (·.val), extra.val.map (·.val)⟩
+         h.dimsBuf.take nr.val, (h.dimsBuf.drop nr.val).take er.val⟩
       ok ((NamedScan.checkRecord f ml.val (some pl.val)).map fun p =>
         if p.2 then .Supported else .Retired)
     else fail .panic
   read_commit_marker h off buf :=
     let okRead := canRead off.val 8
     ok (okRead, h, if okRead then arrayAt fileBytes off.val 8#usize else buf)
-  push_record h nl typ width global extra po :=
-    if nl.val ≤ h.bodyBuf.length then
-      if indexAlloc h then
+  push_record h nl typ width nr er po :=
+    if nl.val ≤ h.bodyBuf.length ∧ nr.val + er.val ≤ h.dimsBuf.length ∧
+        h.dimsBuf.length ≤ h.dimsCap then
+      if indexAlloc h nl er then
         let r : NamedScan.Record :=
           ⟨⟨(toBytes h.bodyBuf).take nl.val, typ.val, width.val,
-            global.val.map (·.val), extra.val.map (·.val)⟩, po.val⟩
-        ok (true, { bodyBuf := emptyByteSlice, out := h.out ++ [r] })
+            h.dimsBuf.take nr.val, (h.dimsBuf.drop nr.val).take er.val⟩, po.val⟩
+        ok (true, { h with dimsBuf := [], dimsCap := 0, out := h.out ++ [r] })
       else ok (false, h)
     else fail .panic
 
@@ -1549,7 +1673,7 @@ def concreteRootScanHostInst (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool
 `ConcreteRootScanHost` returns the exact same host `h` (refuting the impossible `atPos` contract). -/
 theorem concreteRootScanHost_read_header_same (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool) (h : ConcreteRootScanHost)
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) (h : ConcreteRootScanHost)
     (buf : Array Std.U8 72#usize) :
     let inst := concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc
     (∃ b0 rh0, inst.read_record_header h 0#usize buf = ok (b0, h, rh0)) ∧
@@ -1561,11 +1685,64 @@ panics (`fail .panic`), proving `ScanHostModel` does not assume total callbacks 
 inputs. -/
 theorem concreteRootScanHost_seen_name_panics_empty (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool) :
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) :
     (concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc).seen_name
-      ⟨emptyByteSlice, []⟩ 1#usize = fail .panic := by
+      ⟨emptyByteSlice, [], 0, []⟩ 1#usize = fail .panic := by
   have hlen : emptyByteSlice.length = 0 := by simp [emptyByteSlice, Slice.length]
   simp [concreteRootScanHostInst, hlen]
+
+/-- Unprepared-stage panic check: calling `push_record` before `prepare_dims` / `push_dim`
+populated `dimsBuf` panics (`fail .panic`), proving `push_record_ok` is scoped to the
+post-`prepare_dims` stage. -/
+theorem concreteRootScanHost_push_record_panics_unprepared (fileBytes : Bytes)
+    (canRead : ℕ → ℕ → Bool)
+    (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) :
+    (concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc).push_record
+      ⟨emptyByteSlice, [], 0, []⟩ 0#usize 10#u64 8#usize 1#usize 0#usize 128#usize =
+      fail .panic := by
+  simp [concreteRootScanHostInst]
+
+/-- Concrete index-allocation witness matching a size-capped allocator that rejects 2,048-byte
+requests (256 extra `usize` dimensions on 64-bit) while accepting `0` extra dimensions on the exact
+same host and name length (`nl = 4`). -/
+theorem concreteRootScanHost_indexAlloc_depends_on_extra_rank (fileBytes : Bytes)
+    (canRead : ℕ → ℕ → Bool)
+    (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
+    (h : ConcreteRootScanHost)
+    (hbody : 4 ≤ h.bodyBuf.length) (hdims : 257 ≤ h.dimsBuf.length)
+    (hcap : h.dimsBuf.length ≤ h.dimsCap) :
+    let indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool :=
+      fun _ _ er => decide (er.val < 256)
+    let inst := concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc
+    (∃ h1, inst.push_record h 4#usize 10#u64 8#usize 1#usize 0#usize 128#usize = ok (true, h1)) ∧
+    inst.push_record h 4#usize 10#u64 8#usize 1#usize 256#usize 128#usize = ok (false, h) := by
+  dsimp only [concreteRootScanHostInst]
+  refine ⟨?_, ?_⟩
+  · rw [ite_eq_left (by simp only [UScalar.ofNatCore_val_eq]; omega)]
+    exact ⟨_, rfl⟩
+  · rw [ite_eq_left (by simp only [UScalar.ofNatCore_val_eq]; omega)]
+    rfl
+
+/-- Concrete index-allocation witness matching a name-length-capped allocator that accepts `nl = 4`
+while rejecting `nl = 2048` on the exact same host and `extra_rank = 0`. -/
+theorem concreteRootScanHost_indexAlloc_depends_on_name_len (fileBytes : Bytes)
+    (canRead : ℕ → ℕ → Bool)
+    (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
+    (h : ConcreteRootScanHost)
+    (hbody : 2048 ≤ h.bodyBuf.length) (hdims : 1 ≤ h.dimsBuf.length)
+    (hcap : h.dimsBuf.length ≤ h.dimsCap) :
+    let indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool :=
+      fun _ nl _ => decide (nl.val < 2048)
+    let inst := concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc
+    (∃ h1, inst.push_record h 4#usize 10#u64 8#usize 1#usize 0#usize 128#usize = ok (true, h1)) ∧
+    inst.push_record h 2048#usize 10#u64 8#usize 1#usize 0#usize 128#usize = ok (false, h) := by
+  dsimp only [concreteRootScanHostInst]
+  refine ⟨?_, ?_⟩
+  · rw [ite_eq_left (by simp only [UScalar.ofNatCore_val_eq]; omega)]
+    exact ⟨_, rfl⟩
+  · rw [ite_eq_left (by simp only [UScalar.ofNatCore_val_eq]; omega)]
+    rfl
 
 private theorem readWords_byteSliceAt (bs : Bytes) (off len : ℕ) (k : ℕ)
     (hfit : off + len ≤ bs.length) (hlen : len = 8 * k) :
@@ -1617,7 +1794,7 @@ private theorem readWords_byteSliceAt (bs : Bytes) (off len : ℕ) (k : ℕ)
 private theorem concreteRootScanHost_read_container_header_ok (fileBytes : Bytes)
     (canRead : ℕ → ℕ → Bool) (commitMarker : Std.U64) (hfits : fileBytes.length < 2 ^ 63)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool)
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool)
     (h : ConcreteRootScanHost) (buf : Array Std.U8 32#usize)
     (_ : 32 ≤ (fileContainer fileBytes canRead commitMarker hfits).size) :
     let c := fileContainer fileBytes canRead commitMarker hfits
@@ -1636,7 +1813,7 @@ private theorem concreteRootScanHost_read_container_header_ok (fileBytes : Bytes
 private theorem concreteRootScanHost_read_record_header_ok (fileBytes : Bytes)
     (canRead : ℕ → ℕ → Bool) (commitMarker : Std.U64) (hfits : fileBytes.length < 2 ^ 63)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool)
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool)
     (h : ConcreteRootScanHost) (p : Std.Usize) (buf : Array Std.U8 72#usize)
     (_ : p.val + 72 ≤ (fileContainer fileBytes canRead commitMarker hfits).size) :
     let c := fileContainer fileBytes canRead commitMarker hfits
@@ -1672,7 +1849,7 @@ private theorem concreteRootScanHost_read_record_header_ok (fileBytes : Bytes)
 private theorem concreteRootScanHost_read_record_body_ok (fileBytes : Bytes)
     (canRead : ℕ → ℕ → Bool) (commitMarker : Std.U64) (hfits : fileBytes.length < 2 ^ 63)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool) :
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) :
     let c := fileContainer fileBytes canRead commitMarker hfits
     let inst := concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc
     ∀ h (p : ℕ) (off len : Std.Usize),
@@ -1793,7 +1970,7 @@ private theorem concreteRootScanHost_read_record_body_ok (fileBytes : Bytes)
 private theorem concreteRootScanHost_read_commit_marker_ok (fileBytes : Bytes)
     (canRead : ℕ → ℕ → Bool) (commitMarker : Std.U64) (hfits : fileBytes.length < 2 ^ 63)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool)
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool)
     (h : ConcreteRootScanHost) (p : ℕ) (off : Std.Usize) (buf : Array Std.U8 8#usize)
     (_ : NamedScan.validHeader (fileContainer fileBytes canRead commitMarker hfits).size p
       ((fileContainer fileBytes canRead commitMarker hfits).atOffset p))
@@ -1803,6 +1980,7 @@ private theorem concreteRootScanHost_read_commit_marker_ok (fileBytes : Bytes)
     let a := c.atOffset p
     ∃ h' mb, inst.read_commit_marker h off buf = ok (a.markerRead, h', mb) ∧
       h'.out = h.out ∧ h'.bodyBuf = h.bodyBuf ∧
+      h'.dimsBuf = h.dimsBuf ∧ h'.dimsCap = h.dimsCap ∧
       (a.markerRead = true →
         decide (core.num.U64.from_le_bytes mb = commitMarker) = a.committed) := by
   have hoff_eq : off.val = p + (fileContainer fileBytes canRead commitMarker hfits |>.atOffset p).total - 8 := by
@@ -1812,7 +1990,8 @@ private theorem concreteRootScanHost_read_commit_marker_ok (fileBytes : Bytes)
   have hcm_eq : (fileContainer fileBytes canRead commitMarker hfits |>.atOffset p).committed =
       fileCommitOk fileBytes (p + (fileContainer fileBytes canRead commitMarker hfits |>.atOffset p).total - 8)
         commitMarker := rfl
-  refine ⟨h, if canRead off.val 8 then arrayAt fileBytes off.val 8#usize else buf, ?_, rfl, rfl, ?_⟩
+  refine ⟨h, if canRead off.val 8 then arrayAt fileBytes off.val 8#usize else buf, ?_,
+    rfl, rfl, rfl, rfl, ?_⟩
   · dsimp only [concreteRootScanHostInst]
     rw [hmr_eq, hoff_eq]
   · intro hmr
@@ -1821,15 +2000,18 @@ private theorem concreteRootScanHost_read_commit_marker_ok (fileBytes : Bytes)
     rfl
 
 /-- Non-vacuous satisfiability proof: `ConcreteRootScanHost` satisfies `ScanHostModel` for every
-file byte image `fileBytes`, read oracle `canRead`, commit marker, and allocation oracles. -/
+file byte image `fileBytes`, read oracle `canRead`, commit marker, and allocation oracles
+(including `(name_len, extra_rank)`-dependent index allocation). -/
 def concreteRootScanHost_model (fileBytes : Bytes) (canRead : ℕ → ℕ → Bool)
     (commitMarker : Std.U64) (hfits : fileBytes.length < 2 ^ 63)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool) :
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) :
     ScanHostModel (concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc)
       (fileContainer fileBytes canRead commitMarker hfits) commitMarker where
   accepted := ConcreteRootScanHost.out
   bodySlice := ConcreteRootScanHost.bodyBuf
+  dimsSlice := ConcreteRootScanHost.dimsBuf
+  dimsCap := ConcreteRootScanHost.dimsCap
   bodyAllocOk := bodyAlloc
   dimsAllocOk := dimsAlloc
   indexAllocOk := indexAlloc
@@ -1845,40 +2027,48 @@ def concreteRootScanHost_model (fileBytes : Bytes) (canRead : ℕ → ℕ → Bo
       bodyAlloc dimsAlloc indexAlloc
   seen_name_ok h nl hnl := by
     simp [concreteRootScanHostInst, hnl]
-  prepare_dims_ok h rank := ⟨h, rfl, rfl, rfl⟩
-  check_record_ok h nl typ width ml pl global extra hnl := by
+  prepare_dims_ok h rank := by
+    dsimp only [concreteRootScanHostInst]
+    cases hd : dimsAlloc h rank with
+    | false => exact ⟨{ h with dimsBuf := [], dimsCap := 0 }, rfl, rfl, rfl, fun hc => by cases hc⟩
+    | true => exact ⟨{ h with dimsBuf := [], dimsCap := rank.val }, rfl, rfl, rfl, fun _ => ⟨rfl, Nat.le_refl _⟩⟩
+  push_dim_ok h v hlt := by
+    dsimp only [concreteRootScanHostInst]
+    rw [ite_eq_left hlt]
+    exact ⟨_, rfl, rfl, rfl, rfl, rfl⟩
+  check_record_ok h nl typ width ml pl nr er hnl hdims := by
     refine ⟨(NamedScan.checkRecord
         ⟨(toBytes h.bodyBuf).take nl.val, typ.val, width.val,
-         global.val.map (·.val), extra.val.map (·.val)⟩ ml.val (some pl.val)).map fun p =>
+         h.dimsBuf.take nr.val, (h.dimsBuf.drop nr.val).take er.val⟩ ml.val (some pl.val)).map fun p =>
           if p.2 then .Supported else .Retired,
-      by simp [concreteRootScanHostInst, hnl], ?_⟩
+      by simp [concreteRootScanHostInst, hnl, hdims], ?_⟩
     cases NamedScan.checkRecord
         ⟨(toBytes h.bodyBuf).take nl.val, typ.val, width.val,
-         global.val.map (·.val), extra.val.map (·.val)⟩ ml.val (some pl.val) with
+         h.dimsBuf.take nr.val, (h.dimsBuf.drop nr.val).take er.val⟩ ml.val (some pl.val) with
     | none => rfl
     | some p => cases p with | mk _ b => cases b <;> rfl
   read_commit_marker_ok :=
     concreteRootScanHost_read_commit_marker_ok fileBytes canRead commitMarker hfits
       bodyAlloc dimsAlloc indexAlloc
-  push_record_ok h nl typ width global extra po hnl := by
+  push_record_ok h nl typ width nr er po hnl hdims hcap := by
     dsimp only [concreteRootScanHostInst]
-    simp only [hnl, ↓reduceIte]
-    cases hi : indexAlloc h with
-    | false => exact ⟨h, rfl, fun hc => by cases hc⟩
-    | true => exact ⟨_, rfl, fun _ => rfl⟩
+    rw [ite_eq_left ⟨hnl, hdims, hcap⟩]
+    cases hi : indexAlloc h nl er with
+    | false => exact ⟨h, rfl, (fun _ => ⟨rfl, rfl, rfl⟩), (fun hc => by cases hc)⟩
+    | true => exact ⟨_, rfl, (fun hc => by cases hc), (fun _ => rfl)⟩
 
 /-- Direct instantiation of `scanRoot_final` with the concrete stateless-read `ConcreteRootScanHost`
-starting from the empty host `⟨emptyByteSlice, []⟩`. -/
+starting from the empty host `⟨emptyByteSlice, [], 0, []⟩`. -/
 theorem concreteRootScanHost_scanRoot_instantiation (fileBytes : Bytes)
     (canRead : ℕ → ℕ → Bool) (commitMarker : Std.U64)
     (hfits : fileBytes.length < 2 ^ 63) (size max_records : Std.Usize)
     (hsize : size.val = fileBytes.length)
     (bodyAlloc dimsAlloc : ConcreteRootScanHost → Std.Usize → Bool)
-    (indexAlloc : ConcreteRootScanHost → Bool) :
+    (indexAlloc : ConcreteRootScanHost → Std.Usize → Std.Usize → Bool) :
     let inst := concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc
     let c := fileContainer fileBytes canRead commitMarker hfits
     ∃ r host',
-      named_scan_root inst ⟨emptyByteSlice, []⟩ size max_records commitMarker = ok (r, host') ∧
+      named_scan_root inst ⟨emptyByteSlice, [], 0, []⟩ size max_records commitMarker = ok (r, host') ∧
       match r with
       | .Ok tail =>
           NamedScan.scanRoot (containerForUsize c) max_records.val = .ok (host'.out, tail.val) ∧
@@ -1888,10 +2078,10 @@ theorem concreteRootScanHost_scanRoot_instantiation (fileBytes : Bytes)
           (∃ e, NamedScan.scanRoot c max_records.val = .error e ∧ st.val = scanStatusWord e) ∨
           (st = STATUS_ALLOCATION ∧ ∃ h1 len, bodyAlloc h1 len = false) ∨
           (st = STATUS_DIMENSIONS_ALLOCATION ∧ ∃ h2 rank, dimsAlloc h2 rank = false) ∨
-          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3, indexAlloc h3 = false) :=
+          (st = STATUS_INDEX_ALLOCATION ∧ ∃ h3 nl er, indexAlloc h3 nl er = false) :=
   scanRoot_final
     (concreteRootScanHostInst fileBytes canRead bodyAlloc dimsAlloc indexAlloc)
     (concreteRootScanHost_model fileBytes canRead commitMarker hfits bodyAlloc dimsAlloc indexAlloc)
-    ⟨emptyByteSlice, []⟩ size max_records hsize rfl
+    ⟨emptyByteSlice, [], 0, []⟩ size max_records hsize rfl
 
 end PencilSpec.Impl.Io.NamedScanRootRefinement

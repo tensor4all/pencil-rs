@@ -199,6 +199,7 @@ pub(crate) fn set_catalog_chunk_bytes(bytes: usize) {
 }
 
 #[cfg(test)]
+#[inline(always)]
 fn scan_fault(fault: ScanFault) -> bool {
     SCAN_FAULT.with(|current| current.get() == fault)
 }
@@ -280,6 +281,7 @@ fn scan_bcast<C: CommunicatorCollectives>(
     scan_agree(comm, code == ffi::MPI_SUCCESS as i32, phase)
 }
 
+#[inline(always)]
 fn root_read(file: ffi::MPI_File, offset: usize, bytes: &mut [u8]) -> Result<(), u64> {
     let offset = i64::try_from(offset).map_err(|_| STATUS_METADATA_READ)?;
     match ffi::file_read_at(file, offset, bytes, false) {
@@ -322,6 +324,7 @@ pub(crate) fn accept_record(fields: RecordFields<'_>) -> Option<u64> {
 /// Checks a structurally valid record and whether this version reads its
 /// scalar. A retired scalar must keep its historical width, so a retired code
 /// never hides other damage.
+#[inline(always)]
 pub(crate) fn check_record(fields: RecordFields<'_>) -> Option<NamedRecordCheck> {
     let RecordFields {
         name,
@@ -359,40 +362,39 @@ struct RootScanHost {
 }
 
 impl NamedScanHost for RootScanHost {
-    #[inline]
+    #[inline(always)]
     fn read_container_header(&mut self, buf: &mut [u8; 32]) -> bool {
         root_read(self.file, 0, buf).is_ok()
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_record_header(&mut self, offset: usize, buf: &mut [u8; 72]) -> bool {
         root_read(self.file, offset, buf).is_ok()
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_record_body(&mut self, offset: usize, body_len: usize) -> u64 {
-        self.body = Vec::new();
-        let mut body = Vec::new();
-        let body_allocated = body.try_reserve_exact(body_len).is_ok();
+        self.body.clear();
+        let body_allocated = self.body.try_reserve_exact(body_len).is_ok();
         #[cfg(test)]
         let body_allocated = body_allocated && !scan_fault(ScanFault::BodyAllocation);
         if !body_allocated {
             return STATUS_ALLOCATION;
         }
-        body.resize(body_len, 0);
-        if root_read(self.file, offset, &mut body).is_err() {
+        self.body.resize(body_len, 0);
+        if root_read(self.file, offset, &mut self.body).is_err() {
+            self.body.clear();
             return STATUS_METADATA_READ;
         }
-        self.body = body;
         0
     }
 
-    #[inline]
+    #[inline(always)]
     fn record_body(&self) -> &[u8] {
         &self.body
     }
 
-    #[inline]
+    #[inline(always)]
     fn seen_name(&self, name_len: usize) -> bool {
         self.names.contains(&self.body[..name_len])
     }
@@ -407,6 +409,11 @@ impl NamedScanHost for RootScanHost {
     }
 
     #[inline(always)]
+    fn push_dim(&mut self, value: usize) {
+        self.dims.push(value);
+    }
+
+    #[inline(always)]
     fn check_record(
         &self,
         name_len: usize,
@@ -414,8 +421,8 @@ impl NamedScanHost for RootScanHost {
         width: usize,
         metadata_len: usize,
         payload: usize,
-        global: &[usize],
-        extra: &[usize],
+        spatial: usize,
+        extra_rank: usize,
     ) -> Option<NamedRecordScalar> {
         let fields = RecordFields {
             name: &self.body[..name_len],
@@ -423,32 +430,34 @@ impl NamedScanHost for RootScanHost {
             width,
             metadata_len,
             payload: Some(payload),
-            global,
-            extra,
+            global: &self.dims[..spatial],
+            extra: &self.dims[spatial..spatial + extra_rank],
         };
         check_record(fields).map(|check| check.scalar)
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_commit_marker(&mut self, offset: usize, buf: &mut [u8; 8]) -> bool {
         root_read(self.file, offset, buf).is_ok()
     }
 
-    #[inline]
+    // Keep push_record out of scan_root's hot loop body so LLVM retains inline
+    // budget for the Vec reservations and push inside it.
+    #[inline(never)]
     fn push_record(
         &mut self,
         name_len: usize,
         typ: u64,
         width: usize,
-        global: &[usize],
-        extra: &[usize],
+        spatial: usize,
+        extra_rank: usize,
         payload_offset: usize,
     ) -> bool {
         let name = &self.body[..name_len];
         let mut extra_vec = Vec::new();
         let mut key = Vec::new();
         let mut set_key = Vec::new();
-        let allocated = extra_vec.try_reserve_exact(extra.len()).is_ok()
+        let allocated = extra_vec.try_reserve_exact(extra_rank).is_ok()
             && key.try_reserve_exact(name_len).is_ok()
             && set_key.try_reserve_exact(name_len).is_ok()
             && self.out.try_reserve(1).is_ok()
@@ -459,8 +468,8 @@ impl NamedScanHost for RootScanHost {
             return false;
         }
         let mut dims = std::mem::take(&mut self.dims);
-        dims.extend_from_slice(global);
-        extra_vec.extend_from_slice(extra);
+        extra_vec.extend_from_slice(&dims[spatial..spatial + extra_rank]);
+        dims.truncate(spatial);
         set_key.extend_from_slice(name);
         key.extend_from_slice(name);
         self.names.insert(set_key);
@@ -472,7 +481,6 @@ impl NamedScanHost for RootScanHost {
             extra: extra_vec,
             payload_offset,
         });
-        self.body = Vec::new();
         true
     }
 }

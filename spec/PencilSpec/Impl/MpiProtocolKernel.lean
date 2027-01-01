@@ -4490,7 +4490,7 @@ inductive ScanInspectOutcome where
   ScanInspectOutcome
 
 /-- Trait declaration: [mpi_protocol_kernel::NamedScanHost]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2610:0-2640:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2611:0-2642:1
     Visibility: public -/
 structure NamedScanHost (Self : Type _) where
   read_container_header : Self → Array Std.U8 32#usize → Result (Bool ×
@@ -4502,16 +4502,16 @@ structure NamedScanHost (Self : Type _) where
   record_body : Self → Result (Slice Std.U8)
   seen_name : Self → Std.Usize → Result Bool
   prepare_dims : Self → Std.Usize → Result (Bool × Self)
+  push_dim : Self → Std.Usize → Result Self
   check_record : Self → Std.Usize → Std.U64 → Std.Usize → Std.Usize →
-    Std.Usize → Slice Std.Usize → Slice Std.Usize → Result (Option
-    NamedRecordScalar)
+    Std.Usize → Std.Usize → Std.Usize → Result (Option NamedRecordScalar)
   read_commit_marker : Self → Std.Usize → Array Std.U8 8#usize → Result
     (Bool × Self × (Array Std.U8 8#usize))
-  push_record : Self → Std.Usize → Std.U64 → Std.Usize → Slice
-    Std.Usize → Slice Std.Usize → Std.Usize → Result (Bool × Self)
+  push_record : Self → Std.Usize → Std.U64 → Std.Usize → Std.Usize →
+    Std.Usize → Std.Usize → Result (Bool × Self)
 
 /-- [mpi_protocol_kernel::parse_named_record_ranks]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2644:0-2674:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2646:0-2676:1 -/
 def parse_named_record_ranks
   (body : Slice Std.U8) (nl : Std.Usize) (ml : Std.Usize) :
   Result (Option (Std.Usize × Std.Usize × Std.Usize))
@@ -4552,22 +4552,84 @@ def parse_named_record_ranks
         else ok none
       else ok none
 
+/-- [mpi_protocol_kernel::read_named_record_dims]: loop body 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2701:5 -/
+@[rust_loop_body]
+def read_named_record_dims_loop.body
+  {H : Type _} (NamedScanHostInst : NamedScanHost H) (nl : Std.Usize)
+  (rank : Std.Usize) (host : H) (dim_idx : Std.Usize) (dim_off : Std.Usize)
+  (ok1 : Bool) :
+  Result (ControlFlow (H × Std.Usize × Std.Usize × Bool) (Bool × H))
+  := do
+  if ok1
+  then
+    if dim_idx < rank
+    then
+      let body ← NamedScanHostInst.record_body host
+      let i := Slice.len body
+      if nl > i
+      then ok (cont (host, dim_idx, dim_off, false))
+      else
+        let s ←
+          core.slice.index.Slice.index
+            (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) body
+            { start := nl }
+        let o ← catalog_get_u64 s dim_off
+        match o with
+        | none => ok (cont (host, dim_idx, dim_off, false))
+        | some p =>
+          let (word, next) := p
+          let i1 ← lift (UScalar.cast .U64 core.num.Usize.MAX)
+          if word <= i1
+          then
+            let i2 ← lift (UScalar.cast .Usize word)
+            let host1 ← NamedScanHostInst.push_dim host i2
+            let dim_idx1 ← dim_idx + 1#usize
+            ok (cont (host1, dim_idx1, next, ok1))
+          else ok (cont (host, dim_idx, dim_off, false))
+    else ok (done (ok1, host))
+  else ok (done (ok1, host))
+
+/-- [mpi_protocol_kernel::read_named_record_dims]: loop 0:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2701:5 -/
+@[rust_loop]
+def read_named_record_dims_loop
+  {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
+  (nl : Std.Usize) (rank : Std.Usize) (dim_idx : Std.Usize)
+  (dim_off : Std.Usize) (ok1 : Bool) :
+  Result (Bool × H)
+  := do
+  loop
+    (fun (host1, dim_idx1, dim_off1, ok2) => read_named_record_dims_loop.body
+      NamedScanHostInst nl rank host1 dim_idx1 dim_off1 ok2)
+    (host, dim_idx, dim_off, ok1)
+
+/-- [mpi_protocol_kernel::read_named_record_dims]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2679:0-2703:1 -/
+@[reducible]
+def read_named_record_dims
+  {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
+  (nl : Std.Usize) (rank : Std.Usize) :
+  Result (Bool × H)
+  := do
+  read_named_record_dims_loop NamedScanHostInst host nl rank 0#usize 16#usize
+    true
+
 /-- [mpi_protocol_kernel::named_scan_inspect]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2679:0-2766:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2708:0-2790:1
     Visibility: public -/
 def named_scan_inspect
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
-  (size : Std.Usize) (p : Std.Usize) (commit_marker : Std.U64)
-  (dims : Slice Std.Usize) :
-  Result (ScanInspectOutcome × H × (Slice Std.Usize))
+  (size : Std.Usize) (p : Std.Usize) (commit_marker : Std.U64) :
+  Result (ScanInspectOutcome × H)
   := do
   if p > size
-  then ok (ScanInspectOutcome.Stop, host, dims)
+  then ok (ScanInspectOutcome.Stop, host)
   else
     let i ← size - p
     let i1 ← lift (UScalar.cast .Usize NAMED_RECORD_HEADER_BYTES)
     if i < i1
-    then ok (ScanInspectOutcome.Stop, host, dims)
+    then ok (ScanInspectOutcome.Stop, host)
     else
       let rh := Array.repeat 72#usize 0#u8
       let (b, host1, rh1) ← NamedScanHostInst.read_record_header host p rh
@@ -4575,225 +4637,176 @@ def named_scan_inspect
       then
         let o ← parse_named_record_header rh1 p size
         match o with
-        | none => ok (ScanInspectOutcome.Stop, host1, dims)
+        | none => ok (ScanInspectOutcome.Stop, host1)
         | some h =>
           let i2 ← lift (UScalar.cast .Usize NAMED_RECORD_HEADER_BYTES)
           let i3 ← p + i2
           let (body_status, host2) ←
             NamedScanHostInst.read_record_body host1 i3 h.body_len
           if body_status != 0#u64
-          then ok (ScanInspectOutcome.Fail body_status, host2, dims)
+          then ok (ScanInspectOutcome.Fail body_status, host2)
           else
             let s ← NamedScanHostInst.record_body host2
             let i4 := Slice.len s
             if i4 != h.body_len
-            then ok (ScanInspectOutcome.Fail STATUS_METADATA_READ, host2, dims)
+            then ok (ScanInspectOutcome.Fail STATUS_METADATA_READ, host2)
             else
               let b1 ← NamedScanHostInst.seen_name host2 h.name_len
               if b1
-              then ok (ScanInspectOutcome.Stop, host2, dims)
+              then ok (ScanInspectOutcome.Stop, host2)
               else
                 let o1 ← parse_named_record_ranks s h.name_len h.metadata_len
                 match o1 with
-                | none => ok (ScanInspectOutcome.Stop, host2, dims)
+                | none => ok (ScanInspectOutcome.Stop, host2)
                 | some ranks =>
                   let (nr, er, rank) := ranks
-                  let i5 := Slice.len dims
-                  if rank > i5
-                  then ok (ScanInspectOutcome.Stop, host2, dims)
-                  else
-                    let (b2, host3) ←
-                      NamedScanHostInst.prepare_dims host2 rank
-                    if b2
+                  let (b2, host3) ← NamedScanHostInst.prepare_dims host2 rank
+                  if b2
+                  then
+                    let (b3, host4) ←
+                      read_named_record_dims NamedScanHostInst host3 
+                        h.name_len rank
+                    if b3
                     then
-                      let s1 ← NamedScanHostInst.record_body host3
-                      let s2 ←
-                        core.slice.index.Slice.index
-                          (core.slice.index.SliceIndexRangeFromUsizeSlice
-                          Std.U8) s1 { start := h.name_len }
-                      let (s3, index_mut_back) ←
-                        core.slice.index.Slice.index_mut
-                          (core.slice.index.SliceIndexRangeToUsizeSlice
-                          Std.Usize) dims { «end» := rank }
-                      let (o2, s4) ← catalog_read_usizes s2 16#usize s3
-                      let b3 := core.option.Option.is_none o2
-                      if b3
-                      then
-                        let dims1 := index_mut_back s4
-                        ok (ScanInspectOutcome.Stop, host3, dims1)
-                      else
-                        let s5 ← lift (Array.to_slice rh1)
-                        let o3 ← catalog_get_u64 s5 48#usize
+                      let s1 ← lift (Array.to_slice rh1)
+                      let o2 ← catalog_get_u64 s1 48#usize
+                      match o2 with
+                      | none => ok (ScanInspectOutcome.Stop, host4)
+                      | some p1 =>
+                        let (x, _) := p1
+                        let s2 ← lift (Array.to_slice rh1)
+                        let o3 ← catalog_get_u64 s2 56#usize
                         match o3 with
-                        | none =>
-                          let dims1 := index_mut_back s4
-                          ok (ScanInspectOutcome.Stop, host3, dims1)
-                        | some p1 =>
-                          let (x, _) := p1
-                          let s6 ← lift (Array.to_slice rh1)
-                          let o4 ← catalog_get_u64 s6 56#usize
-                          match o4 with
-                          | none =>
-                            let dims1 := index_mut_back s4
-                            ok (ScanInspectOutcome.Stop, host3, dims1)
-                          | some p2 =>
-                            let (x1, _) := p2
-                            let i6 ←
-                              lift (UScalar.cast .U64 core.num.Usize.MAX)
-                            if x1 <= i6
-                            then
-                              let width ← lift (UScalar.cast .Usize x1)
-                              let dims1 := index_mut_back s4
-                              let s7 ←
-                                core.slice.index.Slice.index
-                                  (core.slice.index.SliceIndexRangeToUsizeSlice
-                                  Std.Usize) dims1 { «end» := nr }
-                              let s8 ←
-                                core.slice.index.Slice.index
-                                  (core.slice.index.SliceIndexRangeUsizeSlice
-                                  Std.Usize) dims1
-                                  { start := nr, «end» := rank }
-                              let o5 ←
-                                NamedScanHostInst.check_record host3 
-                                  h.name_len x width h.metadata_len
-                                  h.payload_len s7 s8
-                              match o5 with
-                              | none =>
-                                ok (ScanInspectOutcome.Stop, host3, dims1)
-                              | some scalar =>
-                                let marker := Array.repeat 8#usize 0#u8
-                                let i7 ← h.end_offset - 8#usize
-                                let (b4, host4, marker1) ←
-                                  NamedScanHostInst.read_commit_marker host3 i7
-                                    marker
-                                if b4
-                                then
-                                  let i8 ←
-                                    lift (core.num.U64.from_le_bytes marker1)
-                                  if i8 != commit_marker
-                                  then
-                                    ok (ScanInspectOutcome.Stop, host4, dims1)
-                                  else
-                                    match scalar with
-                                    | NamedRecordScalar.Supported =>
-                                      let i9 ←
-                                        lift (UScalar.cast .Usize
-                                          NAMED_RECORD_HEADER_BYTES)
-                                      let i10 ← p + i9
-                                      let i11 ← i10 + h.name_len
-                                      let i12 ← i11 + h.metadata_len
-                                      ok (ScanInspectOutcome.Advance 
-                                        h.name_len x width nr er i12
-                                        h.end_offset, host4, dims1)
-                                    | NamedRecordScalar.Retired =>
-                                      let i9 ← unsupported_scalar_status x
-                                      ok (ScanInspectOutcome.Fail i9, host4,
-                                        dims1)
+                        | none => ok (ScanInspectOutcome.Stop, host4)
+                        | some p2 =>
+                          let (x1, _) := p2
+                          let i5 ←
+                            lift (UScalar.cast .U64 core.num.Usize.MAX)
+                          if x1 <= i5
+                          then
+                            let width ← lift (UScalar.cast .Usize x1)
+                            let o4 ←
+                              NamedScanHostInst.check_record host4 h.name_len x
+                                width h.metadata_len h.payload_len nr er
+                            match o4 with
+                            | none => ok (ScanInspectOutcome.Stop, host4)
+                            | some scalar =>
+                              let marker := Array.repeat 8#usize 0#u8
+                              let i6 ← h.end_offset - 8#usize
+                              let (b4, host5, marker1) ←
+                                NamedScanHostInst.read_commit_marker host4 i6
+                                  marker
+                              if b4
+                              then
+                                let i7 ←
+                                  lift (core.num.U64.from_le_bytes marker1)
+                                if i7 != commit_marker
+                                then ok (ScanInspectOutcome.Stop, host5)
                                 else
-                                  ok (ScanInspectOutcome.Fail
-                                    STATUS_METADATA_READ, host4, dims1)
-                            else
-                              let dims1 := index_mut_back s4
-                              ok (ScanInspectOutcome.Stop, host3, dims1)
-                    else
-                      ok (ScanInspectOutcome.Fail STATUS_DIMENSIONS_ALLOCATION,
-                        host3, dims)
-      else ok (ScanInspectOutcome.Fail STATUS_METADATA_READ, host1, dims)
+                                  match scalar with
+                                  | NamedRecordScalar.Supported =>
+                                    let i8 ←
+                                      lift (UScalar.cast .Usize
+                                        NAMED_RECORD_HEADER_BYTES)
+                                    let i9 ← p + i8
+                                    let i10 ← i9 + h.name_len
+                                    let i11 ← i10 + h.metadata_len
+                                    ok (ScanInspectOutcome.Advance h.name_len x
+                                      width nr er i11 h.end_offset, host5)
+                                  | NamedRecordScalar.Retired =>
+                                    let i8 ← unsupported_scalar_status x
+                                    ok (ScanInspectOutcome.Fail i8, host5)
+                              else
+                                ok (ScanInspectOutcome.Fail
+                                  STATUS_METADATA_READ, host5)
+                          else ok (ScanInspectOutcome.Stop, host4)
+                    else ok (ScanInspectOutcome.Stop, host4)
+                  else
+                    ok (ScanInspectOutcome.Fail STATUS_DIMENSIONS_ALLOCATION,
+                      host3)
+      else ok (ScanInspectOutcome.Fail STATUS_METADATA_READ, host1)
 
 /-- [mpi_protocol_kernel::named_scan_step]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2771:0-2803:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2795:0-2819:1
     Visibility: public -/
 def named_scan_step
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
-  (size : Std.Usize) (p : Std.Usize) (commit_marker : Std.U64)
-  (dims : Slice Std.Usize) :
-  Result ((core.result.Result (Option Std.Usize) Std.U64) × H × (Slice
-    Std.Usize))
+  (size : Std.Usize) (p : Std.Usize) (commit_marker : Std.U64) :
+  Result ((core.result.Result (Option Std.Usize) Std.U64) × H)
   := do
-  let (sio, host1, dims1) ←
-    named_scan_inspect NamedScanHostInst host size p commit_marker dims
+  let (sio, host1) ←
+    named_scan_inspect NamedScanHostInst host size p commit_marker
   match sio with
-  | ScanInspectOutcome.Stop => ok (core.result.Result.Ok none, host1, dims1)
-  | ScanInspectOutcome.Fail status =>
-    ok (core.result.Result.Err status, host1, dims1)
+  | ScanInspectOutcome.Stop => ok (core.result.Result.Ok none, host1)
+  | ScanInspectOutcome.Fail status => ok (core.result.Result.Err status, host1)
   | ScanInspectOutcome.Advance name_len typ width spatial extra_rank
     payload_offset next_offset =>
-    let s ←
-      core.slice.index.Slice.index
-        (core.slice.index.SliceIndexRangeToUsizeSlice Std.Usize) dims1
-        { «end» := spatial }
-    let i ← spatial + extra_rank
-    let s1 ←
-      core.slice.index.Slice.index (core.slice.index.SliceIndexRangeUsizeSlice
-        Std.Usize) dims1 { start := spatial, «end» := i }
     let (b, host2) ←
-      NamedScanHostInst.push_record host1 name_len typ width s s1
+      NamedScanHostInst.push_record host1 name_len typ width spatial extra_rank
         payload_offset
     if b
-    then ok (core.result.Result.Ok (some next_offset), host2, dims1)
-    else ok (core.result.Result.Err STATUS_INDEX_ALLOCATION, host2, dims1)
+    then ok (core.result.Result.Ok (some next_offset), host2)
+    else ok (core.result.Result.Err STATUS_INDEX_ALLOCATION, host2)
 
 /-- [mpi_protocol_kernel::named_scan_loop]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2830:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2846:1
     Visibility: public -/
 @[rust_loop_body]
 def named_scan_loop_loop.body
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (size : Std.Usize)
   (commit_marker : Std.U64) (host : H) (p : Std.Usize) (remaining : Std.Usize)
-  (dims : Array Std.Usize 1024#usize) :
-  Result (ControlFlow (H × Std.Usize × Std.Usize × (Array Std.Usize
-    1024#usize)) ((core.result.Result Std.Usize Std.U64) × H))
+  :
+  Result (ControlFlow (H × Std.Usize × Std.Usize) ((core.result.Result
+    Std.Usize Std.U64) × H))
   := do
   if p < size
   then
     if remaining = 0#usize
     then ok (done (core.result.Result.Err STATUS_RECORD_LIMIT, host))
     else
-      let (s, to_slice_mut_back) ← lift (Array.to_slice_mut dims)
-      let (r, host1, s1) ←
-        named_scan_step NamedScanHostInst host size p commit_marker s
+      let (r, host1) ←
+        named_scan_step NamedScanHostInst host size p commit_marker
       match r with
       | core.result.Result.Ok o =>
         match o with
         | none => ok (done (core.result.Result.Ok p, host1))
         | some next =>
           let remaining1 ← remaining - 1#usize
-          let dims1 := to_slice_mut_back s1
-          ok (cont (host1, next, remaining1, dims1))
+          ok (cont (host1, next, remaining1))
       | core.result.Result.Err status =>
         ok (done (core.result.Result.Err status, host1))
   else ok (done (core.result.Result.Ok p, host))
 
 /-- [mpi_protocol_kernel::named_scan_loop]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2830:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2846:1
     Visibility: public -/
 @[rust_loop]
 def named_scan_loop_loop
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
   (size : Std.Usize) (commit_marker : Std.U64) (p : Std.Usize)
-  (remaining : Std.Usize) (dims : Array Std.Usize 1024#usize) :
+  (remaining : Std.Usize) :
   Result ((core.result.Result Std.Usize Std.U64) × H)
   := do
   loop
-    (fun (host1, p1, remaining1, dims1) => named_scan_loop_loop.body
-      NamedScanHostInst size commit_marker host1 p1 remaining1 dims1)
-    (host, p, remaining, dims)
+    (fun (host1, p1, remaining1) => named_scan_loop_loop.body NamedScanHostInst
+      size commit_marker host1 p1 remaining1)
+    (host, p, remaining)
 
 /-- [mpi_protocol_kernel::named_scan_loop]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2806:0-2830:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2823:0-2846:1
     Visibility: public -/
+@[reducible]
 def named_scan_loop
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
   (size : Std.Usize) (max_records : Std.Usize) (start_p : Std.Usize)
   (commit_marker : Std.U64) :
   Result ((core.result.Result Std.Usize Std.U64) × H)
   := do
-  let dims := Array.repeat 1024#usize 0#usize
   named_scan_loop_loop NamedScanHostInst host size commit_marker start_p
-    max_records dims
+    max_records
 
 /-- [mpi_protocol_kernel::named_scan_root]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2833:0-2856:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2850:0-2873:1
     Visibility: public -/
 def named_scan_root
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4819,7 +4832,7 @@ def named_scan_root
     else ok (core.result.Result.Err STATUS_METADATA_READ, host1)
 
 /-- [mpi_protocol_kernel::find_record_by_name]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2861:4-2868:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2878:4-2885:1
     Visibility: public -/
 @[rust_loop_body]
 def find_record_by_name_loop.body
@@ -4837,7 +4850,7 @@ def find_record_by_name_loop.body
   else ok (done none)
 
 /-- [mpi_protocol_kernel::find_record_by_name]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2861:4-2868:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2878:4-2885:1
     Visibility: public -/
 @[rust_loop]
 def find_record_by_name_loop
@@ -4851,7 +4864,7 @@ def find_record_by_name_loop
     index
 
 /-- [mpi_protocol_kernel::find_record_by_name]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2859:0-2868:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2876:0-2885:1
     Visibility: public -/
 @[reducible]
 def find_record_by_name
