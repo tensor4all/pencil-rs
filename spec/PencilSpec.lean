@@ -203,3 +203,5 @@ import PencilSpec.Impl.Io.CollectionsProtocolRefinement
 import PencilSpec.Impl.Io.OpenFlagsGlue
 import PencilSpec.Impl.Io.SerialHdf5Refinement
 import PencilSpec.Impl.Io.Hdf5NamedRefinement
+import PencilSpec.Impl.Io.V1ProtocolRefinement
+import PencilSpec.Impl.Io.ChunkedProtocolRefinement

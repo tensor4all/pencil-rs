@@ -4596,3 +4596,1383 @@ fn find_record_matches_first_name_or_returns_not_found() {
         Err(NamedIoError::NotFound)
     ));
 }
+
+fn every_rank_step<C: CommunicatorCollectives>(world: &C, label: &str, holds: bool) {
+    if !holds {
+        eprintln!("rank {} FAILED step: {label}", world.rank());
+    }
+    let mut all_ok = 0u8;
+    world.all_reduce_into(
+        &u8::from(holds),
+        &mut all_ok,
+        mpi::collective::SystemOperation::logical_and(),
+    );
+    assert_eq!(all_ok, 1, "per-rank expectation failed at step: {label}");
+}
+
+// #445 11g: V1File.catalog (`reads-and-alloc-ok`, `alloc-failure`, `native-read-failure`)
+// and V1File.lengthOk at `catalog::read_mpi_catalog`, using raw fixture bytes so every
+// mutation kill is strictly scoped inside `read_mpi_catalog`.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn v1_catalog_protocol_alloc_and_native_failures() {
+    use crate::mpi_io::take_agreement_wire_trace;
+    use crate::mpi_preflight_tests::with_injected_allocation_failure;
+    use crate::{CatalogError, ScalarType, read_mpi_catalog};
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let rank = world.rank() as usize;
+    let size = world.size() as usize;
+    let dir = support::owned_temp_dir(&world, "v1-catalog-11g");
+
+    // Build a valid v1 dataset directly on rank 0 (no `write_mpi` call):
+    // N=19, E=11, M=1, ranks=size, f64 (code=10, width=8).
+    // Header len = 96 + (2*19 + 11 + 1)*8 = 496 bytes; every allocation size is distinct
+    // and avoids powers of two (path/CString/Vec growth) and 512B chunk buffers:
+    //   prefix = 96 B, full header = 496 B, global = 19*usize (152 B), provenance = 160 B.
+    let mut global = [1usize; 19];
+    global[0] = 2 * size;
+    global[1] = 2;
+    let mut extra = [1usize; 11];
+    extra[0] = 2;
+    let grid = [size];
+    let perm: [usize; 19] = std::array::from_fn(|i| i);
+    let expected_hl = 96 + (2 * global.len() + extra.len() + grid.len()) * 8;
+    assert_eq!(expected_hl, 496);
+    let payload_bytes = global.iter().product::<usize>() * extra.iter().product::<usize>() * 8;
+
+    let build_v1 = |header_len: u64,
+                    payload_len: u64,
+                    code: u64,
+                    width: u64,
+                    n: u64,
+                    extra_rank: u64,
+                    grid_rank: u64,
+                    commit: u64,
+                    reserved: u64,
+                    perm_override: Option<[usize; 19]>,
+                    grid_override: Option<[usize; 1]>,
+                    total_bytes: usize|
+     -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PENCILIO");
+        for w in [
+            4u64,       // FORMAT_VERSION
+            header_len, // 16: header_len
+            if commit == 1 {
+                crate::COMMIT_MARKER
+            } else {
+                crate::INCOMPLETE_MARKER
+            }, // 24: commit
+            n,          // 32: n
+            code,       // 40: type_code
+            width,      // 48: width
+            extra_rank, // 56: extra_rank
+            header_len, // 64: payload_offset
+            payload_len, // 72: payload_bytes
+            grid_rank,  // 80: grid_rank
+            reserved,   // 88: reserved
+        ] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        assert_eq!(buf.len(), 96);
+        for &d in &global {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        for &d in &extra {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        for &d in &grid_override.unwrap_or(grid) {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        for &d in &perm_override.unwrap_or(perm) {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        buf.resize(total_bytes, 0);
+        buf
+    };
+
+    let write_fixture = |name: &str, bytes: &[u8]| -> std::path::PathBuf {
+        let path = dir.join(name);
+        if rank == 0 {
+            std::fs::write(&path, bytes).expect("write v1 fixture");
+        }
+        world.barrier();
+        path
+    };
+
+    {
+        let topo = MpiTopology::new(&world, [size]).unwrap();
+        let comm = topo.communicator();
+        let raw_comm = comm.as_raw();
+
+        // 1. Happy path + wire-call trace pinning.
+        let valid_bytes = build_v1(
+            expected_hl as u64,
+            payload_bytes as u64,
+            ScalarType::F64.code(),
+            8,
+            19,
+            11,
+            1,
+            1,
+            0,
+            None,
+            None,
+            expected_hl + payload_bytes,
+        );
+        let valid_path = write_fixture("valid.v1", &valid_bytes);
+        take_agreement_wire_trace();
+        let info = read_mpi_catalog(&valid_path, comm).expect("valid v1 catalog must succeed");
+        let trace = take_agreement_wire_trace();
+        every_rank_step(&world, "L4729", {
+            info.len() == 1
+                && info[0].name.is_none()
+                && info[0].scalar_type == ScalarType::F64
+                && info[0].global_shape == global.map(|x| x as u64)
+                && info[0].extra_shape == extra.map(|x| x as u64)
+                && info[0].provenance.len() == (grid.len() + global.len()) * 8
+        });
+        // Pin exact collective sequence: agree_path (op + path len + path bytes),
+        // file open, error handler, file_get_size, agree_bytes(size: 8B),
+        // prefix alloc + read, full header alloc + read, closing catalog validation.
+        let min_i32_count = trace
+            .iter()
+            .filter(|&&(op, ty, len, c)| op == "MIN" && ty == "i32" && len == 1 && c == raw_comm)
+            .count();
+        let size_agree_count = trace
+            .iter()
+            .filter(|&&(op, ty, len, c)| {
+                (op == "MIN" || op == "MAX") && ty == "u8" && len == 8 && c == raw_comm
+            })
+            .count();
+        every_rank_step(&world, "L4750", min_i32_count >= 7 && size_agree_count == 2);
+
+        // 2. V1File.lengthOk + rank-bound defects (all inside read_mpi_catalog).
+        let length_cases: [(&str, Vec<u8>); 6] = [
+            (
+                "decl-short.v1",
+                build_v1(
+                    88,
+                    payload_bytes as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    19,
+                    11,
+                    1,
+                    1,
+                    0,
+                    None,
+                    None,
+                    expected_hl + payload_bytes,
+                ),
+            ),
+            (
+                "decl-huge.v1",
+                build_v1(
+                    1024 * 1024 + 8,
+                    payload_bytes as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    19,
+                    11,
+                    1,
+                    1,
+                    0,
+                    None,
+                    None,
+                    expected_hl + payload_bytes,
+                ),
+            ),
+            (
+                "decl-past-eof.v1",
+                build_v1(
+                    expected_hl as u64,
+                    payload_bytes as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    19,
+                    11,
+                    1,
+                    1,
+                    0,
+                    None,
+                    None,
+                    160,
+                ),
+            ),
+            (
+                "decl-mismatch.v1",
+                build_v1(
+                    (expected_hl + 8) as u64,
+                    payload_bytes as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    19,
+                    11,
+                    1,
+                    1,
+                    0,
+                    None,
+                    None,
+                    expected_hl + payload_bytes + 8,
+                ),
+            ),
+            (
+                "rank-zero.v1",
+                build_v1(
+                    expected_hl as u64,
+                    payload_bytes as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    0,
+                    11,
+                    1,
+                    1,
+                    0,
+                    None,
+                    None,
+                    expected_hl + payload_bytes,
+                ),
+            ),
+            (
+                "rank-too-big.v1",
+                build_v1(
+                    expected_hl as u64,
+                    payload_bytes as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1025,
+                    0,
+                    1,
+                    1,
+                    0,
+                    None,
+                    None,
+                    expected_hl + payload_bytes,
+                ),
+            ),
+        ];
+        for (name, bytes) in length_cases {
+            let p = write_fixture(name, &bytes);
+            let res = read_mpi_catalog(&p, comm);
+            every_rank_step(&world, "L4860", {
+                matches!(res, Err(CatalogError::Malformed("header bounds")))
+            });
+        }
+
+        // 3. Prefix shorter than 96 bytes (`v1_prefix_in_file = false`).
+        let short_path = write_fixture("short-95.v1", &[0u8; 95]);
+        let res = read_mpi_catalog(&short_path, comm);
+        every_rank_step(&world, "L4868", {
+            matches!(res, Err(CatalogError::Malformed("header")))
+        });
+
+        // 4. Other v1 header/catalog defects: commit=0, reserved!=0, retired scalar, unknown scalar,
+        //    bad perm, truncated payload tail.
+        let commit0 = write_fixture(
+            "commit0.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                19,
+                11,
+                1,
+                0,
+                0,
+                None,
+                None,
+                expected_hl + payload_bytes,
+            ),
+        );
+        let res = read_mpi_catalog(&commit0, comm);
+        every_rank_step(&world, "L4892", {
+            matches!(res, Err(CatalogError::Malformed("header")))
+        });
+
+        let bad_resv = write_fixture(
+            "reserved.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                19,
+                11,
+                1,
+                1,
+                7,
+                None,
+                None,
+                expected_hl + payload_bytes,
+            ),
+        );
+        let res = read_mpi_catalog(&bad_resv, comm);
+        every_rank_step(&world, "L4914", {
+            matches!(res, Err(CatalogError::Malformed("tail")))
+        });
+
+        let retired = write_fixture(
+            "retired.v1",
+            &build_v1(
+                expected_hl as u64,
+                (payload_bytes / 8) as u64,
+                1,
+                1,
+                19,
+                11,
+                1,
+                1,
+                0,
+                None,
+                None,
+                expected_hl + payload_bytes / 8,
+            ),
+        );
+        let res = read_mpi_catalog(&retired, comm);
+        every_rank_step(&world, "L4936", {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::UnsupportedScalar { code: 1 }))
+            )
+        });
+
+        let unknown_scalar = write_fixture(
+            "unknown-scalar.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                99,
+                8,
+                19,
+                11,
+                1,
+                1,
+                0,
+                None,
+                None,
+                expected_hl + payload_bytes,
+            ),
+        );
+        let res = read_mpi_catalog(&unknown_scalar, comm);
+        every_rank_step(&world, "L4961", {
+            matches!(res, Err(CatalogError::Malformed("type")))
+        });
+
+        let mut dup_perm = perm;
+        dup_perm[1] = 0;
+        let bad_perm = write_fixture(
+            "bad-perm.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                19,
+                11,
+                1,
+                1,
+                0,
+                Some(dup_perm),
+                None,
+                expected_hl + payload_bytes,
+            ),
+        );
+        let res = read_mpi_catalog(&bad_perm, comm);
+        every_rank_step(&world, "L4985", {
+            matches!(res, Err(CatalogError::Malformed("shape/grid/permutation")))
+        });
+
+        let bad_tail = write_fixture(
+            "bad-tail.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                19,
+                11,
+                1,
+                1,
+                0,
+                None,
+                None,
+                expected_hl + payload_bytes - 1,
+            ),
+        );
+        let res = read_mpi_catalog(&bad_tail, comm);
+        every_rank_step(&world, "L5007", {
+            matches!(res, Err(CatalogError::Malformed("tail")))
+        });
+
+        // 5. File-size disagreement (`agree_bytes` -> CollectiveDescriptorMismatch) on multi-rank.
+        if size > 1 {
+            crate::ffi::FAIL_GET_SIZE.with(|f| f.set(if rank == 0 { 3 } else { 0 }));
+            let res = read_mpi_catalog(&valid_path, comm);
+            crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+            every_rank_step(&world, "L5016", {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectiveDescriptorMismatch))
+                )
+            });
+        }
+
+        // 6. Native read failures (Row 4: `trusted:mpi-native`):
+        //    6a) `MPI_File_get_size` error on rank 0 -> CollectivePrecondition("MPI_File_get_size").
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(if rank == 0 { 1 } else { 0 }));
+        let res = read_mpi_catalog(&valid_path, comm);
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+        every_rank_step(&world, "L5029", {
+            matches!(
+                res,
+                Err(CatalogError::Io(IoError::CollectivePrecondition {
+                    phase: "MPI_File_get_size"
+                }))
+            )
+        });
+
+        //    6b) `MPI_File_read_at_all` short prefix read: 95-byte file with GET_SIZE_PLUS_ONE (3)
+        //        on ALL ranks so `file_get_size` reports 96 (passes `v1_prefix_in_file`) and
+        //        `root_read_broadcast` hits short read 95 != 96 -> CollectivePrecondition("catalog metadata read").
+        //        (OpenMPI 5 OMPIO two-phase collective read at n>=4 may zero-pad past EOF and
+        //        report count==96, in which case downstream header parsing rejects the zero prefix.)
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(3));
+        let res = read_mpi_catalog(&short_path, comm);
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+        every_rank_step(&world, &format!("L5044 res={res:?}"), {
+            if size <= 2 {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog metadata read"
+                    }))
+                )
+            } else {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog metadata read"
+                    })) | Err(CatalogError::Malformed("header" | "header bounds"))
+                )
+            }
+        });
+
+        //    6c) `MPI_File_read_at_all` short full-header read: 495-byte file whose prefix declares
+        //        496 bytes, with GET_SIZE_PLUS_ONE (3) on ALL ranks -> full header read gets 495 != 496.
+        let short_hdr_bytes = build_v1(
+            expected_hl as u64,
+            payload_bytes as u64,
+            ScalarType::F64.code(),
+            8,
+            19,
+            11,
+            1,
+            1,
+            0,
+            None,
+            None,
+            expected_hl - 1,
+        );
+        let short_hdr_path = write_fixture("short-hdr-495.v1", &short_hdr_bytes);
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(3));
+        let res = read_mpi_catalog(&short_hdr_path, comm);
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+        every_rank_step(&world, &format!("L5073 res={res:?}"), {
+            if size <= 2 {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog metadata read"
+                    }))
+                )
+            } else {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog metadata read"
+                    })) | Err(CatalogError::Malformed("tail" | "shape/grid/permutation"))
+                )
+            }
+        });
+
+        // 7. Heap-allocation failures (Row 3: `dom=alloc-failure`) at ALL 4 sites on rank 0:
+        //    7a) Prefix 96B reservation in `read_at(0, 96)`.
+        let (res, injected) =
+            with_injected_allocation_failure(if rank == 0 { Some(96) } else { None }, || {
+                read_mpi_catalog(&valid_path, comm)
+            });
+        every_rank_step(&world, "L5088", {
+            (rank != 0 || injected == Some(96))
+                && matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog metadata allocation"
+                    }))
+                )
+        });
+
+        //    7b) Full header 208B reservation in `read_at(0, hl)`.
+        let (res, injected) = with_injected_allocation_failure(
+            if rank == 0 { Some(expected_hl) } else { None },
+            || read_mpi_catalog(&valid_path, comm),
+        );
+        every_rank_step(&world, "L5103", {
+            (rank != 0 || injected == Some(expected_hl))
+                && matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog metadata allocation"
+                    }))
+                )
+        });
+
+        //    7c) `read_vec` global vector (`5 * size_of::<usize>()`) inside `decode_v1_catalog`.
+        let vec_req = global.len() * std::mem::size_of::<usize>();
+        let (res, injected) =
+            with_injected_allocation_failure(if rank == 0 { Some(vec_req) } else { None }, || {
+                read_mpi_catalog(&valid_path, comm)
+            });
+        every_rank_step(&world, "v1_catalog:7c_read_vec_alloc", {
+            if rank == 0 {
+                injected == Some(vec_req)
+                    && matches!(
+                        res,
+                        Err(CatalogError::Io(IoError::AllocationFailed { requested }))
+                            if requested == vec_req
+                    )
+            } else {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog result validation"
+                    }))
+                )
+            }
+        });
+
+        //    7d) `provenance` vector (`(grid_rank + n) * 8 = 48` B) inside `decode_v1_catalog`.
+        let prov_req = (grid.len() + global.len()) * 8;
+        let (res, injected) =
+            with_injected_allocation_failure(if rank == 0 { Some(prov_req) } else { None }, || {
+                read_mpi_catalog(&valid_path, comm)
+            });
+        every_rank_step(&world, "v1_catalog:7d_provenance_alloc", {
+            if rank == 0 {
+                injected == Some(prov_req)
+                    && matches!(
+                        res,
+                        Err(CatalogError::Io(IoError::AllocationFailed { requested }))
+                            if requested == prov_req
+                    )
+            } else {
+                matches!(
+                    res,
+                    Err(CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "catalog result validation"
+                    }))
+                )
+            }
+        });
+    }
+
+    support::cleanup_owned_temp_dir(&world, &dir);
+}
+
+// #445 11g: V1File.read (`proto`, `composed`, `domain=all`) at `mpi_io::read_mpi_inner`,
+// using raw fixture bytes so every mutation kill is strictly scoped inside `read_mpi_inner`.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn v1_read_composed_protocol_and_wire_calls() {
+    use crate::ScalarType;
+    use crate::mpi_io::{read_mpi_with_post_cleanup_failure, take_agreement_wire_trace};
+    use crate::mpi_preflight_tests::with_injected_allocation_failure;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let rank = world.rank() as usize;
+    let size = world.size() as usize;
+    let dir = support::owned_temp_dir(&world, "v1-read-11g");
+
+    // 2D shape [2*size, 3], extra [2], decomposed along axis 0 on [size] grid.
+    // Header len = 96 + (2*2 + 1 + 1)*8 = 144 bytes (distinct from 96B prefix and staging bytes).
+    let global = [2 * size, 3];
+    let extra = [2usize];
+    let grid = [size];
+    let perm = [0usize, 1];
+    let expected_hl = 96 + (2 * global.len() + extra.len() + grid.len()) * 8;
+    assert_eq!(expected_hl, 144);
+    let total_elems = global[0] * global[1] * extra[0];
+    let payload_bytes = total_elems * 8;
+
+    let build_v1 = |header_len: u64,
+                    payload_len: u64,
+                    code: u64,
+                    width: u64,
+                    commit: u64,
+                    reserved: u64,
+                    global_override: Option<[usize; 2]>,
+                    truncate_to: Option<usize>|
+     -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"PENCILIO");
+        for w in [
+            4u64,       // FORMAT_VERSION
+            header_len, // 16: header_len
+            if commit == 1 {
+                crate::COMMIT_MARKER
+            } else {
+                crate::INCOMPLETE_MARKER
+            }, // 24: commit
+            2,          // 32: n
+            code,       // 40: type_code
+            width,      // 48: width
+            1,          // 56: extra_rank
+            header_len, // 64: payload_offset
+            payload_len, // 72: payload_bytes
+            1,          // 80: grid_rank
+            reserved,   // 88: reserved
+        ] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        for &d in &global_override.unwrap_or(global) {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        for &d in &extra {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        for &d in &grid {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        for &d in &perm {
+            buf.extend_from_slice(&(d as u64).to_le_bytes());
+        }
+        assert_eq!(buf.len(), expected_hl);
+        // Column-major Fortran layout over [global[0], global[1], extra[0]]:
+        for e in 0..extra[0] {
+            for y in 0..global[1] {
+                for x in 0..global[0] {
+                    let val = (1000 * e + 100 * y + x) as f64;
+                    buf.extend_from_slice(&val.to_le_bytes());
+                }
+            }
+        }
+        if let Some(len) = truncate_to {
+            buf.truncate(len);
+        }
+        buf
+    };
+
+    let write_fixture = |name: &str, bytes: &[u8]| -> std::path::PathBuf {
+        let path = dir.join(name);
+        if rank == 0 {
+            std::fs::write(&path, bytes).expect("write v1 read fixture");
+        }
+        world.barrier();
+        path
+    };
+
+    {
+        let topo = MpiTopology::new(&world, [size]).unwrap();
+        let comm = topo.communicator();
+        let raw_comm = comm.as_raw();
+        let pencil = Pencil::new(topo, global, [0]).unwrap();
+        let mut dst =
+            PencilArray::from_elem(pencil.clone(), ExtraShape::new(extra).unwrap(), -7.0f64)
+                .unwrap();
+
+        let valid_bytes = build_v1(
+            expected_hl as u64,
+            payload_bytes as u64,
+            ScalarType::F64.code(),
+            8,
+            1,
+            0,
+            None,
+            None,
+        );
+        let valid_path = write_fixture("valid.v1", &valid_bytes);
+
+        // 1. Happy path decodes exact elements and pins agreement wire calls.
+        take_agreement_wire_trace();
+        read_mpi(&valid_path, dst.view_mut()).expect("valid v1 read must succeed");
+        let trace = take_agreement_wire_trace();
+        let min_i32_count = trace
+            .iter()
+            .filter(|&&(op, ty, len, c)| op == "MIN" && ty == "i32" && len == 1 && c == raw_comm)
+            .count();
+        let u64_agree = trace
+            .iter()
+            .filter(|&&(op, ty, len, c)| {
+                (op == "MIN" || op == "MAX") && ty == "u64" && len == 1 && c == raw_comm
+            })
+            .count();
+        let ranges = pencil.local_ranges();
+        let mut decoded_ok = true;
+        for x in ranges[0].clone() {
+            for y in ranges[1].clone() {
+                for e in 0..extra[0] {
+                    let expected = (1000 * e + 100 * y + x) as f64;
+                    if dst.view().get_global(&[e], [x, y]) != Some(&expected) {
+                        decoded_ok = false;
+                    }
+                }
+            }
+        }
+        every_rank_step(&world, "L5305", {
+            decoded_ok && min_i32_count >= 10 && u64_agree >= 2
+        });
+
+        // 2. Native file_get_size failure & mismatch preserve destination.
+        dst.as_mut_slice().fill(-99.0);
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(if rank == 0 { 1 } else { 0 }));
+        let res = read_mpi(&valid_path, dst.view_mut());
+        crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+        every_rank_step(&world, &format!("v1_read:2_get_size_err res={res:?}"), {
+            let err_ok = if rank == 0 {
+                matches!(
+                    res,
+                    Err(IoError::InvalidFile {
+                        reason: "file size"
+                    })
+                )
+            } else {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "MPI-IO file size"
+                    })
+                )
+            };
+            err_ok && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        if size > 1 {
+            crate::ffi::FAIL_GET_SIZE.with(|f| f.set(if rank == 0 { 3 } else { 0 }));
+            let res = read_mpi(&valid_path, dst.view_mut());
+            crate::ffi::FAIL_GET_SIZE.with(|f| f.set(0));
+            every_rank_step(&world, &format!("L5336 res={res:?}"), {
+                matches!(
+                    res,
+                    Err(IoError::InvalidFile {
+                        reason: "file size differs between ranks"
+                    })
+                ) && dst.as_slice().iter().all(|&v| v == -99.0)
+            });
+        }
+
+        // 3. Short file (< 96B), truncated header (< header_len), bad commit, retired scalar,
+        //    bad reserved, view mismatch, truncated payload tail, header allocation failure,
+        //    and post-cleanup failure ALL preserve destination.
+        let short_path = write_fixture("short.v1", &[0u8; 64]);
+        let res = read_mpi(&short_path, dst.view_mut());
+        every_rank_step(&world, "L5347", {
+            matches!(
+                res,
+                Err(IoError::InvalidFile {
+                    reason: "short header"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let trunc_hdr = write_fixture(
+            "trunc-hdr.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                1,
+                0,
+                None,
+                Some(120),
+            ),
+        );
+        let res = read_mpi(&trunc_hdr, dst.view_mut());
+        every_rank_step(&world, "L5366", {
+            matches!(
+                res,
+                Err(IoError::InvalidFile {
+                    reason: "truncated header"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let commit0 = write_fixture(
+            "commit0.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                0,
+                0,
+                None,
+                None,
+            ),
+        );
+        let res = read_mpi(&commit0, dst.view_mut());
+        every_rank_step(&world, "L5389", {
+            matches!(res, Err(IoError::IncompleteFile))
+                && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let retired = write_fixture(
+            "retired.v1",
+            &build_v1(
+                expected_hl as u64,
+                (total_elems) as u64,
+                1,
+                1,
+                1,
+                0,
+                None,
+                None,
+            ),
+        );
+        let res = read_mpi(&retired, dst.view_mut());
+        every_rank_step(&world, "L5408", {
+            matches!(res, Err(IoError::UnsupportedScalar { code: 1 }))
+                && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let bad_resv = write_fixture(
+            "reserved.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                1,
+                9,
+                None,
+                None,
+            ),
+        );
+        let res = read_mpi(&bad_resv, dst.view_mut());
+        every_rank_step(&world, "L5427", {
+            matches!(
+                res,
+                Err(IoError::InvalidFile {
+                    reason: "reserved field"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let wrong_shape = write_fixture(
+            "wrong-shape.v1",
+            &build_v1(
+                expected_hl as u64,
+                (payload_bytes + 6 * 8) as u64,
+                ScalarType::F64.code(),
+                8,
+                1,
+                0,
+                Some([2 * size + 1, 3]),
+                None,
+            ),
+        );
+        let res = read_mpi(&wrong_shape, dst.view_mut());
+        every_rank_step(&world, "L5450", {
+            matches!(
+                res,
+                Err(IoError::MetadataMismatch {
+                    field: "global shape"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let wrong_scalar = write_fixture(
+            "wrong-scalar.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::I64.code(),
+                8,
+                1,
+                0,
+                None,
+                None,
+            ),
+        );
+        let res = read_mpi(&wrong_scalar, dst.view_mut());
+        every_rank_step(&world, "L5473", {
+            matches!(
+                res,
+                Err(IoError::MetadataMismatch {
+                    field: "type or rank"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        let short_payload = write_fixture(
+            "short-payload.v1",
+            &build_v1(
+                expected_hl as u64,
+                payload_bytes as u64,
+                ScalarType::F64.code(),
+                8,
+                1,
+                0,
+                None,
+                Some(expected_hl + payload_bytes - 8),
+            ),
+        );
+        let res = read_mpi(&short_payload, dst.view_mut());
+        every_rank_step(&world, "L5496", {
+            matches!(
+                res,
+                Err(IoError::InvalidFile {
+                    reason: "trailing or truncated payload"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+
+        // Header allocation failure on rank 0 (`reserve_agreed(..., "header allocation")`).
+        let (res, injected) = with_injected_allocation_failure(
+            if rank == 0 { Some(expected_hl) } else { None },
+            || read_mpi(&valid_path, dst.view_mut()),
+        );
+        every_rank_step(&world, "L5510", {
+            if rank == 0 {
+                injected == Some(expected_hl)
+                    && matches!(res, Err(IoError::AllocationFailed { requested }) if requested == expected_hl)
+                    && dst.as_slice().iter().all(|&v| v == -99.0)
+            } else {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "header allocation"
+                    })
+                ) && dst.as_slice().iter().all(|&v| v == -99.0)
+            }
+        });
+
+        // Post-cleanup failure preserves destination.
+        let res = read_mpi_with_post_cleanup_failure(&valid_path, dst.view_mut());
+        every_rank_step(&world, "L5527", {
+            res.is_err() && dst.as_slice().iter().all(|&v| v == -99.0)
+        });
+    }
+
+    support::cleanup_owned_temp_dir(&world, &dir);
+}
+
+// #445 11g: ChunkedHeader.read, IoChunkedRaw.chunkedScan (at `chunked::scan`), and
+// IoChunkedRaw.chunkedRead (at `chunked::read_inner`), using raw fixture bytes so every
+// mutation kill is strictly scoped inside `chunked::scan` / `chunked::read_inner`.
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn chunked_scan_and_read_protocol_and_wire_calls() {
+    use crate::mpi_io::take_agreement_wire_trace;
+    use crate::mpi_preflight_tests::with_injected_allocation_failure;
+    use crate::{MpiIoOptions, ScalarType, read_mpi_chunked, read_mpi_chunked_catalog};
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let rank = world.rank() as usize;
+    let size = world.size() as usize;
+    let dir = support::owned_temp_dir(&world, "chunked-11g");
+
+    // 1D global shape [50 * size], extra [], grid [size], decomp [0], perm [0].
+    // Per-rank payload = 50 * 8 = 400 bytes (distinct from 96B prefix and header_len!).
+    // Header words = 12 + 2*1 + 0 + 2*1 + size*(1 + 2*1 + 2) = 16 + 5*size words.
+    let local_elems = 50usize;
+    let global_len = local_elems * size;
+    let header_words = 16 + 5 * size;
+    let header_len = header_words * 8;
+    let payload_bytes = global_len * 8;
+    let total_size = header_len + payload_bytes;
+
+    let build_chunked = |magic: &[u8; 8],
+                         version: u64,
+                         decl_hdr_len: u64,
+                         decl_end: u64,
+                         code: u64,
+                         width: u64,
+                         n_word: u64,
+                         commit: u64,
+                         grid_word: u64,
+                         corrupt_table: bool,
+                         fill_f64: bool|
+     -> Vec<u8> {
+        let mut buf = Vec::with_capacity(total_size);
+        buf.extend_from_slice(magic);
+        for w in [
+            version,
+            decl_hdr_len,
+            decl_end,
+            code,
+            width,
+            n_word,
+            0, // extra_rank
+            1, // grid_rank
+            size as u64,
+            commit,
+            0, // reserved
+            global_len as u64,
+            grid_word,
+            0, // decomp[0]
+            0, // perm[0]
+        ] {
+            buf.extend_from_slice(&w.to_le_bytes());
+        }
+        let mut off = header_len as u64;
+        for r in 0..size {
+            let start = (r * local_elems) as u64;
+            let end = ((r + 1) * local_elems) as u64;
+            let cnt = local_elems as u64;
+            let rec_off = if corrupt_table && r == 0 {
+                off + 8
+            } else {
+                off
+            };
+            for w in [r as u64, start, end, cnt, rec_off] {
+                buf.extend_from_slice(&w.to_le_bytes());
+            }
+            off += cnt * width;
+        }
+        assert_eq!(buf.len(), header_len);
+        for r in 0..size {
+            for i in 0..local_elems {
+                if fill_f64 {
+                    let v = (r * 1000 + i) as f64;
+                    buf.extend_from_slice(&v.to_le_bytes());
+                } else {
+                    let v = (r * 1000 + i) as i64;
+                    buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        buf
+    };
+
+    let write_fixture = |name: &str, bytes: &[u8]| -> std::path::PathBuf {
+        let path = dir.join(name);
+        if rank == 0 {
+            std::fs::write(&path, bytes).expect("write chunked fixture");
+        }
+        world.barrier();
+        path
+    };
+
+    {
+        let topo = MpiTopology::new(&world, [size]).unwrap();
+        let comm = topo.communicator();
+        let raw_comm = comm.as_raw();
+        let pencil = Pencil::new(topo.clone(), [global_len], [0]).unwrap();
+        let mut dst = PencilArray::from_elem(pencil, ExtraShape::scalar(), -5.0f64).unwrap();
+        let opts = MpiIoOptions::default();
+
+        let valid_f64 = build_chunked(
+            b"PNCHUNK4",
+            4,
+            header_len as u64,
+            total_size as u64,
+            ScalarType::F64.code(),
+            8,
+            1,
+            1,
+            size as u64,
+            false,
+            true,
+        );
+        let valid_path = write_fixture("valid-f64.pchk", &valid_f64);
+
+        // 1. `chunked::scan` happy path + wire-call trace pinning.
+        take_agreement_wire_trace();
+        let info = read_mpi_chunked_catalog(&valid_path, comm, &opts)
+            .expect("valid chunked catalog must succeed");
+        let scan_trace = take_agreement_wire_trace();
+        let scan_min_i32 = scan_trace
+            .iter()
+            .filter(|&&(op, ty, len, c)| op == "MIN" && ty == "i32" && len == 1 && c == raw_comm)
+            .count();
+        every_rank_step(
+            &world,
+            &format!("chunked:1_scan_happy info={info:?} min_i32={scan_min_i32}"),
+            info.scalar_type == ScalarType::F64
+                && info.global_shape == [global_len as u64]
+                && info.extra_shape.is_empty()
+                && scan_min_i32 >= 9,
+        );
+
+        // 2. `chunked::scan` short-file (< 96B) gap: root_read_broadcast fails `agree_phase`
+        //    with CollectivePrecondition("chunked metadata read") (or InvalidFile under OMPIO
+        //    n>=4 two-phase collective read that zero-pads past EOF).
+        let short_path = write_fixture("short-16.pchk", &[0u8; 16]);
+        let res = read_mpi_chunked_catalog(&short_path, comm, &opts);
+        every_rank_step(&world, &format!("L5678 res={res:?}"), {
+            if size <= 2 {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "chunked metadata read"
+                    })
+                )
+            } else {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "chunked metadata read"
+                    }) | Err(IoError::InvalidFile { .. })
+                )
+            }
+        });
+
+        // 3. `chunked::scan` retired scalar gap: code=1 (i8, width=1) -> UnsupportedScalar { code: 1 }.
+        let mut retired_bytes = build_chunked(
+            b"PNCHUNK4",
+            4,
+            header_len as u64,
+            (header_len + global_len) as u64,
+            1,
+            1,
+            1,
+            1,
+            size as u64,
+            false,
+            false,
+        );
+        retired_bytes.truncate(header_len + global_len);
+        let retired_path = write_fixture("retired-i8.pchk", &retired_bytes);
+        let res = read_mpi_chunked_catalog(&retired_path, comm, &opts);
+        every_rank_step(&world, "L5704", {
+            matches!(res, Err(IoError::UnsupportedScalar { code: 1 }))
+        });
+
+        // 4. `chunked::scan` invalid-file branches: bad magic, bad version, bad header_len,
+        //    bad file_end, unknown scalar, bad n_word, bad comm grid, commit=0, corrupted table.
+        let invalid_cases: [(&str, Vec<u8>); 8] = [
+            (
+                "bad-magic.pchk",
+                build_chunked(
+                    b"BADMAGIC",
+                    4,
+                    header_len as u64,
+                    total_size as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1,
+                    1,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "bad-ver.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    3,
+                    header_len as u64,
+                    total_size as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1,
+                    1,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "bad-hdrlen.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    4,
+                    88,
+                    total_size as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1,
+                    1,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "bad-end.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    4,
+                    header_len as u64,
+                    (total_size + 8) as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1,
+                    1,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "unknown-scalar.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    4,
+                    header_len as u64,
+                    total_size as u64,
+                    99,
+                    8,
+                    1,
+                    1,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "bad-ranks.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    4,
+                    header_len as u64,
+                    total_size as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    0,
+                    1,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "commit0.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    4,
+                    header_len as u64,
+                    total_size as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1,
+                    0,
+                    size as u64,
+                    false,
+                    true,
+                ),
+            ),
+            (
+                "bad-table.pchk",
+                build_chunked(
+                    b"PNCHUNK4",
+                    4,
+                    header_len as u64,
+                    total_size as u64,
+                    ScalarType::F64.code(),
+                    8,
+                    1,
+                    1,
+                    size as u64,
+                    true,
+                    true,
+                ),
+            ),
+        ];
+        for (name, bytes) in invalid_cases {
+            let p = write_fixture(name, &bytes);
+            let res = read_mpi_chunked_catalog(&p, comm, &opts);
+            every_rank_step(
+                &world,
+                "L5843",
+                matches!(res, Err(IoError::InvalidFile { .. })),
+            );
+        }
+
+        // 5. `chunked::read_inner` happy path decodes exact elements and pins wire calls.
+        take_agreement_wire_trace();
+        read_mpi_chunked(&valid_path, dst.view_mut(), &opts)
+            .expect("valid chunked read must succeed");
+        let read_trace = take_agreement_wire_trace();
+        let read_min_i32 = read_trace
+            .iter()
+            .filter(|&&(op, ty, len, c)| op == "MIN" && ty == "i32" && len == 1 && c == raw_comm)
+            .count();
+        let decoded_ok = dst
+            .as_slice()
+            .iter()
+            .enumerate()
+            .all(|(i, &v)| v == (rank * 1000 + i) as f64);
+        every_rank_step(&world, "L5860", decoded_ok && read_min_i32 >= 12);
+
+        // 6. `chunked::read_inner` `wrong_f64` scalar-mismatch gap: i64 file (code=7, width=8)
+        //    read into f64 view (code=10, width=8) with IDENTICAL layout ->
+        //    CollectivePrecondition("chunked writer layout") and destination preserved.
+        let valid_i64 = build_chunked(
+            b"PNCHUNK4",
+            4,
+            header_len as u64,
+            total_size as u64,
+            ScalarType::I64.code(),
+            8,
+            1,
+            1,
+            size as u64,
+            false,
+            false,
+        );
+        let i64_path = write_fixture("valid-i64.pchk", &valid_i64);
+        dst.as_mut_slice().fill(-123.0);
+        let res = read_mpi_chunked(&i64_path, dst.view_mut(), &opts);
+        every_rank_step(&world, "L5881", {
+            matches!(
+                res,
+                Err(IoError::CollectivePrecondition {
+                    phase: "chunked writer layout"
+                })
+            ) && dst.as_slice().iter().all(|&v| v == -123.0)
+        });
+
+        // 7. `chunked::read_inner` scan failure (short file) propagates error & preserves destination.
+        let res = read_mpi_chunked(&short_path, dst.view_mut(), &opts);
+        every_rank_step(&world, &format!("L5892 res={res:?}"), {
+            let err_ok = if size <= 2 {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "chunked metadata read"
+                    })
+                )
+            } else {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "chunked metadata read"
+                    }) | Err(IoError::InvalidFile { .. })
+                )
+            };
+            err_ok && dst.as_slice().iter().all(|&v| v == -123.0)
+        });
+
+        // 8. `chunked::read_inner` payload allocation failure on rank 0 (`local_elems * 8 = 400 B`)
+        //    returns AllocationFailed on rank 0, CollectivePrecondition on peers, & preserves dst.
+        let pay_req = local_elems * 8;
+        let (res, injected) =
+            with_injected_allocation_failure(if rank == 0 { Some(pay_req) } else { None }, || {
+                read_mpi_chunked(&valid_path, dst.view_mut(), &opts)
+            });
+        every_rank_step(&world, "L5908", {
+            let err_ok = if rank == 0 {
+                injected == Some(pay_req)
+                    && matches!(res, Err(IoError::AllocationFailed { requested }) if requested == pay_req)
+            } else {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "chunked preparation"
+                    })
+                )
+            };
+            err_ok && dst.as_slice().iter().all(|&v| v == -123.0)
+        });
+    }
+
+    support::cleanup_owned_temp_dir(&world, &dir);
+}

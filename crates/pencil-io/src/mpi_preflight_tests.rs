@@ -161,6 +161,16 @@ impl Drop for ProbeGuard {
     }
 }
 
+pub(crate) fn with_injected_allocation_failure<T>(
+    size: Option<usize>,
+    f: impl FnOnce() -> T,
+) -> (T, Option<usize>) {
+    let guard = ProbeGuard::new(usize::MAX, size);
+    let out = f();
+    let snap = guard.finish();
+    (out, snap.injected_size)
+}
+
 struct ProbeAllocator;
 
 impl ProbeAllocator {
