@@ -57,6 +57,8 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    outputs:
+      build-cache-key: ${{ steps.pencil-build-key.outputs.key }}
     env:
       ELAN_VERSION: v4.5.0
       ELAN_SHA256: 797beeb1244d07a6887942f85b32b5c03339c5a69adbb24ffa6ca747eb6bd5e4
@@ -117,11 +119,19 @@ jobs:
 
       # Hand off spec/.lake/build to lean-layer-mutations so #445 §8 keeps each
       # Linux Formal Spec job well under the 25-minute budget without skipping audits.
+      # Emit the attempt-scoped key as a job output so "Re-run failed jobs" on
+      # lean-layer-mutations restores the exact entry saved by lean-proofs.
+      - name: Compute PencilSpec build cache key
+        id: pencil-build-key
+        env:
+          BUILD_CACHE_KEY: pencil-lean-build-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: printf 'key=%s\n' "$BUILD_CACHE_KEY" >> "$GITHUB_OUTPUT"
+
       - name: Save PencilSpec build for layer-mutation job
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: spec/.lake/build
-          key: pencil-lean-build-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.pencil-build-key.outputs.key }}
 
   lean-layer-mutations:
     needs: lean-proofs
@@ -176,7 +186,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: spec/.lake/build
-          key: pencil-lean-build-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ needs.lean-proofs.outputs.build-cache-key }}
           fail-on-cache-miss: true
 
       - name: Run Lean layer-audit mutations
