@@ -289,11 +289,11 @@ lemma run_action_stage_schedule (stage_count : Std.Usize) (d : ApiDir) :
       obtain ⟨s, rfl, hsv⟩ := hspec
       exact ⟨s, hr, by rw [hsv, runStageIndices_getElem _ .inverse k hk]⟩
 
-/-- Shared `executeRoute` refinement for same-type plans (`execute_into` and `run_in_place`):
-`run_action` rejects `stage_count = 0` (`PreparationFailed`) and out-of-range steps
-(`LengthMismatch`), emits every stage index of `planRoute p` (forward) or `(planRoute p).reverse`
-(inverse) in exact order, and folding `stageFor p bound d` across those indices computes
-`executeRoute p bound d x`. -/
+/-- Schedule-only `run_action` support lemma for same-type plans: `run_action` rejects
+`stage_count = 0` (`PreparationFailed`) and out-of-range steps (`LengthMismatch`), emits every
+stage index of `planRoute p` (forward) or `(planRoute p).reverse` (inverse) in exact order, and
+indexing `planRoute p` by those indices produces the exact stage list of `executeRoute`. The
+composed result-deriving `executeRoute` finals live in `PencilSpec.Impl.Fft.FftRoute.Execution`. -/
 theorem same_type_executeRoute_core {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
     (d : ApiDir) (stage_count : Std.Usize) (x : Field N) :
     (stage_count.val = 0 → ∀ step : Std.Usize,
@@ -321,102 +321,5 @@ theorem same_type_executeRoute_core {N : ℕ} (p : Plan N) (bound : Fin N → Op
   unfold executeRoute
   rw [stages_from_runStageIndices]
   rfl
-
-/-- **`RouteExecution.executeRoute`** (`MpiFftPlan::execute_into`): out-of-place same-type runs
-(`fftn`, `r2rn`, `dhtn`) step `run_action` over `0 .. 2 * stage_count` (`stage_count = 0` is
-`PreparationFailed`, `step / 2 ≥ stage_count` is `LengthMismatch`), visiting every route stage in
-forward or reverse order so the composition of per-stage transforms computes
-`executeRoute p bound d x`. -/
-theorem execute_into_executeRoute_final {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
-    (d : ApiDir) (stage_count : Std.Usize) (x : Field N) :
-    (stage_count.val = 0 → ∀ step : Std.Usize,
-      run_action stage_count (decide (d = .inverse)) step = ok (.Err .PreparationFailed)) ∧
-    (stage_count.val = (planRoute p).length →
-      (∀ step : Std.Usize, stage_count.val ≤ step.val / 2 →
-        run_action stage_count (decide (d = .inverse)) step = ok (.Err .LengthMismatch)) ∧
-      (∀ (k : ℕ) (hk : k < stage_count.val) (step : Std.Usize),
-        step.val = (match d with | .forward => 2 * k + 1 | .inverse => 2 * k) →
-        ∃ s, run_action stage_count (decide (d = .inverse)) step = ok (.Ok (.Stage s)) ∧
-          s.val = (runStageIndices stage_count.val d)[k]'(by
-            rw [runStageIndices_length]; exact hk)) ∧
-      executeStages p.full ((runStageIndices (planRoute p).length d).attach.map fun i =>
-          stageFor p bound d ((planRoute p)[i.1]'(by
-            have hi := i.2
-            cases d <;> simp [runStageIndices] at hi <;> omega))) x =
-        executeRoute p bound d x) :=
-  same_type_executeRoute_core p bound d stage_count x
-
-/-- **`RouteExecution.executeRoute`** (`MpiFftPlan::run_in_place`): in-place same-type runs
-(`fftn`, `r2rn`, `dhtn`) step `run_action` over `0 .. 2 * stage_count` (`stage_count = 0` is
-`PreparationFailed`, `step / 2 ≥ stage_count` is `LengthMismatch`), visiting every route stage in
-forward or reverse order so the composition of per-stage transforms computes
-`executeRoute p bound d x`. -/
-theorem run_in_place_executeRoute_final {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
-    (d : ApiDir) (stage_count : Std.Usize) (x : Field N) :
-    (stage_count.val = 0 → ∀ step : Std.Usize,
-      run_action stage_count (decide (d = .inverse)) step = ok (.Err .PreparationFailed)) ∧
-    (stage_count.val = (planRoute p).length →
-      (∀ step : Std.Usize, stage_count.val ≤ step.val / 2 →
-        run_action stage_count (decide (d = .inverse)) step = ok (.Err .LengthMismatch)) ∧
-      (∀ (k : ℕ) (hk : k < stage_count.val) (step : Std.Usize),
-        step.val = (match d with | .forward => 2 * k + 1 | .inverse => 2 * k) →
-        ∃ s, run_action stage_count (decide (d = .inverse)) step = ok (.Ok (.Stage s)) ∧
-          s.val = (runStageIndices stage_count.val d)[k]'(by
-            rw [runStageIndices_length]; exact hk)) ∧
-      executeStages p.full ((runStageIndices (planRoute p).length d).attach.map fun i =>
-          stageFor p bound d ((planRoute p)[i.1]'(by
-            have hi := i.2
-            cases d <;> simp [runStageIndices] at hi <;> omega))) x =
-        executeRoute p bound d x) :=
-  same_type_executeRoute_core p bound d stage_count x
-
-/-- **`RouteExecution.executeRoute`** (`real::execute_real`): real plans (`rfftn`, `irfftn`) select
-their boundary stage index via `boundary_stage`, their boundary and transverse operations via
-`fft_stage_op`, and their stage walk via `run_action`, computing `executeRoute p bound d x` in
-both API directions (with `stage_count = 0` returning `PreparationFailed` and `step / 2 ≥
-stage_count` returning `LengthMismatch`). -/
-theorem execute_real_executeRoute_final {N : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
-    (d : ApiDir) (o : UnifiedBuildRoute.Orientation) (r : Fin N) (norm : FftNorm)
-    (ht : p.transform = match o with | .r2c => .r2c r norm | .c2r => .c2r r norm)
-    (stage_count : Std.Usize) (x : Field N) :
-    (stage_count.val = 0 →
-      boundary_stage (realOrientation o) stage_count = ok (.Err .PreparationFailed) ∧
-      ∀ step : Std.Usize,
-        run_action stage_count (decide (d = .inverse)) step = ok (.Err .PreparationFailed)) ∧
-    (stage_count.val = (planRoute p).length →
-      (∃ bidx, boundary_stage (realOrientation o) stage_count = ok (.Ok bidx) ∧
-        bidx.val = (match o with | .r2c => 0 | .c2r => stage_count.val - 1)) ∧
-      (∀ a : Fin N, ∃ op,
-        fft_stage_op (some (realOrientation o)) (decide (d = .inverse)) (decide (a = r)) = ok op ∧
-        stageFor p bound d a = ⟨a, toStageOp p a op, fftScaleOf p norm (toMathDir op) a⟩) ∧
-      (∀ step : Std.Usize, stage_count.val ≤ step.val / 2 →
-        run_action stage_count (decide (d = .inverse)) step = ok (.Err .LengthMismatch)) ∧
-      (∀ (k : ℕ) (hk : k < stage_count.val) (step : Std.Usize),
-        step.val = (match d with | .forward => 2 * k + 1 | .inverse => 2 * k) →
-        ∃ s, run_action stage_count (decide (d = .inverse)) step = ok (.Ok (.Stage s)) ∧
-          s.val = (runStageIndices stage_count.val d)[k]'(by
-            rw [runStageIndices_length]; exact hk)) ∧
-      executeStages p.full ((runStageIndices (planRoute p).length d).attach.map fun i =>
-          stageFor p bound d ((planRoute p)[i.1]'(by
-            have hi := i.2
-            cases d <;> simp [runStageIndices] at hi <;> omega))) x =
-        executeRoute p bound d x) := by
-  have hcore := same_type_executeRoute_core p bound d stage_count x
-  obtain ⟨rb, hrb, hrb_spec⟩ := boundary_stage_spec (realOrientation o) stage_count
-  refine ⟨fun h0 => ?_, fun hlen => ?_⟩
-  · refine ⟨?_, hcore.1 h0⟩
-    rw [ite_eq_left h0] at hrb_spec
-    exact hrb_spec ▸ hrb
-  · have hpos : 0 < stage_count.val := by
-      rw [hlen]
-      exact List.length_pos_iff.mpr (UnifiedBuildRoute.routeAxes_ne_nil _ _ _)
-    rw [ite_eq_right (Nat.ne_of_gt hpos)] at hrb_spec
-    obtain ⟨bidx, rfl, hbidx⟩ := hrb_spec
-    obtain ⟨hoor, hsteps, hexec⟩ := hcore.2 hlen
-    refine ⟨⟨bidx, hrb, by cases o <;> simpa [realOrientation] using hbidx⟩,
-      fun a => ?_, hoor, hsteps, hexec⟩
-    obtain ⟨_, _, _, op, hop, -, hsf⟩ :=
-      execute_real_stageFor_final p bound d a o r norm ht stage_count
-    exact ⟨op, hop, hsf⟩
 
 end PencilSpec.Impl.Fft.FftRoute.Run

@@ -4235,5 +4235,101 @@ fn real_inverse_into_route_execution() {
                 .expect("empty big rfftn inverse_into");
             assert!(dst.as_slice().is_empty());
         }
+
+        // 5. Uneven-layout staged C2R (`[1, 4]`, axes `[1]`, scalar extra, default layout):
+        //    at 4 ranks, ranks 1..3 have 0-length boundary scratch while caller dst holds 1
+        //    element initialized to `-123.5`; inverse_into must recover constant `2.0` on all
+        //    ranks.
+        {
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), [1, 4]).expect("in14");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&input),
+                ExtraShape::scalar(),
+                &FftnOptions::default().axes(vec![1]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("uneven staged rfftn plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let mut spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                ExtraShape::scalar(),
+                Complex::new(0.0, 0.0),
+            )
+            .expect("spec");
+            if let Some(slot) = spec.get_global_mut(&[], [0, 0]) {
+                *slot = Complex::new(8.0, 0.0);
+            }
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), ExtraShape::scalar(), -123.5)
+                .expect("dst");
+            if ranks == 4 {
+                assert_eq!(dst.as_slice().len(), 1);
+                let expected_spec = if topology.rank() as usize == ranks - 1 {
+                    3
+                } else {
+                    0
+                };
+                assert_eq!(spec.as_slice().len(), expected_spec);
+            }
+            plan.inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect("uneven staged rfftn inverse_into");
+            for (idx, &got) in dst.as_slice().iter().enumerate() {
+                assert!(
+                    (got - 2.0).abs() < 1e-12,
+                    "uneven staged inverse mismatch at slot {idx}: got {got}, expected 2.0"
+                );
+            }
+        }
+
+        // 6. Rank-asymmetric pre-boundary C2R rejection (`[4, 16]`, axes `[0, 1]`, scalar extra):
+        //    rank 0 fails the first transverse stage, peers succeed, all ranks execute the
+        //    collective transition to the agreement gate, agreement rejects, and every rank's
+        //    destination sentinel `-123.5` survives untouched.
+        if ranks >= 2 {
+            let input = Pencil::<2, 1>::new_default(Arc::clone(topology), [4, 16]).expect("in416");
+            let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+                Arc::clone(&input),
+                ExtraShape::scalar(),
+                &FftnOptions::default().axes(vec![0, 1]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .expect("c2r reject rfftn plan");
+            let mut ws = plan.allocate_workspace().expect("ws");
+            let spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                ExtraShape::scalar(),
+                Complex::new(1.0, 0.0),
+            )
+            .expect("spec");
+            let mut dst = PencilArray::from_elem(Arc::clone(&input), ExtraShape::scalar(), -123.5)
+                .expect("dst");
+            let expected_sentinel = dst.as_slice().to_vec();
+            if topology.rank() == 0 {
+                inject_stage_failure();
+            }
+            let err = plan
+                .inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .expect_err("rank-0 transverse failure must reject at C2R pre-boundary agreement");
+            if topology.rank() == 0 {
+                assert!(
+                    matches!(err, MpiFftError::Fft(FftError::PreparationFailed)),
+                    "rank 0 expected PreparationFailed, got {err:?}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        err,
+                        MpiFftError::Fft(FftError::CollectivePreconditionFailed)
+                    ),
+                    "peer rank expected CollectivePreconditionFailed, got {err:?}"
+                );
+            }
+            assert_eq!(
+                dst.as_slice(),
+                expected_sentinel.as_slice(),
+                "C2R pre-boundary rejection must preserve caller destination sentinel on every rank"
+            );
+        }
     });
 }

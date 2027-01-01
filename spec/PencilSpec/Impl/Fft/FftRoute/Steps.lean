@@ -34,7 +34,8 @@ open PencilSpec.Impl.Array.Transpose.ExchangeBuffers (PackPeerInputs UnpackPeerI
 open PencilSpec.Impl.Array.Transpose.SlabCopy (CoversSlabs)
 open PencilSpec.Impl.Array.Transpose.TransferBounds (wireSendEquiv wireRecvEquiv)
 open PencilSpec.Impl.Fft.FftRoute.Axis (avals)
-open PencilSpec.Impl.Fft.FftRoute.Fold (fold_len_spec checkedProd_eq_prod)
+open PencilSpec.Impl.Fft.FftRoute.Fold (fold_len_spec checkedProd_eq_prod
+  fold_is_empty_foldEmpty_final)
 open PencilSpec.Impl.Fft.FftRoute.Stage (r2r_stages_run_stageFor_final)
 open PencilSpec.Impl.Fft.FftRoute.Storage (fold_strides_foldStage_final)
 open PencilSpec.Impl.Fft.FftRoute.Run (realOrientation toStageOp toMathDir fftScaleOf
@@ -97,6 +98,7 @@ structure MoveOutOfPlaceKernels extends MoveInPlaceKernels where
 /-- Value-computing stage kernels used on real plans (`rfftn`, `irfftn`). -/
 structure StageRealKernels where
   foldLen : Array Std.Usize 3#usize → Result (core.result.Result Std.Usize RouteKernelError)
+  foldIsEmpty : Array Std.Usize 3#usize → Result Bool
   foldStrides : Array Std.Usize 3#usize →
     Result (core.result.Result (Array Std.Isize 3#usize) RouteKernelError)
   fftStageOp : Option FftRouteKernel.Orientation → Bool → Bool → Result FftStageOp
@@ -1077,62 +1079,104 @@ lemma selectedLineOpSameType_eq_stageFor {N : ℕ} (p : Plan N) (bound : Fin N �
     obtain ⟨-, hdht⟩ := r2r_stages_run_stageFor_final p bound d a
     rw [hdht norm ht]
 
-/-- One genuine folded 1-D stage step on finite rank buffers `srcBufs` (on `P_in`) to `dstBufs`
-(on `P_out`), starting from `dstBefore`:
-- **Empty-fold no-write branch** (`check_stage` -> `fold_len = Ok 0`, returning `Ok(())` before
-  `fold_strides` / view construction, preserving `dstBufs c = dstBefore c`): covers empty batches
-  (`E = 0`, including large axes such as `[isize::MAX + 1, 1]` whose `fold_strides` would fail)
-  and empty ranks (`localLen = 0`).
-- **Non-empty branch**: `fold_len` succeeds with `0 < dst_len`, `fold_strides` succeeds on both
-  folds, `sel` selects the 1-D operation, and the strided-view 1-D line transform
-  (`trusted:tenferro`) writes every slot using the exact strides returned by `fold_strides`. -/
-def StageStepCore
+/-- Whether a stage selects its empty-fold no-write branch via `Fold::is_empty` (`fold_is_empty`),
+and which fold (`true` = `src_fold`, `false` = `dst_fold`) is passed:
+- `run_c2c_stage` (`unified.rs:785,793`): `stage.fold.is_empty()` (`some false`, `src_fold = dst_fold`),
+- `rfft_folded` (`real.rs:143`): `complex.is_empty()` (`some false`, `dst_fold`),
+- `irfft_folded` (`real.rs:165`): `complex.is_empty()` (`some true`, `src_fold`),
+- `R2rOp::run` (`r2r_stage.rs:74,79`): checks `fold.len()? == 0` (`none`, no `fold_is_empty` call). -/
+def stageIsEmptyArg {N : ℕ} (p : Plan N) (d : ApiDir) (a : Fin N) : Option Bool :=
+  match p.transform with
+  | .c2c _ => some false
+  | .r2c r _ => if a = r ∧ d = .inverse then some true else some false
+  | .c2r r _ => if a = r ∧ d = .forward then some true else some false
+  | .r2r _ _ | .dht _ => none
+
+/-- Per-rank folded 1-D stage step on finite rank buffers `srcBufs` (on `P_in`) to `dstBufs`
+(on `P_out`), starting from `dstBefore`, for a single rank coordinate `c`:
+- **Empty-fold no-write branch**: `check_stage` validates `fold_len = Ok 0`, C2C/R2C/C2R stages
+  select the no-write return via `fold_is_empty = ok true` (`R2rOp::run` checks `len == 0`), and
+  the stage returns before `fold_strides` / view construction, preserving `dstBufs c = dstBefore c`.
+- **Non-empty branch**: `fold_len` succeeds with `0 < dst_len`, `fold_is_empty = ok false` on
+  C2C/R2C/C2R stages, `fold_strides` succeeds on both folds, `sel` selects the 1-D operation, and
+  the strided-view 1-D line transform (`trusted:tenferro`) writes every slot using the exact
+  strides returned by `fold_strides`. -/
+def StageStepCoreRank
     (kFoldLen : Array Std.Usize 3#usize → Result (core.result.Result Std.Usize RouteKernelError))
+    (kFoldIsEmpty : Array Std.Usize 3#usize → Result Bool)
     (kFoldStrides : Array Std.Usize 3#usize →
       Result (core.result.Result (Array Std.Isize 3#usize) RouteKernelError))
+    (isEmptyArg : Option Bool)
+    (sel : ((ℕ → ℂ) → ℕ → ℂ) → Prop)
+    {N M : ℕ} (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
+    (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (c : Fin M → ℕ) : Prop :=
+  let d_f := stageFold (P_out.layout c) a E
+  (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
+  ∃ (src_fold dst_fold : Array Std.Usize 3#usize),
+    avals src_fold = [d_f.1, P_in.globalShape a, d_f.2.2] ∧
+    avals dst_fold = [d_f.1, d_f.2.1, d_f.2.2] ∧
+    ((kFoldLen src_fold = ok (.Ok 0#usize) ∧
+      kFoldLen dst_fold = ok (.Ok 0#usize) ∧
+      (match isEmptyArg with
+       | none => True
+       | some checkSrc => kFoldIsEmpty (if checkSrc then src_fold else dst_fold) = ok true) ∧
+      dstBufs c = dstBefore c)
+     ∨
+     (∃ (src_len dst_len : Std.Usize)
+        (s_str d_str : Array Std.Isize 3#usize)
+        (line : (ℕ → ℂ) → ℕ → ℂ),
+       kFoldLen src_fold = ok (.Ok src_len) ∧
+       kFoldLen dst_fold = ok (.Ok dst_len) ∧
+       0 < dst_len.val ∧
+       (match isEmptyArg with
+        | none => True
+        | some checkSrc => kFoldIsEmpty (if checkSrc then src_fold else dst_fold) = ok false) ∧
+       kFoldStrides src_fold = ok (.Ok s_str) ∧
+       kFoldStrides dst_fold = ok (.Ok d_str) ∧
+       sel line ∧
+       ∀ p_i k_i q_i, p_i < d_f.1 → k_i < d_f.2.1 → q_i < d_f.2.2 →
+         let dst_idx := ((p_i : ℤ) * (d_str.val[0]!).val + (k_i : ℤ) * (d_str.val[1]!).val +
+           (q_i : ℤ) * (d_str.val[2]!).val).toNat
+         (dstBufs c)[dst_idx]? =
+           some (line (fun j =>
+             let src_idx := ((p_i : ℤ) * (s_str.val[0]!).val + (j : ℤ) * (s_str.val[1]!).val +
+               (q_i : ℤ) * (s_str.val[2]!).val).toNat
+             ((srcBufs c)[src_idx]?).getD 0) k_i)))
+
+/-- Collective (all-valid-ranks) folded 1-D stage step. -/
+def StageStepCore
+    (kFoldLen : Array Std.Usize 3#usize → Result (core.result.Result Std.Usize RouteKernelError))
+    (kFoldIsEmpty : Array Std.Usize 3#usize → Result Bool)
+    (kFoldStrides : Array Std.Usize 3#usize →
+      Result (core.result.Result (Array Std.Isize 3#usize) RouteKernelError))
+    (isEmptyArg : Option Bool)
     (sel : ((ℕ → ℂ) → ℕ → ℂ) → Prop)
     {N M : ℕ} (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
     (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
   ∀ c, P_out.Valid c →
-    let d_f := stageFold (P_out.layout c) a E
-    (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
-    ∃ (src_fold dst_fold : Array Std.Usize 3#usize),
-      avals src_fold = [d_f.1, P_in.globalShape a, d_f.2.2] ∧
-      avals dst_fold = [d_f.1, d_f.2.1, d_f.2.2] ∧
-      ((kFoldLen src_fold = ok (.Ok 0#usize) ∧
-        kFoldLen dst_fold = ok (.Ok 0#usize) ∧
-        dstBufs c = dstBefore c)
-       ∨
-       (∃ (src_len dst_len : Std.Usize)
-          (s_str d_str : Array Std.Isize 3#usize)
-          (line : (ℕ → ℂ) → ℕ → ℂ),
-         kFoldLen src_fold = ok (.Ok src_len) ∧
-         kFoldLen dst_fold = ok (.Ok dst_len) ∧
-         0 < dst_len.val ∧
-         kFoldStrides src_fold = ok (.Ok s_str) ∧
-         kFoldStrides dst_fold = ok (.Ok d_str) ∧
-         sel line ∧
-         ∀ p_i k_i q_i, p_i < d_f.1 → k_i < d_f.2.1 → q_i < d_f.2.2 →
-           let dst_idx := ((p_i : ℤ) * (d_str.val[0]!).val + (k_i : ℤ) * (d_str.val[1]!).val +
-             (q_i : ℤ) * (d_str.val[2]!).val).toNat
-           (dstBufs c)[dst_idx]? =
-             some (line (fun j =>
-               let src_idx := ((p_i : ℤ) * (s_str.val[0]!).val + (j : ℤ) * (s_str.val[1]!).val +
-                 (q_i : ℤ) * (s_str.val[2]!).val).toNat
-               ((srcBufs c)[src_idx]?).getD 0) k_i)))
+    StageStepCoreRank kFoldLen kFoldIsEmpty kFoldStrides isEmptyArg sel a E P_in P_out
+      srcBufs dstBefore dstBufs c
 
 /-- Same-type stage step (`StageSameTypeKernels`). -/
 def StageStepSameType (sk : StageSameTypeKernels) {N M : ℕ} (p : Plan N)
     (bound : Fin N → Option R2rKind) (d : ApiDir) (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
     (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
-  StageStepCore sk.foldLen sk.foldStrides (SelectedLineOpSameType sk.fftStageOp sk.effectiveKind p bound d a)
+  StageStepCore sk.foldLen sk.foldIsEmpty sk.foldStrides (stageIsEmptyArg p d a)
+    (SelectedLineOpSameType sk.fftStageOp sk.effectiveKind p bound d a)
     a E P_in P_out srcBufs dstBefore dstBufs
+
+/-- Per-rank real-plan stage step (`StageRealKernels`, no `effective_kind`). -/
+def StageStepRealRank (sk : StageRealKernels) {N M : ℕ} (p : Plan N) (d : ApiDir) (a : Fin N)
+    (E : ℕ) (P_in P_out : Pencil N M) (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ)
+    (c : Fin M → ℕ) : Prop :=
+  StageStepCoreRank sk.foldLen sk.foldIsEmpty sk.foldStrides (stageIsEmptyArg p d a)
+    (SelectedLineOpReal sk.fftStageOp p d a) a E P_in P_out srcBufs dstBefore dstBufs c
 
 /-- Real-plan stage step (`StageRealKernels`, no `effective_kind`). -/
 def StageStepReal (sk : StageRealKernels) {N M : ℕ} (p : Plan N) (d : ApiDir) (a : Fin N)
     (E : ℕ) (P_in P_out : Pencil N M) (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) : Prop :=
-  StageStepCore sk.foldLen sk.foldStrides (SelectedLineOpReal sk.fftStageOp p d a)
-    a E P_in P_out srcBufs dstBefore dstBufs
+  StageStepCore sk.foldLen sk.foldIsEmpty sk.foldStrides (stageIsEmptyArg p d a)
+    (SelectedLineOpReal sk.fftStageOp p d a) a E P_in P_out srcBufs dstBefore dstBufs
 
 private lemma layout_memExt_prod {N : ℕ} (L : Layout N) :
     (∏ q, L.memExt q) = L.localLen := by
@@ -1221,21 +1265,60 @@ private lemma fold_len_zero_implies_prod_zero (dims : Array Std.Usize 3#usize) (
     rw [← Nat.mul_assoc] at hprod
     omega
 
-/-- **`StageStepCore` genuinely derives `StorageRun.foldStage`** on both empty folds (via
-`fold_len_spec`, without requiring `fold_strides`) and non-empty folds (composing
-`fold_strides_foldStage_final` with `hselEq`). -/
+private lemma fold_is_empty_true_implies_prod_zero (dims : Array Std.Usize 3#usize) (a b c : ℕ)
+    (hav : avals dims = [a, b, c]) (he : fold_is_empty dims = ok true) :
+    a = 0 ∨ b = 0 ∨ c = 0 := by
+  obtain ⟨bv, hbv, hiff, -⟩ := fold_is_empty_foldEmpty_final dims
+  obtain rfl : bv = true := by simpa using hbv.symm.trans he
+  have hmem : 0 ∈ [a, b, c] := hav ▸ hiff.mp rfl
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hmem
+  omega
+
+private lemma stageIsEmptyArg_true_pos_src {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
+    (d : ApiDir) (a : Fin N) (P_in P_out : Pencil N M)
+    (hlens : (P_in.globalShape a, P_out.globalShape a) =
+      lineLens (p.full a) (stageFor p bound d a).op)
+    (hsrcEmpty : stageIsEmptyArg p d a = some true) :
+    0 < P_in.globalShape a := by
+  have hfst := congrArg Prod.fst hlens
+  cases ht : p.transform with
+  | c2c _ | r2r _ _ | dht _ => simp [stageIsEmptyArg, ht] at hsrcEmpty
+  | r2c r norm =>
+    simp only [stageIsEmptyArg, ht] at hsrcEmpty
+    split_ifs at hsrcEmpty with hcond
+    · obtain ⟨rfl, rfl⟩ := hcond
+      simp only [stageFor, ht, PencilSpec.Spec.Fft.DistributedFft.Transform.direction, ↓reduceIte,
+        lineLens, PencilSpec.Spec.Fft.FftApi.halfSpectrumLen] at hfst
+      omega
+    · cases hsrcEmpty
+  | c2r r norm =>
+    simp only [stageIsEmptyArg, ht] at hsrcEmpty
+    split_ifs at hsrcEmpty with hcond
+    · obtain ⟨rfl, rfl⟩ := hcond
+      simp only [stageFor, ht, PencilSpec.Spec.Fft.DistributedFft.Transform.direction, ↓reduceIte,
+        lineLens, PencilSpec.Spec.Fft.FftApi.halfSpectrumLen] at hfst
+      omega
+    · cases hsrcEmpty
+
+/-- **`StageStepCore` genuinely derives `StorageRun.foldStage`** on both empty folds (composing
+`fold_is_empty_foldEmpty_final` on C2C/R2C/C2R stages and `fold_len_spec` on R2R/DHT stages,
+without requiring `fold_strides`) and non-empty folds (composing `fold_strides_foldStage_final`
+with `hselEq`). -/
 theorem stageStepCore_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → Option R2rKind)
     (d : ApiDir) (a : Fin N) (E : ℕ) (P_in P_out : Pencil N M)
     (hline : LineShape a P_in P_out)
     (hlens : (P_in.globalShape a, P_out.globalShape a) =
       lineLens (p.full a) (stageFor p bound d a).op)
+    (isEmptyArg : Option Bool)
+    (hsrcPos : isEmptyArg = some true → 0 < P_in.globalShape a)
     (sel : ((ℕ → ℂ) → ℕ → ℂ) → Prop)
     (hselEq : ∀ line, sel line →
       line = lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
     (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
     (hsrc : ∀ c, P_in.Valid c → (P_in.layout c).localLen * E ≤ (srcBufs c).length ∧
       ∀ slot < (P_in.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
-    (hstage : StageStepCore fold_len fold_strides sel a E P_in P_out srcBufs dstBefore dstBufs) :
+    (hstage : StageStepCore fold_len fold_is_empty fold_strides isEmptyArg sel a E P_in P_out
+      srcBufs dstBefore dstBufs) :
     ∀ c, P_out.Valid c → (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
       ∀ slot < (P_out.layout c).localLen * E,
         (dstBufs c)[slot]? = some (let d_f := stageFold (P_out.layout c) a E
@@ -1248,11 +1331,33 @@ theorem stageStepCore_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → O
   refine ⟨hdstLen, fun slot hlt => ?_⟩
   set d_f := stageFold (P_out.layout c) a E with hdf_def
   obtain ⟨hprod_out, hprod_in⟩ := lineShape_fold_len hline c E
-  rcases hbranch with ⟨_, hlen0, _⟩ | ⟨src_len, dst_len, s_str, d_str, line, _, _, _,
+  rcases hbranch with ⟨_, hlen0, hempty, _⟩ | ⟨src_len, dst_len, s_str, d_str, line, _, _, _, _,
       hrs_call, hrd_call, hsel, hwrite⟩
-  · have hzero := fold_len_zero_implies_prod_zero dst_fold d_f.1 d_f.2.1 d_f.2.2 hdf hlen0
-    rw [hprod_out] at hzero
-    omega
+  · cases isEmptyArg with
+    | none =>
+      have hzero := fold_len_zero_implies_prod_zero dst_fold d_f.1 d_f.2.1 d_f.2.2 hdf hlen0
+      rw [hprod_out] at hzero
+      omega
+    | some checkSrc =>
+      cases checkSrc with
+      | false =>
+        have hzero := fold_is_empty_true_implies_prod_zero dst_fold d_f.1 d_f.2.1 d_f.2.2 hdf
+          (by simpa using hempty)
+        have hmul0 : d_f.1 * d_f.2.1 * d_f.2.2 = 0 := by
+          rcases hzero with h0 | h0 | h0 <;> simp [h0]
+        rw [hprod_out] at hmul0
+        omega
+      | true =>
+        have hpos := hsrcPos rfl
+        have hzero := fold_is_empty_true_implies_prod_zero src_fold d_f.1 (P_in.globalShape a) d_f.2.2
+          hsf (by simpa using hempty)
+        have hmul0 : d_f.1 * d_f.2.1 * d_f.2.2 = 0 := by
+          rcases hzero with h0 | h0 | h0
+          · simp [h0]
+          · omega
+          · simp [h0]
+        rw [hprod_out] at hmul0
+        omega
   · obtain ⟨rs, rd, hrs, hrd, hps, hpd, hcov, hfoldEq⟩ :=
       fold_strides_foldStage_final src_fold dst_fold d_f.1 (P_in.globalShape a) d_f.2.1 d_f.2.2 hsf hdf
     obtain rfl : rs = .Ok s_str := by simpa using hrs.symm.trans hrs_call
@@ -1346,7 +1451,7 @@ theorem stageStepSameType_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N �
     (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
     (hsrc : ∀ c, P_in.Valid c → (P_in.layout c).localLen * E ≤ (srcBufs c).length ∧
       ∀ slot < (P_in.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
-    (hstage : StageStepSameType ⟨⟨fold_len, fold_strides, fft_stage_op⟩, effective_kind⟩
+    (hstage : StageStepSameType ⟨⟨fold_len, fold_is_empty, fold_strides, fft_stage_op⟩, effective_kind⟩
       p bound d a E P_in P_out srcBufs dstBefore dstBufs) :
     ∀ c, P_out.Valid c → (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
       ∀ slot < (P_out.layout c).localLen * E,
@@ -1354,7 +1459,8 @@ theorem stageStepSameType_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N �
           foldStage d_f.1 (P_in.globalShape a) d_f.2.1
             (lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
             (b c) slot) :=
-  stageStepCore_eq_foldStage p bound d a E P_in P_out hline hlens
+  stageStepCore_eq_foldStage p bound d a E P_in P_out hline hlens (stageIsEmptyArg p d a)
+    (stageIsEmptyArg_true_pos_src p bound d a P_in P_out hlens)
     (SelectedLineOpSameType fft_stage_op effective_kind p bound d a)
     (selectedLineOpSameType_eq_stageFor p bound d a) srcBufs dstBefore dstBufs b hsrc hstage
 
@@ -1366,7 +1472,7 @@ theorem stageStepReal_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → O
     (srcBufs dstBefore dstBufs : (Fin M → ℕ) → List ℂ) (b : (Fin M → ℕ) → ℕ → ℂ)
     (hsrc : ∀ c, P_in.Valid c → (P_in.layout c).localLen * E ≤ (srcBufs c).length ∧
       ∀ slot < (P_in.layout c).localLen * E, (srcBufs c)[slot]? = some (b c slot))
-    (hstage : StageStepReal ⟨fold_len, fold_strides, fft_stage_op⟩
+    (hstage : StageStepReal ⟨fold_len, fold_is_empty, fold_strides, fft_stage_op⟩
       p d a E P_in P_out srcBufs dstBefore dstBufs) :
     ∀ c, P_out.Valid c → (P_out.layout c).localLen * E ≤ (dstBufs c).length ∧
       ∀ slot < (P_out.layout c).localLen * E,
@@ -1374,7 +1480,8 @@ theorem stageStepReal_eq_foldStage {N M : ℕ} (p : Plan N) (bound : Fin N → O
           foldStage d_f.1 (P_in.globalShape a) d_f.2.1
             (lineOp (p.full a) (stageFor p bound d a).op (stageFor p bound d a).scale)
             (b c) slot) :=
-  stageStepCore_eq_foldStage p bound d a E P_in P_out hline hlens
+  stageStepCore_eq_foldStage p bound d a E P_in P_out hline hlens (stageIsEmptyArg p d a)
+    (stageIsEmptyArg_true_pos_src p bound d a P_in P_out hlens)
     (SelectedLineOpReal fft_stage_op p d a)
     (selectedLineOpReal_eq_stageFor p bound d a) srcBufs dstBefore dstBufs b hsrc hstage
 
