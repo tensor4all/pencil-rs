@@ -606,9 +606,13 @@ models blocking collectives as joint actions across nonempty finite rank sets
 `collectives.rs` seed, rank-ordered gather blocks, integer-sum retry, and integer,
 float and complex sums with the integer failure-path `MAX`, over the actual
 descriptor word counts, chunk size and scalar path, assuming faithful synchronous
-transfer and equal gather block counts while omitting independent arrival times,
-sum values, the norm path's reductions, and MPI FFI extraction; progress covers
-follow-up calls after mixed header rejections).
+transfer and rank-local gather block counts (carried by `Inputs.counts`, defaulting
+to the nonempty rank weights) while omitting independent arrival times, sum values,
+the norm path's reductions, and MPI FFI extraction; `Observation.snapshot` at
+`.summed` reports `ok` by construction, whereas terminal post-gather integer
+overflow belongs to the separate checked-result model
+(`Collectives.Reduction.{rankResult, twoStage}`); progress covers follow-up calls
+after mixed header rejections).
 [`ProtocolClaims.lean`](PencilSpec/Algorithm/ProtocolClaims.lean) verifies
 theorem statements independently and retains 6 execution witnesses and 11
 contract-breaking traces across both families (Lean does not search finite

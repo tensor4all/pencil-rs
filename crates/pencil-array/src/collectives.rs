@@ -78,6 +78,8 @@ pub(crate) type GatherP2pCall = (&'static str, i32, mpi::Tag, usize, bool);
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_GATHER_ALLOC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_GATHER_STAGE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
     static GATHER_P2P_TRACE: std::cell::RefCell<Vec<GatherP2pCall>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -85,6 +87,23 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_fail_next_gather_alloc(fail: bool) {
     FAIL_NEXT_GATHER_ALLOC.with(|flag| flag.set(fail));
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_gather_stage(stage: Option<&'static str>) {
+    FAIL_GATHER_STAGE.with(|cell| cell.set(stage));
+}
+
+#[cfg(test)]
+fn take_fail_gather_stage(stage: &'static str) -> bool {
+    FAIL_GATHER_STAGE.with(|cell| {
+        if cell.get() == Some(stage) {
+            cell.set(None);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 #[cfg(test)]
@@ -2495,9 +2514,17 @@ where
             CollectiveError::ZeroSizedTypeUnsupported,
         )?;
     }
+    #[cfg(test)]
+    let metadata_local = if take_fail_gather_stage("metadata") {
+        Err(CollectiveError::PreparationFailed)
+    } else {
+        build_gather_metadata(view, global_count)
+    };
+    #[cfg(not(test))]
+    let metadata_local = build_gather_metadata(view, global_count);
     let metadata = agree_preflight(
         communicator,
-        build_gather_metadata(view, global_count),
+        metadata_local,
         CollectiveError::CollectivePreconditionFailed,
     )?;
 
@@ -2510,6 +2537,12 @@ where
         .zip(local_first)
         .filter(|_| Count::try_from(view.len()).is_ok())
         .ok_or(CollectiveError::CountOverflow);
+    #[cfg(test)]
+    let local = if take_fail_gather_stage("count") {
+        Err(CollectiveError::CountOverflow)
+    } else {
+        local
+    };
     let ((rank, local_count), local_first) = agree_preflight(
         communicator,
         local,
@@ -2543,8 +2576,15 @@ where
         };
         #[cfg(not(test))]
         let alloc_len = global_count;
-        reserved_vec(alloc_len)
-            .and_then(|global| Ok(Some((global, reserved_vec(metadata.maximum_count)?))))
+        #[cfg(test)]
+        let scratch_len = if take_fail_gather_stage("scratch_alloc") {
+            usize::MAX
+        } else {
+            metadata.maximum_count
+        };
+        #[cfg(not(test))]
+        let scratch_len = metadata.maximum_count;
+        reserved_vec(alloc_len).and_then(|global| Ok(Some((global, reserved_vec(scratch_len)?))))
     } else {
         Ok(None)
     };
