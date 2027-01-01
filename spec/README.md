@@ -600,6 +600,11 @@ communicator and the posts on each rank's 1-D sub-communicator (`Fibres`).
 Safety holds for every buffering predicate `sendReady`, progress under
 rendezvous, and an eager completion never leaves a state without a move that
 rendezvous allows (`eager_progress`).
+[`Impl/Array/Transpose/P2pOverlapProtocol.lean`](PencilSpec/Impl/Array/Transpose/P2pOverlapProtocol.lean)
+relates the Rust request lists and FIFO drains to this machine. A descriptor mismatch
+rejects before the machine starts. The callback status proof separates the outcome chosen
+by the protocol from the exit of the Rust API. Dropping an unused callback capture or a
+discarded local error can unwind after the last collective returns on that rank.
 [`Algorithm/Array/CollectiveProtocol/`](PencilSpec/Algorithm/Array/CollectiveProtocol/)
 models blocking collectives as joint actions across nonempty finite rank sets
 (`preflight.rs` header/chunks, `spatial_remap.rs` request/reply counts, and
