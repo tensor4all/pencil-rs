@@ -77,7 +77,8 @@ inductive GatherErr where
   | countOverflow
   | preconditionFailed
   | allocationFailed
-  | rootOutOfBounds
+  | rootOutOfBounds (root : ℤ) (size : ℕ)
+  | storageLengthMismatch (required actual : ℕ)
   | zeroSizedTypeUnsupported
   deriving DecidableEq, Repr
 
@@ -366,6 +367,60 @@ private lemma sup'_eq_sup_fin {R : ℕ} [NeZero R] (f : Fin R → ℕ) :
   · exact Finset.sup'_le univ_nonempty f fun s hs => Finset.le_sup hs
   · exact Finset.sup_le fun s hs => Finset.le_sup' f hs
 
+/-- `gather_layout` validates the same root word as `Call.words`. The invalid-word sentinel
+and any root that does not fit in `i64` both produce the Rust error payload `-1`. -/
+def checkGatherRoot (size rootWord : ℕ) : Except GatherErr (Fin size) :=
+  if h : rootWord < size ∧ rootWord < 2 ^ 31 then .ok ⟨rootWord, h.1⟩
+  else .error (.rootOutOfBounds (if rootWord < 2 ^ 63 then (rootWord : ℤ) else -1) size)
+
+private theorem checkGatherRoot_ok {size word : ℕ} {root : Fin size}
+    (h : checkGatherRoot size word = .ok root) : root.val = word := by
+  unfold checkGatherRoot at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+/-- The two summaries produced by `build_gather_metadata` after it has built the table. -/
+structure Metadata where
+  maximumCount : ℕ
+  firstNonempty : ℕ
+
+/-- `build_gather_metadata` on a valid Cartesian pencil. The `RankOrder` equivalence
+accounts for `rank_at`, one initialized slot per rank, and in-range `ranges_at`;
+`tableCount` is `block_count` on those extents (see `GatherAndGrid.blockCount_final`).
+With nonnegative counts, all prefix additions fit iff the final total fits. The
+only resource inputs are the ordered slots/blocks reservations, both of length `R`. -/
+noncomputable def checkGatherMetadata {N M R : ℕ} [NeZero R]
+    (p : Pencil N M) (order : RankOrder p R) (extra usizeMax globalCount viewLen : ℕ)
+    (reserveSlots reserveBlocks : Bool) (r : Fin R) : Except GatherErr Metadata :=
+  let counts := tableCount p order extra
+  if !reserveSlots then .error .allocationFailed
+  else if ∃ s, usizeMax < (p.box (order s).val).size ∨ usizeMax < counts s ∨
+      2 ^ 31 ≤ counts s then .error .countOverflow
+  else if !reserveBlocks then .error .allocationFailed
+  else
+    let total := (List.ofFn counts).sum
+    if usizeMax < total then .error .countOverflow
+    else if total ≠ globalCount then .error .preparationFailed
+    else if counts r ≠ viewLen then .error (.storageLengthMismatch (counts r) viewLen)
+    else .ok ⟨univ.sup counts, Collectives.Gather.first counts r⟩
+
+private theorem checkGatherMetadata_own {N M R : ℕ} [NeZero R]
+    (p : Pencil N M) (order : RankOrder p R) (extra usizeMax gc viewLen : ℕ)
+    (slots blocks : Bool) (s : Fin R) (md : Metadata)
+    (h : checkGatherMetadata p order extra usizeMax gc viewLen slots blocks s = .ok md) :
+    viewLen = tableCount p order extra s := by
+  by_contra hbad
+  simp only [checkGatherMetadata, ite_eq_left (Ne.symm hbad)] at h
+  split_ifs at h
+
+/-- `gather_layout`'s rank, `u64` count/first and MPI `Count` conversions. `Fin R`
+models the nonnegative MPI rank; `viewLen` is the same length checked by metadata. -/
+def checkGatherCount {R : ℕ} (usizeMax : ℕ) (viewLen : Fin R → ℕ)
+    (s : Fin R) : Except GatherErr Unit :=
+  if s.val ≤ usizeMax ∧ viewLen s < 2 ^ 64 ∧ localFirst viewLen s < 2 ^ 64 ∧
+      viewLen s < 2 ^ 31 then .ok () else .error .countOverflow
+
 /-- **`Collectives.Gather.result`** (`gather` -> `gather_layout` -> `prepare_layout`,
 root/ZST/metadata/count `agree_preflight` gates, `local_first`, `MPI_Allreduce(MAX/MIN, u64, 1)`,
 consistency check + root global/scratch reservations gated by `agree_preflight`,
@@ -379,14 +434,15 @@ native seed and payload delivery proves the root `unpack_block` fold over `recei
 theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
     (sem : MpiSemantics R)
     (calls : Fin R → LayoutPreflight.Call) (m : LayoutPreflight.Machine R)
-    (r : Fin R) :
+    (r : Fin R) (hbound : ∀ s, (calls s).Bounded)
+    (hperm : ∀ s, (calls s).perm.length = (calls s).shape.length)
+    (hgrid : ∀ s, (calls s).grid.length = (calls s).decomp.length) :
     match LayoutPreflight.prepareLayout calls m r with
     | .error e =>
       (Except.error (ofLayoutError e) : Except GatherErr (Option (List α))) =
         .error (ofLayoutError e)
     | .ok layoutGlobalCount =>
-      ∀ (rootRes : Fin R → Except GatherErr (Fin R)),
-        (∀ s t a b, rootRes s = .ok a → rootRes t = .ok b → a = b) →
+      let rootRes := fun s => checkGatherRoot R (calls s).root
         ∃ wordRoot : Fin R → Std.I32,
           (∀ s, gate_word (rootRes s).isOk = ok (wordRoot s)) ∧
           ∀ reducedRoot : Std.I32,
@@ -394,13 +450,16 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
             ∃ goRoot, gate_outcome (rootRes r).isOk reducedRoot = ok goRoot ∧
               match goRoot with
               | .LocalFailed =>
-                ∃ e, rootRes r = .error e ∧ agreeErr .preconditionFailed rootRes r = .error e
+                rootRes r = .error (.rootOutOfBounds
+                  (if (calls r).root < 2 ^ 63 then ((calls r).root : ℤ) else -1) R) ∧
+                agreeErr .preconditionFailed rootRes r = .error (.rootOutOfBounds
+                  (if (calls r).root < 2 ^ 63 then ((calls r).root : ℤ) else -1) R)
               | .PeerFailed =>
                 agreeErr .preconditionFailed rootRes r = .error .preconditionFailed
               | .Proceed =>
                 ∃ root : Fin R, (∀ s, rootRes s = .ok root) ∧
-                ∀ isZst : Bool,
-                  if isZst = true then
+                root.val = (calls r).root ∧
+                  if (calls r).layouts 0 = 0 then
                     ∃ wordZst : Fin R → Std.I32,
                       (∀ s, gate_word false = ok (wordZst s)) ∧
                       ∀ reducedZst : Std.I32,
@@ -410,7 +469,17 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
                           (fun _ => (Except.error .zeroSizedTypeUnsupported : Except GatherErr Unit))
                           r = .error .zeroSizedTypeUnsupported
                   else
-                    ∀ (metaRes : Fin R → Except GatherErr Unit),
+                    ∀ (p : Pencil (n + 1) M) (order : RankOrder p R),
+                      (∀ a, 0 < p.globalShape a) →
+                      ∀ (extra : ℕ),
+                      (∀ s, (calls s).shape = List.ofFn p.globalShape ∧
+                        (calls s).decomp = List.ofFn (fun a => (p.dec a).val) ∧
+                        (calls s).perm = List.ofFn (fun a => (p.perm a).val) ∧
+                        (calls s).grid = List.ofFn p.parts ∧ (calls s).extra.prod = extra) →
+                      layoutGlobalCount = extra * globalLen p →
+                      ∀ (viewLen : Fin R → ℕ) (reserveSlots reserveBlocks : Fin R → Bool),
+                      let metaRes := fun s => checkGatherMetadata p order extra m.usizeMax
+                        layoutGlobalCount (viewLen s) (reserveSlots s) (reserveBlocks s) s
                       ∃ wordMeta : Fin R → Std.I32,
                         (∀ s, gate_word (metaRes s).isOk = ok (wordMeta s)) ∧
                         ∀ reducedMeta : Std.I32,
@@ -423,14 +492,12 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
                             | .PeerFailed =>
                               agreeErr .preconditionFailed metaRes r = .error .preconditionFailed
                             | .Proceed =>
-                              (∀ s, metaRes s = .ok ()) ∧
-                              ∀ (p : Pencil (n + 1) M) (order : RankOrder p R),
-                                (∀ a, 0 < p.globalShape a) →
-                                ∀ (extra : ℕ),
-                                layoutGlobalCount = extra * globalLen p →
+                              ∃ metadata : Fin R → Metadata, (∀ s, metaRes s = .ok (metadata s)) ∧
                                 ∀ (metaMax metaFirst : Fin R → Std.Usize)
                                   (starts extents : Fin R → Slice Std.Usize)
                                   (axes shape : Slice Std.Usize),
+                                (∀ s, (metaMax s).val = (metadata s).maximumCount) →
+                                (∀ s, (metaFirst s).val = (metadata s).firstNonempty) →
                                 (∀ s, (starts s).length = n + 1) →
                                 (∀ s (a : Fin (n + 1)),
                                   ((starts s).val[a.val]!).val = (p.box (order s).val).lo a) →
@@ -443,11 +510,11 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
                                 (∀ a : Fin (n + 1),
                                   (shape.val[a.val]!).val = p.globalShape a) →
                                 ∀ (count rankU sizeU rootU : Fin R → Std.Usize),
-                                (∀ s, (count s).val = extra * localLen p order s) →
+                                (∀ s, (count s).val = viewLen s) →
                                 (∀ s, (rankU s).val = s.val) →
                                 (∀ s, (sizeU s).val = R) →
                                 (∀ s, (rootU s).val = root.val) →
-                                ∀ (countRes : Fin R → Except GatherErr Unit),
+                                let countRes := checkGatherCount m.usizeMax viewLen
                                 ∃ wordCnt : Fin R → Std.I32,
                                   (∀ s, gate_word (countRes s).isOk = ok (wordCnt s)) ∧
                                   ∀ reducedCnt : Std.I32,
@@ -457,8 +524,9 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
                                       gate_outcome (countRes r).isOk reducedCnt = ok goCnt ∧
                                       match goCnt with
                                       | .LocalFailed =>
-                                        ∃ e, countRes r = .error e ∧
-                                          agreeErr .preconditionFailed countRes r = .error e
+                                        countRes r = .error .countOverflow ∧
+                                        agreeErr .preconditionFailed countRes r =
+                                          .error .countOverflow
                                       | .PeerFailed =>
                                         agreeErr .preconditionFailed countRes r =
                                           .error .preconditionFailed
@@ -624,23 +692,31 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
   cases hpl : LayoutPreflight.prepareLayout calls m r with
   | error e => rfl
   | ok layoutGlobalCount =>
-    intro rootRes hrootAgree
+    let rootRes := fun s => checkGatherRoot R (calls s).root
+    have hsame : ∀ s, (calls s).root = (calls r).root := fun s => by
+      by_contra hne
+      exact (prepareLayout_mismatched_roots calls m r hbound hperm hgrid s r hne).1 _ hpl
     obtain ⟨wordRoot, hwordRoot, hgateRoot⟩ :=
       agreeErr_gate_step sem .preconditionFailed rootRes r
     refine ⟨wordRoot, hwordRoot, fun reducedRoot hredRoot => ?_⟩
     obtain ⟨goRoot, hgoRoot, hrootBranch⟩ := hgateRoot reducedRoot hredRoot
     refine ⟨goRoot, hgoRoot, ?_⟩
     cases goRoot with
-    | LocalFailed => exact hrootBranch
+    | LocalFailed =>
+      obtain ⟨e, he, hout⟩ := hrootBranch
+      have heq := he
+      change checkGatherRoot R (calls r).root = .error e at heq
+      unfold checkGatherRoot at heq
+      split at heq
+      · cases heq
+      · cases heq; exact ⟨he, hout⟩
     | PeerFailed => exact hrootBranch.2
     | Proceed =>
-      obtain ⟨root, hrr, -, hallRoot⟩ := hrootBranch
+      obtain ⟨root, hrr, -, _⟩ := hrootBranch
       have hrootAll : ∀ s, rootRes s = .ok root := fun s => by
-        cases hrs : rootRes s with
-        | error e => have := hallRoot s; rw [hrs] at this; cases this
-        | ok a => exact congrArg Except.ok (hrootAgree s r a root hrs hrr)
-      refine ⟨root, hrootAll, fun isZst => ?_⟩
-      by_cases hzst : isZst = true
+        simpa only [rootRes, hsame s] using hrr
+      refine ⟨root, hrootAll, checkGatherRoot_ok hrr, ?_⟩
+      by_cases hzst : (calls r).layouts 0 = 0
       · simp only [hzst, ↓reduceIte]
         obtain ⟨wordZst, hwordZst, hgateZst⟩ :=
           gate_composed sem (fun _ => false) r
@@ -660,7 +736,9 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
             fun _ => false := rfl
         rw [hfn, hcvf]; rfl
       · simp only [hzst]
-        intro metaRes
+        intro p order pos extra _ hgc viewLen reserveSlots reserveBlocks
+        let metaRes := fun s => checkGatherMetadata p order extra m.usizeMax layoutGlobalCount
+          (viewLen s) (reserveSlots s) (reserveBlocks s) s
         obtain ⟨wordMeta, hwordMeta, hgateMeta⟩ :=
           agreeErr_gate_step sem .preconditionFailed metaRes r
         refine ⟨wordMeta, hwordMeta, fun reducedMeta hredMeta => ?_⟩
@@ -671,20 +749,32 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
         | PeerFailed => exact hmetaBranch.2
         | Proceed =>
           obtain ⟨_, _, _, hallMeta⟩ := hmetaBranch
-          have hmetaAll : ∀ s, metaRes s = .ok () := fun s => by
+          have hex : ∀ s, ∃ md, metaRes s = .ok md := fun s => by
             cases hms : metaRes s with
             | error e => have := hallMeta s; rw [hms] at this; cases this
-            | ok u => cases u; rfl
-          refine ⟨hmetaAll, fun p order pos extra hgc metaMax metaFirst starts extents axes shape
-            hsl hs hel he hal ha hgl hg count rankU sizeU rootU hcount hrank hsize hroot
-            countRes => ?_⟩
+            | ok md => exact ⟨md, rfl⟩
+          choose metadata hmetaAll using hex
+          have hown : ∀ s, viewLen s = tableCount p order extra s := fun s =>
+            checkGatherMetadata_own p order extra m.usizeMax layoutGlobalCount (viewLen s)
+              (reserveSlots s) (reserveBlocks s) s (metadata s) (hmetaAll s)
+          refine ⟨metadata, hmetaAll, fun metaMax metaFirst starts extents axes shape
+            _ _ hsl hs hel he hal ha hgl hg count rankU sizeU rootU hcount hrank
+            hsize hroot => ?_⟩
+          let countRes := checkGatherCount m.usizeMax viewLen
           obtain ⟨wordCnt, hwordCnt, hgateCnt⟩ :=
             agreeErr_gate_step sem .preconditionFailed countRes r
           refine ⟨wordCnt, hwordCnt, fun reducedCnt hredCnt => ?_⟩
           obtain ⟨goCnt, hgoCnt, hcntBranch⟩ := hgateCnt reducedCnt hredCnt
           refine ⟨goCnt, hgoCnt, ?_⟩
           cases goCnt with
-          | LocalFailed => exact hcntBranch
+          | LocalFailed =>
+            obtain ⟨e, he, hout⟩ := hcntBranch
+            have heq := he
+            change checkGatherCount m.usizeMax viewLen r = .error e at heq
+            unfold checkGatherCount at heq
+            split at heq
+            · cases heq
+            · cases heq; exact ⟨he, hout⟩
           | PeerFailed => exact hcntBranch.2
           | Proceed =>
             obtain ⟨_, _, _, hallCnt⟩ := hcntBranch
@@ -695,7 +785,7 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
             refine ⟨hcntAll, ?_⟩
             let counts : Fin R → ℕ := tableCount p order extra
             have hcount' : ∀ s, (count s).val = counts s := fun s =>
-              (hcount s).trans (tableCount_eq_extra_localLen p order extra s).symm
+              (hcount s).trans (hown s)
             obtain ⟨lf, hlfOk, hfirstRed⟩ := gatherFirst_final sem counts root r count rankU sizeU
               hcount' hrank hsize
             refine ⟨lf, hlfOk, fun maxRed firstRed hredMax hredFirst => ?_⟩
@@ -837,7 +927,8 @@ theorem gatherResult_final {n M R : ℕ} [NeZero R] {α : Type}
                     by_cases hsr : s = root
                     · subst hsr; rw [hrecRoot]
                     · rw [hrecOther s hsr, List.take_of_length_le (by
-                        rw [← Slice.length, hblocks s, hcount s])]
+                        rw [← Slice.length, hblocks s, hcount' s]
+                        exact (tableCount_eq_extra_localLen p order extra s).ge)]
                   have hrecLen : ∀ s, (received s).length = extra * localLen p order s := fun s => by
                     rw [Slice.length, hrecVal s, ← Slice.length, hblocks s]
                   obtain ⟨dst', coords', hunpackOk, hunpackVal⟩ := unpack_final p order pos extra

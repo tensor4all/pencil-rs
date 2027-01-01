@@ -633,6 +633,19 @@ fn global_sum_wire_trace_and_reduction_protocols() {
             ]
         );
 
+        let nan32 = PencilArray::from_vec(
+            Arc::clone(&pencil),
+            scalar.clone(),
+            if rank == 0 {
+                vec![f32::NAN, f32::INFINITY]
+            } else {
+                vec![f32::INFINITY, 0.0]
+            },
+        )
+        .unwrap();
+        let got = global_sum(&nan32.view()).unwrap();
+        assert!(got.is_nan(), "expected f32 NaN to override +inf, got {got}");
+
         let c64 = Complex64::new;
         let c_cases = [
             // re: +Inf + -Inf -> NaN; im: +Inf -> +Inf
@@ -963,6 +976,15 @@ fn gather_wire_trace_and_p2p_protocol() {
         let wire = take_protocol_wire_trace();
         let p2p = take_gather_p2p_trace();
         assert_gather_full_wire(&wire, h_i64_s);
+
+        if size == 4 {
+            assert_eq!(
+                gather(&arr.view(), 99usize),
+                Err(CollectiveError::RootOutOfBounds { root: 99, size })
+            );
+            assert_eq!(take_protocol_wire_trace().len(), 6);
+            assert!(take_gather_p2p_trace().is_empty());
+        }
 
         if rank == root {
             assert_eq!(got, Some(vec![42i64]));
@@ -1488,6 +1510,10 @@ fn global_min_extreme_protocol_isolated() {
     .unwrap();
     assert_eq!(global_min(&empty_i32.view()).unwrap(), None);
 
+    let finite =
+        PencilArray::from_elem(Arc::clone(&uneven), scalar.clone(), (rank + 1) as f64).unwrap();
+    assert_eq!(global_min(&finite.view()).unwrap(), Some(1.0));
+
     let f64_nan = PencilArray::from_vec(
         Arc::clone(&uneven),
         scalar.clone(),
@@ -1591,6 +1617,10 @@ fn global_max_extreme_protocol_isolated() {
     )
     .unwrap();
     assert_eq!(global_max(&empty_i32.view()).unwrap(), None);
+
+    let finite =
+        PencilArray::from_elem(Arc::clone(&uneven), scalar.clone(), (rank + 1) as f64).unwrap();
+    assert_eq!(global_max(&finite.view()).unwrap(), Some(size as f64));
 
     let f64_nan = PencilArray::from_vec(
         Arc::clone(&uneven),
@@ -1717,6 +1747,29 @@ fn complex_sum_resolve_protocol_isolated() {
             None => assert!(got.im.is_nan()),
         }
     }
+
+    let nan32 = PencilArray::from_vec(
+        Arc::clone(&pencil),
+        scalar.clone(),
+        vec![
+            if rank == 0 {
+                Complex32::new(f32::NAN, f32::NAN)
+            } else {
+                Complex32::new(0.0, 0.0)
+            },
+            Complex32::new(f32::NEG_INFINITY, f32::INFINITY),
+        ],
+    )
+    .unwrap();
+    let got = global_sum(&nan32.view()).unwrap();
+    assert!(
+        got.re.is_nan(),
+        "expected Complex32 NaN to override -inf, got {got}"
+    );
+    assert!(
+        got.im.is_nan(),
+        "expected Complex32 NaN to override +inf, got {got}"
+    );
 
     let c32_arr = PencilArray::from_vec(
         Arc::clone(&pencil),

@@ -642,6 +642,14 @@ private lemma blocks_foldl_eq_ofFn {α : Type} (op : α → α → α) (ident : 
     simp [List.map_ofFn, Function.comp_def]
   rw [hmap, List.foldl_map]
 
+/-- The one typed MPI MIN/MAX lane for the `f32`/`f64` path, in the `ExtFloat`
+value model (which identifies signed zeros). The rank-local folds skip NaN, so
+only finite values and the two infinities participate in MPI's comparison. -/
+noncomputable def floatExtremeReceive (minimum : Bool) (shards : Fin k → List ExtFloat) :
+    WithTop (WithBot ℝ) :=
+  if minimum then univ.inf' univ_nonempty (fun s => localMin (shards s))
+  else univ.sup' univ_nonempty (fun s => localMax (shards s))
+
 /-- **`Collectives.Reduction.extreme`** (`mapped_extreme_layout` -> `prepare_layout`,
 `ExtremeState::{push, finish}` -> `OrderedScalar::collective_extreme`, `merge_nonfinite_flags`,
 `collective_flags`, `extreme_outcome`):
@@ -653,9 +661,9 @@ Covers BOTH ordered scalar paths on `domain = all`, each starting from `prepare_
 2. **Float / `ExtFloat` path** (`f32`/`f64`, including NaN): layout rejection returns
    `.error (ofLayoutError e)`; after layout admission, folding per-element flags with
    `merge_nonfinite_flags` and reducing via `MPI_Allreduce(MAX, u32, 6)` + `extreme_outcome`
-   computes `FloatCollectives.finishExtreme globalCount (FloatCollectives.hasNan univ shards) red`
-   (yielding `None` on empty, `Some(NaN)` whenever any rank holds NaN, and `Some(val red)`
-   otherwise). -/
+   combines the received typed MIN/MAX lane (`floatExtremeReceive` applied to the local
+   `localMin`/`localMax` folds) with the global NaN flag. The typed collective result is
+   separate from the six `u32` lanes, just as in Rust. -/
 theorem extreme_final {α : Type} [LinearOrder α] (sem : MpiSemantics k) (minimum : Bool)
     (calls : Fin k → LayoutPreflight.Call) (m : LayoutPreflight.Machine k) (r : Fin k)
     (toInt : α → ℤ) (hmono : ∀ a b, a ≤ b ↔ toInt a ≤ toInt b)
@@ -693,16 +701,30 @@ theorem extreme_final {α : Type} [LinearOrder α] (sem : MpiSemantics k) (minim
           (rawFlags s) (shards s)) →
         ∀ (globalCount : Std.Usize),
           globalCount.val = gc →
+          globalCount.val = (List.ofFn shards).flatten.length →
           ∃ localFlags : Fin k → Flags,
             (∀ s, (rawFlags s).foldlM merge_nonfinite_flags zeroFlags = ok (localFlags s)) ∧
             ∀ reducedFlags : Flags,
               wireFlags reducedFlags = sem.allreduceMax (fun s => wireFlags (localFlags s)) r →
               decide ((reducedFlags.val[0]!).val ≠ 0) = hasNan univ shards ∧
               ∃ o, extreme_outcome globalCount (reducedFlags.val[0]!) = ok o ∧
-                ∀ red : WithTop (WithBot ℝ),
-                  (Except.ok (applyExtreme o red) : Except ReductionErr (Option ExtFloat)) =
-                    .ok (finishExtreme globalCount.val (hasNan univ shards) red)) := by
-  refine ⟨?_, hasNan_final sem calls m r⟩
+                ∀ received : WithTop (WithBot ℝ),
+                  received = floatExtremeReceive minimum shards →
+                  (Except.ok (applyExtreme o received) : Except ReductionErr (Option ExtFloat)) =
+                    .ok (finishExtreme globalCount.val (hasNan univ shards)
+                      (floatExtremeReceive minimum shards))) := by
+  refine ⟨?_, ?_⟩
+  swap
+  · have hnan := hasNan_final sem calls m r
+    cases hpl : LayoutPreflight.prepareLayout calls m r with
+    | error _ => rfl
+    | ok gc =>
+      rw [hpl] at hnan
+      intro shards flags hflags gcU hgc _
+      obtain ⟨localFlags, hlocal, hreduce⟩ := hnan shards flags hflags gcU hgc
+      refine ⟨localFlags, hlocal, fun reducedFlags hred => ?_⟩
+      obtain ⟨hnanEq, o, ho, happly⟩ := hreduce reducedFlags hred
+      exact ⟨hnanEq, o, ho, fun received hrecv => hrecv ▸ happly received⟩
   cases LayoutPreflight.prepareLayout calls m r with
   | error e => rfl
   | ok gc =>
@@ -792,15 +814,18 @@ theorem globalMin_final {α : Type} [LinearOrder α] [OrderTop α] (sem : MpiSem
           (rawFlags s) (shards s)) →
         ∀ (globalCount : Std.Usize),
           globalCount.val = gc →
+          globalCount.val = (List.ofFn shards).flatten.length →
           ∃ localFlags : Fin k → Flags,
             (∀ s, (rawFlags s).foldlM merge_nonfinite_flags zeroFlags = ok (localFlags s)) ∧
             ∀ reducedFlags : Flags,
               wireFlags reducedFlags = sem.allreduceMax (fun s => wireFlags (localFlags s)) r →
               decide ((reducedFlags.val[0]!).val ≠ 0) = hasNan univ shards ∧
               ∃ o, extreme_outcome globalCount (reducedFlags.val[0]!) = ok o ∧
-                ∀ red : WithTop (WithBot ℝ),
-                  (Except.ok (applyExtreme o red) : Except ReductionErr (Option ExtFloat)) =
-                    .ok (finishExtreme globalCount.val (hasNan univ shards) red)) := by
+                ∀ received : WithTop (WithBot ℝ),
+                  received = floatExtremeReceive true shards →
+                  (Except.ok (applyExtreme o received) : Except ReductionErr (Option ExtFloat)) =
+                    .ok (finishExtreme globalCount.val (hasNan univ shards)
+                      (floatExtremeReceive true shards))) := by
   simpa [globalMin] using
     extreme_final sem true calls m r toInt hmono (⊤ : α) (fun _ => min_eq_left le_top)
 
@@ -841,15 +866,18 @@ theorem globalMax_final {α : Type} [LinearOrder α] [OrderBot α] (sem : MpiSem
           (rawFlags s) (shards s)) →
         ∀ (globalCount : Std.Usize),
           globalCount.val = gc →
+          globalCount.val = (List.ofFn shards).flatten.length →
           ∃ localFlags : Fin k → Flags,
             (∀ s, (rawFlags s).foldlM merge_nonfinite_flags zeroFlags = ok (localFlags s)) ∧
             ∀ reducedFlags : Flags,
               wireFlags reducedFlags = sem.allreduceMax (fun s => wireFlags (localFlags s)) r →
               decide ((reducedFlags.val[0]!).val ≠ 0) = hasNan univ shards ∧
               ∃ o, extreme_outcome globalCount (reducedFlags.val[0]!) = ok o ∧
-                ∀ red : WithTop (WithBot ℝ),
-                  (Except.ok (applyExtreme o red) : Except ReductionErr (Option ExtFloat)) =
-                    .ok (finishExtreme globalCount.val (hasNan univ shards) red)) := by
+                ∀ received : WithTop (WithBot ℝ),
+                  received = floatExtremeReceive false shards →
+                  (Except.ok (applyExtreme o received) : Except ReductionErr (Option ExtFloat)) =
+                    .ok (finishExtreme globalCount.val (hasNan univ shards)
+                      (floatExtremeReceive false shards))) := by
   simpa [globalMax] using
     extreme_final sem false calls m r toInt hmono (⊥ : α) (fun _ => max_eq_left bot_le)
 
@@ -890,6 +918,32 @@ private lemma overflow_max_eq_one (sem : MpiSemantics k) (okFlags : Fin k → Bo
     rw [hs] at hle
     exact hle
 
+/-- The checked conversion from MPI's communicator size precedes `reserve_agreed_vec`.
+Here `size` is the nonnegative size of the matched intracommunicator. -/
+def integerCommunicatorSize (size usizeMax : ℕ) : Except ReductionErr ℕ :=
+  if size ≤ usizeMax then .ok size else .error .countOverflow
+
+/-- An MPI size is a positive `i32`; a 32- or 64-bit `usize` can represent it. -/
+theorem integerCommunicatorSize_supported (size usizeMax : ℕ)
+    (hMPI : size < 2 ^ 31) (hUsize : 2 ^ 32 - 1 ≤ usizeMax) :
+    integerCommunicatorSize size usizeMax = .ok size := by
+  have hfit : size ≤ usizeMax := by omega
+  simp [integerCommunicatorSize, hfit]
+
+/-- `try_reserve_exact elements` on the local partials vector can only fail with
+`AllocationFailed` (`elements` is the converted communicator size). -/
+def integerReservation {k : ℕ} (reserve : Fin k → ℕ → Bool) (elements : ℕ) (s : Fin k) :
+    Except ReductionErr Unit :=
+  if reserve s elements then .ok () else .error .allocationFailed
+
+private theorem integerReservation_error {k : ℕ} (reserve : Fin k → ℕ → Bool)
+    (elements : ℕ) (s : Fin k) (e : ReductionErr)
+    (h : integerReservation reserve elements s = .error e) : e = .allocationFailed := by
+  unfold integerReservation at h
+  split at h
+  · cases h
+  · exact (Except.error.inj h).symm
+
 /-- **`Collectives.Reduction.rankResult`** (`global_sum` -> `prepare_layout`, `agree_sum_result`,
 `prepare_integer_collective_sum`, `integer_collective_sum_prepared` -> `checked_sum_i32`/`_i64`,
 `gate_word`, `gate_outcome`): staged integer sum protocol for both `i32` (31 value bits) and
@@ -902,17 +956,18 @@ private lemma overflow_max_eq_one (sem : MpiSemantics k) (okFlags : Fin k → Bo
    `MPI_Allreduce(MAX, i32, 1)` yielding `globalOv.val = 1 ≠ 0`, so the received-MAX decision
    returns `.error .integerOverflow = optToSumResult (rankResult ...)` before partials reservation
    or `Allgather`.
-4. If every local fold succeeded, `prepare_integer_collective_sum` gates the partials reservation
-   (`reserveRes` -> `gate_word` -> `MPI_Allreduce(MIN, i32, 1)` -> `gate_outcome`); a failed
-   reservation returns the exact local error (e.g. `.allocationFailed`) on the failing rank and
-   `.preconditionFailed` on peers, exiting before `Allgather`.
+4. If every local fold succeeded, `prepare_integer_collective_sum` first converts the communicator
+   size. A failed conversion returns `CountOverflow` without a reservation MIN; on supported MPI
+   targets `integerCommunicatorSize_supported` excludes it. On success the converted size is the
+   exact reservation length. The reservation MIN returns `AllocationFailed` on a failing rank and
+   `preconditionFailed` on healthy peers, before `Allgather`.
 5. After reservation succeeds, `integer_collective_sum_prepared` folds the received `Allgather`
    buffer `received` via `checked_sum_i32`/`_i64`, returning `optToSumResult (rankResult ...)`
    (including terminal `.error .integerOverflow` on post-gather overflow with no further MPI
    calls). -/
 theorem rankResult_final (sem : MpiSemantics k)
     (calls : Fin k → LayoutPreflight.Call) (m : LayoutPreflight.Machine k)
-    (reserveRes : Fin k → Except ReductionErr Unit) (r : Fin k) :
+    (reserve : Fin k → ℕ → Bool) (r : Fin k) :
     match LayoutPreflight.prepareLayout calls m r with
     | .error e =>
       (Except.error (ofLayoutError e) : Except ReductionErr ℤ) = .error (ofLayoutError e)
@@ -939,24 +994,28 @@ theorem rankResult_final (sem : MpiSemantics k)
                     optToSumResult (rankResult 31 blockInts received) = .error .integerOverflow
                 | .Proceed =>
                   ∃ parts : Fin k → Std.I32, (∀ s, locals s = some (parts s)) ∧
-                    ∃ wordRes : Fin k → Std.I32,
-                      (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
-                      ∀ reducedRes : Std.I32,
-                        [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
-                        ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
-                          match goRes with
-                          | .LocalFailed =>
-                            ∃ e, reserveRes r = .error e ∧
-                              agreeErr .preconditionFailed reserveRes r = .error e
-                          | .PeerFailed =>
-                            agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
-                          | .Proceed =>
-                            (∀ s, reserveRes s = .ok ()) ∧
-                            ∀ received : Slice Std.I32,
-                              ∃ finalOpt, checked_sum_i32 received = ok finalOpt ∧
-                                optToSumResult (finalOpt.map (·.val)) =
-                                  optToSumResult
-                                    (rankResult 31 blockInts (received.val.map (·.val)))) ∧
+                    match integerCommunicatorSize k m.usizeMax with
+                    | .error e => (Except.error e : Except ReductionErr ℤ) = .error .countOverflow
+                    | .ok elements =>
+                      let reserveRes := integerReservation reserve elements
+                        ∃ wordRes : Fin k → Std.I32,
+                          (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
+                          ∀ reducedRes : Std.I32,
+                            [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
+                            ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
+                              match goRes with
+                              | .LocalFailed =>
+                                reserveRes r = .error .allocationFailed ∧
+                                  agreeErr .preconditionFailed reserveRes r = .error .allocationFailed
+                              | .PeerFailed =>
+                                agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
+                              | .Proceed =>
+                                (∀ s, reserveRes s = .ok ()) ∧
+                                ∀ received : Slice Std.I32,
+                                  ∃ finalOpt, checked_sum_i32 received = ok finalOpt ∧
+                                    optToSumResult (finalOpt.map (·.val)) =
+                                      optToSumResult
+                                        (rankResult 31 blockInts (received.val.map (·.val)))) ∧
       (∀ blocks : Fin k → Slice Std.I64,
         let blockInts : List (List ℤ) := List.ofFn fun s => (blocks s).val.map (·.val)
         ∃ locals : Fin k → Option Std.I64,
@@ -979,24 +1038,28 @@ theorem rankResult_final (sem : MpiSemantics k)
                     optToSumResult (rankResult 63 blockInts received) = .error .integerOverflow
                 | .Proceed =>
                   ∃ parts : Fin k → Std.I64, (∀ s, locals s = some (parts s)) ∧
-                    ∃ wordRes : Fin k → Std.I32,
-                      (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
-                      ∀ reducedRes : Std.I32,
-                        [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
-                        ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
-                          match goRes with
-                          | .LocalFailed =>
-                            ∃ e, reserveRes r = .error e ∧
-                              agreeErr .preconditionFailed reserveRes r = .error e
-                          | .PeerFailed =>
-                            agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
-                          | .Proceed =>
-                            (∀ s, reserveRes s = .ok ()) ∧
-                            ∀ received : Slice Std.I64,
-                              ∃ finalOpt, checked_sum_i64 received = ok finalOpt ∧
-                                optToSumResult (finalOpt.map (·.val)) =
-                                  optToSumResult
-                                    (rankResult 63 blockInts (received.val.map (·.val)))) := by
+                    match integerCommunicatorSize k m.usizeMax with
+                    | .error e => (Except.error e : Except ReductionErr ℤ) = .error .countOverflow
+                    | .ok elements =>
+                      let reserveRes := integerReservation reserve elements
+                        ∃ wordRes : Fin k → Std.I32,
+                          (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
+                          ∀ reducedRes : Std.I32,
+                            [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
+                            ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
+                              match goRes with
+                              | .LocalFailed =>
+                                reserveRes r = .error .allocationFailed ∧
+                                  agreeErr .preconditionFailed reserveRes r = .error .allocationFailed
+                              | .PeerFailed =>
+                                agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
+                              | .Proceed =>
+                                (∀ s, reserveRes s = .ok ()) ∧
+                                ∀ received : Slice Std.I64,
+                                  ∃ finalOpt, checked_sum_i64 received = ok finalOpt ∧
+                                    optToSumResult (finalOpt.map (·.val)) =
+                                      optToSumResult
+                                        (rankResult 63 blockInts (received.val.map (·.val)))) := by
   cases LayoutPreflight.prepareLayout calls m r with
   | error e => rfl
   | ok _ =>
@@ -1022,24 +1085,33 @@ theorem rankResult_final (sem : MpiSemantics k)
           mapM_ofFn_eq_some (checkedSum 31) (fun s => (blocks s).val.map (·.val))
             (fun s => (parts s).val) fun s => by
               rw [← hlocVal s, hparts s]; rfl
-        obtain ⟨wordRes, hwordRes, hgateRes⟩ :=
-          agreeErr_gate_step sem .preconditionFailed reserveRes r
-        refine ⟨parts, hparts, wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
-        obtain ⟨goRes, hgoRes, hresBranch⟩ := hgateRes reducedRes hredRes
-        refine ⟨goRes, hgoRes, ?_⟩
-        cases goRes with
-        | LocalFailed => exact hresBranch
-        | PeerFailed => exact hresBranch.2
-        | Proceed =>
-          obtain ⟨_, _, _, hallRes⟩ := hresBranch
-          have hresAll : ∀ s, reserveRes s = .ok () := fun s => by
-            cases hrs : reserveRes s with
-            | error e => have := hallRes s; rw [hrs] at this; cases this
-            | ok u => cases u; rfl
-          refine ⟨hresAll, fun received => ?_⟩
-          obtain ⟨finalOpt, hfinOk, hfinVal⟩ := checkedSum_final.1 received
-          refine ⟨finalOpt, hfinOk, ?_⟩
-          simp [rankResult, hmapSome, hfinVal]
+        refine ⟨parts, hparts, ?_⟩
+        by_cases hfit : k ≤ m.usizeMax
+        · simp only [integerCommunicatorSize, hfit, ↓reduceIte]
+          let reserveRes := integerReservation reserve k
+          obtain ⟨wordRes, hwordRes, hgateRes⟩ :=
+            agreeErr_gate_step sem .preconditionFailed reserveRes r
+          refine ⟨wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
+          obtain ⟨goRes, hgoRes, hresBranch⟩ := hgateRes reducedRes hredRes
+          refine ⟨goRes, hgoRes, ?_⟩
+          cases goRes with
+          | LocalFailed =>
+            obtain ⟨e, he, hout⟩ := hresBranch
+            have heq := integerReservation_error reserve k r e he
+            subst e
+            exact ⟨he, hout⟩
+          | PeerFailed => exact hresBranch.2
+          | Proceed =>
+            obtain ⟨_, _, _, hallRes⟩ := hresBranch
+            have hresAll : ∀ s, reserveRes s = .ok () := fun s => by
+              cases hrs : reserveRes s with
+              | error e => have := hallRes s; rw [hrs] at this; cases this
+              | ok u => cases u; rfl
+            refine ⟨hresAll, fun received => ?_⟩
+            obtain ⟨finalOpt, hfinOk, hfinVal⟩ := checkedSum_final.1 received
+            refine ⟨finalOpt, hfinOk, ?_⟩
+            simp [rankResult, hmapSome, hfinVal]
+        · simp [integerCommunicatorSize, hfit]
       · simp only [hcv, Bool.false_eq_true, ↓reduceIte]
         have hex : ∃ s, (locals s).isSome = false := by
           by_contra hallLoc
@@ -1090,24 +1162,33 @@ theorem rankResult_final (sem : MpiSemantics k)
           mapM_ofFn_eq_some (checkedSum 63) (fun s => (blocks s).val.map (·.val))
             (fun s => (parts s).val) fun s => by
               rw [← hlocVal s, hparts s]; rfl
-        obtain ⟨wordRes, hwordRes, hgateRes⟩ :=
-          agreeErr_gate_step sem .preconditionFailed reserveRes r
-        refine ⟨parts, hparts, wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
-        obtain ⟨goRes, hgoRes, hresBranch⟩ := hgateRes reducedRes hredRes
-        refine ⟨goRes, hgoRes, ?_⟩
-        cases goRes with
-        | LocalFailed => exact hresBranch
-        | PeerFailed => exact hresBranch.2
-        | Proceed =>
-          obtain ⟨_, _, _, hallRes⟩ := hresBranch
-          have hresAll : ∀ s, reserveRes s = .ok () := fun s => by
-            cases hrs : reserveRes s with
-            | error e => have := hallRes s; rw [hrs] at this; cases this
-            | ok u => cases u; rfl
-          refine ⟨hresAll, fun received => ?_⟩
-          obtain ⟨finalOpt, hfinOk, hfinVal⟩ := checkedSum_final.2 received
-          refine ⟨finalOpt, hfinOk, ?_⟩
-          simp [rankResult, hmapSome, hfinVal]
+        refine ⟨parts, hparts, ?_⟩
+        by_cases hfit : k ≤ m.usizeMax
+        · simp only [integerCommunicatorSize, hfit, ↓reduceIte]
+          let reserveRes := integerReservation reserve k
+          obtain ⟨wordRes, hwordRes, hgateRes⟩ :=
+            agreeErr_gate_step sem .preconditionFailed reserveRes r
+          refine ⟨wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
+          obtain ⟨goRes, hgoRes, hresBranch⟩ := hgateRes reducedRes hredRes
+          refine ⟨goRes, hgoRes, ?_⟩
+          cases goRes with
+          | LocalFailed =>
+            obtain ⟨e, he, hout⟩ := hresBranch
+            have heq := integerReservation_error reserve k r e he
+            subst e
+            exact ⟨he, hout⟩
+          | PeerFailed => exact hresBranch.2
+          | Proceed =>
+            obtain ⟨_, _, _, hallRes⟩ := hresBranch
+            have hresAll : ∀ s, reserveRes s = .ok () := fun s => by
+              cases hrs : reserveRes s with
+              | error e => have := hallRes s; rw [hrs] at this; cases this
+              | ok u => cases u; rfl
+            refine ⟨hresAll, fun received => ?_⟩
+            obtain ⟨finalOpt, hfinOk, hfinVal⟩ := checkedSum_final.2 received
+            refine ⟨finalOpt, hfinOk, ?_⟩
+            simp [rankResult, hmapSome, hfinVal]
+        · simp [integerCommunicatorSize, hfit]
       · simp only [hcv, Bool.false_eq_true, ↓reduceIte]
         have hex : ∃ s, (locals s).isSome = false := by
           by_contra hallLoc
@@ -1150,7 +1231,7 @@ reservation errors, and rank-ordered post-gather `checked_sum_*` all produce exa
 or `twoStage` outcomes. -/
 theorem twoStage_final (sem : MpiSemantics k)
     (calls : Fin k → LayoutPreflight.Call) (m : LayoutPreflight.Machine k)
-    (reserveRes : Fin k → Except ReductionErr Unit) (r : Fin k) :
+    (reserve : Fin k → ℕ → Bool) (r : Fin k) :
     match LayoutPreflight.prepareLayout calls m r with
     | .error e =>
       (Except.error (ofLayoutError e) : Except ReductionErr ℤ) = .error (ofLayoutError e)
@@ -1176,24 +1257,28 @@ theorem twoStage_final (sem : MpiSemantics k)
                   optToSumResult (twoStage 31 blockInts) = .error .integerOverflow
                 | .Proceed =>
                   ∃ parts : Fin k → Std.I32, (∀ s, locals s = some (parts s)) ∧
-                    ∃ wordRes : Fin k → Std.I32,
-                      (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
-                      ∀ reducedRes : Std.I32,
-                        [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
-                        ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
-                          match goRes with
-                          | .LocalFailed =>
-                            ∃ e, reserveRes r = .error e ∧
-                              agreeErr .preconditionFailed reserveRes r = .error e
-                          | .PeerFailed =>
-                            agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
-                          | .Proceed =>
-                            (∀ s, reserveRes s = .ok ()) ∧
-                            ∀ received : Slice Std.I32,
-                              received.val = sem.allgather (fun s => [parts s]) r →
-                              ∃ finalOpt, checked_sum_i32 received = ok finalOpt ∧
-                                optToSumResult (finalOpt.map (·.val)) =
-                                  optToSumResult (twoStage 31 blockInts)) ∧
+                    match integerCommunicatorSize k m.usizeMax with
+                    | .error e => (Except.error e : Except ReductionErr ℤ) = .error .countOverflow
+                    | .ok elements =>
+                      let reserveRes := integerReservation reserve elements
+                        ∃ wordRes : Fin k → Std.I32,
+                          (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
+                          ∀ reducedRes : Std.I32,
+                            [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
+                            ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
+                              match goRes with
+                              | .LocalFailed =>
+                                reserveRes r = .error .allocationFailed ∧
+                                  agreeErr .preconditionFailed reserveRes r = .error .allocationFailed
+                              | .PeerFailed =>
+                                agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
+                              | .Proceed =>
+                                (∀ s, reserveRes s = .ok ()) ∧
+                                ∀ received : Slice Std.I32,
+                                  received.val = sem.allgather (fun s => [parts s]) r →
+                                  ∃ finalOpt, checked_sum_i32 received = ok finalOpt ∧
+                                    optToSumResult (finalOpt.map (·.val)) =
+                                      optToSumResult (twoStage 31 blockInts)) ∧
       (∀ blocks : Fin k → Slice Std.I64,
         let blockInts : List (List ℤ) := List.ofFn fun s => (blocks s).val.map (·.val)
         ∃ locals : Fin k → Option Std.I64,
@@ -1215,25 +1300,29 @@ theorem twoStage_final (sem : MpiSemantics k)
                   optToSumResult (twoStage 63 blockInts) = .error .integerOverflow
                 | .Proceed =>
                   ∃ parts : Fin k → Std.I64, (∀ s, locals s = some (parts s)) ∧
-                    ∃ wordRes : Fin k → Std.I32,
-                      (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
-                      ∀ reducedRes : Std.I32,
-                        [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
-                        ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
-                          match goRes with
-                          | .LocalFailed =>
-                            ∃ e, reserveRes r = .error e ∧
-                              agreeErr .preconditionFailed reserveRes r = .error e
-                          | .PeerFailed =>
-                            agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
-                          | .Proceed =>
-                            (∀ s, reserveRes s = .ok ()) ∧
-                            ∀ received : Slice Std.I64,
-                              received.val = sem.allgather (fun s => [parts s]) r →
-                              ∃ finalOpt, checked_sum_i64 received = ok finalOpt ∧
-                                optToSumResult (finalOpt.map (·.val)) =
-                                  optToSumResult (twoStage 63 blockInts)) := by
-  have hrr := rankResult_final sem calls m reserveRes r
+                    match integerCommunicatorSize k m.usizeMax with
+                    | .error e => (Except.error e : Except ReductionErr ℤ) = .error .countOverflow
+                    | .ok elements =>
+                      let reserveRes := integerReservation reserve elements
+                        ∃ wordRes : Fin k → Std.I32,
+                          (∀ s, gate_word (reserveRes s).isOk = ok (wordRes s)) ∧
+                          ∀ reducedRes : Std.I32,
+                            [reducedRes.val] = sem.allreduceMin (fun s => [(wordRes s).val]) r →
+                            ∃ goRes, gate_outcome (reserveRes r).isOk reducedRes = ok goRes ∧
+                              match goRes with
+                              | .LocalFailed =>
+                                reserveRes r = .error .allocationFailed ∧
+                                  agreeErr .preconditionFailed reserveRes r = .error .allocationFailed
+                              | .PeerFailed =>
+                                agreeErr .preconditionFailed reserveRes r = .error .preconditionFailed
+                              | .Proceed =>
+                                (∀ s, reserveRes s = .ok ()) ∧
+                                ∀ received : Slice Std.I64,
+                                  received.val = sem.allgather (fun s => [parts s]) r →
+                                  ∃ finalOpt, checked_sum_i64 received = ok finalOpt ∧
+                                    optToSumResult (finalOpt.map (·.val)) =
+                                      optToSumResult (twoStage 63 blockInts)) := by
+  have hrr := rankResult_final sem calls m reserve r
   cases hpl : LayoutPreflight.prepareLayout calls m r with
   | error e => rfl
   | ok gc =>
@@ -1269,32 +1358,38 @@ theorem twoStage_final (sem : MpiSemantics k)
           rw [hm, Option.bind_some, h0] at hnone
           exact absurd hnone (Option.some_ne_none 0)
       | Proceed =>
-        obtain ⟨parts, hparts, wordRes, hwordRes, hresStage⟩ := hbranch
-        refine ⟨parts, hparts, wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
-        obtain ⟨goRes, hgoRes, hresBranch⟩ := hresStage reducedRes hredRes
-        refine ⟨goRes, hgoRes, ?_⟩
-        cases goRes with
-        | LocalFailed => exact hresBranch
-        | PeerFailed => exact hresBranch
-        | Proceed =>
-          obtain ⟨hallRes, hrec⟩ := hresBranch
-          refine ⟨hallRes, fun received hgather => ?_⟩
-          obtain ⟨finalOpt, hfinOk, hfinVal⟩ := hrec received
-          refine ⟨finalOpt, hfinOk, ?_⟩
-          rw [hfinVal]
-          congr 1
-          apply rankResult_eq
-          intro ps hps i
-          have hpsEq : ps = List.ofFn fun s => (parts s).val := by
-            have hmap : blockInts.mapM (checkedSum 31) = some (List.ofFn fun s => (parts s).val) :=
-              mapM_ofFn_eq_some (checkedSum 31) (fun s => (blocks s).val.map (·.val))
-                (fun s => (parts s).val) fun s => by
-                  obtain ⟨o, ho, hval⟩ := checkedSum_final.1 (blocks s)
-                  have heq : o = some (parts s) :=
-                    (Result.ok_injective (ho.symm.trans (hlocOk s))).trans (hparts s)
-                  rw [← hval, heq]; rfl
-            exact Option.some.inj (hps.symm.trans hmap)
-          rw [hpsEq, hgather, MpiSemantics.allgather_single, List.map_ofFn, Function.comp_def]
+        obtain ⟨parts, hparts, hsize⟩ := hbranch
+        refine ⟨parts, hparts, ?_⟩
+        cases hz : integerCommunicatorSize k m.usizeMax with
+        | error e => simpa only [hz] using hsize
+        | ok elements =>
+          rw [hz] at hsize
+          obtain ⟨wordRes, hwordRes, hresStage⟩ := hsize
+          refine ⟨wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
+          obtain ⟨goRes, hgoRes, hresBranch⟩ := hresStage reducedRes hredRes
+          refine ⟨goRes, hgoRes, ?_⟩
+          cases goRes with
+          | LocalFailed => exact hresBranch
+          | PeerFailed => exact hresBranch
+          | Proceed =>
+            obtain ⟨hallRes, hrec⟩ := hresBranch
+            refine ⟨hallRes, fun received hgather => ?_⟩
+            obtain ⟨finalOpt, hfinOk, hfinVal⟩ := hrec received
+            refine ⟨finalOpt, hfinOk, ?_⟩
+            rw [hfinVal]
+            congr 1
+            apply rankResult_eq
+            intro ps hps i
+            have hpsEq : ps = List.ofFn fun s => (parts s).val := by
+              have hmap : blockInts.mapM (checkedSum 31) = some (List.ofFn fun s => (parts s).val) :=
+                mapM_ofFn_eq_some (checkedSum 31) (fun s => (blocks s).val.map (·.val))
+                  (fun s => (parts s).val) fun s => by
+                    obtain ⟨o, ho, hval⟩ := checkedSum_final.1 (blocks s)
+                    have heq : o = some (parts s) :=
+                      (Result.ok_injective (ho.symm.trans (hlocOk s))).trans (hparts s)
+                    rw [← hval, heq]; rfl
+              exact Option.some.inj (hps.symm.trans hmap)
+            rw [hpsEq, hgather, MpiSemantics.allgather_single, List.map_ofFn, Function.comp_def]
     · intro blocks blockInts
       obtain ⟨locals, hlocOk, wordOk, hwordOk, hstage⟩ := h64 blocks
       refine ⟨locals, hlocOk, wordOk, hwordOk, fun reducedOk hredOk => ?_⟩
@@ -1324,31 +1419,37 @@ theorem twoStage_final (sem : MpiSemantics k)
           rw [hm, Option.bind_some, h0] at hnone
           exact absurd hnone (Option.some_ne_none 0)
       | Proceed =>
-        obtain ⟨parts, hparts, wordRes, hwordRes, hresStage⟩ := hbranch
-        refine ⟨parts, hparts, wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
-        obtain ⟨goRes, hgoRes, hresBranch⟩ := hresStage reducedRes hredRes
-        refine ⟨goRes, hgoRes, ?_⟩
-        cases goRes with
-        | LocalFailed => exact hresBranch
-        | PeerFailed => exact hresBranch
-        | Proceed =>
-          obtain ⟨hallRes, hrec⟩ := hresBranch
-          refine ⟨hallRes, fun received hgather => ?_⟩
-          obtain ⟨finalOpt, hfinOk, hfinVal⟩ := hrec received
-          refine ⟨finalOpt, hfinOk, ?_⟩
-          rw [hfinVal]
-          congr 1
-          apply rankResult_eq
-          intro ps hps i
-          have hpsEq : ps = List.ofFn fun s => (parts s).val := by
-            have hmap : blockInts.mapM (checkedSum 63) = some (List.ofFn fun s => (parts s).val) :=
-              mapM_ofFn_eq_some (checkedSum 63) (fun s => (blocks s).val.map (·.val))
-                (fun s => (parts s).val) fun s => by
-                  obtain ⟨o, ho, hval⟩ := checkedSum_final.2 (blocks s)
-                  have heq : o = some (parts s) :=
-                    (Result.ok_injective (ho.symm.trans (hlocOk s))).trans (hparts s)
-                  rw [← hval, heq]; rfl
-            exact Option.some.inj (hps.symm.trans hmap)
-          rw [hpsEq, hgather, MpiSemantics.allgather_single, List.map_ofFn, Function.comp_def]
+        obtain ⟨parts, hparts, hsize⟩ := hbranch
+        refine ⟨parts, hparts, ?_⟩
+        cases hz : integerCommunicatorSize k m.usizeMax with
+        | error e => simpa only [hz] using hsize
+        | ok elements =>
+          rw [hz] at hsize
+          obtain ⟨wordRes, hwordRes, hresStage⟩ := hsize
+          refine ⟨wordRes, hwordRes, fun reducedRes hredRes => ?_⟩
+          obtain ⟨goRes, hgoRes, hresBranch⟩ := hresStage reducedRes hredRes
+          refine ⟨goRes, hgoRes, ?_⟩
+          cases goRes with
+          | LocalFailed => exact hresBranch
+          | PeerFailed => exact hresBranch
+          | Proceed =>
+            obtain ⟨hallRes, hrec⟩ := hresBranch
+            refine ⟨hallRes, fun received hgather => ?_⟩
+            obtain ⟨finalOpt, hfinOk, hfinVal⟩ := hrec received
+            refine ⟨finalOpt, hfinOk, ?_⟩
+            rw [hfinVal]
+            congr 1
+            apply rankResult_eq
+            intro ps hps i
+            have hpsEq : ps = List.ofFn fun s => (parts s).val := by
+              have hmap : blockInts.mapM (checkedSum 63) = some (List.ofFn fun s => (parts s).val) :=
+                mapM_ofFn_eq_some (checkedSum 63) (fun s => (blocks s).val.map (·.val))
+                  (fun s => (parts s).val) fun s => by
+                    obtain ⟨o, ho, hval⟩ := checkedSum_final.2 (blocks s)
+                    have heq : o = some (parts s) :=
+                      (Result.ok_injective (ho.symm.trans (hlocOk s))).trans (hparts s)
+                    rw [← hval, heq]; rfl
+              exact Option.some.inj (hps.symm.trans hmap)
+            rw [hpsEq, hgather, MpiSemantics.allgather_single, List.map_ofFn, Function.comp_def]
 
 end PencilSpec.Impl.Array.CollectivesProtocolRefinement
