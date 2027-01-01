@@ -2225,58 +2225,62 @@ pub fn named_catalog_len<R: CatalogRecords>(
     checked_catalog_len_usize(total)
 }
 
-/// Writes one little-endian `u64` word at `at` and returns `at + 8`. Callers keep `at + 8 <= out.len()`.
-pub fn catalog_put_u64(out: &mut [u8], at: usize, value: u64) -> usize {
-    put_word_at(out, at, value);
-    at + 8
+/// Append-only byte sink for catalog encoding (`Vec<u8>::extend_from_slice` in `encode_catalog`).
+pub trait CatalogByteSink {
+    fn push_bytes(&mut self, bytes: &[u8]);
 }
 
-/// Writes `values` as little-endian `u64` words starting at `at`. Callers keep `at + 8 * values.len() <= out.len()`.
-pub fn catalog_put_usizes(out: &mut [u8], at: usize, values: &[usize]) -> usize {
-    let mut at = at;
+/// Appends one little-endian `u64` word to `out`.
+#[inline]
+pub fn catalog_put_u64<W: CatalogByteSink>(out: &mut W, value: u64) {
+    let bytes = value.to_le_bytes();
+    out.push_bytes(&bytes);
+}
+
+/// Appends `values` as little-endian `u64` words to `out`.
+#[inline]
+pub fn catalog_put_usizes<W: CatalogByteSink>(out: &mut W, values: &[usize]) {
     let mut i = 0;
     while i < values.len() {
-        at = catalog_put_u64(out, at, values[i] as u64);
+        catalog_put_u64(out, values[i] as u64);
         i += 1;
     }
-    at
 }
 
-/// Writes the six fixed little-endian `u64` header words of one catalog entry at `at`.
+/// Appends the six fixed little-endian `u64` header words of one catalog entry to `out`.
+#[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn catalog_put_header(
-    out: &mut [u8],
-    at: usize,
+pub fn catalog_put_header<W: CatalogByteSink>(
+    out: &mut W,
     name_len: usize,
     typ: u64,
     width: usize,
     global_len: usize,
     extra_len: usize,
     payload_offset: usize,
-) -> usize {
-    let at = catalog_put_u64(out, at, name_len as u64);
-    let at = catalog_put_u64(out, at, typ);
-    let at = catalog_put_u64(out, at, width as u64);
-    let at = catalog_put_u64(out, at, global_len as u64);
-    let at = catalog_put_u64(out, at, extra_len as u64);
-    catalog_put_u64(out, at, payload_offset as u64)
+) {
+    catalog_put_u64(out, name_len as u64);
+    catalog_put_u64(out, typ);
+    catalog_put_u64(out, width as u64);
+    catalog_put_u64(out, global_len as u64);
+    catalog_put_u64(out, extra_len as u64);
+    catalog_put_u64(out, payload_offset as u64);
 }
 
-/// Writes one catalog entry (six header words, name bytes, global dims, extra dims) at `at`.
+/// Appends one catalog entry (six header words, name bytes, global dims, extra dims) to `out`.
+#[inline]
 #[allow(clippy::too_many_arguments)]
-pub fn catalog_put_entry(
-    out: &mut [u8],
-    at: usize,
+pub fn catalog_put_entry<W: CatalogByteSink>(
+    out: &mut W,
     name: &[u8],
     typ: u64,
     width: usize,
     global: &[usize],
     extra: &[usize],
     payload_offset: usize,
-) -> usize {
-    let at = catalog_put_header(
+) {
+    catalog_put_header(
         out,
-        at,
         name.len(),
         typ,
         width,
@@ -2284,19 +2288,21 @@ pub fn catalog_put_entry(
         extra.len(),
         payload_offset,
     );
-    let at = put_bytes(out, at, name);
-    let at = catalog_put_usizes(out, at, global);
-    catalog_put_usizes(out, at, extra)
+    out.push_bytes(name);
+    catalog_put_usizes(out, global);
+    catalog_put_usizes(out, extra);
 }
 
-/// Encodes `count` catalog records into `out` (whose length is `named_catalog_len`).
-pub fn write_named_catalog<R: CatalogRecords>(out: &mut [u8], records: &R, count: usize) -> usize {
-    let mut at = 0;
+/// Encodes `count` catalog records into `out` (reserved to `named_catalog_len`).
+pub fn write_named_catalog<W: CatalogByteSink, R: CatalogRecords>(
+    out: &mut W,
+    records: &R,
+    count: usize,
+) {
     let mut index = 0;
     while index < count {
-        at = catalog_put_entry(
+        catalog_put_entry(
             out,
-            at,
             records.name(index),
             records.typ(index),
             records.width(index),
@@ -2306,19 +2312,18 @@ pub fn write_named_catalog<R: CatalogRecords>(out: &mut [u8], records: &R, count
         );
         index += 1;
     }
-    at
 }
 
-/// The parsed header fields and byte positions of one catalog entry.
+/// The parsed header fields and byte positions of one catalog entry (`NamedScan.readEntry`).
 pub struct CatalogEntryHeader {
     pub name_start: usize,
     pub name_len: usize,
     pub typ: u64,
-    pub width: usize,
+    pub width: u64,
     pub spatial: usize,
     pub extra_rank: usize,
-    pub metadata_len: usize,
-    pub payload_offset: usize,
+    pub dims_start: usize,
+    pub payload_offset: u64,
     pub next_at: usize,
 }
 
@@ -2342,21 +2347,10 @@ pub fn catalog_get_u64(bytes: &[u8], at: usize) -> Option<(u64, usize)> {
     Some((word, at + 8))
 }
 
-#[allow(clippy::question_mark)]
-fn catalog_get_usize(bytes: &[u8], at: usize) -> Option<(usize, usize)> {
-    let (word, next) = match catalog_get_u64(bytes, at) {
-        Some(pair) => pair,
-        None => return None,
-    };
-    if word > usize::MAX as u64 {
-        return None;
-    }
-    Some((word as usize, next))
-}
-
 /// Reads `dst.len()` little-endian `u64` words from `bytes` starting at `at` into `dst`, returning
 /// the byte offset after the last word, or `None` if fewer bytes remain or any word exceeds
 /// `usize::MAX`.
+#[inline(always)]
 #[allow(clippy::question_mark)]
 pub fn catalog_read_usizes(bytes: &[u8], at: usize, dst: &mut [usize]) -> Option<usize> {
     let mut pos = at;
@@ -2377,69 +2371,49 @@ pub fn catalog_read_usizes(bytes: &[u8], at: usize, dst: &mut [usize]) -> Option
     Some(pos)
 }
 
-/// Reads one structurally valid catalog entry at `at`, filling `dims[..spatial + extra_rank]` with
-/// its global and extra dimensions.
+/// Reads one catalog entry at `at` without extra structural filtering, matching
+/// `NamedScan.readEntry`.
+#[inline]
 #[allow(clippy::question_mark)]
-pub fn catalog_read_entry(
-    bytes: &[u8],
-    at: usize,
-    dims: &mut [usize],
-) -> Option<CatalogEntryHeader> {
-    let (name_len, at) = match catalog_get_usize(bytes, at) {
+pub fn catalog_read_entry(bytes: &[u8], at: usize) -> Option<CatalogEntryHeader> {
+    let (nl_u64, at) = match catalog_get_u64(bytes, at) {
         Some(pair) => pair,
         None => return None,
     };
-    if name_len == 0 || (name_len as u64) > MAX_NAME {
-        return None;
-    }
     let (typ, at) = match catalog_get_u64(bytes, at) {
         Some(pair) => pair,
         None => return None,
     };
-    let (width, at) = match catalog_get_usize(bytes, at) {
+    let (width, at) = match catalog_get_u64(bytes, at) {
         Some(pair) => pair,
         None => return None,
     };
-    let (spatial, at) = match catalog_get_usize(bytes, at) {
+    let (spatial_u64, at) = match catalog_get_u64(bytes, at) {
         Some(pair) => pair,
         None => return None,
     };
-    let (extra_rank, at) = match catalog_get_usize(bytes, at) {
+    let (extra_u64, at) = match catalog_get_u64(bytes, at) {
         Some(pair) => pair,
         None => return None,
     };
-    let (payload_offset, at) = match catalog_get_usize(bytes, at) {
+    let (payload_offset, at) = match catalog_get_u64(bytes, at) {
         Some(pair) => pair,
         None => return None,
     };
-    let rank_sum = match spatial.checked_add(extra_rank) {
-        Some(n) => n,
-        None => return None,
-    };
-    let rank_bytes = match rank_sum.checked_mul(8) {
-        Some(n) => n,
-        None => return None,
-    };
-    let metadata_len = match 16usize.checked_add(rank_bytes) {
-        Some(n) => n,
-        None => return None,
-    };
-    let rank = match named_record_layout(spatial, extra_rank, metadata_len) {
-        Some(rank) => rank,
-        None => return None,
-    };
-    if rank > dims.len() {
+    let rem_after_header = (bytes.len() - at) as u64;
+    if nl_u64 > rem_after_header {
         return None;
     }
-    if bytes.len() - at < name_len {
-        return None;
-    }
+    let name_len = nl_u64 as usize;
     let name_start = at;
     let dims_start = at + name_len;
-    let next_at = match catalog_read_usizes(bytes, dims_start, &mut dims[..rank]) {
-        Some(next) => next,
-        None => return None,
-    };
+    let rem_words = ((bytes.len() - dims_start) as u64) / 8;
+    if spatial_u64 > rem_words || extra_u64 > rem_words - spatial_u64 {
+        return None;
+    }
+    let spatial = spatial_u64 as usize;
+    let extra_rank = extra_u64 as usize;
+    let next_at = dims_start + (spatial + extra_rank) * 8;
     Some(CatalogEntryHeader {
         name_start,
         name_len,
@@ -2447,7 +2421,7 @@ pub fn catalog_read_entry(
         width,
         spatial,
         extra_rank,
-        metadata_len,
+        dims_start,
         payload_offset,
         next_at,
     })
@@ -2537,21 +2511,42 @@ pub fn decode_named_catalog_from<S: CatalogDecodeSink>(
     let mut remaining = count;
     let mut dims = [0usize; MAX_PROTOCOL_RANK];
     while remaining > 0 {
-        let entry = match catalog_read_entry(bytes, at, &mut dims) {
+        let entry = match catalog_read_entry(bytes, at) {
             Some(entry) => entry,
             None => return false,
         };
+        if entry.width > usize::MAX as u64 || entry.payload_offset > usize::MAX as u64 {
+            return false;
+        }
+        let rank_sum = match entry.spatial.checked_add(entry.extra_rank) {
+            Some(n) => n,
+            None => return false,
+        };
+        let rank_bytes = match rank_sum.checked_mul(8) {
+            Some(n) => n,
+            None => return false,
+        };
+        let metadata_len = match 16usize.checked_add(rank_bytes) {
+            Some(n) => n,
+            None => return false,
+        };
+        let rank = match named_record_layout(entry.spatial, entry.extra_rank, metadata_len) {
+            Some(rank) => rank,
+            None => return false,
+        };
+        if rank > dims.len() {
+            return false;
+        }
+        if catalog_read_usizes(bytes, entry.dims_start, &mut dims[..rank]).is_none() {
+            return false;
+        }
         let name = &bytes[entry.name_start..entry.name_start + entry.name_len];
+        let width = entry.width as usize;
+        let payload_offset = entry.payload_offset as usize;
         let global = &dims[..entry.spatial];
-        let extra = &dims[entry.spatial..entry.spatial + entry.extra_rank];
-        let payload = match sink.accept_record(
-            name,
-            entry.typ,
-            entry.width,
-            entry.metadata_len,
-            global,
-            extra,
-        ) {
+        let extra = &dims[entry.spatial..rank];
+        let payload = match sink.accept_record(name, entry.typ, width, metadata_len, global, extra)
+        {
             Some(payload) => payload,
             None => return false,
         };
@@ -2559,21 +2554,14 @@ pub fn decode_named_catalog_from<S: CatalogDecodeSink>(
             size,
             start,
             entry.name_len,
-            entry.metadata_len,
-            entry.payload_offset,
+            metadata_len,
+            payload_offset,
             payload,
         ) {
             Some(next) => next,
             None => return false,
         };
-        if !sink.push_record(
-            name,
-            entry.typ,
-            entry.width,
-            global,
-            extra,
-            entry.payload_offset,
-        ) {
+        if !sink.push_record(name, entry.typ, width, global, extra, payload_offset) {
             return false;
         }
         at = entry.next_at;
@@ -2651,14 +2639,15 @@ pub trait NamedScanHost {
     ) -> bool;
 }
 
+#[inline(always)]
 #[allow(clippy::question_mark, clippy::collapsible_match)]
 fn parse_named_record_ranks(body: &[u8], nl: usize, ml: usize) -> Option<(usize, usize, usize)> {
     if nl > body.len() {
         return None;
     }
     let meta = &body[nl..];
-    let nr = match read_u64_le(meta, 0) {
-        Some(x) => {
+    let nr = match catalog_get_u64(meta, 0) {
+        Some((x, _)) => {
             if x > 0 && x <= MAX_PROTOCOL_RANK as u64 {
                 x as usize
             } else {
@@ -2667,8 +2656,8 @@ fn parse_named_record_ranks(body: &[u8], nl: usize, ml: usize) -> Option<(usize,
         }
         None => return None,
     };
-    let er = match read_u64_le(meta, 8) {
-        Some(x) => {
+    let er = match catalog_get_u64(meta, 8) {
+        Some((x, _)) => {
             if x <= MAX_PROTOCOL_RANK as u64 {
                 x as usize
             } else {
@@ -2685,6 +2674,7 @@ fn parse_named_record_ranks(body: &[u8], nl: usize, ml: usize) -> Option<(usize,
 }
 
 /// Inspects one candidate record at offset `p` in a container of `size` bytes.
+#[inline]
 #[allow(clippy::collapsible_match)]
 pub fn named_scan_inspect<H: NamedScanHost>(
     host: &mut H,
@@ -2732,12 +2722,12 @@ pub fn named_scan_inspect<H: NamedScanHost>(
     if catalog_read_usizes(&host.record_body()[nl..], 16, &mut dims[..rank]).is_none() {
         return ScanInspectOutcome::Stop;
     }
-    let typ = match read_u64_le(&rh, 48) {
-        Some(x) => x,
+    let typ = match catalog_get_u64(&rh, 48) {
+        Some((x, _)) => x,
         None => return ScanInspectOutcome::Stop,
     };
-    let width = match read_u64_le(&rh, 56) {
-        Some(x) => {
+    let width = match catalog_get_u64(&rh, 56) {
+        Some((x, _)) => {
             if x <= usize::MAX as u64 {
                 x as usize
             } else {
@@ -2777,6 +2767,7 @@ pub fn named_scan_inspect<H: NamedScanHost>(
 
 /// Runs one step of `scan_root`: inspects `p`, and on `Advance` pushes the record to `host` and
 /// returns `Ok(Some(next_offset))`.
+#[inline]
 pub fn named_scan_step<H: NamedScanHost>(
     host: &mut H,
     size: usize,

@@ -3174,6 +3174,22 @@ fn named_catalog_codec_encodes_and_decodes_records() {
         bad_buf[word_idx * 8..(word_idx + 1) * 8].copy_from_slice(&bad.to_le_bytes());
         assert!(decode_catalog(&bad_buf, 2, 1252, 1300).is_none());
     }
+    // Standalone `catalog_read_entry` matches `NamedScan.readEntry` on 48 zero bytes
+    // (accepting name_len=0, spatial=0, extra_rank=0), while `decode_catalog` rejects it
+    // via `named_record_layout` / `accept_record` / `nextOffset`.
+    let zero_entry = crate::mpi_protocol_kernel::catalog_read_entry(&[0u8; 48], 0)
+        .expect("48 zero bytes decode as an entry in NamedScan.readEntry");
+    assert_eq!(zero_entry.name_start, 48);
+    assert_eq!(zero_entry.name_len, 0);
+    assert_eq!(zero_entry.typ, 0);
+    assert_eq!(zero_entry.width, 0);
+    assert_eq!(zero_entry.spatial, 0);
+    assert_eq!(zero_entry.extra_rank, 0);
+    assert_eq!(zero_entry.dims_start, 48);
+    assert_eq!(zero_entry.payload_offset, 0);
+    assert_eq!(zero_entry.next_at, 48);
+    assert!(decode_catalog(&[0u8; 48], 1, 32, 32).is_none());
+
     // Retired scalar with matching historical width (i8: code 1, width 1) is rejected by accept_record.
     let mut retired_buf = Vec::new();
     for w in [1u64, 1, 1, 1, 0, 129] {

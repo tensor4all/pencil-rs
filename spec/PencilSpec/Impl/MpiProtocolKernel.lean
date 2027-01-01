@@ -3941,109 +3941,118 @@ def named_catalog_len
   := do
   named_catalog_len_loop CatalogRecordsInst records count 0#u64 0#usize
 
+/-- Trait declaration: [mpi_protocol_kernel::CatalogByteSink]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2229:0-2231:1
+    Visibility: public -/
+structure CatalogByteSink (Self : Type _) where
+  push_bytes : Self → Slice Std.U8 → Result Self
+
 /-- [mpi_protocol_kernel::catalog_put_u64]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2229:0-2232:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2235:0-2238:1
     Visibility: public -/
 def catalog_put_u64
-  (out : Slice Std.U8) («at» : Std.Usize) (value : Std.U64) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
+  (value : Std.U64) :
+  Result W
   := do
-  let out1 ← put_word_at out «at» value
-  let i ← «at» + 8#usize
-  ok (i, out1)
+  let bytes ← lift (core.num.U64.to_le_bytes value)
+  let s ← lift (Array.to_slice bytes)
+  CatalogByteSinkInst.push_bytes out s
 
 /-- [mpi_protocol_kernel::catalog_put_usizes]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2238:4-2241:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2244:4-2247:5
     Visibility: public -/
 @[rust_loop_body]
 def catalog_put_usizes_loop.body
-  (values : Slice Std.Usize) (out : Slice Std.U8) («at» : Std.Usize)
-  (i : Std.Usize) :
-  Result (ControlFlow ((Slice Std.U8) × Std.Usize × Std.Usize) (Std.Usize ×
-    (Slice Std.U8)))
+  {W : Type _} (CatalogByteSinkInst : CatalogByteSink W)
+  (values : Slice Std.Usize) (out : W) (i : Std.Usize) :
+  Result (ControlFlow (W × Std.Usize) W)
   := do
   let i1 := Slice.len values
   if i < i1
   then
     let i2 ← Slice.index_usize values i
     let i3 ← lift (UScalar.cast .U64 i2)
-    let (at1, out1) ← catalog_put_u64 out «at» i3
+    let out1 ← catalog_put_u64 CatalogByteSinkInst out i3
     let i4 ← i + 1#usize
-    ok (cont (out1, at1, i4))
-  else ok (done («at», out))
+    ok (cont (out1, i4))
+  else ok (done out)
 
 /-- [mpi_protocol_kernel::catalog_put_usizes]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2238:4-2241:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2244:4-2247:5
     Visibility: public -/
 @[rust_loop]
 def catalog_put_usizes_loop
-  (out : Slice Std.U8) (values : Slice Std.Usize) («at» : Std.Usize)
-  (i : Std.Usize) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
+  (values : Slice Std.Usize) (i : Std.Usize) :
+  Result W
   := do
   loop
-    (fun (out1, at1, i1) => catalog_put_usizes_loop.body values out1 at1 i1)
-    (out, «at», i)
+    (fun (out1, i1) => catalog_put_usizes_loop.body CatalogByteSinkInst values
+      out1 i1)
+    (out, i)
 
 /-- [mpi_protocol_kernel::catalog_put_usizes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2235:0-2243:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2242:0-2248:1
     Visibility: public -/
 @[reducible]
 def catalog_put_usizes
-  (out : Slice Std.U8) («at» : Std.Usize) (values : Slice Std.Usize) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
+  (values : Slice Std.Usize) :
+  Result W
   := do
-  catalog_put_usizes_loop out values «at» 0#usize
+  catalog_put_usizes_loop CatalogByteSinkInst out values 0#usize
 
 /-- [mpi_protocol_kernel::catalog_put_header]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2247:0-2263:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2253:0-2268:1
     Visibility: public -/
 def catalog_put_header
-  (out : Slice Std.U8) («at» : Std.Usize) (name_len : Std.Usize)
-  (typ : Std.U64) (width : Std.Usize) (global_len : Std.Usize)
-  (extra_len : Std.Usize) (payload_offset : Std.Usize) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
+  (name_len : Std.Usize) (typ : Std.U64) (width : Std.Usize)
+  (global_len : Std.Usize) (extra_len : Std.Usize) (payload_offset : Std.Usize)
+  :
+  Result W
   := do
   let i ← lift (UScalar.cast .U64 name_len)
-  let (at1, out1) ← catalog_put_u64 out «at» i
-  let (at2, out2) ← catalog_put_u64 out1 at1 typ
+  let out1 ← catalog_put_u64 CatalogByteSinkInst out i
+  let out2 ← catalog_put_u64 CatalogByteSinkInst out1 typ
   let i1 ← lift (UScalar.cast .U64 width)
-  let (at3, out3) ← catalog_put_u64 out2 at2 i1
+  let out3 ← catalog_put_u64 CatalogByteSinkInst out2 i1
   let i2 ← lift (UScalar.cast .U64 global_len)
-  let (at4, out4) ← catalog_put_u64 out3 at3 i2
+  let out4 ← catalog_put_u64 CatalogByteSinkInst out3 i2
   let i3 ← lift (UScalar.cast .U64 extra_len)
-  let (at5, out5) ← catalog_put_u64 out4 at4 i3
+  let out5 ← catalog_put_u64 CatalogByteSinkInst out4 i3
   let i4 ← lift (UScalar.cast .U64 payload_offset)
-  catalog_put_u64 out5 at5 i4
+  catalog_put_u64 CatalogByteSinkInst out5 i4
 
 /-- [mpi_protocol_kernel::catalog_put_entry]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2267:0-2290:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2273:0-2294:1
     Visibility: public -/
 def catalog_put_entry
-  (out : Slice Std.U8) («at» : Std.Usize) («name» : Slice Std.U8)
-  (typ : Std.U64) (width : Std.Usize) (global : Slice Std.Usize)
-  (extra : Slice Std.Usize) (payload_offset : Std.Usize) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
+  («name» : Slice Std.U8) (typ : Std.U64) (width : Std.Usize)
+  (global : Slice Std.Usize) (extra : Slice Std.Usize)
+  (payload_offset : Std.Usize) :
+  Result W
   := do
   let i := Slice.len «name»
   let i1 := Slice.len global
   let i2 := Slice.len extra
-  let (at1, out1) ←
-    catalog_put_header out «at» i typ width i1 i2 payload_offset
-  let (at2, out2) ← put_bytes out1 at1 «name»
-  let (at3, out3) ← catalog_put_usizes out2 at2 global
-  catalog_put_usizes out3 at3 extra
+  let out1 ←
+    catalog_put_header CatalogByteSinkInst out i typ width i1 i2 payload_offset
+  let out2 ← CatalogByteSinkInst.push_bytes out1 «name»
+  let out3 ← catalog_put_usizes CatalogByteSinkInst out2 global
+  catalog_put_usizes CatalogByteSinkInst out3 extra
 
 /-- [mpi_protocol_kernel::write_named_catalog]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2296:4-2308:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2303:4-2314:5
     Visibility: public -/
 @[rust_loop_body]
 def write_named_catalog_loop.body
-  {R : Type _} (CatalogRecordsInst : CatalogRecords R) (records : R)
-  (count : Std.Usize) (out : Slice Std.U8) («at» : Std.Usize)
-  (index : Std.Usize) :
-  Result (ControlFlow ((Slice Std.U8) × Std.Usize × Std.Usize) (Std.Usize ×
-    (Slice Std.U8)))
+  {W : Type _} {R : Type _} (CatalogByteSinkInst : CatalogByteSink W)
+  (CatalogRecordsInst : CatalogRecords R) (records : R) (count : Std.Usize)
+  (out : W) (index : Std.Usize) :
+  Result (ControlFlow (W × Std.Usize) W)
   := do
   if index < count
   then
@@ -4053,52 +4062,55 @@ def write_named_catalog_loop.body
     let s1 ← CatalogRecordsInst.global records index
     let s2 ← CatalogRecordsInst.extra records index
     let i2 ← CatalogRecordsInst.payload_offset records index
-    let (at1, out1) ← catalog_put_entry out «at» s i i1 s1 s2 i2
+    let out1 ← catalog_put_entry CatalogByteSinkInst out s i i1 s1 s2 i2
     let index1 ← index + 1#usize
-    ok (cont (out1, at1, index1))
-  else ok (done («at», out))
+    ok (cont (out1, index1))
+  else ok (done out)
 
 /-- [mpi_protocol_kernel::write_named_catalog]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2296:4-2308:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2303:4-2314:5
     Visibility: public -/
 @[rust_loop]
 def write_named_catalog_loop
-  {R : Type _} (CatalogRecordsInst : CatalogRecords R) (out : Slice Std.U8)
-  (records : R) (count : Std.Usize) («at» : Std.Usize) (index : Std.Usize) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} {R : Type _} (CatalogByteSinkInst : CatalogByteSink W)
+  (CatalogRecordsInst : CatalogRecords R) (out : W) (records : R)
+  (count : Std.Usize) (index : Std.Usize) :
+  Result W
   := do
   loop
-    (fun (out1, at1, index1) => write_named_catalog_loop.body
-      CatalogRecordsInst records count out1 at1 index1)
-    (out, «at», index)
+    (fun (out1, index1) => write_named_catalog_loop.body CatalogByteSinkInst
+      CatalogRecordsInst records count out1 index1)
+    (out, index)
 
 /-- [mpi_protocol_kernel::write_named_catalog]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2293:0-2310:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2297:0-2315:1
     Visibility: public -/
 @[reducible]
 def write_named_catalog
-  {R : Type _} (CatalogRecordsInst : CatalogRecords R) (out : Slice Std.U8)
-  (records : R) (count : Std.Usize) :
-  Result (Std.Usize × (Slice Std.U8))
+  {W : Type _} {R : Type _} (CatalogByteSinkInst : CatalogByteSink W)
+  (CatalogRecordsInst : CatalogRecords R) (out : W) (records : R)
+  (count : Std.Usize) :
+  Result W
   := do
-  write_named_catalog_loop CatalogRecordsInst out records count 0#usize 0#usize
+  write_named_catalog_loop CatalogByteSinkInst CatalogRecordsInst out records
+    count 0#usize
 
 /-- [mpi_protocol_kernel::CatalogEntryHeader]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2313:0-2323:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2318:0-2328:1
     Visibility: public -/
 structure CatalogEntryHeader where
   name_start : Std.Usize
   name_len : Std.Usize
   typ : Std.U64
-  width : Std.Usize
+  width : Std.U64
   spatial : Std.Usize
   extra_rank : Std.Usize
-  metadata_len : Std.Usize
-  payload_offset : Std.Usize
+  dims_start : Std.Usize
+  payload_offset : Std.U64
   next_at : Std.Usize
 
 /-- [mpi_protocol_kernel::catalog_get_u64]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2327:0-2343:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2332:0-2348:1
     Visibility: public -/
 def catalog_get_u64
   (bytes : Slice Std.U8) («at» : Std.Usize) :
@@ -4134,25 +4146,8 @@ def catalog_get_u64
       let i17 ← «at» + 8#usize
       ok (some (word, i17))
 
-/-- [mpi_protocol_kernel::catalog_get_usize]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2346:0-2355:1 -/
-def catalog_get_usize
-  (bytes : Slice Std.U8) («at» : Std.Usize) :
-  Result (Option (Std.Usize × Std.Usize))
-  := do
-  let o ← catalog_get_u64 bytes «at»
-  match o with
-  | none => ok none
-  | some pair =>
-    let (word, next) := pair
-    let i ← lift (UScalar.cast .U64 core.num.Usize.MAX)
-    if word > i
-    then ok none
-    else let i1 ← lift (UScalar.cast .Usize word)
-         ok (some (i1, next))
-
 /-- [mpi_protocol_kernel::catalog_read_usizes]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2378:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2372:1
     Visibility: public -/
 @[rust_loop_body]
 def catalog_read_usizes_loop.body
@@ -4180,7 +4175,7 @@ def catalog_read_usizes_loop.body
   else ok (done (some pos, dst))
 
 /-- [mpi_protocol_kernel::catalog_read_usizes]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2378:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2372:1
     Visibility: public -/
 @[rust_loop]
 def catalog_read_usizes_loop
@@ -4193,7 +4188,7 @@ def catalog_read_usizes_loop
     (dst, pos, i)
 
 /-- [mpi_protocol_kernel::catalog_read_usizes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2361:0-2378:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2355:0-2372:1
     Visibility: public -/
 @[reducible]
 def catalog_read_usizes
@@ -4203,102 +4198,81 @@ def catalog_read_usizes
   catalog_read_usizes_loop bytes dst «at» 0#usize
 
 /-- [mpi_protocol_kernel::catalog_read_entry]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2383:0-2454:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2378:0-2428:1
     Visibility: public -/
 def catalog_read_entry
-  (bytes : Slice Std.U8) («at» : Std.Usize) (dims : Slice Std.Usize) :
-  Result ((Option CatalogEntryHeader) × (Slice Std.Usize))
+  (bytes : Slice Std.U8) («at» : Std.Usize) :
+  Result (Option CatalogEntryHeader)
   := do
-  let o ← catalog_get_usize bytes «at»
+  let o ← catalog_get_u64 bytes «at»
   match o with
-  | none => ok (none, dims)
+  | none => ok none
   | some pair =>
-    let (name_len, at1) := pair
-    if name_len = 0#usize
-    then ok (none, dims)
-    else
-      let i ← lift (UScalar.cast .U64 name_len)
-      if i > MAX_NAME
-      then ok (none, dims)
-      else
-        let o1 ← catalog_get_u64 bytes at1
-        match o1 with
-        | none => ok (none, dims)
-        | some pair1 =>
-          let (typ, at2) := pair1
-          let o2 ← catalog_get_usize bytes at2
-          match o2 with
-          | none => ok (none, dims)
-          | some pair2 =>
-            let (width, at3) := pair2
-            let o3 ← catalog_get_usize bytes at3
-            match o3 with
-            | none => ok (none, dims)
-            | some pair3 =>
-              let (spatial, at4) := pair3
-              let o4 ← catalog_get_usize bytes at4
-              match o4 with
-              | none => ok (none, dims)
-              | some pair4 =>
-                let (extra_rank, at5) := pair4
-                let o5 ← catalog_get_usize bytes at5
-                match o5 with
-                | none => ok (none, dims)
-                | some pair5 =>
-                  let (payload_offset, at6) := pair5
-                  let o6 ← lift (Usize.checked_add spatial extra_rank)
-                  match o6 with
-                  | none => ok (none, dims)
-                  | some n =>
-                    let o7 ← lift (Usize.checked_mul n 8#usize)
-                    match o7 with
-                    | none => ok (none, dims)
-                    | some n1 =>
-                      let o8 ← lift (Usize.checked_add 16#usize n1)
-                      match o8 with
-                      | none => ok (none, dims)
-                      | some n2 =>
-                        let o9 ← named_record_layout spatial extra_rank n2
-                        match o9 with
-                        | none => ok (none, dims)
-                        | some rank =>
-                          let i1 := Slice.len dims
-                          if rank > i1
-                          then ok (none, dims)
-                          else
-                            let i2 := Slice.len bytes
-                            let i3 ← i2 - at6
-                            if i3 < name_len
-                            then ok (none, dims)
-                            else
-                              let dims_start ← at6 + name_len
-                              let (s, index_mut_back) ←
-                                core.slice.index.Slice.index_mut
-                                  (core.slice.index.SliceIndexRangeToUsizeSlice
-                                  Std.Usize) dims { «end» := rank }
-                              let (o10, s1) ←
-                                catalog_read_usizes bytes dims_start s
-                              match o10 with
-                              | none =>
-                                let dims1 := index_mut_back s1
-                                ok (none, dims1)
-                              | some next =>
-                                let dims1 := index_mut_back s1
-                                ok (some
-                                  {
-                                    name_start := at6,
-                                    name_len,
-                                    typ,
-                                    width,
-                                    spatial,
-                                    extra_rank,
-                                    metadata_len := n2,
-                                    payload_offset,
-                                    next_at := next
-                                  }, dims1)
+    let (nl_u64, at1) := pair
+    let o1 ← catalog_get_u64 bytes at1
+    match o1 with
+    | none => ok none
+    | some pair1 =>
+      let (typ, at2) := pair1
+      let o2 ← catalog_get_u64 bytes at2
+      match o2 with
+      | none => ok none
+      | some pair2 =>
+        let (width, at3) := pair2
+        let o3 ← catalog_get_u64 bytes at3
+        match o3 with
+        | none => ok none
+        | some pair3 =>
+          let (spatial_u64, at4) := pair3
+          let o4 ← catalog_get_u64 bytes at4
+          match o4 with
+          | none => ok none
+          | some pair4 =>
+            let (extra_u64, at5) := pair4
+            let o5 ← catalog_get_u64 bytes at5
+            match o5 with
+            | none => ok none
+            | some pair5 =>
+              let (payload_offset, at6) := pair5
+              let i := Slice.len bytes
+              let i1 ← i - at6
+              let rem_after_header ← lift (UScalar.cast .U64 i1)
+              if nl_u64 > rem_after_header
+              then ok none
+              else
+                let name_len ← lift (UScalar.cast .Usize nl_u64)
+                let dims_start ← at6 + name_len
+                let i2 := Slice.len bytes
+                let i3 ← i2 - dims_start
+                let i4 ← lift (UScalar.cast .U64 i3)
+                let rem_words ← i4 / 8#u64
+                if spatial_u64 > rem_words
+                then ok none
+                else
+                  let i5 ← rem_words - spatial_u64
+                  if extra_u64 > i5
+                  then ok none
+                  else
+                    let spatial ← lift (UScalar.cast .Usize spatial_u64)
+                    let extra_rank ← lift (UScalar.cast .Usize extra_u64)
+                    let i6 ← spatial + extra_rank
+                    let i7 ← i6 * 8#usize
+                    let next_at ← dims_start + i7
+                    ok (some
+                      {
+                        name_start := at6,
+                        name_len,
+                        typ,
+                        width,
+                        spatial,
+                        extra_rank,
+                        dims_start,
+                        payload_offset,
+                        next_at
+                      })
 
 /-- [mpi_protocol_kernel::catalog_next_offset]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2459:0-2497:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2433:0-2471:1
     Visibility: public -/
 def catalog_next_offset
   (size : Std.Usize) (start : Std.Usize) (name_len : Std.Usize)
@@ -4344,7 +4318,7 @@ def catalog_next_offset
                 else ok none
 
 /-- Trait declaration: [mpi_protocol_kernel::CatalogDecodeSink]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2501:0-2521:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2475:0-2495:1
     Visibility: public -/
 structure CatalogDecodeSink (Self : Type _) where
   accept_record : Self → Slice Std.U8 → Std.U64 → Std.Usize → Std.Usize
@@ -4353,7 +4327,7 @@ structure CatalogDecodeSink (Self : Type _) where
     Std.Usize → Slice Std.Usize → Std.Usize → Result (Bool × Self)
 
 /-- [mpi_protocol_kernel::decode_named_catalog_from]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2584:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2572:1
     Visibility: public -/
 @[rust_loop_body]
 def decode_named_catalog_from_loop.body
@@ -4366,46 +4340,89 @@ def decode_named_catalog_from_loop.body
   := do
   if remaining > 0#usize
   then
-    let (s, to_slice_mut_back) ← lift (Array.to_slice_mut dims)
-    let (o, s1) ← catalog_read_entry bytes «at» s
+    let o ← catalog_read_entry bytes «at»
     match o with
     | none => ok (done (false, sink))
     | some entry =>
-      let i ← entry.name_start + entry.name_len
-      let «name» ←
-        core.slice.index.Slice.index
-          (core.slice.index.SliceIndexRangeUsizeSlice Std.U8) bytes
-          { start := entry.name_start, «end» := i }
-      let dims1 := to_slice_mut_back s1
-      let global ←
-        core.array.Array.index (core.ops.index.IndexSlice
-          (core.slice.index.SliceIndexRangeToUsizeSlice Std.Usize)) dims1
-          { «end» := entry.spatial }
-      let i1 ← entry.spatial + entry.extra_rank
-      let extra ←
-        core.array.Array.index (core.ops.index.IndexSlice
-          (core.slice.index.SliceIndexRangeUsizeSlice Std.Usize)) dims1
-          { start := entry.spatial, «end» := i1 }
-      let o1 ←
-        CatalogDecodeSinkInst.accept_record sink «name» entry.typ entry.width
-          entry.metadata_len global extra
-      match o1 with
-      | none => ok (done (false, sink))
-      | some payload =>
-        let o2 ←
-          catalog_next_offset size start entry.name_len entry.metadata_len
-            entry.payload_offset payload
-        match o2 with
-        | none => ok (done (false, sink))
-        | some next =>
-          let (b, sink1) ←
-            CatalogDecodeSinkInst.push_record sink «name» entry.typ
-              entry.width global extra entry.payload_offset
-          if b
-          then
-            let remaining1 ← remaining - 1#usize
-            ok (cont (sink1, entry.next_at, next, remaining1, dims1))
-          else ok (done (false, sink1))
+      let i ← lift (UScalar.cast .U64 core.num.Usize.MAX)
+      if entry.width > i
+      then ok (done (false, sink))
+      else
+        let i1 ← lift (UScalar.cast .U64 core.num.Usize.MAX)
+        if entry.payload_offset > i1
+        then ok (done (false, sink))
+        else
+          let o1 ← lift (Usize.checked_add entry.spatial entry.extra_rank)
+          match o1 with
+          | none => ok (done (false, sink))
+          | some n =>
+            let o2 ← lift (Usize.checked_mul n 8#usize)
+            match o2 with
+            | none => ok (done (false, sink))
+            | some n1 =>
+              let o3 ← lift (Usize.checked_add 16#usize n1)
+              match o3 with
+              | none => ok (done (false, sink))
+              | some n2 =>
+                let o4 ←
+                  named_record_layout entry.spatial entry.extra_rank n2
+                match o4 with
+                | none => ok (done (false, sink))
+                | some rank =>
+                  let s ← lift (Array.to_slice dims)
+                  let i2 := Slice.len s
+                  if rank > i2
+                  then ok (done (false, sink))
+                  else
+                    let (s1, index_mut_back) ←
+                      core.array.Array.index_mut (core.ops.index.IndexMutSlice
+                        (core.slice.index.SliceIndexRangeToUsizeSlice
+                        Std.Usize)) dims { «end» := rank }
+                    let (o5, s2) ←
+                      catalog_read_usizes bytes entry.dims_start s1
+                    let b := core.option.Option.is_none o5
+                    if b
+                    then ok (done (false, sink))
+                    else
+                      let i3 ← entry.name_start + entry.name_len
+                      let «name» ←
+                        core.slice.index.Slice.index
+                          (core.slice.index.SliceIndexRangeUsizeSlice Std.U8)
+                          bytes { start := entry.name_start, «end» := i3 }
+                      let width ← lift (UScalar.cast .Usize entry.width)
+                      let payload_offset ←
+                        lift (UScalar.cast .Usize entry.payload_offset)
+                      let dims1 := index_mut_back s2
+                      let global ←
+                        core.array.Array.index (core.ops.index.IndexSlice
+                          (core.slice.index.SliceIndexRangeToUsizeSlice
+                          Std.Usize)) dims1 { «end» := entry.spatial }
+                      let extra ←
+                        core.array.Array.index (core.ops.index.IndexSlice
+                          (core.slice.index.SliceIndexRangeUsizeSlice
+                          Std.Usize)) dims1
+                          { start := entry.spatial, «end» := rank }
+                      let o6 ←
+                        CatalogDecodeSinkInst.accept_record sink «name»
+                          entry.typ width n2 global extra
+                      match o6 with
+                      | none => ok (done (false, sink))
+                      | some payload =>
+                        let o7 ←
+                          catalog_next_offset size start entry.name_len n2
+                            payload_offset payload
+                        match o7 with
+                        | none => ok (done (false, sink))
+                        | some next =>
+                          let (b1, sink1) ←
+                            CatalogDecodeSinkInst.push_record sink «name»
+                              entry.typ width global extra payload_offset
+                          if b1
+                          then
+                            let remaining1 ← remaining - 1#usize
+                            ok (cont (sink1, entry.next_at, next, remaining1,
+                              dims1))
+                          else ok (done (false, sink1))
   else
     let i := Slice.len bytes
     if «at» = i
@@ -4413,7 +4430,7 @@ def decode_named_catalog_from_loop.body
     else ok (done (false, sink))
 
 /-- [mpi_protocol_kernel::decode_named_catalog_from]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2584:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2572:1
     Visibility: public -/
 @[rust_loop]
 def decode_named_catalog_from_loop
@@ -4430,7 +4447,7 @@ def decode_named_catalog_from_loop
     (sink, «at», start, remaining, dims)
 
 /-- [mpi_protocol_kernel::decode_named_catalog_from]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2526:0-2584:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2500:0-2572:1
     Visibility: public -/
 def decode_named_catalog_from
   {S : Type _} (CatalogDecodeSinkInst : CatalogDecodeSink S)
@@ -4443,7 +4460,7 @@ def decode_named_catalog_from
     «at» start count dims
 
 /-- [mpi_protocol_kernel::decode_named_catalog]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2587:0-2603:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2575:0-2591:1
     Visibility: public -/
 def decode_named_catalog
   {S : Type _} (CatalogDecodeSinkInst : CatalogDecodeSink S)
@@ -4456,7 +4473,7 @@ def decode_named_catalog
     size sink
 
 /-- [mpi_protocol_kernel::ScanInspectOutcome]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2606:0-2618:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2594:0-2606:1
     Visibility: public -/
 @[discriminant isize]
 inductive ScanInspectOutcome where
@@ -4473,7 +4490,7 @@ inductive ScanInspectOutcome where
   ScanInspectOutcome
 
 /-- Trait declaration: [mpi_protocol_kernel::NamedScanHost]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2622:0-2652:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2610:0-2640:1
     Visibility: public -/
 structure NamedScanHost (Self : Type _) where
   read_container_header : Self → Array Std.U8 32#usize → Result (Bool ×
@@ -4494,7 +4511,7 @@ structure NamedScanHost (Self : Type _) where
     Std.Usize → Slice Std.Usize → Std.Usize → Result (Bool × Self)
 
 /-- [mpi_protocol_kernel::parse_named_record_ranks]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2655:0-2685:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2644:0-2674:1 -/
 def parse_named_record_ranks
   (body : Slice Std.U8) (nl : Std.Usize) (ml : Std.Usize) :
   Result (Option (Std.Usize × Std.Usize × Std.Usize))
@@ -4507,20 +4524,22 @@ def parse_named_record_ranks
       core.slice.index.Slice.index
         (core.slice.index.SliceIndexRangeFromUsizeSlice Std.U8) body
         { start := nl }
-    let o ← read_u64_le «meta» 0#usize
+    let o ← catalog_get_u64 «meta» 0#usize
     match o with
     | none => ok none
-    | some x =>
+    | some p =>
+      let (x, _) := p
       if x > 0#u64
       then
         let i1 ← lift (UScalar.cast .U64 MAX_PROTOCOL_RANK)
         if x <= i1
         then
           let nr ← lift (UScalar.cast .Usize x)
-          let o1 ← read_u64_le «meta» 8#usize
+          let o1 ← catalog_get_u64 «meta» 8#usize
           match o1 with
           | none => ok none
-          | some x1 =>
+          | some p1 =>
+            let (x1, _) := p1
             let i2 ← lift (UScalar.cast .U64 MAX_PROTOCOL_RANK)
             if x1 <= i2
             then
@@ -4534,7 +4553,7 @@ def parse_named_record_ranks
       else ok none
 
 /-- [mpi_protocol_kernel::named_scan_inspect]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2689:0-2776:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2679:0-2766:1
     Visibility: public -/
 def named_scan_inspect
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4604,19 +4623,21 @@ def named_scan_inspect
                         ok (ScanInspectOutcome.Stop, host3, dims1)
                       else
                         let s5 ← lift (Array.to_slice rh1)
-                        let o3 ← read_u64_le s5 48#usize
+                        let o3 ← catalog_get_u64 s5 48#usize
                         match o3 with
                         | none =>
                           let dims1 := index_mut_back s4
                           ok (ScanInspectOutcome.Stop, host3, dims1)
-                        | some x =>
+                        | some p1 =>
+                          let (x, _) := p1
                           let s6 ← lift (Array.to_slice rh1)
-                          let o4 ← read_u64_le s6 56#usize
+                          let o4 ← catalog_get_u64 s6 56#usize
                           match o4 with
                           | none =>
                             let dims1 := index_mut_back s4
                             ok (ScanInspectOutcome.Stop, host3, dims1)
-                          | some x1 =>
+                          | some p2 =>
+                            let (x1, _) := p2
                             let i6 ←
                               lift (UScalar.cast .U64 core.num.Usize.MAX)
                             if x1 <= i6
@@ -4680,7 +4701,7 @@ def named_scan_inspect
       else ok (ScanInspectOutcome.Fail STATUS_METADATA_READ, host1, dims)
 
 /-- [mpi_protocol_kernel::named_scan_step]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2780:0-2812:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2771:0-2803:1
     Visibility: public -/
 def named_scan_step
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4713,7 +4734,7 @@ def named_scan_step
     else ok (core.result.Result.Err STATUS_INDEX_ALLOCATION, host2, dims1)
 
 /-- [mpi_protocol_kernel::named_scan_loop]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2839:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2830:1
     Visibility: public -/
 @[rust_loop_body]
 def named_scan_loop_loop.body
@@ -4744,7 +4765,7 @@ def named_scan_loop_loop.body
   else ok (done (core.result.Result.Ok p, host))
 
 /-- [mpi_protocol_kernel::named_scan_loop]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2839:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2830:1
     Visibility: public -/
 @[rust_loop]
 def named_scan_loop_loop
@@ -4759,7 +4780,7 @@ def named_scan_loop_loop
     (host, p, remaining, dims)
 
 /-- [mpi_protocol_kernel::named_scan_loop]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2815:0-2839:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2806:0-2830:1
     Visibility: public -/
 def named_scan_loop
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4772,7 +4793,7 @@ def named_scan_loop
     max_records dims
 
 /-- [mpi_protocol_kernel::named_scan_root]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2842:0-2865:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2833:0-2856:1
     Visibility: public -/
 def named_scan_root
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4798,7 +4819,7 @@ def named_scan_root
     else ok (core.result.Result.Err STATUS_METADATA_READ, host1)
 
 /-- [mpi_protocol_kernel::find_record_by_name]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2870:4-2877:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2861:4-2868:1
     Visibility: public -/
 @[rust_loop_body]
 def find_record_by_name_loop.body
@@ -4816,7 +4837,7 @@ def find_record_by_name_loop.body
   else ok (done none)
 
 /-- [mpi_protocol_kernel::find_record_by_name]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2870:4-2877:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2861:4-2868:1
     Visibility: public -/
 @[rust_loop]
 def find_record_by_name_loop
@@ -4830,7 +4851,7 @@ def find_record_by_name_loop
     index
 
 /-- [mpi_protocol_kernel::find_record_by_name]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2868:0-2877:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2859:0-2868:1
     Visibility: public -/
 @[reducible]
 def find_record_by_name

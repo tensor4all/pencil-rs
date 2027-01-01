@@ -25,11 +25,11 @@ use crate::mpi_io::{
     write_root_bytes,
 };
 use crate::mpi_protocol_kernel::{
-    self, AppendTargetError, CatalogDecodeSink, CatalogRecords, NAMED_CONTAINER_BYTES,
-    NAMED_RECORD_HEADER_BYTES, NamedFailureKind, NamedRecordCheck, NamedRecordScalar,
-    NamedScanHost, RECORD_MAGIC, RecordCommitOutcome, RecordNames, STATUS_ALLOCATION,
-    STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_SIZE, STATUS_METADATA_READ,
-    StoredScalarStatus, decode_named_report, encode_named_report,
+    self, AppendTargetError, CatalogByteSink, CatalogDecodeSink, CatalogRecords,
+    NAMED_CONTAINER_BYTES, NAMED_RECORD_HEADER_BYTES, NamedFailureKind, NamedRecordCheck,
+    NamedRecordScalar, NamedScanHost, RECORD_MAGIC, RecordCommitOutcome, RecordNames,
+    STATUS_ALLOCATION, STATUS_CATALOG_BYTES, STATUS_CATALOG_ENCODING, STATUS_CONTAINER_SIZE,
+    STATUS_METADATA_READ, StoredScalarStatus, decode_named_report, encode_named_report,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::{
@@ -359,14 +359,17 @@ struct RootScanHost {
 }
 
 impl NamedScanHost for RootScanHost {
+    #[inline]
     fn read_container_header(&mut self, buf: &mut [u8; 32]) -> bool {
         root_read(self.file, 0, buf).is_ok()
     }
 
+    #[inline]
     fn read_record_header(&mut self, offset: usize, buf: &mut [u8; 72]) -> bool {
         root_read(self.file, offset, buf).is_ok()
     }
 
+    #[inline]
     fn read_record_body(&mut self, offset: usize, body_len: usize) -> u64 {
         self.body = Vec::new();
         let mut body = Vec::new();
@@ -384,14 +387,17 @@ impl NamedScanHost for RootScanHost {
         0
     }
 
+    #[inline]
     fn record_body(&self) -> &[u8] {
         &self.body
     }
 
+    #[inline]
     fn seen_name(&self, name_len: usize) -> bool {
         self.names.contains(&self.body[..name_len])
     }
 
+    #[inline(always)]
     fn prepare_dims(&mut self, rank: usize) -> bool {
         self.dims = Vec::new();
         let dims_allocated = self.dims.try_reserve_exact(rank).is_ok();
@@ -400,6 +406,7 @@ impl NamedScanHost for RootScanHost {
         dims_allocated
     }
 
+    #[inline(always)]
     fn check_record(
         &self,
         name_len: usize,
@@ -422,10 +429,12 @@ impl NamedScanHost for RootScanHost {
         check_record(fields).map(|check| check.scalar)
     }
 
+    #[inline]
     fn read_commit_marker(&mut self, offset: usize, buf: &mut [u8; 8]) -> bool {
         root_read(self.file, offset, buf).is_ok()
     }
 
+    #[inline]
     fn push_record(
         &mut self,
         name_len: usize,
@@ -514,6 +523,13 @@ impl CatalogRecords for CatalogSlice<'_> {
     }
 }
 
+impl CatalogByteSink for Vec<u8> {
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
 pub(crate) fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
     let view = CatalogSlice(records);
     let catalog_len = mpi_protocol_kernel::named_catalog_len(&view, records.len())
@@ -525,9 +541,8 @@ pub(crate) fn encode_catalog(records: &[Rec]) -> Result<Vec<u8>, u64> {
     if !prepared {
         return Err(STATUS_CATALOG_ENCODING);
     }
-    out.resize(catalog_len, 0);
-    let written = mpi_protocol_kernel::write_named_catalog(&mut out, &view, records.len());
-    debug_assert_eq!(written, catalog_len);
+    mpi_protocol_kernel::write_named_catalog(&mut out, &view, records.len());
+    debug_assert_eq!(out.len(), catalog_len);
     Ok(out)
 }
 
