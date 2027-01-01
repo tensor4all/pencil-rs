@@ -159,6 +159,9 @@ import PencilSpec.Impl.Array.Transpose.ExecutionSteps
 import PencilSpec.Impl.Array.Transpose.AlltoallvPreflight
 import PencilSpec.Impl.Array.Transpose.AlltoallvExchange
 import PencilSpec.Impl.Array.Transpose.AlltoallvExecution
+import PencilSpec.Impl.Array.Transpose.P2pPreflight
+import PencilSpec.Impl.Array.Transpose.P2pExchange
+import PencilSpec.Impl.Array.Transpose.P2pExecution
 import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.Array.SpatialRemap.Coords
 import PencilSpec.Impl.Array.SpatialRemap.Partition

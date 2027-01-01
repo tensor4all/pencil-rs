@@ -4,6 +4,34 @@ use std::{
 };
 
 #[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum P2pTraceEvent {
+    Pack,
+    PostRecv {
+        comm: mpi::ffi::MPI_Comm,
+        rank: i32,
+        ptr: usize,
+        len: usize,
+    },
+    PostSend {
+        comm: mpi::ffi::MPI_Comm,
+        rank: i32,
+        ptr: usize,
+        len: usize,
+    },
+    WaitRecv {
+        ptr: usize,
+        len: usize,
+    },
+    WaitSend {
+        ptr: usize,
+        len: usize,
+    },
+    UnpackViews,
+    FinishInPlace,
+}
+
+#[cfg(test)]
 thread_local! {
     pub(crate) static POST_TRACE: std::cell::RefCell<Vec<(bool, i32)>> = const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -12,6 +40,8 @@ thread_local! {
     pub(crate) static SEND_TRACE: std::cell::RefCell<Vec<(i32, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static WAIT_TRACE: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static P2P_TRACE: std::cell::RefCell<Vec<P2pTraceEvent>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -42,6 +72,7 @@ use crate::{
         TransposeWorkspaceRequirements, active_source_slice, impl_transpose_plan_api, timed,
         timed_total,
     },
+    transpose_kernel,
 };
 
 /// Checked distributed transpose using nonblocking point-to-point messages.
@@ -110,6 +141,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
             timing,
             unpack,
         );
+        #[cfg(test)]
+        P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::UnpackViews));
         Ok(())
     }
 
@@ -262,6 +295,8 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         )?;
         self.core
             .timed_finish_in_place(array, &prepared, workspace, timing, unpack);
+        #[cfg(test)]
+        P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::FinishInPlace));
         Ok(())
     }
 }
@@ -270,18 +305,46 @@ struct PendingInPlace<'a, T, const N: usize, const M: usize>(
     std::cell::RefCell<Option<crate::many::LayoutWriteGuard<'a, T, N, M>>>,
 );
 
+#[cold]
+#[inline(never)]
+fn set_local_reservation_error<T, E>(local: &mut Result<T, E>, err: E) {
+    *local = Err(err);
+}
+
+#[cold]
+#[inline(never)]
+fn peer_transfer_slice_unreachable(msg: &str) -> ! {
+    unreachable!("{msg}")
+}
+
+/// Local reservation stage (`Preflight.p2pReservationResult`): keeps a local preflight error,
+/// keeps `Ok` when request vectors were reserved, and otherwise replaces `local` with
+/// `Err(local_reservation_error)`.
+#[inline(always)]
+fn local_reservation_stage<T, E>(
+    local: &mut Result<T, E>,
+    reserved: bool,
+    local_reservation_error: E,
+) {
+    if transpose_kernel::local_reservation_failed(local.is_ok(), reserved) {
+        set_local_reservation_error(local, local_reservation_error);
+    }
+}
+
 /// Fuses final descriptor chunk comparison with preflight and reservation bits
-/// (descriptor mismatch > local preflight > `peer_error` / `local_reservation_error`).
+/// (descriptor mismatch > local preflight > `peer_error` / `local_reservation_error`),
+/// updating `local` in place to avoid moving large `Ok(T)` payloads across the call boundary.
 fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<TransposeError>>(
     comm: &C,
     agreement: &DescriptorAgreement,
-    local: Result<T, E>,
+    local: &mut Result<T, E>,
     reserved: bool,
     peer_error: E,
     local_reservation_error: E,
-) -> Result<T, E> {
+) {
     let preflight_ok = local.is_ok();
-    let reservation_ok = preflight_ok && reserved;
+    local_reservation_stage(local, reserved, local_reservation_error);
+    let reservation_ok = local.is_ok();
     let reduced = agree_descriptor_and_bits(
         comm,
         agreement,
@@ -295,19 +358,24 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<Transp
         reservation_ok,
     ) {
         PreflightOutcome::DescriptorMismatch => {
-            Err(TransposeError::CollectiveDescriptorMismatch.into())
+            set_local_reservation_error(local, TransposeError::CollectiveDescriptorMismatch.into());
         }
-        PreflightOutcome::PreflightFailed => Err(local.err().unwrap_or(peer_error)),
-        PreflightOutcome::PeerReservationFailed => Err(peer_error),
-        PreflightOutcome::LocalReservationFailed => Err(local_reservation_error),
-        PreflightOutcome::Proceed => local,
+        PreflightOutcome::PreflightFailed => {
+            if preflight_ok {
+                set_local_reservation_error(local, peer_error);
+            }
+        }
+        PreflightOutcome::PeerReservationFailed => {
+            set_local_reservation_error(local, peer_error);
+        }
+        PreflightOutcome::LocalReservationFailed | PreflightOutcome::Proceed => {}
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_point_to_point_exchange_core<'p, S, T, E, R, P, A, const N: usize, const M: usize>(
     plan: &'p TransposePlanCore<N, M>,
-    preflight: Result<S, E>,
+    mut preflight: Result<S, E>,
     workspace: &mut TransposeWorkspace<T>,
     (descriptor, extra_count): (&DescriptorAgreement, usize),
     peer_error: E,
@@ -342,19 +410,22 @@ where
         };
         #[cfg(test)]
         let reserved = reserved && !FAIL_RESERVATION.replace(false);
-        let prepared = agree_preflight_and_reservation(
+        agree_preflight_and_reservation(
             plan.source.topology().cartesian(),
             descriptor,
-            preflight,
+            &mut preflight,
             reserved,
             peer_error,
             local_reservation_error,
-        )?;
+        );
+        let prepared = preflight?;
         let send_len = prepared.as_ref().requirements.send_len;
         let receive_len = prepared.as_ref().requirements.receive_len;
         timed(timing.as_deref_mut().map(|t| &mut t.pack), || {
             pack(prepared.as_ref(), &mut workspace.send_buffer[..send_len]);
         });
+        #[cfg(test)]
+        P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::Pack));
         scope(|receive_scope| {
             let mut receive_requests = receive_requests;
             let subcommunicator = timed(timing.as_deref_mut().map(|t| &mut t.post_receive), || {
@@ -364,21 +435,37 @@ where
                     .subcommunicator(plan.changed_topology_axis);
                 let mut receive_tail = &mut workspace.receive_buffer[..receive_len];
                 for peer in &plan.segments {
-                    let count = peer
-                        .receive_len
-                        .checked_mul(extra_count)
-                        .expect("point-to-point preflight validated receive count");
-                    if count == 0 {
-                        continue;
-                    }
+                    let slice = match transpose_kernel::peer_transfer_slice(
+                        *peer,
+                        false,
+                        None,
+                        Some(self_coordinate),
+                        extra_count,
+                    ) {
+                        Ok(Some(slice)) => slice,
+                        Ok(None) => continue,
+                        Err(_) => peer_transfer_slice_unreachable(
+                            "point-to-point preflight validated receive count",
+                        ),
+                    };
+                    let count = slice.segment_end - slice.segment_start;
                     let (segment, rest) = receive_tail.split_at_mut(count);
                     receive_tail = rest;
-                    if peer.coordinate == self_coordinate {
+                    if slice.use_send_source {
                         continue;
                     }
                     let rank = peer.rank as mpi::Count;
                     #[cfg(test)]
                     POST_TRACE.with_borrow_mut(|v| v.push((false, rank)));
+                    #[cfg(test)]
+                    P2P_TRACE.with_borrow_mut(|v| {
+                        v.push(P2pTraceEvent::PostRecv {
+                            comm: mpi::raw::AsRaw::as_raw(subcommunicator),
+                            rank,
+                            ptr: segment.as_ptr() as usize,
+                            len: segment.len(),
+                        })
+                    });
                     receive_requests.push(
                         subcommunicator
                             .process_at_rank(rank)
@@ -395,18 +482,34 @@ where
             // Peer metadata stays in subcommunicator rank order. Rotate only the posts.
             let (before, from_self) = plan.segments.split_at(local.rank);
             for peer in from_self.iter().chain(before) {
-                let count = peer.send_len * extra_count;
-                if count == 0 || peer.coordinate == self_coordinate {
-                    continue;
-                }
-                // INVARIANT: fill_exchange_counts checked both scaled bounds in usize.
-                let start = peer.send_displacement * extra_count;
-                let segment = &send_buffer[start..start + count];
+                let slice = match transpose_kernel::peer_transfer_slice(
+                    *peer,
+                    true,
+                    Some(self_coordinate),
+                    None,
+                    extra_count,
+                ) {
+                    Ok(Some(slice)) => slice,
+                    Ok(None) => continue,
+                    Err(_) => peer_transfer_slice_unreachable(
+                        "point-to-point preflight validated send bounds",
+                    ),
+                };
+                let segment = &send_buffer[slice.segment_start..slice.segment_end];
                 let rank = peer.rank as mpi::Count;
                 #[cfg(test)]
                 SEND_TRACE.with_borrow_mut(|v| v.push((rank, segment.as_ptr() as usize)));
                 #[cfg(test)]
                 POST_TRACE.with_borrow_mut(|v| v.push((true, rank)));
+                #[cfg(test)]
+                P2P_TRACE.with_borrow_mut(|v| {
+                    v.push(P2pTraceEvent::PostSend {
+                        comm: mpi::raw::AsRaw::as_raw(subcommunicator),
+                        rank,
+                        ptr: segment.as_ptr() as usize,
+                        len: segment.len(),
+                    })
+                });
                 send_requests.push(
                     subcommunicator
                         .process_at_rank(rank)
@@ -415,7 +518,18 @@ where
             }
             timed(timing.as_deref_mut().map(|t| &mut t.receive_wait), || {
                 for request in receive_requests.drain(..) {
+                    #[cfg(not(test))]
                     request.wait_without_status();
+                    #[cfg(test)]
+                    {
+                        let received = request.wait_for_data();
+                        P2P_TRACE.with_borrow_mut(|v| {
+                            v.push(P2pTraceEvent::WaitRecv {
+                                ptr: received.as_ptr() as usize,
+                                len: received.len(),
+                            })
+                        });
+                    }
                 }
             });
             Ok::<(), E>(())
@@ -432,6 +546,12 @@ where
                 {
                     let sent = request.wait_for_data();
                     WAIT_TRACE.with_borrow_mut(|v| v.push(sent.as_ptr() as usize));
+                    P2P_TRACE.with_borrow_mut(|v| {
+                        v.push(P2pTraceEvent::WaitSend {
+                            ptr: sent.as_ptr() as usize,
+                            len: sent.len(),
+                        })
+                    });
                 }
             }
         });
