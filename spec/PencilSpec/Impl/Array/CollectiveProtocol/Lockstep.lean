@@ -368,22 +368,16 @@ private lemma scenario_allowed (hs : scenario p = true) (hmix : mismatch p = fal
   simp only [scenario, hmix, Bool.false_eq_true, ite_false, Bool.and_eq_true] at hs
   exact hs.2.1
 
-private lemma header_not_fault (a : Api) (shape : WireShape) (f : String)
-    (hf : f = "none" ∨ f ∈ faultNames shape a) : fails a f header = false := by
+private lemma header_fails_iff (a : Api) (f : String) :
+    fails a f header = decide (f = "header") := by
   unfold fails
   by_cases hn : f = "none"
   · simp [hn]
-  have hmem := hf.resolve_left hn
-  have hh : f ≠ "header" := by
-    rintro rfl
-    simp only [faultNames, List.mem_append, List.mem_eraseDups, List.mem_filter, List.mem_map]
-      at hmem
-    rcases hmem with ⟨⟨c, -, -⟩, hx⟩ | hx
-    · exact absurd hx (by decide)
-    · cases a <;> simp at hx
-  have hh' : ("header" == f) = false := by simp [Ne.symm hh]
-  simp only [header, reduce, hn, ite_false]
-  split_ifs <;> simp [hh']
+  by_cases hh : f = "header"
+  · subst hh; simp [header, reduce]
+  · have hh' : ("header" == f) = false := by simp [Ne.symm hh]
+    simp only [header, reduce, hn, ite_false]
+    split_ifs <;> simp [hh, hh']
 
 /-- One header word or its complement: lane `j` of the words `expand_for_max` writes. -/
 def expandedWord (h : Fin 5 → ℕ) (j : ℕ) : ℕ :=
@@ -416,14 +410,17 @@ private lemma bad_nonempty (hs : scenario p = true) (hmix : mismatch p = false)
   simp only [allowedFault, hn, ite_false, Bool.and_eq_true, bne_iff_ne] at hal
   exact Finset.nonempty_iff_ne_empty.mpr hal.1.1.2
 
-/-- The model passes the header exactly when every rank runs the same API. -/
-theorem proceeds_zero (hs : scenario p = true) : proceeds p 0 = !mismatch p := by
+/-- The model passes the header exactly when every rank runs the same API and no same-API header
+disagreement fault (`p.fault = "header"`) is active. -/
+theorem proceeds_zero (hs : scenario p = true) :
+    proceeds p 0 = !(mismatch p || decide (p.fault = "header")) := by
   cases hmix : mismatch p
-  · have hnot : failsAt p 0 = false := by
+  · have hf0 : failsAt p 0 = decide (p.fault = "header") := by
       unfold failsAt trace
       rw [List.getElem?_cons_zero, Option.any_some]
-      exact header_not_fault _ _ _ (fault_named hs hmix)
-    rw [continue_iff_not_fails hmix (checks_positive p), hnot]
+      exact header_fails_iff _ _
+    rw [continue_iff_not_fails hmix (checks_positive p), hf0]
+    simp
   · have : checks p = 1 := by simp [checks, hmix]
     simp [proceeds, this, hmix]
 
@@ -459,13 +456,14 @@ theorem header_step_kernels (header paired : Slice Std.U64) (hheader : header.le
     simp [wire, Function.comp_def]
 
 /-- **The header is faithful.** If call 0 of every rank is the header (`MAX` over the words
-`expand_for_max` writes, decided by `paired_max_agrees`) and the headers of two ranks agree
-exactly when their APIs do, every rank continues after the header exactly as the model does. -/
+`expand_for_max` writes, decided by `paired_max_agrees`) and the headers of all ranks agree
+exactly when neither an API mismatch nor a same-API header fault is active, every rank continues
+after the header exactly as the model does. -/
 theorem header_continues (hs : scenario p = true) (hdr : Fin n → Fin 5 → ℕ)
     (hbound : ∀ r i, hdr r i < 2 ^ 64)
     (hprog : ∀ r, (prog r).op 0 = .max ∧ (prog r).send 0 = expanded (hdr r) ∧
       ∀ recv, (prog r).continues 0 recv = decide (pairedMaxAgrees (recv.map Int.toNat) 5))
-    (hkey : (∀ r s, hdr r = hdr s) ↔ mismatch p = false) (r : Fin n) :
+    (hkey : (∀ r s, hdr r = hdr s) ↔ mismatch p = false ∧ p.fault ≠ "header") (r : Fin n) :
     (prog r).continues 0 (receive sem prog 0 r) = proceeds p 0 := by
   have hrecv : receive sem prog 0 r = sem.allreduceMax (fun s => expanded (hdr s)) r := by
     simp only [receive, (hprog r).1]
@@ -495,7 +493,8 @@ theorem header_continues (hs : scenario p = true) (hdr : Fin n → Fin 5 → ℕ
     · intro h i hi; simpa [expandedWord, hi] using h ⟨i, hi⟩
   rw [Bool.eq_iff_iff, decide_eq_true_eq, hagree, hconv,
     agreeHeader_complement_iff 64 univ_nonempty 5 hdr fun r _ i => hbound r i]
-  simp only [mem_univ, true_implies, Bool.not_eq_true', hkey]
+  simp only [mem_univ, true_implies, Bool.not_eq_true', Bool.or_eq_false_iff, decide_eq_false_iff_not,
+    hkey]
 
 /-- The gate's per-rank kernels compute `send i` and `continues i` of `gate_continues`. -/
 theorem gate_step_kernels (ok_ : Bool) :
