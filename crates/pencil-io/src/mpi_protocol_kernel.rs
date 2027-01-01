@@ -2940,3 +2940,15 @@ pub fn find_record_by_name<N: RecordNames>(names: &N, records: usize) -> Option<
     }
     None
 }
+
+// ---------------------------------------------------------------------------
+// Collective boolean state decoding (#445, PR 11b1).
+// ---------------------------------------------------------------------------
+
+/// Decodes `(all_ok, mixed)` from the `MPI_Allreduce(MIN)` and `MPI_Allreduce(MAX)` words of
+/// `phase_word(local_ok)`: `(true, false)` for all-ok, `(false, false)` for all-failed, and
+/// `(false, true)` for mixed outcomes.
+#[inline(always)]
+pub fn collective_state_flags(minimum: i32, maximum: i32) -> (bool, bool) {
+    (minimum == 1, maximum == 1 && minimum == 0)
+}

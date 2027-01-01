@@ -4596,3 +4596,1034 @@ fn find_record_matches_first_name_or_returns_not_found() {
         Err(NamedIoError::NotFound)
     ));
 }
+
+// #445 11b1+8d2: direct-entry tests with raw fixtures (no pencil-io kernels in
+// setup) for collective_state, scan_file_bounded/failure_status, collection
+// read Checks.run, parallel HDF5 Attributes.readParallel/metadata_gate/
+// read_leaf_metadata (including 8d2 validName), and Hdf5TreeWalk.
+
+fn raw_v4_mpi_file(
+    global: &[u64],
+    extra: &[u64],
+    grid: &[u64],
+    perm: &[u64],
+    type_code: u64,
+    width: u64,
+    payload: &[u8],
+) -> Vec<u8> {
+    let payload_offset =
+        96u64 + ((global.len() + extra.len() + grid.len() + perm.len()) as u64) * 8;
+    let mut out = Vec::with_capacity(payload_offset as usize + payload.len());
+    out.extend_from_slice(b"PENCILIO");
+    for w in [
+        4u64,
+        payload_offset,
+        crate::COMMIT_MARKER,
+        global.len() as u64,
+        type_code,
+        width,
+        extra.len() as u64,
+        payload_offset,
+        payload.len() as u64,
+        grid.len() as u64,
+        0,
+    ] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for &w in global.iter().chain(extra).chain(grid).chain(perm) {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+#[allow(clippy::type_complexity)]
+fn raw_v4_named_mpi_file(records: &[(&[u8], u64, u64, &[u64], &[u64], &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"PIONAM04");
+    for w in [4u64, 32, 0] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for &(name, typ, width, global, extra, payload) in records {
+        let meta_len = (2 + global.len() + extra.len()) as u64 * 8;
+        let total_len = 72u64 + name.len() as u64 + meta_len + payload.len() as u64 + 8;
+        out.extend_from_slice(b"PIOREC04");
+        for w in [
+            4u64,
+            name.len() as u64,
+            meta_len,
+            payload.len() as u64,
+            total_len,
+            typ,
+            width,
+            0,
+        ] {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(name);
+        out.extend_from_slice(&(global.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(extra.len() as u64).to_le_bytes());
+        for &w in global.iter().chain(extra) {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(payload);
+        out.extend_from_slice(&crate::COMMIT_MARKER.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn collective_state_protocol_and_wire_calls() {
+    use crate::mpi_io::collective_state;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let rank = world.rank();
+    let size = world.size();
+
+    assert_eq!(collective_state(&world, true), (true, false));
+    assert_eq!(collective_state(&world, false), (false, false));
+
+    if size > 1 {
+        assert_eq!(collective_state(&world, rank == 0), (false, true));
+        assert_eq!(collective_state(&world, rank != 0), (false, true));
+    }
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn scan_file_bounded_and_failure_status_protocol() {
+    use crate::named_mpi::{
+        ScanFault, scan_path_for_test, set_catalog_chunk_bytes, set_scan_fault,
+    };
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+    let directory = owned_temp_dir(&world, "pencil-io-11b1-scan-bounded");
+
+    let payload = [0u8; 32];
+    let valid_path = directory.join("valid.pio");
+    let valid_bytes = raw_v4_named_mpi_file(&[
+        (b"alpha", 10, 8, &[4], &[], &payload),
+        (b"beta", 10, 8, &[4], &[], &payload),
+    ]);
+    root_status(&world, || {
+        std::fs::write(&valid_path, &valid_bytes).map_err(|e| e.to_string())
+    });
+    world.barrier();
+
+    // Production caller (`read_mpi_named_catalog` -> `scan_file_bounded` -> `failure_status`).
+    let cat = crate::read_mpi_named_catalog(&valid_path, comm).unwrap();
+    every_rank(&world, || {
+        cat.len() == 2
+            && cat[0].name.as_deref() == Some("alpha")
+            && cat[1].name.as_deref() == Some("beta")
+    });
+
+    // Multi-chunk catalog broadcast exercises catalog_chunk_count > 1 and all decode/report kernels.
+    set_catalog_chunk_bytes(24);
+    let scan = scan_path_for_test(comm, &valid_path, 10).unwrap();
+    set_catalog_chunk_bytes(1 << 30);
+    let scanned = scan.scanned.unwrap();
+    every_rank(&world, || {
+        scanned.records.len() == 2
+            && scanned.tail == valid_bytes.len()
+            && scanned.size == valid_bytes.len()
+    });
+
+    // max_records = 1 triggers STATUS_RECORD_LIMIT -> failure_status -> SizeLimit("catalog dataset count").
+    let lim = scan_path_for_test(comm, &valid_path, 1).unwrap().scanned;
+    every_rank(&world, || {
+        matches!(
+            lim,
+            Err(NamedIoError::Io(IoError::SizeLimit {
+                what: "catalog dataset count"
+            }))
+        )
+    });
+
+    // Bad container header magic -> STATUS_CONTAINER_HEADER -> InvalidFile("named container header").
+    let bad_hdr = directory.join("bad_hdr.pio");
+    root_status(&world, || {
+        std::fs::write(&bad_hdr, [0u8; 32]).map_err(|e| e.to_string())
+    });
+    world.barrier();
+    let hdr_err = scan_path_for_test(comm, &bad_hdr, 10).unwrap().scanned;
+    every_rank(&world, || {
+        matches!(
+            hdr_err,
+            Err(NamedIoError::Io(IoError::InvalidFile {
+                reason: "named container header"
+            }))
+        )
+    });
+
+    // Retired v4 scalar (i8 code 1 width 1) -> STATUS_UNSUPPORTED_SCALAR | 1 -> UnsupportedScalar { code: 1 }.
+    let retired_path = directory.join("retired.pio");
+    let retired_bytes = raw_v4_named_mpi_file(&[(b"old", 1, 1, &[4], &[], &[0u8; 4])]);
+    root_status(&world, || {
+        std::fs::write(&retired_path, &retired_bytes).map_err(|e| e.to_string())
+    });
+    world.barrier();
+    let ret_err = scan_path_for_test(comm, &retired_path, 10).unwrap().scanned;
+    every_rank(&world, || {
+        matches!(
+            ret_err,
+            Err(NamedIoError::Io(IoError::UnsupportedScalar { code: 1 }))
+        )
+    });
+
+    // Fault injection exercises every failure_status phase + preparation/decode/broadcast gates.
+    for (fault, expected_phase) in [
+        (ScanFault::BodyAllocation, "named allocation"),
+        (
+            ScanFault::DimensionsAllocation,
+            "named dimensions allocation",
+        ),
+        (ScanFault::IndexAllocation, "named record index allocation"),
+        (ScanFault::EncodeAllocation, "named catalog encoding"),
+        (ScanFault::ReportValidation, "named catalog preparation"),
+        (ScanFault::ChunkBroadcast(1), "named catalog broadcast"),
+    ] {
+        set_scan_fault(fault);
+        let res = scan_path_for_test(comm, &valid_path, 10).unwrap().scanned;
+        set_scan_fault(ScanFault::None);
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(NamedIoError::Io(IoError::CollectivePrecondition { phase }))
+                    if phase == expected_phase
+            )
+        });
+    }
+    if size > 1 {
+        for (fault, expected_phase) in [
+            (ScanFault::ReceiveAllocation, "named catalog preparation"),
+            (ScanFault::Decode, "named catalog decode"),
+        ] {
+            set_scan_fault(fault);
+            let res = scan_path_for_test(comm, &valid_path, 10).unwrap().scanned;
+            set_scan_fault(ScanFault::None);
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(NamedIoError::Io(IoError::CollectivePrecondition { phase }))
+                        if phase == expected_phase
+                )
+            });
+        }
+    }
+
+    cleanup_owned_temp_dir(&world, &directory);
+}
+
+#[cfg(feature = "parallel-hdf5")]
+fn raw_h5_u64_attr(ds: &hdf5_metno::Dataset, name: &str, vals: &[u64]) -> Result<(), String> {
+    let _ = ds.delete_attr(name);
+    if vals.len() == 1 {
+        let a = ds
+            .new_attr::<u64>()
+            .create(name)
+            .map_err(|e| e.to_string())?;
+        a.as_writer()
+            .write_scalar(&vals[0])
+            .map_err(|e| e.to_string())
+    } else {
+        let a = ds
+            .new_attr::<u64>()
+            .shape(vals.len())
+            .create(name)
+            .map_err(|e| e.to_string())?;
+        a.as_writer().write_raw(vals).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(feature = "parallel-hdf5")]
+#[allow(clippy::too_many_arguments)]
+fn raw_h5_write_v4_dataset(
+    group: &hdf5_metno::Group,
+    name: &str,
+    global: &[u64],
+    extra: &[u64],
+    grid: &[u64],
+    perm: &[u64],
+    data: &[f64],
+    original_name: Option<&[u8]>,
+) -> Result<hdf5_metno::Dataset, String> {
+    let native_shape: Vec<usize> = global
+        .iter()
+        .chain(extra)
+        .rev()
+        .map(|&d| d as usize)
+        .collect();
+    let ds = group
+        .new_dataset::<f64>()
+        .shape(native_shape)
+        .create(name)
+        .map_err(|e| e.to_string())?;
+    ds.as_writer().write_raw(data).map_err(|e| e.to_string())?;
+    raw_h5_u64_attr(&ds, "pencil_io_version", &[4])?;
+    raw_h5_u64_attr(&ds, "pencil_io_commit", &[crate::COMMIT_MARKER])?;
+    raw_h5_u64_attr(&ds, "pencil_io_n", &[global.len() as u64])?;
+    raw_h5_u64_attr(&ds, "pencil_io_type", &[10])?;
+    raw_h5_u64_attr(&ds, "pencil_io_width", &[8])?;
+    raw_h5_u64_attr(&ds, "pencil_io_extra_rank", &[extra.len() as u64])?;
+    if !extra.is_empty() {
+        raw_h5_u64_attr(&ds, "pencil_io_extra_shape", extra)?;
+    }
+    raw_h5_u64_attr(&ds, "pencil_io_global_shape", global)?;
+    raw_h5_u64_attr(&ds, "pencil_io_writer_grid", grid)?;
+    raw_h5_u64_attr(&ds, "pencil_io_writer_permutation", perm)?;
+    if let Some(orig) = original_name {
+        // Match `hdf5_io::write_original_name`: scalar fixed-size `H5T_C_S1` of `len + 1` bytes.
+        let mut buf = Vec::with_capacity(orig.len() + 1);
+        buf.extend_from_slice(orig);
+        buf.push(0);
+        unsafe {
+            let ty = hdf5_metno_sys::h5t::H5Tcopy(*hdf5_metno_sys::h5t::H5T_C_S1);
+            assert!(ty >= 0);
+            assert!(hdf5_metno_sys::h5t::H5Tset_size(ty, buf.len()) >= 0);
+            assert!(
+                hdf5_metno_sys::h5t::H5Tset_strpad(
+                    ty,
+                    hdf5_metno_sys::h5t::H5T_str_t::H5T_STR_NULLTERM
+                ) >= 0
+            );
+            assert!(
+                hdf5_metno_sys::h5t::H5Tset_cset(
+                    ty,
+                    hdf5_metno_sys::h5t::H5T_cset_t::H5T_CSET_UTF8
+                ) >= 0
+            );
+            let sp = hdf5_metno_sys::h5s::H5Screate(hdf5_metno_sys::h5s::H5S_class_t::H5S_SCALAR);
+            assert!(sp >= 0);
+            let attr = hdf5_metno_sys::h5a::H5Acreate2(
+                ds.id(),
+                c"pencil_io_original_name".as_ptr(),
+                ty,
+                sp,
+                hdf5_metno_sys::h5p::H5P_DEFAULT,
+                hdf5_metno_sys::h5p::H5P_DEFAULT,
+            );
+            assert!(attr >= 0);
+            assert!(hdf5_metno_sys::h5a::H5Awrite(attr, ty, buf.as_ptr().cast()) >= 0);
+            assert!(hdf5_metno_sys::h5a::H5Aclose(attr) >= 0);
+            assert!(hdf5_metno_sys::h5s::H5Sclose(sp) >= 0);
+            assert!(hdf5_metno_sys::h5t::H5Tclose(ty) >= 0);
+        }
+    }
+    Ok(ds)
+}
+
+#[cfg(feature = "parallel-hdf5")]
+fn raw_hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn collection_read_checks_run_protocol() {
+    use crate::mpi_io::LocalByteLimitGuard;
+    use crate::{CollectionIoError, MpiIoOptions, read_mpi_collection, read_mpi_named_collection};
+    use pencil_array::PencilArrayViewMut;
+    use std::sync::Arc;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+    let pencil = Pencil::<2, 1>::new(Arc::clone(&topology), [4, 4], [1]).unwrap();
+    let extra = ExtraShape::scalar();
+    let extra_other = ExtraShape::new([1]).unwrap();
+    let directory = owned_temp_dir(&world, "pencil-io-11b1-coll-checks");
+
+    // Raw 2-member f64 collection payload (logical [4, 4, 2] column-major: 32 f64 values).
+    let vals: Vec<f64> = (0..32).map(|i| (i as f64) * 0.5 + 1.0).collect();
+    let payload: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+    // 1. Anonymous MPI collection read (`collections::mpi_read`).
+    let mpi_path = directory.join("anon_coll.pio");
+    let mpi_bytes = raw_v4_mpi_file(&[4, 4], &[2], &[size as u64], &[0, 1], 10, 8, &payload);
+    root_status(&world, || {
+        std::fs::write(&mpi_path, &mpi_bytes).map_err(|e| e.to_string())
+    });
+    world.barrier();
+
+    let mut empty: [PencilArrayViewMut<'_, f64, 2, 1>; 0] = [];
+    every_rank(&world, || {
+        matches!(
+            read_mpi_collection(&mpi_path, comm, &mut empty),
+            Err(CollectionIoError::Empty)
+        )
+    });
+    let mut a0 =
+        PencilArray::<f64, 2, 1>::from_elem(Arc::clone(&pencil), extra.clone(), -1.0).unwrap();
+    let mut a1 =
+        PencilArray::<f64, 2, 1>::from_elem(Arc::clone(&pencil), extra.clone(), -1.0).unwrap();
+    let mut a_bad =
+        PencilArray::<f64, 2, 1>::from_elem(Arc::clone(&pencil), extra_other.clone(), -1.0)
+            .unwrap();
+    if size > 1 {
+        let rank = world.rank();
+        let raw = comm.as_raw();
+        crate::mpi_io::take_agreement_wire_trace();
+        let res = if rank == 0 {
+            let mut one = [a0.view_mut()];
+            read_mpi_collection(&mpi_path, comm, &mut one)
+        } else {
+            let mut two = [a0.view_mut(), a1.view_mut()];
+            read_mpi_collection(&mpi_path, comm, &mut two)
+        };
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CollectionIoError::Io(IoError::CollectiveDescriptorMismatch))
+            )
+        });
+        assert_eq!(
+            crate::mpi_io::take_agreement_wire_trace(),
+            [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+        );
+    }
+    {
+        let mut views = [a0.view_mut(), a_bad.view_mut()];
+        let res = read_mpi_collection(&mpi_path, comm, &mut views);
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+        });
+    }
+    {
+        let _guard = (world.rank() == 0).then(|| LocalByteLimitGuard::new(0));
+        let mut views = [a0.view_mut(), a1.view_mut()];
+        let res = read_mpi_collection(&mpi_path, comm, &mut views);
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Io(IoError::SizeLimit { .. })))
+        });
+    }
+    {
+        let mut views = [a0.view_mut(), a1.view_mut()];
+        read_mpi_collection(&mpi_path, comm, &mut views).unwrap();
+    }
+    every_rank(&world, || {
+        a0.as_slice().iter().all(|&x| x >= 1.0) && a1.as_slice().iter().all(|&x| x >= 9.0)
+    });
+
+    // 2. Named MPI collection read (`collections::named_read_collection`).
+    let named_path = directory.join("named_coll.pio");
+    let named_bytes = raw_v4_named_mpi_file(&[(b"pair", 10, 8, &[4, 4], &[2], &payload)]);
+    root_status(&world, || {
+        std::fs::write(&named_path, &named_bytes).map_err(|e| e.to_string())
+    });
+    world.barrier();
+    let opts = MpiIoOptions::default();
+    every_rank(&world, || {
+        matches!(
+            read_mpi_named_collection(&named_path, "pair", comm, &mut empty, &opts),
+            Err(CollectionIoError::Empty)
+        )
+    });
+    if size > 1 {
+        let rank = world.rank();
+        let raw = comm.as_raw();
+        crate::mpi_io::take_agreement_wire_trace();
+        let res = if rank == 0 {
+            let mut one = [a0.view_mut()];
+            read_mpi_named_collection(&named_path, "pair", comm, &mut one, &opts)
+        } else {
+            let mut two = [a0.view_mut(), a1.view_mut()];
+            read_mpi_named_collection(&named_path, "pair", comm, &mut two, &opts)
+        };
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(CollectionIoError::Io(IoError::CollectiveDescriptorMismatch))
+            )
+        });
+        assert_eq!(
+            crate::mpi_io::take_agreement_wire_trace(),
+            [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+        );
+    }
+    {
+        let mut views = [a0.view_mut(), a1.view_mut()];
+        let bad_name = read_mpi_named_collection(&named_path, "", comm, &mut views, &opts);
+        every_rank(&world, || {
+            matches!(
+                bad_name,
+                Err(CollectionIoError::Named(NamedIoError::InvalidName))
+            )
+        });
+    }
+    {
+        let mut views = [a0.view_mut(), a_bad.view_mut()];
+        let res = read_mpi_named_collection(&named_path, "pair", comm, &mut views, &opts);
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+        });
+    }
+    {
+        let _guard = (world.rank() == 0).then(|| LocalByteLimitGuard::new(0));
+        let mut views = [a0.view_mut(), a1.view_mut()];
+        let res = read_mpi_named_collection(&named_path, "pair", comm, &mut views, &opts);
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Io(IoError::SizeLimit { .. })))
+        });
+    }
+    a0.as_mut_slice().fill(-1.0);
+    a1.as_mut_slice().fill(-1.0);
+    {
+        let mut views = [a0.view_mut(), a1.view_mut()];
+        read_mpi_named_collection(&named_path, "pair", comm, &mut views, &opts).unwrap();
+    }
+    every_rank(&world, || {
+        a0.as_slice().iter().all(|&x| x >= 1.0) && a1.as_slice().iter().all(|&x| x >= 9.0)
+    });
+
+    // 3 & 4. Anonymous and named HDF5 collection reads (`collections::{hdf5_read, hdf5_named_read}`).
+    #[cfg(feature = "parallel-hdf5")]
+    {
+        use crate::{Hdf5ReadOptions, read_hdf5_collection, read_hdf5_named_collection};
+
+        let h5_anon = directory.join("anon_coll.h5");
+        let h5_named = directory.join("named_coll.h5");
+        root_status(&world, || {
+            let f = hdf5_metno::File::create(&h5_anon).map_err(|e| e.to_string())?;
+            let g = f.create_group("pencil_io_v4").map_err(|e| e.to_string())?;
+            raw_h5_write_v4_dataset(
+                &g,
+                "data",
+                &[4, 4],
+                &[2],
+                &[size as u64],
+                &[0, 1],
+                &vals,
+                None,
+            )?;
+            f.close().map_err(|e| e.to_string())?;
+
+            let f2 = hdf5_metno::File::create(&h5_named).map_err(|e| e.to_string())?;
+            let g2 = f2
+                .create_group("pencil_io_named_v4")
+                .map_err(|e| e.to_string())?;
+            let link = raw_hex_encode(b"pair");
+            raw_h5_write_v4_dataset(
+                &g2,
+                &link,
+                &[4, 4],
+                &[2],
+                &[size as u64],
+                &[0, 1],
+                &vals,
+                Some(b"pair"),
+            )?;
+            f2.close().map_err(|e| e.to_string())
+        });
+        world.barrier();
+
+        every_rank(&world, || {
+            matches!(
+                read_hdf5_collection(&h5_anon, comm, &mut empty),
+                Err(CollectionIoError::Empty)
+            )
+        });
+        if size > 1 {
+            let rank = world.rank();
+            let raw = comm.as_raw();
+            crate::mpi_io::take_agreement_wire_trace();
+            let res = if rank == 0 {
+                let mut one = [a0.view_mut()];
+                read_hdf5_collection(&h5_anon, comm, &mut one)
+            } else {
+                let mut two = [a0.view_mut(), a1.view_mut()];
+                read_hdf5_collection(&h5_anon, comm, &mut two)
+            };
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Io(IoError::CollectiveDescriptorMismatch))
+                )
+            });
+            assert_eq!(
+                crate::mpi_io::take_agreement_wire_trace(),
+                [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+            );
+        }
+        {
+            let mut views = [a0.view_mut(), a_bad.view_mut()];
+            let res = read_hdf5_collection(&h5_anon, comm, &mut views);
+            every_rank(&world, || {
+                matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+            });
+        }
+        a0.as_mut_slice().fill(-1.0);
+        a1.as_mut_slice().fill(-1.0);
+        {
+            let mut views = [a0.view_mut(), a1.view_mut()];
+            read_hdf5_collection(&h5_anon, comm, &mut views).unwrap();
+        }
+        every_rank(&world, || {
+            a0.as_slice().iter().all(|&x| x >= 1.0) && a1.as_slice().iter().all(|&x| x >= 9.0)
+        });
+
+        let h5_opts = Hdf5ReadOptions::default();
+        every_rank(&world, || {
+            matches!(
+                read_hdf5_named_collection(&h5_named, "pair", comm, &mut empty, &h5_opts),
+                Err(CollectionIoError::Empty)
+            )
+        });
+        if size > 1 {
+            let rank = world.rank();
+            let raw = comm.as_raw();
+            crate::mpi_io::take_agreement_wire_trace();
+            let res = if rank == 0 {
+                let mut one = [a0.view_mut()];
+                read_hdf5_named_collection(&h5_named, "pair", comm, &mut one, &h5_opts)
+            } else {
+                let mut two = [a0.view_mut(), a1.view_mut()];
+                read_hdf5_named_collection(&h5_named, "pair", comm, &mut two, &h5_opts)
+            };
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Io(IoError::CollectiveDescriptorMismatch))
+                )
+            });
+            assert_eq!(
+                crate::mpi_io::take_agreement_wire_trace(),
+                [("MIN", "u64", 5, raw), ("MAX", "u64", 5, raw)]
+            );
+        }
+        {
+            let mut views = [a0.view_mut(), a1.view_mut()];
+            let bad = read_hdf5_named_collection(&h5_named, "", comm, &mut views, &h5_opts);
+            every_rank(&world, || {
+                matches!(
+                    bad,
+                    Err(CollectionIoError::Named(NamedIoError::InvalidName))
+                )
+            });
+        }
+        {
+            let mut views = [a0.view_mut(), a_bad.view_mut()];
+            let res = read_hdf5_named_collection(&h5_named, "pair", comm, &mut views, &h5_opts);
+            every_rank(&world, || {
+                matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+            });
+        }
+        a0.as_mut_slice().fill(-1.0);
+        a1.as_mut_slice().fill(-1.0);
+        {
+            let mut views = [a0.view_mut(), a1.view_mut()];
+            read_hdf5_named_collection(&h5_named, "pair", comm, &mut views, &h5_opts).unwrap();
+        }
+        every_rank(&world, || {
+            a0.as_slice().iter().all(|&x| x >= 1.0) && a1.as_slice().iter().all(|&x| x >= 9.0)
+        });
+    }
+
+    cleanup_owned_temp_dir(&world, &directory);
+}
+
+#[cfg(feature = "parallel-hdf5")]
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn hdf5_parallel_attributes_and_leaf_metadata_direct() {
+    use crate::{INCOMPLETE_MARKER, read_hdf5, read_hdf5_catalog};
+    use std::sync::Arc;
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+    let pencil = Pencil::<2, 1>::new(Arc::clone(&topology), [4, 4], [1]).unwrap();
+    let directory = owned_temp_dir(&world, "pencil-io-11b1-h5-attrs-leaf");
+    let vals: Vec<f64> = (0..16).map(|i| (i as f64) + 10.0).collect();
+
+    // A. `read_schema_metadata` (`Attributes.readParallel`), `metadata_gate`, `collective_handle_phase`.
+    let make_anon = |name: &str, mutate: &dyn Fn(&hdf5_metno::Dataset) -> Result<(), String>| {
+        let p = directory.join(name);
+        root_status(&world, || {
+            let f = hdf5_metno::File::create(&p).map_err(|e| e.to_string())?;
+            let g = f.create_group("pencil_io_v4").map_err(|e| e.to_string())?;
+            let ds = raw_h5_write_v4_dataset(
+                &g,
+                "data",
+                &[4, 4],
+                &[],
+                &[size as u64],
+                &[0, 1],
+                &vals,
+                None,
+            )?;
+            mutate(&ds)?;
+            f.close().map_err(|e| e.to_string())
+        });
+        world.barrier();
+        p
+    };
+
+    let ok_p = make_anon("ok.h5", &|_| Ok(()));
+    let mut dst =
+        PencilArray::<f64, 2, 1>::from_elem(Arc::clone(&pencil), ExtraShape::scalar(), -1.0)
+            .unwrap();
+    read_hdf5(&ok_p, dst.view_mut()).unwrap();
+    every_rank(&world, || dst.as_slice().iter().all(|&x| x >= 10.0));
+
+    // Extra-shape success case exercises `same_extents` on extra shape as well.
+    let ok_extra = directory.join("ok_extra.h5");
+    let vals2: Vec<f64> = (0..32).map(|i| (i as f64) + 1.0).collect();
+    root_status(&world, || {
+        let f = hdf5_metno::File::create(&ok_extra).map_err(|e| e.to_string())?;
+        let g = f.create_group("pencil_io_v4").map_err(|e| e.to_string())?;
+        raw_h5_write_v4_dataset(
+            &g,
+            "data",
+            &[4, 4],
+            &[2],
+            &[size as u64],
+            &[0, 1],
+            &vals2,
+            None,
+        )?;
+        f.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    let mut dst2 = PencilArray::<f64, 2, 1>::from_elem(
+        Arc::clone(&pencil),
+        ExtraShape::new([2]).unwrap(),
+        -1.0,
+    )
+    .unwrap();
+    read_hdf5(&ok_extra, dst2.view_mut()).unwrap();
+    every_rank(&world, || dst2.as_slice().iter().all(|&x| x >= 1.0));
+
+    let inc_p = make_anon("inc.h5", &|ds| {
+        raw_h5_u64_attr(ds, "pencil_io_commit", &[INCOMPLETE_MARKER])
+    });
+    every_rank(&world, || {
+        matches!(
+            read_hdf5(&inc_p, dst.view_mut()),
+            Err(IoError::IncompleteFile)
+        )
+    });
+
+    let inv_commit = make_anon("inv_commit.h5", &|ds| {
+        raw_h5_u64_attr(ds, "pencil_io_commit", &[0xdead_beef])
+    });
+    every_rank(&world, || {
+        matches!(
+            read_hdf5(&inv_commit, dst.view_mut()),
+            Err(IoError::InvalidFile { .. })
+        )
+    });
+
+    let ret_p = make_anon("retired.h5", &|ds| {
+        raw_h5_u64_attr(ds, "pencil_io_type", &[1])
+    });
+    every_rank(&world, || {
+        matches!(
+            read_hdf5(&ret_p, dst.view_mut()),
+            Err(IoError::UnsupportedScalar { code: 1 })
+        )
+    });
+
+    for (tag, mutate) in [
+        (
+            "ver",
+            &(|ds: &hdf5_metno::Dataset| raw_h5_u64_attr(ds, "pencil_io_version", &[3]))
+                as &dyn Fn(&hdf5_metno::Dataset) -> Result<(), String>,
+        ),
+        ("rank", &|ds| raw_h5_u64_attr(ds, "pencil_io_n", &[3])),
+        ("type", &|ds| raw_h5_u64_attr(ds, "pencil_io_type", &[99])),
+        ("width", &|ds| raw_h5_u64_attr(ds, "pencil_io_width", &[4])),
+        ("erank", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_extra_rank", &[2])
+        }),
+        ("shape", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_global_shape", &[4, 8])
+        }),
+        ("grid_zero", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_writer_grid", &[0])
+        }),
+        ("perm_bad", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_writer_permutation", &[0, 0])
+        }),
+    ] {
+        let p = make_anon(&format!("bad_{tag}.h5"), mutate);
+        let res = read_hdf5(&p, dst.view_mut());
+        every_rank(&world, || res.is_err());
+    }
+
+    // Missing file exercises collective_handle_phase all-failed path.
+    let missing = directory.join("does_not_exist.h5");
+    every_rank(&world, || read_hdf5(&missing, dst.view_mut()).is_err());
+
+    // B. `read_leaf_metadata` (8d2 `NamedScan.validName` + `Hdf5TreeWalk.readLeafMetadata`).
+    let make_named =
+        |file_name: &str,
+         orig: &[u8],
+         mutate: &dyn Fn(&hdf5_metno::Dataset) -> Result<(), String>| {
+            let p = directory.join(file_name);
+            root_status(&world, || {
+                let f = hdf5_metno::File::create(&p).map_err(|e| e.to_string())?;
+                let g = f
+                    .create_group("pencil_io_named_v4")
+                    .map_err(|e| e.to_string())?;
+                let link = raw_hex_encode(orig);
+                let ds = raw_h5_write_v4_dataset(
+                    &g,
+                    &link,
+                    &[4, 4],
+                    &[],
+                    &[size as u64],
+                    &[0, 1],
+                    &vals,
+                    Some(orig),
+                )?;
+                mutate(&ds)?;
+                f.close().map_err(|e| e.to_string())
+            });
+            world.barrier();
+            p
+        };
+
+    let valid_named = make_named("cat_ok.h5", "alpha_β".as_bytes(), &|_| Ok(()));
+    let entries = read_hdf5_catalog(&valid_named, comm).unwrap();
+    every_rank(&world, || {
+        entries.len() == 1 && entries[0].name.as_deref() == Some("alpha_β")
+    });
+
+    // 8d2: invalid UTF-8 bytes and invalid structure (NUL byte) rejected INSIDE read_leaf_metadata.
+    let bad_utf8 = make_named("cat_bad_utf8.h5", b"bad\xffname", &|_| Ok(()));
+    every_rank(&world, || read_hdf5_catalog(&bad_utf8, comm).is_err());
+
+    let bad_nul = make_named("cat_bad_nul.h5", b"bad\0name", &|_| Ok(()));
+    every_rank(&world, || read_hdf5_catalog(&bad_nul, comm).is_err());
+
+    for (tag, mutate) in [
+        (
+            "ver",
+            &(|ds: &hdf5_metno::Dataset| raw_h5_u64_attr(ds, "pencil_io_version", &[3]))
+                as &dyn Fn(&hdf5_metno::Dataset) -> Result<(), String>,
+        ),
+        ("commit", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_commit", &[INCOMPLETE_MARKER])
+        }),
+        ("retired", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_type", &[1])?;
+            raw_h5_u64_attr(ds, "pencil_io_width", &[1])
+        }),
+        ("unknown_type", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_type", &[99])
+        }),
+        ("rank0", &|ds| raw_h5_u64_attr(ds, "pencil_io_n", &[0])),
+        ("erank_big", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_extra_rank", &[1025])
+        }),
+        ("zero_dim", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_global_shape", &[4, 0])
+        }),
+        ("overflow_bytes", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_global_shape", &[u64::MAX / 2, 1])
+        }),
+        ("grid_bad", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_writer_grid", &[0])
+        }),
+        ("perm_bad", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_writer_permutation", &[1, 1])
+        }),
+        ("native_mismatch", &|ds| {
+            raw_h5_u64_attr(ds, "pencil_io_global_shape", &[2, 8])
+        }),
+    ] {
+        let p = make_named(&format!("cat_{tag}.h5"), b"leaf", mutate);
+        let res = read_hdf5_catalog(&p, comm);
+        if tag == "retired" {
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(crate::CatalogError::Io(IoError::UnsupportedScalar {
+                        code: 1
+                    }))
+                )
+            });
+        } else if tag == "overflow_bytes" {
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(crate::CatalogError::Io(IoError::CollectivePrecondition {
+                        phase: "HDF5 catalog shape or provenance"
+                    }))
+                )
+            });
+        } else {
+            every_rank(&world, || res.is_err());
+        }
+    }
+
+    cleanup_owned_temp_dir(&world, &directory);
+}
+
+#[cfg(feature = "parallel-hdf5")]
+#[test]
+#[ignore = "requires a fresh MPI process; run this case under mpiexec"]
+fn hdf5_tree_walk_protocol_and_limits() {
+    use crate::{Hdf5FileSession, MpiIoOptions};
+
+    let universe = mpi::initialize().expect("MPI must initialize once");
+    let world = universe.world();
+    let size = world.size() as usize;
+    let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
+    let comm = topology.communicator();
+    let directory = owned_temp_dir(&world, "pencil-io-11b1-h5-tree-walk");
+    let vals: Vec<f64> = (0..16).map(|i| i as f64).collect();
+    let opts = MpiIoOptions::default();
+
+    // 1. Valid nested hierarchy: root -> leaf_b, empty_sub/, sub/leaf_a.
+    let ok_path = directory.join("tree_ok.h5");
+    root_status(&world, || {
+        let f = hdf5_metno::File::create(&ok_path).map_err(|e| e.to_string())?;
+        let root = f
+            .create_group("pencil_io_tree_v4")
+            .map_err(|e| e.to_string())?;
+        raw_h5_write_v4_dataset(
+            &root,
+            "leaf_b",
+            &[4, 4],
+            &[],
+            &[size as u64],
+            &[0, 1],
+            &vals,
+            None,
+        )?;
+        root.create_group("empty_sub").map_err(|e| e.to_string())?;
+        let sub = root.create_group("sub").map_err(|e| e.to_string())?;
+        raw_h5_write_v4_dataset(
+            &sub,
+            "leaf_a",
+            &[4, 4],
+            &[],
+            &[size as u64],
+            &[0, 1],
+            &vals,
+            None,
+        )?;
+        f.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    {
+        let mut session = Hdf5FileSession::open_read(&ok_path, comm, &opts).unwrap();
+        let cat = session.catalog().unwrap();
+        let mut names: Vec<String> = cat.into_iter().filter_map(|d| d.name).collect();
+        names.sort();
+        every_rank(&world, || names == ["leaf_b", "sub/leaf_a"]);
+        session.close().unwrap();
+    }
+
+    // 2. Hard-link alias to an already-visited dataset rejected by `tree_admit_object`.
+    let alias_path = directory.join("tree_alias.h5");
+    root_status(&world, || {
+        let f = hdf5_metno::File::create(&alias_path).map_err(|e| e.to_string())?;
+        let root = f
+            .create_group("pencil_io_tree_v4")
+            .map_err(|e| e.to_string())?;
+        raw_h5_write_v4_dataset(
+            &root,
+            "leaf_b",
+            &[4, 4],
+            &[],
+            &[size as u64],
+            &[0, 1],
+            &vals,
+            None,
+        )?;
+        root.link_hard("/pencil_io_tree_v4/leaf_b", "alias")
+            .map_err(|e| e.to_string())?;
+        f.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    {
+        let mut session = Hdf5FileSession::open_read(&alias_path, comm, &opts).unwrap();
+        let res = session.catalog();
+        every_rank(&world, || res.is_err());
+        session.close().unwrap();
+    }
+
+    // 3. Depth > 32 nested groups rejected by `valid_hdf5_path_bytes` and unwound cleanly.
+    let deep_path = directory.join("tree_deep.h5");
+    root_status(&world, || {
+        let f = hdf5_metno::File::create(&deep_path).map_err(|e| e.to_string())?;
+        let mut g = f
+            .create_group("pencil_io_tree_v4")
+            .map_err(|e| e.to_string())?;
+        for i in 0..33 {
+            g = g
+                .create_group(&format!("g{i}"))
+                .map_err(|e| e.to_string())?;
+        }
+        f.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    {
+        let mut session = Hdf5FileSession::open_read(&deep_path, comm, &opts).unwrap();
+        let res = session.catalog();
+        every_rank(&world, || res.is_err());
+        session.close().unwrap();
+    }
+
+    // 4. Unwind on bad leaf inside subgroup closes open ancestor group cleanly.
+    let unwind_path = directory.join("tree_unwind.h5");
+    root_status(&world, || {
+        let f = hdf5_metno::File::create(&unwind_path).map_err(|e| e.to_string())?;
+        let root = f
+            .create_group("pencil_io_tree_v4")
+            .map_err(|e| e.to_string())?;
+        let sub = root.create_group("sub").map_err(|e| e.to_string())?;
+        let ds = raw_h5_write_v4_dataset(
+            &sub,
+            "bad_leaf",
+            &[4, 4],
+            &[],
+            &[size as u64],
+            &[0, 1],
+            &vals,
+            None,
+        )?;
+        raw_h5_u64_attr(&ds, "pencil_io_version", &[3])?;
+        f.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    {
+        let mut session = Hdf5FileSession::open_read(&unwind_path, comm, &opts).unwrap();
+        let res = session.catalog();
+        every_rank(&world, || res.is_err());
+        session.close().unwrap();
+    }
+
+    // 5. Missing root `/pencil_io_tree_v4` rejected by `inspect_tree` (`self.root()`).
+    let no_root = directory.join("tree_no_root.h5");
+    root_status(&world, || {
+        let f = hdf5_metno::File::create(&no_root).map_err(|e| e.to_string())?;
+        f.close().map_err(|e| e.to_string())
+    });
+    world.barrier();
+    {
+        let res = Hdf5FileSession::open_read(&no_root, comm, &opts);
+        every_rank(&world, || res.is_err());
+    }
+
+    cleanup_owned_temp_dir(&world, &directory);
+}

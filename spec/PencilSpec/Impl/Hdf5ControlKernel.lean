@@ -494,4 +494,56 @@ def session_descriptor_within_bound (len : Std.Usize) : Result Bool := do
   let i ← MAX_SESSION_DESCRIPTOR_BYTES
   ok (len <= i)
 
+/-- [hdf5_control_kernel::MAX_TREE_OBJECTS]
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 176:0-176:43
+    Visibility: public -/
+@[global_simps, irreducible] def MAX_TREE_OBJECTS : Std.Usize := 65536#usize
+
+/-- [hdf5_control_kernel::MAX_TREE_BYTES]
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 180:0-180:51
+    Visibility: public -/
+@[global_simps, irreducible]
+def MAX_TREE_BYTES : Result Std.Usize := do
+  let i ← 16#usize * 1024#usize
+  i * 1024#usize
+
+/-- [hdf5_control_kernel::tree_child_count_within_bound]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 184:0-186:1
+    Visibility: public -/
+def tree_child_count_within_bound
+  (count : Std.U64) (seen_len : Std.Usize) (max_objects : Std.Usize) :
+  Result Bool
+  := do
+  if seen_len <= max_objects
+  then
+    let i ← max_objects - seen_len
+    let i1 ← lift (UScalar.cast .U64 i)
+    ok (count <= i1)
+  else ok false
+
+/-- [hdf5_control_kernel::tree_admit_object]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 190:0-192:1
+    Visibility: public -/
+def tree_admit_object
+  (seen_len : Std.Usize) (fresh : Bool) (max_objects : Std.Usize) :
+  Result Bool
+  := do
+  if seen_len < max_objects
+  then ok fresh
+  else ok false
+
+/-- [hdf5_control_kernel::tree_add_bytes]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 196:0-201:1
+    Visibility: public -/
+def tree_add_bytes
+  (used : Std.Usize) (add : Std.Usize) (max_bytes : Std.Usize) :
+  Result (Option Std.Usize)
+  := do
+  let o ← lift (Usize.checked_add used add)
+  match o with
+  | none => ok none
+  | some next => if next <= max_bytes
+                 then ok o
+                 else ok none
+
 end PencilSpec.Impl.Hdf5ControlKernel

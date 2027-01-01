@@ -4936,4 +4936,13 @@ def find_record_by_name
   := do
   find_record_by_name_loop RecordNamesInst names records 0#usize
 
+/-- [mpi_protocol_kernel::collective_state_flags]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2952:0-2954:1
+    Visibility: public -/
+def collective_state_flags
+  (minimum : Std.I32) (maximum : Std.I32) : Result (Bool × Bool) := do
+  if maximum = 1#i32
+  then ok (minimum = 1#i32, minimum = 0#i32)
+  else ok (minimum = 1#i32, false)
+
 end PencilSpec.Impl.MpiProtocolKernel

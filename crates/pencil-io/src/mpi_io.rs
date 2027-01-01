@@ -236,12 +236,12 @@ pub(crate) fn collective_state<C: CommunicatorCollectives>(
     comm: &C,
     local_ok: bool,
 ) -> (bool, bool) {
-    let local = i32::from(local_ok);
+    let local = crate::mpi_protocol_kernel::phase_word(local_ok);
     let mut minimum = 0;
     let mut maximum = 0;
     comm.all_reduce_into(&local, &mut minimum, SystemOperation::min());
     comm.all_reduce_into(&local, &mut maximum, SystemOperation::max());
-    (minimum == 1, maximum == 1 && minimum == 0)
+    crate::mpi_protocol_kernel::collective_state_flags(minimum, maximum)
 }
 
 pub(crate) fn abort_unrecoverable(comm: ffi::MPI_Comm, _operation: &'static str) -> ! {

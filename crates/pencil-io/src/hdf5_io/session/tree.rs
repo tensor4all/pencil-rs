@@ -1,6 +1,10 @@
 use super::*;
 use crate::catalog::DatasetInfo;
+use crate::hdf5_control_kernel;
 use std::collections::BTreeSet;
+
+const _: () = assert!(MAX_OBJECTS == hdf5_control_kernel::MAX_TREE_OBJECTS);
+const _: () = assert!(MAX_TREE_BYTES == hdf5_control_kernel::MAX_TREE_BYTES);
 
 impl Hdf5FileSession<'_> {
     /// Inspect all dataset metadata on the retained file, without payload reads.
@@ -36,7 +40,9 @@ impl Hdf5FileSession<'_> {
             group,
             "session catalog link count",
             agree_session_descriptor,
-            |count| count <= (MAX_OBJECTS - seen.len()) as u64,
+            |count| {
+                hdf5_control_kernel::tree_child_count_within_bound(count, seen.len(), MAX_OBJECTS)
+            },
             "session catalog object bound",
         )?;
         for index in 0..count {
@@ -58,12 +64,14 @@ impl Hdf5FileSession<'_> {
                 format!("{prefix}/{component}")
             };
             agree_phase(self.comm, valid_path(&path), "session catalog path bound")?;
-            *bytes += path.len();
+            let next_bytes =
+                hdf5_control_kernel::tree_add_bytes(*bytes, path.len(), MAX_TREE_BYTES);
             agree_phase(
                 self.comm,
-                *bytes <= MAX_TREE_BYTES,
+                next_bytes.is_some(),
                 "session catalog aggregate bound",
             )?;
+            *bytes = next_bytes.expect("agreed aggregate bound");
             let name = CString::new(component).expect("validated component");
             let is_group = agreed_link_kind(
                 self.comm,
@@ -78,9 +86,11 @@ impl Hdf5FileSession<'_> {
                 check_kind(self.comm, group, &name, native::LinkObjectType::Dataset)?;
             }
             let object_id = identity(self.comm, group, &name)?;
+            let prior_len = seen.len();
+            let fresh = seen.insert(object_id);
             agree_phase(
                 self.comm,
-                seen.len() < MAX_OBJECTS && seen.insert(object_id),
+                hdf5_control_kernel::tree_admit_object(prior_len, fresh, MAX_OBJECTS),
                 "session catalog alias or cycle",
             )?;
             if is_group {
@@ -112,13 +122,16 @@ impl Hdf5FileSession<'_> {
                 );
                 crate::hdf5_io::close_hdf5_resources(self.comm, &mut resources);
                 let info = result?;
-                *bytes +=
+                let leaf_bytes =
                     (info.global_shape.len() + info.extra_shape.len()) * 8 + info.provenance.len();
+                let next_bytes =
+                    hdf5_control_kernel::tree_add_bytes(*bytes, leaf_bytes, MAX_TREE_BYTES);
                 agree_phase(
                     self.comm,
-                    *bytes <= MAX_TREE_BYTES,
+                    next_bytes.is_some(),
                     "session catalog metadata bound",
                 )?;
+                *bytes = next_bytes.expect("agreed metadata bound");
                 let allocation = out.try_reserve(1);
                 agree_phase(self.comm, allocation.is_ok(), "session catalog allocation")?;
                 out.push(info);
