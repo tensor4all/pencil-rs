@@ -754,7 +754,8 @@ pinned Charon `f981ec14` and Aeneas `b89ab1eb` (`--target` selects one
 ```
 
 [`.github/workflows/formal-spec.yml`](../.github/workflows/formal-spec.yml) runs
-`lean-proofs` on `spec/**`, registered `rust_rel` paths, workflow edits, and
+`lean-proofs` (build, axiom/soundness audits, and coverage ledger audit) followed
+by `lean-layer-mutations` (`test_layer_audit.sh`) on `spec/**`, registered `rust_rel` paths, workflow edits, and
 manual dispatch. `lean-proofs-macos` checks the scripts with macOS system bash
 3.2 and BSD tools (`shasum -a 256` fallback). It runs daily on `dev`, not on
 pushes or pull requests, because tensor4all shares five concurrent macOS jobs.
