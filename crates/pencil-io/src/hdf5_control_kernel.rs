@@ -155,3 +155,15 @@ pub fn valid_hdf5_path_bytes(path: &[u8]) -> bool {
         && !contains_nul_u8(path)
         && valid_hdf5_components(path)
 }
+
+// ---------------------------------------------------------------------------
+// Collective HDF5 session descriptor bound (#445, PR 11e).
+// ---------------------------------------------------------------------------
+
+/// Maximum byte length of a collective HDF5 session descriptor (64 KiB).
+pub const MAX_SESSION_DESCRIPTOR_BYTES: usize = 64 * 1024;
+
+/// Whether one rank's session descriptor byte length fits `MAX_SESSION_DESCRIPTOR_BYTES`.
+pub fn session_descriptor_within_bound(len: usize) -> bool {
+    len <= MAX_SESSION_DESCRIPTOR_BYTES
+}

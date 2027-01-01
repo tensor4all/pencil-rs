@@ -3878,8 +3878,70 @@ def valid_catalog_path (path : Slice Std.U8) : Result Bool := do
       ok (¬ b1)
     else ok false
 
+/-- [mpi_protocol_kernel::PreparationLocal]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2198:0-2202:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PreparationLocal where
+| Ok : PreparationLocal
+| OtherError : PreparationLocal
+| PriorityLimit : PreparationLocal
+
+/-- [mpi_protocol_kernel::PreparationOutcome]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2205:0-2209:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PreparationOutcome where
+| Ok : PreparationOutcome
+| PriorityLimit : PreparationOutcome
+| Precondition : PreparationOutcome
+
+/-- [mpi_protocol_kernel::preparation_state_word]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2213:0-2219:1
+    Visibility: public -/
+def preparation_state_word
+  («local» : PreparationLocal) : Result Std.I32 := do
+  match «local» with
+  | PreparationLocal.Ok => ok 0#i32
+  | PreparationLocal.OtherError => ok 1#i32
+  | PreparationLocal.PriorityLimit => ok 2#i32
+
+/-- [mpi_protocol_kernel::preparation_outcome]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2222:0-2228:1
+    Visibility: public -/
+def preparation_outcome (reduced : Std.I32) : Result PreparationOutcome := do
+  match reduced with
+  | 0#iscalar => ok PreparationOutcome.Ok
+  | 2#iscalar => ok PreparationOutcome.PriorityLimit
+  | _ => ok PreparationOutcome.Precondition
+
+/-- [mpi_protocol_kernel::collection_fixed_header]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2231:0-2233:1
+    Visibility: public -/
+def collection_fixed_header
+  (operation : Std.U64) (count : Std.Usize) :
+  Result (Array Std.U64 5#usize)
+  := do
+  let i ← lift (UScalar.cast .U64 count)
+  ok (Array.make 5#usize [ IO_NAMESPACE, operation, FORMAT_VERSION, i, 1#u64 ])
+
+/-- [mpi_protocol_kernel::collection_is_empty]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2236:0-2238:1
+    Visibility: public -/
+def collection_is_empty (count : Std.Usize) : Result Bool := do
+  ok (count = 0#usize)
+
+/-- [mpi_protocol_kernel::incompatible_index]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2242:0-2248:1
+    Visibility: public -/
+def incompatible_index (reduced : Std.U64) : Result (Option Std.Usize) := do
+  if reduced = core.num.U64.MAX
+  then ok none
+  else let i ← lift (UScalar.cast .Usize reduced)
+       ok (some i)
+
 /-- Trait declaration: [mpi_protocol_kernel::CatalogRecords]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2196:0-2203:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2253:0-2260:1
     Visibility: public -/
 structure CatalogRecords (Self : Type _) where
   «name» : Self → Std.Usize → Result (Slice Std.U8)
@@ -3890,7 +3952,7 @@ structure CatalogRecords (Self : Type _) where
   payload_offset : Self → Std.Usize → Result Std.Usize
 
 /-- [mpi_protocol_kernel::named_catalog_len]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2213:4-2226:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2270:4-2283:1
     Visibility: public -/
 @[rust_loop_body]
 def named_catalog_len_loop.body
@@ -3917,7 +3979,7 @@ def named_catalog_len_loop.body
        ok (done r)
 
 /-- [mpi_protocol_kernel::named_catalog_len]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2213:4-2226:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2270:4-2283:1
     Visibility: public -/
 @[rust_loop]
 def named_catalog_len_loop
@@ -3931,7 +3993,7 @@ def named_catalog_len_loop
     (total, index)
 
 /-- [mpi_protocol_kernel::named_catalog_len]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2207:0-2226:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2264:0-2283:1
     Visibility: public -/
 @[reducible]
 def named_catalog_len
@@ -3942,13 +4004,13 @@ def named_catalog_len
   named_catalog_len_loop CatalogRecordsInst records count 0#u64 0#usize
 
 /-- Trait declaration: [mpi_protocol_kernel::CatalogByteSink]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2229:0-2231:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2286:0-2288:1
     Visibility: public -/
 structure CatalogByteSink (Self : Type _) where
   push_bytes : Self → Slice Std.U8 → Result Self
 
 /-- [mpi_protocol_kernel::catalog_put_u64]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2235:0-2238:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2292:0-2295:1
     Visibility: public -/
 def catalog_put_u64
   {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
@@ -3960,7 +4022,7 @@ def catalog_put_u64
   CatalogByteSinkInst.push_bytes out s
 
 /-- [mpi_protocol_kernel::catalog_put_usizes]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2244:4-2247:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2301:4-2304:5
     Visibility: public -/
 @[rust_loop_body]
 def catalog_put_usizes_loop.body
@@ -3979,7 +4041,7 @@ def catalog_put_usizes_loop.body
   else ok (done out)
 
 /-- [mpi_protocol_kernel::catalog_put_usizes]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2244:4-2247:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2301:4-2304:5
     Visibility: public -/
 @[rust_loop]
 def catalog_put_usizes_loop
@@ -3993,7 +4055,7 @@ def catalog_put_usizes_loop
     (out, i)
 
 /-- [mpi_protocol_kernel::catalog_put_usizes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2242:0-2248:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2299:0-2305:1
     Visibility: public -/
 @[reducible]
 def catalog_put_usizes
@@ -4004,7 +4066,7 @@ def catalog_put_usizes
   catalog_put_usizes_loop CatalogByteSinkInst out values 0#usize
 
 /-- [mpi_protocol_kernel::catalog_put_header]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2253:0-2268:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2310:0-2325:1
     Visibility: public -/
 def catalog_put_header
   {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
@@ -4026,7 +4088,7 @@ def catalog_put_header
   catalog_put_u64 CatalogByteSinkInst out5 i4
 
 /-- [mpi_protocol_kernel::catalog_put_entry]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2273:0-2294:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2330:0-2351:1
     Visibility: public -/
 def catalog_put_entry
   {W : Type _} (CatalogByteSinkInst : CatalogByteSink W) (out : W)
@@ -4045,7 +4107,7 @@ def catalog_put_entry
   catalog_put_usizes CatalogByteSinkInst out3 extra
 
 /-- [mpi_protocol_kernel::write_named_catalog]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2303:4-2314:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2360:4-2371:5
     Visibility: public -/
 @[rust_loop_body]
 def write_named_catalog_loop.body
@@ -4068,7 +4130,7 @@ def write_named_catalog_loop.body
   else ok (done out)
 
 /-- [mpi_protocol_kernel::write_named_catalog]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2303:4-2314:5
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2360:4-2371:5
     Visibility: public -/
 @[rust_loop]
 def write_named_catalog_loop
@@ -4083,7 +4145,7 @@ def write_named_catalog_loop
     (out, index)
 
 /-- [mpi_protocol_kernel::write_named_catalog]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2297:0-2315:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2354:0-2372:1
     Visibility: public -/
 @[reducible]
 def write_named_catalog
@@ -4096,7 +4158,7 @@ def write_named_catalog
     count 0#usize
 
 /-- [mpi_protocol_kernel::CatalogEntryHeader]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2318:0-2328:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2375:0-2385:1
     Visibility: public -/
 structure CatalogEntryHeader where
   name_start : Std.Usize
@@ -4110,7 +4172,7 @@ structure CatalogEntryHeader where
   next_at : Std.Usize
 
 /-- [mpi_protocol_kernel::catalog_get_u64]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2332:0-2348:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2389:0-2405:1
     Visibility: public -/
 def catalog_get_u64
   (bytes : Slice Std.U8) («at» : Std.Usize) :
@@ -4147,7 +4209,7 @@ def catalog_get_u64
       ok (some (word, i17))
 
 /-- [mpi_protocol_kernel::catalog_read_usizes]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2372:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2429:1
     Visibility: public -/
 @[rust_loop_body]
 def catalog_read_usizes_loop.body
@@ -4175,7 +4237,7 @@ def catalog_read_usizes_loop.body
   else ok (done (some pos, dst))
 
 /-- [mpi_protocol_kernel::catalog_read_usizes]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2372:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2429:1
     Visibility: public -/
 @[rust_loop]
 def catalog_read_usizes_loop
@@ -4188,7 +4250,7 @@ def catalog_read_usizes_loop
     (dst, pos, i)
 
 /-- [mpi_protocol_kernel::catalog_read_usizes]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2355:0-2372:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2412:0-2429:1
     Visibility: public -/
 @[reducible]
 def catalog_read_usizes
@@ -4198,7 +4260,7 @@ def catalog_read_usizes
   catalog_read_usizes_loop bytes dst «at» 0#usize
 
 /-- [mpi_protocol_kernel::catalog_read_entry]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2378:0-2428:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2435:0-2485:1
     Visibility: public -/
 def catalog_read_entry
   (bytes : Slice Std.U8) («at» : Std.Usize) :
@@ -4272,7 +4334,7 @@ def catalog_read_entry
                       })
 
 /-- [mpi_protocol_kernel::catalog_next_offset]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2433:0-2471:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2490:0-2528:1
     Visibility: public -/
 def catalog_next_offset
   (size : Std.Usize) (start : Std.Usize) (name_len : Std.Usize)
@@ -4318,7 +4380,7 @@ def catalog_next_offset
                 else ok none
 
 /-- Trait declaration: [mpi_protocol_kernel::CatalogDecodeSink]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2475:0-2495:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2532:0-2552:1
     Visibility: public -/
 structure CatalogDecodeSink (Self : Type _) where
   accept_record : Self → Slice Std.U8 → Std.U64 → Std.Usize → Std.Usize
@@ -4327,7 +4389,7 @@ structure CatalogDecodeSink (Self : Type _) where
     Std.Usize → Slice Std.Usize → Std.Usize → Result (Bool × Self)
 
 /-- [mpi_protocol_kernel::decode_named_catalog_from]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2572:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2629:1
     Visibility: public -/
 @[rust_loop_body]
 def decode_named_catalog_from_loop.body
@@ -4430,7 +4492,7 @@ def decode_named_catalog_from_loop.body
     else ok (done (false, sink))
 
 /-- [mpi_protocol_kernel::decode_named_catalog_from]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2572:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2629:1
     Visibility: public -/
 @[rust_loop]
 def decode_named_catalog_from_loop
@@ -4447,7 +4509,7 @@ def decode_named_catalog_from_loop
     (sink, «at», start, remaining, dims)
 
 /-- [mpi_protocol_kernel::decode_named_catalog_from]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2500:0-2572:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2557:0-2629:1
     Visibility: public -/
 def decode_named_catalog_from
   {S : Type _} (CatalogDecodeSinkInst : CatalogDecodeSink S)
@@ -4460,7 +4522,7 @@ def decode_named_catalog_from
     «at» start count dims
 
 /-- [mpi_protocol_kernel::decode_named_catalog]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2575:0-2591:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2632:0-2648:1
     Visibility: public -/
 def decode_named_catalog
   {S : Type _} (CatalogDecodeSinkInst : CatalogDecodeSink S)
@@ -4473,7 +4535,7 @@ def decode_named_catalog
     size sink
 
 /-- [mpi_protocol_kernel::ScanInspectOutcome]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2594:0-2606:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2651:0-2663:1
     Visibility: public -/
 @[discriminant isize]
 inductive ScanInspectOutcome where
@@ -4490,7 +4552,7 @@ inductive ScanInspectOutcome where
   ScanInspectOutcome
 
 /-- Trait declaration: [mpi_protocol_kernel::NamedScanHost]
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2611:0-2642:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2668:0-2699:1
     Visibility: public -/
 structure NamedScanHost (Self : Type _) where
   read_container_header : Self → Array Std.U8 32#usize → Result (Bool ×
@@ -4511,7 +4573,7 @@ structure NamedScanHost (Self : Type _) where
     Std.Usize → Std.Usize → Result (Bool × Self)
 
 /-- [mpi_protocol_kernel::parse_named_record_ranks]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2646:0-2676:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2703:0-2733:1 -/
 def parse_named_record_ranks
   (body : Slice Std.U8) (nl : Std.Usize) (ml : Std.Usize) :
   Result (Option (Std.Usize × Std.Usize × Std.Usize))
@@ -4553,7 +4615,7 @@ def parse_named_record_ranks
       else ok none
 
 /-- [mpi_protocol_kernel::read_named_record_dims]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2701:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2758:5 -/
 @[rust_loop_body]
 def read_named_record_dims_loop.body
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (nl : Std.Usize)
@@ -4591,7 +4653,7 @@ def read_named_record_dims_loop.body
   else ok (done (ok1, host))
 
 /-- [mpi_protocol_kernel::read_named_record_dims]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2701:5 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2758:5 -/
 @[rust_loop]
 def read_named_record_dims_loop
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4605,7 +4667,7 @@ def read_named_record_dims_loop
     (host, dim_idx, dim_off, ok1)
 
 /-- [mpi_protocol_kernel::read_named_record_dims]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2679:0-2703:1 -/
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2736:0-2760:1 -/
 @[reducible]
 def read_named_record_dims
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4616,7 +4678,7 @@ def read_named_record_dims
     true
 
 /-- [mpi_protocol_kernel::named_scan_inspect]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2708:0-2790:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2765:0-2847:1
     Visibility: public -/
 def named_scan_inspect
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4727,7 +4789,7 @@ def named_scan_inspect
       else ok (ScanInspectOutcome.Fail STATUS_METADATA_READ, host1)
 
 /-- [mpi_protocol_kernel::named_scan_step]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2795:0-2819:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2852:0-2876:1
     Visibility: public -/
 def named_scan_step
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4749,7 +4811,7 @@ def named_scan_step
     else ok (core.result.Result.Err STATUS_INDEX_ALLOCATION, host2)
 
 /-- [mpi_protocol_kernel::named_scan_loop]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2846:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2903:1
     Visibility: public -/
 @[rust_loop_body]
 def named_scan_loop_loop.body
@@ -4778,7 +4840,7 @@ def named_scan_loop_loop.body
   else ok (done (core.result.Result.Ok p, host))
 
 /-- [mpi_protocol_kernel::named_scan_loop]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2846:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 1:0-2903:1
     Visibility: public -/
 @[rust_loop]
 def named_scan_loop_loop
@@ -4793,7 +4855,7 @@ def named_scan_loop_loop
     (host, p, remaining)
 
 /-- [mpi_protocol_kernel::named_scan_loop]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2823:0-2846:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2880:0-2903:1
     Visibility: public -/
 @[reducible]
 def named_scan_loop
@@ -4806,7 +4868,7 @@ def named_scan_loop
     max_records
 
 /-- [mpi_protocol_kernel::named_scan_root]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2850:0-2873:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2907:0-2930:1
     Visibility: public -/
 def named_scan_root
   {H : Type _} (NamedScanHostInst : NamedScanHost H) (host : H)
@@ -4832,7 +4894,7 @@ def named_scan_root
     else ok (core.result.Result.Err STATUS_METADATA_READ, host1)
 
 /-- [mpi_protocol_kernel::find_record_by_name]: loop body 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2878:4-2885:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2935:4-2942:1
     Visibility: public -/
 @[rust_loop_body]
 def find_record_by_name_loop.body
@@ -4850,7 +4912,7 @@ def find_record_by_name_loop.body
   else ok (done none)
 
 /-- [mpi_protocol_kernel::find_record_by_name]: loop 0:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2878:4-2885:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2935:4-2942:1
     Visibility: public -/
 @[rust_loop]
 def find_record_by_name_loop
@@ -4864,7 +4926,7 @@ def find_record_by_name_loop
     index
 
 /-- [mpi_protocol_kernel::find_record_by_name]:
-    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2876:0-2885:1
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2933:0-2942:1
     Visibility: public -/
 @[reducible]
 def find_record_by_name

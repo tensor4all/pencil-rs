@@ -11,8 +11,8 @@ use pencil_array::{Pencil, PencilArrayView, PencilArrayViewMut, SpatialAxis};
 
 use crate::format::{IoElement, ReadTarget, element_count, pack_view, try_vec_zeroed};
 use crate::mpi_protocol_kernel::{
-    self, AllgatherLimitError, MpiProtocolKernelError, PrimaryDescriptorError, V1HeaderCheckError,
-    V1PrefixFields, write_u64_le,
+    self, AllgatherLimitError, MpiProtocolKernelError, PreparationLocal, PreparationOutcome,
+    PrimaryDescriptorError, V1HeaderCheckError, V1PrefixFields, write_u64_le,
 };
 use crate::options::{InfoGuard, MpiIoMode, MpiIoOptions, agree_options};
 use crate::schema_kernel::{CommitStateKernel, WriterGridError, same_extents};
@@ -28,6 +28,10 @@ pub(crate) type AgreementWireCall = (&'static str, &'static str, usize, ffi::MPI
 thread_local! {
     static AGREEMENT_WIRE_TRACE: std::cell::RefCell<Vec<AgreementWireCall>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static WRITE_STAGING_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    pub(crate) static READ_STAGING_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -306,7 +310,7 @@ where
 }
 
 /// Agrees optional controls, decomposition, and constructs the MPI_Info guard.
-fn prepare_mpi_options<const N: usize, const M: usize>(
+pub(crate) fn prepare_mpi_options<const N: usize, const M: usize>(
     comm: &mpi::topology::CartesianCommunicator,
     pencil: &Pencil<N, M>,
     options: Option<&MpiIoOptions>,
@@ -370,7 +374,15 @@ where
 
     let (mode, info) = prepare_mpi_options(comm, view.pencil(), options, agreed)?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let packed = agree_local(comm, pack_view(&view), "write preparation")?;
+    #[cfg(test)]
+    let packed_local = if WRITE_STAGING_FAILURE.with(|flag| flag.replace(false)) {
+        Err(IoError::AllocationFailed { requested: 0 })
+    } else {
+        pack_view(&view)
+    };
+    #[cfg(not(test))]
+    let packed_local = pack_view(&view);
+    let packed = agree_local(comm, packed_local, "write preparation")?;
     let header_offset =
         to_offset(payload_offset).expect("validated payload offset fits MPI_Offset");
     let expected_size = payload_offset
@@ -562,7 +574,15 @@ where
 
     let (mode, info) = prepare_mpi_options(comm, target.pencil(), options, agreed)?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    reserve_agreed(comm, &mut staging, staging_len, "read preparation")?;
+    #[cfg(test)]
+    let read_staging_len = if READ_STAGING_FAILURE.with(|flag| flag.replace(false)) {
+        usize::MAX
+    } else {
+        staging_len
+    };
+    #[cfg(not(test))]
+    let read_staging_len = staging_len;
+    reserve_agreed(comm, &mut staging, read_staging_len, "read preparation")?;
 
     let plan_result = NativeFileScope::open_mpi(
         comm,
@@ -870,6 +890,12 @@ impl<'c> NativeFileScope<'c> {
         info: ffi::MPI_Info,
         handler_phase: &'static str,
     ) -> Result<Self, IoError> {
+        #[cfg(test)]
+        AGREEMENT_WIRE_TRACE.with(|trace| {
+            trace
+                .borrow_mut()
+                .push(("NATIVE_OPEN", "", 0, comm.as_raw()));
+        });
         let (file, duplicate) = open_guarded(
             comm,
             duplicate_comm(comm)?,
@@ -1242,19 +1268,27 @@ pub(crate) fn agree_mpi_preparation_with<C: CommunicatorCollectives>(
     priority_what: &'static str,
     phase: &'static str,
 ) -> Result<(), IoError> {
-    let state = match local_error {
-        None => 0,
-        Some(IoError::SizeLimit { what }) if *what == priority_what => 2,
-        Some(_) => 1,
+    let local = match local_error {
+        None => PreparationLocal::Ok,
+        Some(IoError::SizeLimit { what }) if *what == priority_what => {
+            PreparationLocal::PriorityLimit
+        }
+        Some(_) => PreparationLocal::OtherError,
     };
+    let state = mpi_protocol_kernel::preparation_state_word(local);
     let mut global = 0;
-    comm.all_reduce_into(&state, &mut global, SystemOperation::max());
-    match global {
-        0 => Ok(()),
-        2 => Err(IoError::SizeLimit {
+    agreement_all_reduce(
+        comm,
+        std::slice::from_ref(&state),
+        std::slice::from_mut(&mut global),
+        SystemOperation::max(),
+    );
+    match mpi_protocol_kernel::preparation_outcome(global) {
+        PreparationOutcome::Ok => Ok(()),
+        PreparationOutcome::PriorityLimit => Err(IoError::SizeLimit {
             what: priority_what,
         }),
-        _ => Err(IoError::CollectivePrecondition { phase }),
+        PreparationOutcome::Precondition => Err(IoError::CollectivePrecondition { phase }),
     }
 }
 

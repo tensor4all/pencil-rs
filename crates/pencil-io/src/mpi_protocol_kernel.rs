@@ -2190,6 +2190,63 @@ pub fn valid_catalog_path(path: &[u8]) -> bool {
     !path.is_empty() && path.len() <= MAX_CATALOG_PATH_BYTES && !path.contains(&0)
 }
 
+// ---------------------------------------------------------------------------
+// Collective I/O agreement entry and collection preparation protocols (#445, PR 11e).
+// ---------------------------------------------------------------------------
+
+/// Classification of one rank's local preparation outcome before `agree_mpi_preparation_with`.
+pub enum PreparationLocal {
+    Ok,
+    OtherError,
+    PriorityLimit,
+}
+
+/// Outcome of `agree_mpi_preparation_with`'s `MPI_MAX` reduction.
+pub enum PreparationOutcome {
+    Ok,
+    PriorityLimit,
+    Precondition,
+}
+
+/// The `MPI_MAX` word of `agree_mpi_preparation_with`: `0` (ok), `1` (other error), `2` (priority
+/// limit).
+pub fn preparation_state_word(local: PreparationLocal) -> i32 {
+    match local {
+        PreparationLocal::Ok => 0,
+        PreparationLocal::OtherError => 1,
+        PreparationLocal::PriorityLimit => 2,
+    }
+}
+
+/// Decodes the `MPI_MAX`-reduced word of `agree_mpi_preparation_with`.
+pub fn preparation_outcome(reduced: i32) -> PreparationOutcome {
+    match reduced {
+        0 => PreparationOutcome::Ok,
+        2 => PreparationOutcome::PriorityLimit,
+        _ => PreparationOutcome::Precondition,
+    }
+}
+
+/// The five fixed header words of `collections::header`.
+pub fn collection_fixed_header(operation: u64, count: usize) -> [u64; 5] {
+    [IO_NAMESPACE, operation, FORMAT_VERSION, count as u64, 1]
+}
+
+/// Whether `collections::header` rejects the collection as empty (`count == 0`).
+pub fn collection_is_empty(count: usize) -> bool {
+    count == 0
+}
+
+/// Decodes the `MPI_MIN`-reduced `first_incompatible` word: `None` when every rank reported
+/// `u64::MAX`, else `Some(reduced as usize)`.
+pub fn incompatible_index(reduced: u64) -> Option<usize> {
+    if reduced == u64::MAX {
+        None
+    } else {
+        Some(reduced as usize)
+    }
+}
+
 // #445 PR 8b2: named MPI catalog encoding/decoding, root container scan, and name lookup.
 
 /// The fields of a container's committed records for catalog sizing and encoding.

@@ -1,17 +1,16 @@
 use crate::format::{ReadTarget, try_vec_cap};
 use crate::mpi_io::{
-    MPI_LOCAL_BYTE_LIMIT_WHAT, agree_local, agree_prepared, build_layout, checked_local_byte_count,
-    descriptor_agreement,
+    MPI_LOCAL_BYTE_LIMIT_WHAT, agree_local, agree_prepared, agreement_all_reduce, build_layout,
+    checked_local_byte_count, descriptor_agreement,
 };
-use crate::mpi_protocol_kernel::{MemberCompatibility, first_incompatible, member_compatible};
+use crate::mpi_protocol_kernel::{
+    MemberCompatibility, collection_fixed_header, collection_is_empty, first_incompatible,
+    incompatible_index, member_compatible,
+};
 use crate::named_mpi::agree_name;
 use crate::options::MpiIoOptions;
-use crate::{FORMAT_VERSION, IO_NAMESPACE, IoElement, IoError, NamedIoError};
-use mpi::{
-    collective::{CommunicatorCollectives, SystemOperation},
-    topology::CartesianCommunicator,
-    traits::AsRaw,
-};
+use crate::{IoElement, IoError, NamedIoError};
+use mpi::{collective::SystemOperation, topology::CartesianCommunicator, traits::AsRaw};
 use pencil_array::{ExtraShape, Pencil, PencilArray, PencilArrayView, PencilArrayViewMut};
 use std::path::Path;
 
@@ -66,20 +65,20 @@ pub enum CollectionIoError {
     Named(#[from] NamedIoError),
 }
 
-fn header(
+pub(crate) fn header(
     comm: &CartesianCommunicator,
     operation: u64,
     count: usize,
 ) -> Result<(), CollectionIoError> {
-    let fixed = [IO_NAMESPACE, operation, FORMAT_VERSION, count as u64, 1];
+    let fixed = collection_fixed_header(operation, count);
     crate::options::agree_values(comm, &fixed)?;
-    if count == 0 {
+    if collection_is_empty(count) {
         return Err(CollectionIoError::Empty);
     }
     Ok(())
 }
 
-use crate::mpi_protocol_kernel::GlobalPayloadKind as PayloadKind;
+pub(crate) use crate::mpi_protocol_kernel::GlobalPayloadKind as PayloadKind;
 
 /// Checks wire-order `[spatial..., extra..., count]` `u64` prefix products (so
 /// mid-way overflow wins over trailing zeros while a zero reached first stays
@@ -110,7 +109,7 @@ impl<F: Fn(usize) -> bool> MemberCompatibility for MemberFlags<F> {
     }
 }
 
-fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
+pub(crate) fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
     comm: &CartesianCommunicator,
     path: &Path,
     operation: u64,
@@ -134,19 +133,18 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
         count,
     );
     let mut first_bad = u64::MAX;
-    comm.all_reduce_into(&bad, &mut first_bad, SystemOperation::min());
-    if first_bad != u64::MAX {
-        return Err(CollectionIoError::Incompatible {
-            index: first_bad as usize,
-        });
+    agreement_all_reduce(
+        comm,
+        std::slice::from_ref(&bad),
+        std::slice::from_mut(&mut first_bad),
+        SystemOperation::min(),
+    );
+    if let Some(index) = incompatible_index(first_bad) {
+        return Err(CollectionIoError::Incompatible { index });
     }
-    let agree = if preflight.is_some() {
-        agree_prepared
-    } else {
-        agree_local
-    };
+    let has_preflight = preflight.is_some();
     let dims = (|| {
-        let combined = if preflight.is_some() {
+        let combined = if has_preflight {
             let combined = data.len().checked_mul(count).ok_or(IoError::SizeLimit {
                 what: MPI_LOCAL_BYTE_LIMIT_WHAT,
             })?;
@@ -193,7 +191,11 @@ fn prepare_metadata<'a, T: IoElement + 'a, const N: usize, const M: usize>(
         }
         Ok::<_, IoError>(dims)
     })();
-    let dims = agree(comm, dims, "collection descriptor allocation")?;
+    let dims = if has_preflight {
+        agree_prepared(comm, dims, "collection descriptor allocation")?
+    } else {
+        agree_local(comm, dims, "collection descriptor allocation")?
+    };
     descriptor_agreement(comm, path, operation, first, &dims, T::CODE, T::WIDTH)?;
     crate::options::agree_decomposition(first)?;
     Ok(dims)
