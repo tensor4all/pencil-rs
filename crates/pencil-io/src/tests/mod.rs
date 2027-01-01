@@ -3369,7 +3369,10 @@ fn agree_prepared_protocol_and_wire_calls() {
     let start = src
         .find("pub(crate) fn agree_mpi_preparation_with")
         .expect("agree_mpi_preparation_with present");
-    let body = &src[start..start + 900];
+    let end = src[start..]
+        .find("\n}\n")
+        .expect("agree_mpi_preparation_with closing brace");
+    let body = &src[start..start + end + 2];
     assert!(
         !body.contains(concat!("all_reduce", "_into(")),
         "agree_mpi_preparation_with must route through agreement_all_reduce"
@@ -3609,6 +3612,60 @@ fn prepare_mpi_options_protocol_and_wire_calls() {
             ]
         );
     }
+
+    // Collection hand-off path (descriptor already agreed): omits Stage 2 decomposition
+    // (6 wire calls: 5 controls + 1 info MIN).
+    let pre_agreed = AgreedInputs {
+        descriptor: true,
+        options: false,
+    };
+    let (mode, info) = prepare_mpi_options(comm, &pencil, Some(&opts), pre_agreed).unwrap();
+    assert_eq!(mode, MpiIoMode::Independent);
+    assert!(info.is_some());
+    drop(info);
+    assert_eq!(
+        take_agreement_wire_trace(),
+        [
+            ("MIN", "i32", 1, raw),
+            ("MIN", "u64", 1, raw),
+            ("MAX", "u64", 1, raw),
+            ("MIN", "i32", 1, raw),
+            ("ALLGATHER", "u8", 51, raw),
+            ("MIN", "i32", 1, raw),
+        ]
+    );
+
+    // Stage 3 rank-local MPI_Info_set failure on default path (11 wire calls) and
+    // pre-agreed collection path (6 wire calls): failing rank gets IoError::Mpi,
+    // peers get CollectivePrecondition { phase: "MPI_Info creation" }.
+    for (agreed, expected_len) in [(AgreedInputs::default(), 11usize), (pre_agreed, 6usize)] {
+        if rank == 0 {
+            crate::ffi::FAIL_INFO_SET.with(|flag| flag.set(true));
+        }
+        let res = prepare_mpi_options(comm, &pencil, Some(&opts), agreed);
+        crate::ffi::FAIL_INFO_SET.with(|flag| flag.set(false));
+        every_rank(&world, || {
+            if rank == 0 {
+                matches!(
+                    res,
+                    Err(IoError::Mpi {
+                        operation: "MPI_Info",
+                        ..
+                    })
+                )
+            } else {
+                matches!(
+                    res,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "MPI_Info creation"
+                    })
+                )
+            }
+        });
+        let trace = take_agreement_wire_trace();
+        assert_eq!(trace.len(), expected_len);
+        assert_eq!(trace[expected_len - 1], ("MIN", "i32", 1, raw));
+    }
 }
 
 #[test]
@@ -3735,9 +3792,94 @@ fn write_mpi_entry_gates_protocol_and_wire_calls() {
     assert_eq!(trace[5], ("MIN", "i32", 1, raw));
     every_rank(&world, || !target.exists());
 
-    // All 4 gates pass: file is written cleanly.
+    // All 4 gates pass: pin final staging agreement MIN (index 16) immediately before NATIVE_OPEN.
     super::write_mpi_with_options(&target, array.view(), &opts).unwrap();
     every_rank(&world, || target.exists());
+    let trace = take_agreement_wire_trace();
+    let open_idx = trace
+        .iter()
+        .position(|event| event.0 == "NATIVE_OPEN")
+        .expect("NATIVE_OPEN recorded on successful write");
+    assert_eq!(open_idx, 17);
+    assert_eq!(trace[16], ("MIN", "i32", 1, raw));
+
+    // Gate 4: rank-local staging failure returns AllocationFailed on rank 0,
+    // CollectivePrecondition on peers, runs staging MIN, and skips NATIVE_OPEN/file creation.
+    let target_stg_fail = directory.join("write_entry_staging_fail.pio");
+    if rank == 0 {
+        crate::mpi_io::WRITE_STAGING_FAILURE.with(|flag| flag.set(true));
+    }
+    let res = super::write_mpi_with_options(&target_stg_fail, array.view(), &opts);
+    crate::mpi_io::WRITE_STAGING_FAILURE.with(|flag| flag.set(false));
+    every_rank(&world, || {
+        if rank == 0 {
+            matches!(res, Err(IoError::AllocationFailed { .. }))
+        } else {
+            matches!(
+                res,
+                Err(IoError::CollectivePrecondition {
+                    phase: "write preparation"
+                })
+            )
+        }
+    });
+    let trace = take_agreement_wire_trace();
+    assert_eq!(trace.len(), 17);
+    assert_eq!(trace[16], ("MIN", "i32", 1, raw));
+    assert!(!trace.iter().any(|event| event.0 == "NATIVE_OPEN"));
+    every_rank(&world, || !target_stg_fail.exists());
+
+    // Pre-agreed collection hand-off path (descriptor = true): omits descriptor & decomposition
+    // (8 wire calls with options: 1 MAX + 6 options + 1 staging MIN before NATIVE_OPEN).
+    let target_coll_opts = directory.join("write_entry_coll_opts.pio");
+    crate::mpi_io::write_mpi_target(&target_coll_opts, array.view(), Some(&opts)).unwrap();
+    every_rank(&world, || target_coll_opts.exists());
+    let trace = take_agreement_wire_trace();
+    let open_idx = trace
+        .iter()
+        .position(|event| event.0 == "NATIVE_OPEN")
+        .expect("NATIVE_OPEN recorded on pre-agreed write with options");
+    assert_eq!(open_idx, 8);
+    assert_eq!(trace[0], ("MAX", "i32", 1, raw));
+    assert_eq!(trace[6], ("MIN", "i32", 1, raw));
+    assert_eq!(trace[7], ("MIN", "i32", 1, raw));
+
+    // Pre-agreed collection hand-off staging failure skips NATIVE_OPEN and creates no file.
+    let target_coll_fail = directory.join("write_entry_coll_staging_fail.pio");
+    if rank == 0 {
+        crate::mpi_io::WRITE_STAGING_FAILURE.with(|flag| flag.set(true));
+    }
+    let res = crate::mpi_io::write_mpi_target(&target_coll_fail, array.view(), Some(&opts));
+    crate::mpi_io::WRITE_STAGING_FAILURE.with(|flag| flag.set(false));
+    every_rank(&world, || {
+        if rank == 0 {
+            matches!(res, Err(IoError::AllocationFailed { .. }))
+        } else {
+            matches!(
+                res,
+                Err(IoError::CollectivePrecondition {
+                    phase: "write preparation"
+                })
+            )
+        }
+    });
+    let trace = take_agreement_wire_trace();
+    assert_eq!(trace.len(), 8);
+    assert_eq!(trace[7], ("MIN", "i32", 1, raw));
+    assert!(!trace.iter().any(|event| event.0 == "NATIVE_OPEN"));
+    every_rank(&world, || !target_coll_fail.exists());
+
+    // Pre-agreed collection hand-off with options = None: 2 wire calls (MAX + staging MIN).
+    let target_coll_none = directory.join("write_entry_coll_none.pio");
+    crate::mpi_io::write_mpi_target(&target_coll_none, array.view(), None).unwrap();
+    every_rank(&world, || target_coll_none.exists());
+    let trace = take_agreement_wire_trace();
+    let open_idx = trace
+        .iter()
+        .position(|event| event.0 == "NATIVE_OPEN")
+        .expect("NATIVE_OPEN recorded on pre-agreed write without options");
+    assert_eq!(open_idx, 2);
+    assert_eq!(trace[..2], [("MAX", "i32", 1, raw), ("MIN", "i32", 1, raw)]);
 
     cleanup_owned_temp_dir(&world, &directory);
 }
@@ -3870,9 +4012,108 @@ fn read_mpi_entry_gates_protocol_and_wire_calls() {
     assert_eq!(trace[5], ("MIN", "i32", 1, raw));
     assert!(dst.as_slice().iter().all(|&x| x == -99.0));
 
-    // All 4 gates pass: read succeeds and matches written data.
+    // All 4 gates pass: pin final staging agreement MIN (index 16) immediately before NATIVE_OPEN.
     super::read_mpi_with_options(&target, dst.view_mut(), &opts).unwrap();
     assert_eq!(dst.as_slice(), src.as_slice());
+    let trace = take_agreement_wire_trace();
+    let open_idx = trace
+        .iter()
+        .position(|event| event.0 == "NATIVE_OPEN")
+        .expect("NATIVE_OPEN recorded on successful read");
+    assert_eq!(open_idx, 17);
+    assert_eq!(trace[16], ("MIN", "i32", 1, raw));
+
+    // Gate 4: rank-local staging failure returns AllocationFailed on rank 0,
+    // CollectivePrecondition on peers, runs staging MIN, skips NATIVE_OPEN, and leaves dst intact.
+    dst.as_mut_slice().fill(-99.0);
+    if rank == 0 {
+        crate::mpi_io::READ_STAGING_FAILURE.with(|flag| flag.set(true));
+    }
+    let res = super::read_mpi_with_options(&target, dst.view_mut(), &opts);
+    crate::mpi_io::READ_STAGING_FAILURE.with(|flag| flag.set(false));
+    every_rank(&world, || {
+        if rank == 0 {
+            matches!(res, Err(IoError::AllocationFailed { .. }))
+        } else {
+            matches!(
+                res,
+                Err(IoError::CollectivePrecondition {
+                    phase: "read preparation"
+                })
+            )
+        }
+    });
+    let trace = take_agreement_wire_trace();
+    assert_eq!(trace.len(), 17);
+    assert_eq!(trace[16], ("MIN", "i32", 1, raw));
+    assert!(!trace.iter().any(|event| event.0 == "NATIVE_OPEN"));
+    assert!(dst.as_slice().iter().all(|&x| x == -99.0));
+
+    // Pre-agreed collection hand-off path (descriptor = true): omits descriptor & decomposition
+    // (8 wire calls with options: 1 MAX + 6 options + 1 staging MIN before NATIVE_OPEN).
+    dst.as_mut_slice().fill(-99.0);
+    crate::mpi_io::read_mpi_target(
+        &target,
+        crate::format::ReadTarget::Single(dst.view_mut()),
+        Some(&opts),
+    )
+    .unwrap();
+    assert_eq!(dst.as_slice(), src.as_slice());
+    let trace = take_agreement_wire_trace();
+    let open_idx = trace
+        .iter()
+        .position(|event| event.0 == "NATIVE_OPEN")
+        .expect("NATIVE_OPEN recorded on pre-agreed read with options");
+    assert_eq!(open_idx, 8);
+    assert_eq!(trace[0], ("MAX", "i32", 1, raw));
+    assert_eq!(trace[6], ("MIN", "i32", 1, raw));
+    assert_eq!(trace[7], ("MIN", "i32", 1, raw));
+
+    // Pre-agreed collection hand-off staging failure skips NATIVE_OPEN and leaves dst intact.
+    dst.as_mut_slice().fill(-99.0);
+    if rank == 0 {
+        crate::mpi_io::READ_STAGING_FAILURE.with(|flag| flag.set(true));
+    }
+    let res = crate::mpi_io::read_mpi_target(
+        &target,
+        crate::format::ReadTarget::Single(dst.view_mut()),
+        Some(&opts),
+    );
+    crate::mpi_io::READ_STAGING_FAILURE.with(|flag| flag.set(false));
+    every_rank(&world, || {
+        if rank == 0 {
+            matches!(res, Err(IoError::AllocationFailed { .. }))
+        } else {
+            matches!(
+                res,
+                Err(IoError::CollectivePrecondition {
+                    phase: "read preparation"
+                })
+            )
+        }
+    });
+    let trace = take_agreement_wire_trace();
+    assert_eq!(trace.len(), 8);
+    assert_eq!(trace[7], ("MIN", "i32", 1, raw));
+    assert!(!trace.iter().any(|event| event.0 == "NATIVE_OPEN"));
+    assert!(dst.as_slice().iter().all(|&x| x == -99.0));
+
+    // Pre-agreed collection hand-off with options = None: 2 wire calls (MAX + staging MIN).
+    dst.as_mut_slice().fill(-99.0);
+    crate::mpi_io::read_mpi_target(
+        &target,
+        crate::format::ReadTarget::Single(dst.view_mut()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(dst.as_slice(), src.as_slice());
+    let trace = take_agreement_wire_trace();
+    let open_idx = trace
+        .iter()
+        .position(|event| event.0 == "NATIVE_OPEN")
+        .expect("NATIVE_OPEN recorded on pre-agreed read without options");
+    assert_eq!(open_idx, 2);
+    assert_eq!(trace[..2], [("MAX", "i32", 1, raw), ("MIN", "i32", 1, raw)]);
 
     cleanup_owned_temp_dir(&world, &directory);
 }

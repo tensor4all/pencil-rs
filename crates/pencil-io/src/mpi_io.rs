@@ -28,6 +28,10 @@ pub(crate) type AgreementWireCall = (&'static str, &'static str, usize, ffi::MPI
 thread_local! {
     static AGREEMENT_WIRE_TRACE: std::cell::RefCell<Vec<AgreementWireCall>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    pub(crate) static WRITE_STAGING_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    pub(crate) static READ_STAGING_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -370,7 +374,15 @@ where
 
     let (mode, info) = prepare_mpi_options(comm, view.pencil(), options, agreed)?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    let packed = agree_local(comm, pack_view(&view), "write preparation")?;
+    #[cfg(test)]
+    let packed_local = if WRITE_STAGING_FAILURE.with(|flag| flag.replace(false)) {
+        Err(IoError::AllocationFailed { requested: 0 })
+    } else {
+        pack_view(&view)
+    };
+    #[cfg(not(test))]
+    let packed_local = pack_view(&view);
+    let packed = agree_local(comm, packed_local, "write preparation")?;
     let header_offset =
         to_offset(payload_offset).expect("validated payload offset fits MPI_Offset");
     let expected_size = payload_offset
@@ -562,7 +574,15 @@ where
 
     let (mode, info) = prepare_mpi_options(comm, target.pencil(), options, agreed)?;
     let native_info = info.as_ref().map_or_else(ffi::info_null, |i| i.raw);
-    reserve_agreed(comm, &mut staging, staging_len, "read preparation")?;
+    #[cfg(test)]
+    let read_staging_len = if READ_STAGING_FAILURE.with(|flag| flag.replace(false)) {
+        usize::MAX
+    } else {
+        staging_len
+    };
+    #[cfg(not(test))]
+    let read_staging_len = staging_len;
+    reserve_agreed(comm, &mut staging, read_staging_len, "read preparation")?;
 
     let plan_result = NativeFileScope::open_mpi(
         comm,
@@ -870,6 +890,12 @@ impl<'c> NativeFileScope<'c> {
         info: ffi::MPI_Info,
         handler_phase: &'static str,
     ) -> Result<Self, IoError> {
+        #[cfg(test)]
+        AGREEMENT_WIRE_TRACE.with(|trace| {
+            trace
+                .borrow_mut()
+                .push(("NATIVE_OPEN", "", 0, comm.as_raw()));
+        });
         let (file, duplicate) = open_guarded(
             comm,
             duplicate_comm(comm)?,

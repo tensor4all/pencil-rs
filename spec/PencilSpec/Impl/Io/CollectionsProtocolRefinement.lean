@@ -843,12 +843,42 @@ theorem prepareMembers_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : 
 
 /-! ## 3. `prepare` (`collections.rs::header`) -/
 
+/-- Runtime `collections::header` (`collections.rs:68-77`) over per-rank `operation` and `count`:
+agrees `[IO_NAMESPACE, operation, FORMAT_VERSION, count, 1]` first, returning
+`.error (.io .collectiveDescriptorMismatch)` on any mismatch (even when some ranks pass
+`count = 0`), and checking `.error .empty` only after every rank agrees on `count`. -/
+noncomputable def runtimeHeader (op count : Fin k → ℕ) (r : Fin k) :
+    Except Collections.CollectionError Unit := by
+  classical
+  exact if Agreement.valuesEqual (fun s => ![0x494f0000, op s, 4, count s, 1]) then
+    if count r = 0 then .error .empty else .ok ()
+  else
+    .error (.io .collectiveDescriptorMismatch)
+
+/-- Full runtime `header` + `prepare_metadata` (`collections.rs:68-77, 108-193`) over per-rank
+counts: rejects any header/count mismatch with `.error (.io .collectiveDescriptorMismatch)` before
+any `Empty` check, returns `.error .empty` on agreed `count = 0`, and otherwise executes
+`Collections.prepare` (= `Collections.prepareMembers`). -/
+noncomputable def runtimePrepare {N M : ℕ} (preflight : Bool)
+    (op count : Fin k → ℕ) (r : Fin k)
+    (calls : (∀ s, count s = count r) → Fin k → Collections.Call N M (count r)) :
+    Except Collections.CollectionError (List ℕ) := by
+  classical
+  exact if h : Agreement.valuesEqual (fun s => ![0x494f0000, op s, 4, count s, 1]) then
+    Collections.prepare preflight
+      (calls (fun s => congrFun ((Agreement.valuesEqual_iff _).mp h s r) 3)) r
+  else
+    .error (.io .collectiveDescriptorMismatch)
+
 /-- **`Collections.prepare`** (`collections.rs::header`): every rank encodes
 `[IO_NAMESPACE, operation, FORMAT_VERSION, count, 1]` via `collection_fixed_header` and agrees all
-five words via `agree_values` (`values_equal_u64`). On header agreement, all ranks share the same
-`operation` and `count`, and `collection_is_empty` decides whether `Collections.prepare` returns
-`.error .empty` (`count = 0`) or hands off to `Collections.prepareMembers` (`count > 0`, refined by
-`prepareMembers_final`). -/
+five words via `agree_values` (`values_equal_u64`). On header/count mismatch (e.g., counts `0` and
+`1` across ranks), `runtimeHeader` and `runtimePrepare` return
+`.error (.io .collectiveDescriptorMismatch)` before checking `collection_is_empty`. On header
+agreement, all ranks share the same `operation` and `count`, and `collection_is_empty` decides
+whether `runtimePrepare` / `Collections.prepare` return `.error .empty` (`count = 0`) or hand off
+to `Collections.prepareMembers` (`count > 0`, composed with `prepareMembers_final` by
+`prepare_to_prepareMembers_handoff`). -/
 theorem prepare_final (sem : MpiSemantics k) {N M : ℕ}
     (op : Fin k → Std.U64) (count : Fin k → Std.Usize) (r : Fin k) :
     ∃ fixed : Fin k → Array Std.U64 5#usize,
@@ -858,18 +888,31 @@ theorem prepare_final (sem : MpiSemantics k) {N M : ℕ}
         wireU64 maxHdr = sem.allreduceMax (fun s => wireU64 (fixed s).to_slice) r →
         ∃ hdrEq, values_equal_u64 minHdr maxHdr = ok hdrEq ∧
           if !hdrEq then
-            ¬ Agreement.valuesEqual (fun s => ![0x494f0000, (op s).val, 4, (count s).val, 1])
+            ¬ Agreement.valuesEqual (fun s => ![0x494f0000, (op s).val, 4, (count s).val, 1]) ∧
+            runtimeHeader (fun s => (op s).val) (fun s => (count s).val) r =
+              .error (.io .collectiveDescriptorMismatch) ∧
+            ∀ (preflight : Bool)
+              (calls : (∀ s, (count s).val = (count r).val) →
+                Fin k → Collections.Call N M (count r).val),
+              runtimePrepare preflight (fun s => (op s).val) (fun s => (count s).val) r calls =
+                .error (.io .collectiveDescriptorMismatch)
           else
             (∀ s, (op s).val = (op r).val ∧ (count s).val = (count r).val) ∧
             ∃ empty, collection_is_empty (count r) = ok empty ∧
               if empty then
                 (count r).val = 0 ∧
+                runtimeHeader (fun s => (op s).val) (fun s => (count s).val) r = .error .empty ∧
                 ∀ (preflight : Bool) (calls : Fin k → Collections.Call N M (count r).val),
+                  runtimePrepare preflight (fun s => (op s).val) (fun s => (count s).val) r
+                    (fun _ => calls) = .error .empty ∧
                   Collections.prepare preflight calls r = .error .empty
               else
                 ∃ hpos : 0 < (count r).val,
+                  runtimeHeader (fun s => (op s).val) (fun s => (count s).val) r = .ok () ∧
                   ∀ (preflight : Bool) (calls : Fin k → Collections.Call N M (count r).val),
                     haveI : NeZero (count r).val := ⟨Nat.ne_of_gt hpos⟩
+                    runtimePrepare preflight (fun s => (op s).val) (fun s => (count s).val) r
+                      (fun _ => calls) = Collections.prepare preflight calls r ∧
                     Collections.prepare preflight calls r =
                       Collections.prepareMembers preflight calls r := by
   choose fixed hfix_ok hfix_wire using fun s => collection_fixed_header_spec (op s) (count s)
@@ -900,14 +943,194 @@ theorem prepare_final (sem : MpiSemantics k) {N M : ℕ}
     refine ⟨hsame, decide ((count r).val = 0), collection_is_empty_spec (count r), ?_⟩
     by_cases h0 : (count r).val = 0
     · rw [ite_eq_left (decide_eq_true h0)]
-      refine ⟨h0, fun preflight calls => ?_⟩
-      unfold Collections.prepare
-      rw [dite_eq_left h0]
+      refine ⟨h0, ?_, fun preflight calls => ?_⟩
+      · unfold runtimeHeader; exact (ite_eq_left hhdr).trans (ite_eq_left h0)
+      · have hprep : Collections.prepare preflight calls r = .error .empty := by
+          unfold Collections.prepare; rw [dite_eq_left h0]
+        refine ⟨?_, hprep⟩
+        unfold runtimePrepare; rw [dite_eq_left hhdr]; exact hprep
     · rw [ite_eq_right (by simp [h0])]
-      refine ⟨Nat.pos_of_ne_zero h0, fun preflight calls => ?_⟩
-      unfold Collections.prepare
-      rw [dite_eq_right h0]
+      refine ⟨Nat.pos_of_ne_zero h0, ?_, fun preflight calls => ?_⟩
+      · unfold runtimeHeader; exact (ite_eq_left hhdr).trans (ite_eq_right h0)
+      · have hprep : Collections.prepare preflight calls r =
+            @Collections.prepareMembers N M k (count r).val _ ⟨Nat.ne_of_gt (Nat.pos_of_ne_zero h0)⟩
+              preflight calls r := by
+          unfold Collections.prepare; rw [dite_eq_right h0]
+        refine ⟨?_, hprep⟩
+        unfold runtimePrepare; rw [dite_eq_left hhdr]
   · simp only [hhdr, decide_false, Bool.not_false, ↓reduceIte]
-    exact hhdr
+    refine ⟨hhdr, ?_, fun preflight calls => ?_⟩
+    · unfold runtimeHeader; exact ite_eq_right hhdr
+    · unfold runtimePrepare; exact dite_eq_right hhdr
+
+/-- Direct hand-off linking the agreed, nonempty header branch of `prepare_final` to
+`prepareMembers_final`: once `collection_fixed_header` + `values_equal_u64` agree and
+`collection_is_empty` returns `false`, `Collections.prepare` (and `runtimePrepare`) equal
+`Collections.prepareMembers` with `NeZero (count r).val`. -/
+theorem prepare_to_prepareMembers_handoff {N M : ℕ}
+    (op : Fin k → Std.U64) (count : Fin k → Std.Usize) (r : Fin k)
+    (hagreed : Agreement.valuesEqual (fun s => ![0x494f0000, (op s).val, 4, (count s).val, 1]))
+    (hpos : 0 < (count r).val) (preflight : Bool)
+    (calls : Fin k → Collections.Call N M (count r).val) :
+    haveI : NeZero (count r).val := ⟨Nat.ne_of_gt hpos⟩
+    runtimePrepare preflight (fun s => (op s).val) (fun s => (count s).val) r (fun _ => calls) =
+      Collections.prepareMembers preflight calls r ∧
+    Collections.prepare preflight calls r = Collections.prepareMembers preflight calls r := by
+  have hne : (count r).val ≠ 0 := Nat.ne_of_gt hpos
+  have : NeZero (count r).val := ⟨hne⟩
+  have hprep : Collections.prepare preflight calls r = Collections.prepareMembers preflight calls r := by
+    unfold Collections.prepare; rw [dite_eq_right hne]
+  refine ⟨?_, hprep⟩
+  unfold runtimePrepare; rw [dite_eq_left hagreed]; exact hprep
+
+/-! ## 4. Finite-list satisfiability witnesses for `prepare_final` -/
+
+private def listMpiSem2 : MpiSemantics 2 where
+  allreduceMax send _ := List.ofFn fun i : Fin (send 0).length =>
+    univ.sup' univ_nonempty fun s => (send s).getD i 0
+  allreduceMin send _ := List.ofFn fun i : Fin (send 0).length =>
+    univ.inf' univ_nonempty fun s => (send s).getD i 0
+  allgather send _ := (List.ofFn send).flatten
+  allreduceMax_lanes n send h _ := by obtain rfl := h 0; rfl
+  allreduceMin_lanes n send h _ := by obtain rfl := h 0; rfl
+  allgather_concat _ _ _ _ := rfl
+
+private def mkU64Slice5 (a b c d e : Std.U64) : Slice Std.U64 :=
+  (Array.make 5#usize [a, b, c, d, e]).to_slice
+
+/-- Concrete 2-rank witness: counts `0` (rank 0) and `1` (rank 1) disagree in `prepare_final` and
+return `CollectionError.io .collectiveDescriptorMismatch` on BOTH ranks BEFORE checking `Empty`. -/
+theorem prepare_final_witness_count_mismatch_0_1 (r : Fin 2) :
+    let op : Fin 2 → Std.U64 := ![61#u64, 61#u64]
+    let count : Fin 2 → Std.Usize := ![0#usize, 1#usize]
+    ∃ (fixed : Fin 2 → Array Std.U64 5#usize) (minHdr maxHdr : Slice Std.U64),
+      (∀ s, collection_fixed_header (op s) (count s) = ok (fixed s)) ∧
+      wireU64 minHdr = listMpiSem2.allreduceMin (fun s => wireU64 (fixed s).to_slice) r ∧
+      wireU64 maxHdr = listMpiSem2.allreduceMax (fun s => wireU64 (fixed s).to_slice) r ∧
+      values_equal_u64 minHdr maxHdr = ok false ∧
+      runtimeHeader (fun s => (op s).val) (fun s => (count s).val) r =
+        .error (.io .collectiveDescriptorMismatch) ∧
+      ∀ (preflight : Bool)
+        (calls : (∀ s, (count s).val = (count r).val) → Fin 2 → Collections.Call 1 0 (count r).val),
+        runtimePrepare preflight (fun s => (op s).val) (fun s => (count s).val) r calls =
+          .error (.io .collectiveDescriptorMismatch) := by
+  intro op count
+  obtain ⟨fixed, hfix, hcont⟩ := prepare_final (N := 1) (M := 0) listMpiSem2 op count r
+  have hw0 : wireU64 (fixed 0).to_slice = [0x494f0000, 61, 4, 0, 1] := by
+    obtain ⟨a, ha, hw⟩ := collection_fixed_header_spec (op 0) (count 0)
+    rw [ok_inj ((hfix 0).symm.trans ha)]; exact hw
+  have hw1 : wireU64 (fixed 1).to_slice = [0x494f0000, 61, 4, 1, 1] := by
+    obtain ⟨a, ha, hw⟩ := collection_fixed_header_spec (op 1) (count 1)
+    rw [ok_inj ((hfix 1).symm.trans ha)]; exact hw
+  have hfn : ∀ s : Fin 2, wireU64 (fixed s).to_slice =
+      ![[0x494f0000, 61, 4, 0, 1], [0x494f0000, 61, 4, 1, 1]] s := fun s => by
+    fin_cases s <;> simp [hw0, hw1]
+  let minHdr := mkU64Slice5 0x494f0000#u64 61#u64 4#u64 0#u64 1#u64
+  let maxHdr := mkU64Slice5 0x494f0000#u64 61#u64 4#u64 1#u64 1#u64
+  have hmin : wireU64 minHdr = listMpiSem2.allreduceMin (fun s => wireU64 (fixed s).to_slice) r := by
+    rw [listMpiSem2.allreduceMin_lanes 5 _ (fun s => by fin_cases s <;> simp [hw0, hw1]) r]
+    simp_rw [hfn]; simp [minHdr, mkU64Slice5, wireU64, Array.to_slice, Array.make]; decide
+  have hmax : wireU64 maxHdr = listMpiSem2.allreduceMax (fun s => wireU64 (fixed s).to_slice) r := by
+    rw [listMpiSem2.allreduceMax_lanes 5 _ (fun s => by fin_cases s <;> simp [hw0, hw1]) r]
+    simp_rw [hfn]; simp [maxHdr, mkU64Slice5, wireU64, Array.to_slice, Array.make]; decide
+  obtain ⟨hdrEq, hveq, hres⟩ := hcont minHdr maxHdr hmin hmax
+  have hne : hdrEq = false := by
+    cases hdrEq with
+    | false => rfl
+    | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hres
+      have h01 := (hres.1 0).2.trans (hres.1 1).2.symm
+      simp [count] at h01
+  subst hne
+  simp only [Bool.not_false, ↓reduceIte] at hres
+  exact ⟨fixed, minHdr, maxHdr, hfix, hmin, hmax, hveq, hres.2.1, hres.2.2⟩
+
+/-- Concrete 2-rank witness: agreed `count = 0` returns `.error .empty`, and agreed `count = 2`
+enters the nonempty branch linking `runtimePrepare = Collections.prepare = Collections.prepareMembers`. -/
+theorem prepare_final_witness_agreed_empty_and_nonempty (r : Fin 2) :
+    (let op : Fin 2 → Std.U64 := ![61#u64, 61#u64]
+     let count : Fin 2 → Std.Usize := ![0#usize, 0#usize]
+     ∃ (fixed : Fin 2 → Array Std.U64 5#usize) (minHdr maxHdr : Slice Std.U64),
+       (∀ s, collection_fixed_header (op s) (count s) = ok (fixed s)) ∧
+       wireU64 minHdr = listMpiSem2.allreduceMin (fun s => wireU64 (fixed s).to_slice) r ∧
+       wireU64 maxHdr = listMpiSem2.allreduceMax (fun s => wireU64 (fixed s).to_slice) r ∧
+       values_equal_u64 minHdr maxHdr = ok true ∧
+       collection_is_empty (count r) = ok true ∧
+       runtimeHeader (fun s => (op s).val) (fun s => (count s).val) r = .error .empty) ∧
+    (let op : Fin 2 → Std.U64 := ![61#u64, 61#u64]
+     let count : Fin 2 → Std.Usize := ![2#usize, 2#usize]
+     ∃ (fixed : Fin 2 → Array Std.U64 5#usize) (minHdr maxHdr : Slice Std.U64),
+       (∀ s, collection_fixed_header (op s) (count s) = ok (fixed s)) ∧
+       wireU64 minHdr = listMpiSem2.allreduceMin (fun s => wireU64 (fixed s).to_slice) r ∧
+       wireU64 maxHdr = listMpiSem2.allreduceMax (fun s => wireU64 (fixed s).to_slice) r ∧
+       values_equal_u64 minHdr maxHdr = ok true ∧
+       collection_is_empty (count r) = ok false ∧
+       runtimeHeader (fun s => (op s).val) (fun s => (count s).val) r = .ok () ∧
+       ∃ hpos : 0 < (count r).val,
+         ∀ (preflight : Bool) (calls : Fin 2 → Collections.Call 1 0 (count r).val),
+           haveI : NeZero (count r).val := ⟨Nat.ne_of_gt hpos⟩
+           runtimePrepare preflight (fun s => (op s).val) (fun s => (count s).val) r (fun _ => calls) =
+             Collections.prepareMembers preflight calls r) := by
+  constructor
+  · intro op count
+    obtain ⟨fixed, hfix, hcont⟩ := prepare_final (N := 1) (M := 0) listMpiSem2 op count r
+    have hw : ∀ s, wireU64 (fixed s).to_slice = [0x494f0000, 61, 4, 0, 1] := fun s => by
+      obtain ⟨a, ha, hw⟩ := collection_fixed_header_spec (op s) (count s)
+      rw [ok_inj ((hfix s).symm.trans ha)]; fin_cases s <;> exact hw
+    let hdr := mkU64Slice5 0x494f0000#u64 61#u64 4#u64 0#u64 1#u64
+    have hmin : wireU64 hdr = listMpiSem2.allreduceMin (fun s => wireU64 (fixed s).to_slice) r := by
+      rw [listMpiSem2.allreduceMin_lanes 5 _ (fun s => by simp [hw s]) r]
+      simp_rw [hw]; simp [hdr, mkU64Slice5, wireU64, Array.to_slice, Array.make]
+    have hmax : wireU64 hdr = listMpiSem2.allreduceMax (fun s => wireU64 (fixed s).to_slice) r := by
+      rw [listMpiSem2.allreduceMax_lanes 5 _ (fun s => by simp [hw s]) r]
+      simp_rw [hw]; simp [hdr, mkU64Slice5, wireU64, Array.to_slice, Array.make]
+    obtain ⟨hdrEq, hveq, hres⟩ := hcont hdr hdr hmin hmax
+    have htr : hdrEq = true := by
+      cases hdrEq with
+      | true => rfl
+      | false =>
+        simp only [Bool.not_false, ↓reduceIte] at hres
+        exact absurd ((Agreement.valuesEqual_iff _).mpr fun s t => by fin_cases s <;> fin_cases t <;> rfl) hres.1
+    subst htr
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hres
+    obtain ⟨_, empty, hempty, heRes⟩ := hres
+    have hem : empty = true := by
+      have hc0 : (count r).val = 0 := by fin_cases r <;> rfl
+      rw [collection_is_empty_spec, hc0] at hempty
+      exact ok_inj hempty.symm
+    subst hem
+    simp only [↓reduceIte] at heRes
+    exact ⟨fixed, hdr, hdr, hfix, hmin, hmax, hveq, hempty, heRes.2.1⟩
+  · intro op count
+    obtain ⟨fixed, hfix, hcont⟩ := prepare_final (N := 1) (M := 0) listMpiSem2 op count r
+    have hw : ∀ s, wireU64 (fixed s).to_slice = [0x494f0000, 61, 4, 2, 1] := fun s => by
+      obtain ⟨a, ha, hw⟩ := collection_fixed_header_spec (op s) (count s)
+      rw [ok_inj ((hfix s).symm.trans ha)]; fin_cases s <;> exact hw
+    let hdr := mkU64Slice5 0x494f0000#u64 61#u64 4#u64 2#u64 1#u64
+    have hmin : wireU64 hdr = listMpiSem2.allreduceMin (fun s => wireU64 (fixed s).to_slice) r := by
+      rw [listMpiSem2.allreduceMin_lanes 5 _ (fun s => by simp [hw s]) r]
+      simp_rw [hw]; simp [hdr, mkU64Slice5, wireU64, Array.to_slice, Array.make]
+    have hmax : wireU64 hdr = listMpiSem2.allreduceMax (fun s => wireU64 (fixed s).to_slice) r := by
+      rw [listMpiSem2.allreduceMax_lanes 5 _ (fun s => by simp [hw s]) r]
+      simp_rw [hw]; simp [hdr, mkU64Slice5, wireU64, Array.to_slice, Array.make]
+    obtain ⟨hdrEq, hveq, hres⟩ := hcont hdr hdr hmin hmax
+    have htr : hdrEq = true := by
+      cases hdrEq with
+      | true => rfl
+      | false =>
+        simp only [Bool.not_false, ↓reduceIte] at hres
+        exact absurd ((Agreement.valuesEqual_iff _).mpr fun s t => by fin_cases s <;> fin_cases t <;> rfl) hres.1
+    subst htr
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hres
+    obtain ⟨_, empty, hempty, heRes⟩ := hres
+    have hc2 : (count r).val = 2 := by fin_cases r <;> rfl
+    have hem : empty = false := by
+      rw [collection_is_empty_spec, hc2] at hempty
+      exact ok_inj hempty.symm
+    subst hem
+    simp only [Bool.false_eq_true, ↓reduceIte] at heRes
+    obtain ⟨hpos, hrt, hcalls⟩ := heRes
+    exact ⟨fixed, hdr, hdr, hfix, hmin, hmax, hveq, hempty, hrt, hpos, fun preflight calls =>
+      (hcalls preflight calls).1.trans (hcalls preflight calls).2⟩
 
 end PencilSpec.Impl.Io.CollectionsProtocolRefinement
