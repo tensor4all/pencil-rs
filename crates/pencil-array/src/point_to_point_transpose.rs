@@ -42,6 +42,7 @@ use crate::{
         TransposeWorkspaceRequirements, active_source_slice, impl_transpose_plan_api, timed,
         timed_total,
     },
+    transpose_kernel,
 };
 
 /// Checked distributed transpose using nonblocking point-to-point messages.
@@ -270,6 +271,21 @@ struct PendingInPlace<'a, T, const N: usize, const M: usize>(
     std::cell::RefCell<Option<crate::many::LayoutWriteGuard<'a, T, N, M>>>,
 );
 
+/// Local reservation stage (`Preflight.p2pReservationResult`): keeps a local preflight error,
+/// keeps `Ok` when request vectors were reserved, and otherwise returns `local_reservation_error`.
+#[inline]
+fn local_reservation_stage<T, E>(
+    local: Result<T, E>,
+    reserved: bool,
+    local_reservation_error: E,
+) -> Result<T, E> {
+    if transpose_kernel::local_reservation_failed(local.is_ok(), reserved) {
+        Err(local_reservation_error)
+    } else {
+        local
+    }
+}
+
 /// Fuses final descriptor chunk comparison with preflight and reservation bits
 /// (descriptor mismatch > local preflight > `peer_error` / `local_reservation_error`).
 fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<TransposeError>>(
@@ -281,7 +297,8 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<Transp
     local_reservation_error: E,
 ) -> Result<T, E> {
     let preflight_ok = local.is_ok();
-    let reservation_ok = preflight_ok && reserved;
+    let local_stage = local_reservation_stage(local, reserved, local_reservation_error);
+    let reservation_ok = local_stage.is_ok();
     let reduced = agree_descriptor_and_bits(
         comm,
         agreement,
@@ -297,10 +314,15 @@ fn agree_preflight_and_reservation<C: CommunicatorCollectives, T, E: From<Transp
         PreflightOutcome::DescriptorMismatch => {
             Err(TransposeError::CollectiveDescriptorMismatch.into())
         }
-        PreflightOutcome::PreflightFailed => Err(local.err().unwrap_or(peer_error)),
+        PreflightOutcome::PreflightFailed => {
+            if preflight_ok {
+                Err(peer_error)
+            } else {
+                local_stage
+            }
+        }
         PreflightOutcome::PeerReservationFailed => Err(peer_error),
-        PreflightOutcome::LocalReservationFailed => Err(local_reservation_error),
-        PreflightOutcome::Proceed => local,
+        PreflightOutcome::LocalReservationFailed | PreflightOutcome::Proceed => local_stage,
     }
 }
 
@@ -364,16 +386,21 @@ where
                     .subcommunicator(plan.changed_topology_axis);
                 let mut receive_tail = &mut workspace.receive_buffer[..receive_len];
                 for peer in &plan.segments {
-                    let count = peer
-                        .receive_len
-                        .checked_mul(extra_count)
-                        .expect("point-to-point preflight validated receive count");
-                    if count == 0 {
+                    let Some(slice) = transpose_kernel::peer_transfer_slice(
+                        *peer,
+                        false,
+                        None,
+                        Some(self_coordinate),
+                        extra_count,
+                    )
+                    .ok()
+                    .expect("point-to-point preflight validated receive count") else {
                         continue;
-                    }
+                    };
+                    let count = slice.segment_end - slice.segment_start;
                     let (segment, rest) = receive_tail.split_at_mut(count);
                     receive_tail = rest;
-                    if peer.coordinate == self_coordinate {
+                    if slice.use_send_source {
                         continue;
                     }
                     let rank = peer.rank as mpi::Count;
@@ -395,13 +422,18 @@ where
             // Peer metadata stays in subcommunicator rank order. Rotate only the posts.
             let (before, from_self) = plan.segments.split_at(local.rank);
             for peer in from_self.iter().chain(before) {
-                let count = peer.send_len * extra_count;
-                if count == 0 || peer.coordinate == self_coordinate {
+                let Some(slice) = transpose_kernel::peer_transfer_slice(
+                    *peer,
+                    true,
+                    Some(self_coordinate),
+                    None,
+                    extra_count,
+                )
+                .ok()
+                .expect("point-to-point preflight validated send bounds") else {
                     continue;
-                }
-                // INVARIANT: fill_exchange_counts checked both scaled bounds in usize.
-                let start = peer.send_displacement * extra_count;
-                let segment = &send_buffer[start..start + count];
+                };
+                let segment = &send_buffer[slice.segment_start..slice.segment_end];
                 let rank = peer.rank as mpi::Count;
                 #[cfg(test)]
                 SEND_TRACE.with_borrow_mut(|v| v.push((rank, segment.as_ptr() as usize)));
