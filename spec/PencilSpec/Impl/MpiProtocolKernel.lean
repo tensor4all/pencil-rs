@@ -3878,4 +3878,66 @@ def valid_catalog_path (path : Slice Std.U8) : Result Bool := do
       ok (¬ b1)
     else ok false
 
+/-- [mpi_protocol_kernel::PreparationLocal]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2198:0-2202:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PreparationLocal where
+| Ok : PreparationLocal
+| OtherError : PreparationLocal
+| PriorityLimit : PreparationLocal
+
+/-- [mpi_protocol_kernel::PreparationOutcome]
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2205:0-2209:1
+    Visibility: public -/
+@[discriminant isize]
+inductive PreparationOutcome where
+| Ok : PreparationOutcome
+| PriorityLimit : PreparationOutcome
+| Precondition : PreparationOutcome
+
+/-- [mpi_protocol_kernel::preparation_state_word]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2213:0-2219:1
+    Visibility: public -/
+def preparation_state_word
+  («local» : PreparationLocal) : Result Std.I32 := do
+  match «local» with
+  | PreparationLocal.Ok => ok 0#i32
+  | PreparationLocal.OtherError => ok 1#i32
+  | PreparationLocal.PriorityLimit => ok 2#i32
+
+/-- [mpi_protocol_kernel::preparation_outcome]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2222:0-2228:1
+    Visibility: public -/
+def preparation_outcome (reduced : Std.I32) : Result PreparationOutcome := do
+  match reduced with
+  | 0#iscalar => ok PreparationOutcome.Ok
+  | 2#iscalar => ok PreparationOutcome.PriorityLimit
+  | _ => ok PreparationOutcome.Precondition
+
+/-- [mpi_protocol_kernel::collection_fixed_header]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2231:0-2233:1
+    Visibility: public -/
+def collection_fixed_header
+  (operation : Std.U64) (count : Std.Usize) :
+  Result (Array Std.U64 5#usize)
+  := do
+  let i ← lift (UScalar.cast .U64 count)
+  ok (Array.make 5#usize [ IO_NAMESPACE, operation, FORMAT_VERSION, i, 1#u64 ])
+
+/-- [mpi_protocol_kernel::collection_is_empty]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2236:0-2238:1
+    Visibility: public -/
+def collection_is_empty (count : Std.Usize) : Result Bool := do
+  ok (count = 0#usize)
+
+/-- [mpi_protocol_kernel::incompatible_index]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2242:0-2248:1
+    Visibility: public -/
+def incompatible_index (reduced : Std.U64) : Result (Option Std.Usize) := do
+  if reduced = core.num.U64.MAX
+  then ok none
+  else let i ← lift (UScalar.cast .Usize reduced)
+       ok (some i)
+
 end PencilSpec.Impl.MpiProtocolKernel
