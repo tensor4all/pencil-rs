@@ -10,7 +10,9 @@ import PencilSpec.Impl.RefinementCommon
 
 - `finishExtreme_final`: `ExtremeState::finish` (`collectives.rs`) matches `extreme_outcome` on
   the global element count and the reduced NaN flag (`applyExtreme`); for every reduced value
-  this is `FloatCollectives.finishExtreme`. The reduced value itself is an IEEE result.
+  this is `FloatCollectives.finishExtreme`. The reduced value itself is an IEEE result for float
+  `OrderedScalar` instantiations (`f32`/`f64`); integer instantiations pass `flags[0] = 0` with
+  integer `MPI_MIN`/`MPI_MAX` (`Collectives.Reduction.extreme`).
 - `localFirst_final`: `gather_layout` passes `local_first` its view length, rank and the
   communicator size; that is `Collectives.Gather.localFirst`.
 - `normEdge_final`: `finish_scaled_norm` passes `norm_edge` the reduced flags and whether the

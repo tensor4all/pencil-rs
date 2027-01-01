@@ -4730,4 +4730,13 @@ def batch_block_bounds
                   dst_end := v5
                 })
 
+/-- [transpose_kernel::local_reservation_failed]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2626:0-2628:1
+    Visibility: public -/
+def local_reservation_failed
+  (preflight_ok : Bool) (reserved : Bool) : Result Bool := do
+  if preflight_ok
+  then ok (¬ reserved)
+  else ok false
+
 end PencilSpec.Impl.TransposeKernel
