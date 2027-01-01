@@ -308,7 +308,12 @@ fn reduce_sum_and_flags<T: Equivalence + Copy, C: CommunicatorCollectives>(
     local_flags: [u32; 6],
 ) -> (T, [u32; 6]) {
     let mut result = local;
-    communicator.all_reduce_into(&local, &mut result, SystemOperation::sum());
+    all_reduce(
+        communicator,
+        slice::from_ref(&local),
+        slice::from_mut(&mut result),
+        SystemOperation::sum(),
+    );
     (result, collective_flags(communicator, local_flags))
 }
 
@@ -1766,7 +1771,11 @@ fn reserve_agreed_vecs<A: Clone, B: Clone, C: CommunicatorCollectives>(
 ) -> Result<(Vec<A>, Vec<B>), CollectiveError> {
     let mut first_values = Vec::new();
     let mut second_values = Vec::new();
-    let first_reserved = first_values.try_reserve_exact(first.0).is_ok();
+    #[cfg(test)]
+    let fail_first = crate::preflight::take_fail_next_collective_reserve();
+    #[cfg(not(test))]
+    let fail_first = false;
+    let first_reserved = !fail_first && first_values.try_reserve_exact(first.0).is_ok();
     let second_reserved = second_values.try_reserve_exact(second.0).is_ok();
     if !collective_valid(communicator, first_reserved && second_reserved) {
         return Err(if !first_reserved {
@@ -1995,7 +2004,12 @@ fn agree_sum_result<T, C: CommunicatorCollectives>(
     if !collective_valid(communicator, local.is_ok()) {
         let local_word = i32::from(local_overflow);
         let mut global_overflow = 0i32;
-        communicator.all_reduce_into(&local_word, &mut global_overflow, SystemOperation::max());
+        all_reduce(
+            communicator,
+            slice::from_ref(&local_word),
+            slice::from_mut(&mut global_overflow),
+            SystemOperation::max(),
+        );
         return Err(if global_overflow != 0 {
             CollectiveError::IntegerOverflow
         } else {
@@ -2278,7 +2292,7 @@ fn integer_collective_sum_prepared<T: SupportedScalar, C: CommunicatorCollective
     // ponytail: one checked scalar partial per rank is the deliberate O(P)
     // ceiling; a custom MPI integer operation would not provide the required
     // identical rank-order overflow result.
-    communicator.all_gather_into(&local, partials);
+    all_gather(communicator, &local, partials);
     T::local_sum(partials)
 }
 

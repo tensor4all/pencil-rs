@@ -31,6 +31,37 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
     static HEADER_KEYS: std::cell::RefCell<Vec<(u64, u64, mpi::ffi::MPI_Comm)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static FAIL_NEXT_COLLECTIVE_RESERVE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+    static FAIL_REMAP_RESERVE_STAGE: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_next_collective_reserve(fail: bool) {
+    FAIL_NEXT_COLLECTIVE_RESERVE.with(|flag| flag.set(fail));
+}
+
+#[cfg(test)]
+pub(crate) fn take_fail_next_collective_reserve() -> bool {
+    FAIL_NEXT_COLLECTIVE_RESERVE.with(|flag| flag.replace(false))
+}
+
+#[cfg(test)]
+pub(crate) fn set_fail_remap_reserve_stage(stage: Option<&'static str>) {
+    FAIL_REMAP_RESERVE_STAGE.with(|cell| cell.set(stage));
+}
+
+#[cfg(test)]
+pub(crate) fn take_fail_remap_reserve_stage(stage: &'static str) -> bool {
+    FAIL_REMAP_RESERVE_STAGE.with(|cell| {
+        if cell.get() == Some(stage) {
+            cell.set(None);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 #[cfg(test)]
@@ -99,13 +130,10 @@ pub(crate) fn all_gather<C: CommunicatorCollectives, T: Equivalence>(
 ) {
     #[cfg(test)]
     {
-        let call = (
-            "ALLGATHER",
-            std::any::type_name::<T>(),
-            receive.len(),
-            comm.as_raw(),
-        );
+        let dtype = std::any::type_name::<T>();
+        let call = ("ALLGATHER", dtype, receive.len(), comm.as_raw());
         WIRE_TRACE.with(|trace| trace.borrow_mut().push(call));
+        record_protocol_wire_call("Allgather", "-", dtype, Some(1), comm.as_raw());
     }
     comm.all_gather_into(send, receive);
 }

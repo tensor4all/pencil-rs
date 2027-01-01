@@ -622,15 +622,29 @@ fn word_chunk_and_equality_kernels_handle_boundaries() {
 fn mpi_wire_calls_match_spatial_remap_plan() {
     use std::sync::Arc;
 
-    use mpi::{raw::AsRaw, topology::Communicator};
+    use mpi::{datatype::Equivalence, raw::AsRaw, topology::Communicator};
+    use num_complex::Complex;
 
     use crate::{
         CollectiveError, ExtraShape, MpiTopology, Pencil, PencilArray, PencilArrayView,
         PencilArrayViewMut, gather, global_sum,
         preflight::{
-            ProtocolWireCall, WORD_CHUNK, agree_words, take_header_keys, take_protocol_wire_trace,
+            ProtocolWireCall, WORD_CHUNK, agree_words, set_fail_next_collective_reserve,
+            set_fail_remap_reserve_stage, take_header_keys, take_protocol_wire_trace,
         },
     };
+
+    #[derive(Copy, Clone)]
+    struct ZeroSizedTest;
+
+    // SAFETY: test-only ZST Equivalence for verifying uniform ZST rejection right after descriptor agreement.
+    unsafe impl Equivalence for ZeroSizedTest {
+        type Out = <u8 as Equivalence>::Out;
+
+        fn equivalent_datatype() -> Self::Out {
+            <u8 as Equivalence>::equivalent_datatype()
+        }
+    }
 
     let source_text = include_str!("../spatial_remap.rs");
     assert_eq!(
@@ -657,64 +671,6 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     let comm = topology.communicator();
     let cart = comm.as_raw();
 
-    let header = || ("Allreduce", "MAX", "u64", Some(10usize), cart);
-    let gate = || ("Allreduce", "MIN", "i32", Some(1usize), cart);
-    let compare_words = |dtype: &'static str, count: usize| {
-        [
-            ("Allreduce", "MIN", dtype, Some(count), cart),
-            ("Allreduce", "MAX", dtype, Some(count), cart),
-        ]
-    };
-    let chunked = |chunk: usize, dtype: &'static str, len: usize| -> Vec<ProtocolWireCall> {
-        if chunk == 0 || len == 0 {
-            return Vec::new();
-        }
-        let full = (len - 1) / chunk;
-        let mut out = Vec::new();
-        for _ in 0..full {
-            out.extend(compare_words(dtype, chunk));
-        }
-        out.extend(compare_words(dtype, len - full * chunk));
-        out
-    };
-    let expected_prepare = |n: usize, m: usize, desc_len: usize| -> Vec<ProtocolWireCall> {
-        let mut out = vec![header()];
-        out.extend(chunked(WORD_CHUNK, "u64", n));
-        out.extend([gate(), gate(), gate(), gate()]);
-        if m > 0 {
-            out.extend(compare_words("u64", m));
-        }
-        out.extend(compare_words("u64", 1));
-        out.push(gate());
-        if n > 0 {
-            out.extend(compare_words("u64", n));
-        }
-        out.extend([gate(), gate()]);
-        out.extend(compare_words("u64", 1));
-        out.push(gate());
-        out.extend(chunked(WORD_CHUNK, "u64", desc_len));
-        out.extend([
-            gate(),
-            gate(),
-            ("Alltoall", "-", "Count", Some(1usize), cart),
-            gate(),
-            gate(),
-            ("Alltoallv", "-", "u64", None, cart),
-            gate(),
-            gate(),
-            gate(),
-            gate(),
-        ]);
-        out
-    };
-    let expected_apply = |desc_len: usize| -> Vec<ProtocolWireCall> {
-        let mut out = vec![header()];
-        out.extend(chunked(WORD_CHUNK, "u64", desc_len));
-        out.push(gate());
-        out.push(("Alltoallv", "-", "T", None, cart));
-        out
-    };
-
     let topology1 = MpiTopology::<1>::new(&world, [size]).unwrap();
     let cart1 = topology1.communicator().as_raw();
     let source1 = Pencil::<1, 1>::new(Arc::clone(&topology1), [8], [0]).unwrap();
@@ -724,60 +680,60 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     let destination = Pencil::<3, 2>::new(Arc::clone(&topology), [4, 5, 6], [1, 2]).unwrap();
     let alt_shape = Pencil::<3, 2>::new(Arc::clone(&topology), [4, 5, 7], [1, 2]).unwrap();
 
-    let header_on = |c| ("Allreduce", "MAX", "u64", Some(10usize), c);
-    let gate_on = |c| ("Allreduce", "MIN", "i32", Some(1usize), c);
-    let compare_on = |dtype: &'static str, count: usize, c| {
+    let header = |c| ("Allreduce", "MAX", "u64", Some(10usize), c);
+    let gate = |c| ("Allreduce", "MIN", "i32", Some(1usize), c);
+    let compare_words = |dtype: &'static str, count: usize, c| {
         [
             ("Allreduce", "MIN", dtype, Some(count), c),
             ("Allreduce", "MAX", dtype, Some(count), c),
         ]
     };
-    let chunked_on = |chunk: usize, dtype: &'static str, len: usize, c| -> Vec<ProtocolWireCall> {
+    let chunked = |chunk: usize, dtype: &'static str, len: usize, c| -> Vec<ProtocolWireCall> {
         if chunk == 0 || len == 0 {
             return Vec::new();
         }
         let full = (len - 1) / chunk;
         let mut out = Vec::new();
         for _ in 0..full {
-            out.extend(compare_on(dtype, chunk, c));
+            out.extend(compare_words(dtype, chunk, c));
         }
-        out.extend(compare_on(dtype, len - full * chunk, c));
+        out.extend(compare_words(dtype, len - full * chunk, c));
         out
     };
-    let expected_prepare_on = |n: usize, m: usize, desc_len: usize, c| -> Vec<ProtocolWireCall> {
-        let mut out = vec![header_on(c)];
-        out.extend(chunked_on(WORD_CHUNK, "u64", n, c));
-        out.extend([gate_on(c), gate_on(c), gate_on(c), gate_on(c)]);
+    let expected_prepare = |n: usize, m: usize, desc_len: usize, c| -> Vec<ProtocolWireCall> {
+        let mut out = vec![header(c)];
+        out.extend(chunked(WORD_CHUNK, "u64", n, c));
+        out.extend([gate(c), gate(c), gate(c), gate(c)]);
         if m > 0 {
-            out.extend(compare_on("u64", m, c));
+            out.extend(compare_words("u64", m, c));
         }
-        out.extend(compare_on("u64", 1, c));
-        out.push(gate_on(c));
+        out.extend(compare_words("u64", 1, c));
+        out.push(gate(c));
         if n > 0 {
-            out.extend(compare_on("u64", n, c));
+            out.extend(compare_words("u64", n, c));
         }
-        out.extend([gate_on(c), gate_on(c)]);
-        out.extend(compare_on("u64", 1, c));
-        out.push(gate_on(c));
-        out.extend(chunked_on(WORD_CHUNK, "u64", desc_len, c));
+        out.extend([gate(c), gate(c)]);
+        out.extend(compare_words("u64", 1, c));
+        out.push(gate(c));
+        out.extend(chunked(WORD_CHUNK, "u64", desc_len, c));
         out.extend([
-            gate_on(c),
-            gate_on(c),
+            gate(c),
+            gate(c),
             ("Alltoall", "-", "Count", Some(1usize), c),
-            gate_on(c),
-            gate_on(c),
+            gate(c),
+            gate(c),
             ("Alltoallv", "-", "u64", None, c),
-            gate_on(c),
-            gate_on(c),
-            gate_on(c),
-            gate_on(c),
+            gate(c),
+            gate(c),
+            gate(c),
+            gate(c),
         ]);
         out
     };
-    let expected_apply_on = |desc_len: usize, c| -> Vec<ProtocolWireCall> {
-        let mut out = vec![header_on(c)];
-        out.extend(chunked_on(WORD_CHUNK, "u64", desc_len, c));
-        out.push(gate_on(c));
+    let expected_apply = |desc_len: usize, c| -> Vec<ProtocolWireCall> {
+        let mut out = vec![header(c)];
+        out.extend(chunked(WORD_CHUNK, "u64", desc_len, c));
+        out.push(gate(c));
         out.push(("Alltoallv", "-", "T", None, c));
         out
     };
@@ -799,7 +755,7 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     assert_eq!(take_header_keys(), [(2, 0x3601, cart1)]);
     assert_eq!(
         take_protocol_wire_trace(),
-        expected_prepare_on(1, 1, short_len, cart1)
+        expected_prepare(1, 1, short_len, cart1)
     );
 
     let src1_data = vec![1i64; source1.local_len()];
@@ -814,10 +770,7 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
         )
         .unwrap();
     assert_eq!(take_header_keys(), [(2, 0x3602, cart1)]);
-    assert_eq!(
-        take_protocol_wire_trace(),
-        expected_apply_on(short_len, cart1)
-    );
+    assert_eq!(take_protocol_wire_trace(), expected_apply(short_len, cart1));
 
     // 2. Exact 64-word descriptor (1 full chunk, N=1 M=1).
     let exact_extra = ExtraShape::new(vec![1usize; WORD_CHUNK - short_len]).unwrap();
@@ -836,7 +789,7 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     assert_eq!(take_header_keys(), [(2, 0x3601, cart1)]);
     assert_eq!(
         take_protocol_wire_trace(),
-        expected_prepare_on(1, 1, WORD_CHUNK, cart1)
+        expected_prepare(1, 1, WORD_CHUNK, cart1)
     );
 
     // 3. Multi-chunk descriptor (> 64 words, N=3 M=2; offsets lie in chunk 1, extra[0] in chunk 0).
@@ -859,7 +812,7 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     assert_eq!(take_header_keys(), [(2, 0x3601, cart)]);
     assert_eq!(
         take_protocol_wire_trace(),
-        expected_prepare(3, 2, multi_len)
+        expected_prepare(3, 2, multi_len, cart)
     );
 
     take_protocol_wire_trace();
@@ -871,7 +824,7 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
         )
         .unwrap();
     assert_eq!(take_header_keys(), [(2, 0x3602, cart)]);
-    assert_eq!(take_protocol_wire_trace(), expected_apply(multi_len));
+    assert_eq!(take_protocol_wire_trace(), expected_apply(multi_len, cart));
 
     // 4. Local invalid sign (all ranks): fails at the `signs` gate after `signWords`.
     take_protocol_wire_trace();
@@ -887,10 +840,68 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
         bad_sign,
         Err(SpatialRemapError::InvalidAffineSign { axis: 0, sign: 0 })
     ));
-    let mut expected_signs_fail = vec![header()];
-    expected_signs_fail.extend(chunked(WORD_CHUNK, "u64", 3));
-    expected_signs_fail.push(gate());
+    let mut expected_signs_fail = vec![header(cart)];
+    expected_signs_fail.extend(chunked(WORD_CHUNK, "u64", 3, cart));
+    expected_signs_fail.push(gate(cart));
     assert_eq!(take_protocol_wire_trace(), expected_signs_fail);
+
+    // 4b. Asymmetric descriptor allocation gate failure (kills buildDescriptor error-mapping mutants).
+    take_protocol_wire_trace();
+    if rank0 {
+        set_fail_remap_reserve_stage(Some("collective descriptor"));
+    }
+    let desc_alloc_err = SpatialRemapPlan::<i64, 3, 2>::prepare(
+        Arc::clone(&source),
+        Arc::clone(&destination),
+        multi_extra.clone(),
+        [1, 1, 1],
+        [0, 0, 0],
+        0,
+    );
+    set_fail_remap_reserve_stage(None);
+    if rank0 {
+        assert!(matches!(
+            desc_alloc_err,
+            Err(SpatialRemapError::Allocation {
+                stage: "collective descriptor",
+                elements,
+            }) if elements == multi_len
+        ));
+    } else {
+        assert!(matches!(
+            desc_alloc_err,
+            Err(SpatialRemapError::CollectivePreconditionFailed)
+        ));
+    }
+    let desc_chunk_calls = chunked(WORD_CHUNK, "u64", multi_len, cart).len();
+    let expected_build_gate_len =
+        expected_prepare(3, 2, multi_len, cart).len() - 10 - desc_chunk_calls;
+    assert_eq!(
+        take_protocol_wire_trace(),
+        expected_prepare(3, 2, multi_len, cart)[..expected_build_gate_len]
+    );
+
+    // 4c. Uniform ZST prepare: agrees every descriptor chunk, then rejects locally with UnsupportedDatatype.
+    let zst_desc_len = super::descriptor_length::<ZeroSizedTest, 3, 2>(&multi_extra).unwrap();
+    assert!(zst_desc_len > WORD_CHUNK);
+    take_protocol_wire_trace();
+    let zst_err = SpatialRemapPlan::<ZeroSizedTest, 3, 2>::prepare(
+        Arc::clone(&source),
+        Arc::clone(&destination),
+        multi_extra.clone(),
+        [1, 1, 1],
+        [0, 0, 0],
+        ZeroSizedTest,
+    );
+    assert!(matches!(
+        zst_err,
+        Err(SpatialRemapError::UnsupportedDatatype)
+    ));
+    let expected_zst_len = expected_prepare(3, 2, zst_desc_len, cart).len() - 10;
+    assert_eq!(
+        take_protocol_wire_trace(),
+        expected_prepare(3, 2, zst_desc_len, cart)[..expected_zst_len]
+    );
 
     if size > 1 {
         // 5a. Chunk-0 descriptor mismatch on > 64 words: does not short-circuit; runs all chunks.
@@ -912,10 +923,10 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
             Err(SpatialRemapError::CollectiveDescriptorMismatch)
         ));
         let trace_c0 = take_protocol_wire_trace();
-        let expected_desc_prefix_len = expected_prepare(3, 2, multi_len).len() - 10; // stops right after descriptor chunks
+        let expected_desc_prefix_len = expected_prepare(3, 2, multi_len, cart).len() - 10; // stops right after descriptor chunks
         assert_eq!(
             trace_c0,
-            expected_prepare(3, 2, multi_len)[..expected_desc_prefix_len]
+            expected_prepare(3, 2, multi_len, cart)[..expected_desc_prefix_len]
         );
 
         // 5c. Chunk-1 (tail) descriptor mismatch on > 64 words: offset differs in chunk 1.
@@ -935,10 +946,10 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
         ));
         assert_eq!(
             take_protocol_wire_trace(),
-            expected_prepare(3, 2, multi_len)[..expected_desc_prefix_len]
+            expected_prepare(3, 2, multi_len, cart)[..expected_desc_prefix_len]
         );
 
-        // 5d. Header mismatch: rank 0 calls prepare while peers call apply_views.
+        // 5d. Cross-API header mismatch: rank 0 calls prepare while peers call apply_views.
         take_protocol_wire_trace();
         let mixed_err = if rank0 {
             SpatialRemapPlan::<i64, 3, 2>::prepare(
@@ -961,7 +972,42 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
             mixed_err,
             Err(SpatialRemapError::CollectiveDescriptorMismatch)
         ));
-        assert_eq!(take_protocol_wire_trace(), [header()]);
+        assert_eq!(take_protocol_wire_trace(), [header(cart)]);
+
+        // 5d2. Same-API apply_views header mismatch: two valid plans with differing descriptor lengths.
+        let mut scalar_plan = SpatialRemapPlan::<i64, 3, 2>::prepare(
+            Arc::clone(&source),
+            Arc::clone(&destination),
+            ExtraShape::scalar(),
+            [1, 1, 1],
+            [0, 0, 0],
+            0,
+        )
+        .unwrap();
+        assert_ne!(scalar_plan.descriptor.len(), multi_plan.descriptor.len());
+        take_protocol_wire_trace();
+        let same_api_hdr_err = if rank0 {
+            scalar_plan.apply_views(
+                PencilArrayView::from_slice(&source, &ExtraShape::scalar(), &src_data).unwrap(),
+                PencilArrayViewMut::from_slice_mut(
+                    &destination,
+                    &ExtraShape::scalar(),
+                    &mut dst_data,
+                )
+                .unwrap(),
+            )
+        } else {
+            multi_plan.apply_views(
+                PencilArrayView::from_slice(&source, &multi_extra, &src_data).unwrap(),
+                PencilArrayViewMut::from_slice_mut(&destination, &multi_extra, &mut dst_data)
+                    .unwrap(),
+            )
+        };
+        assert!(matches!(
+            same_api_hdr_err,
+            Err(SpatialRemapError::CollectiveDescriptorMismatch)
+        ));
+        assert_eq!(take_protocol_wire_trace(), [header(cart)]);
 
         // 5e. apply_views view gate failure: rank 0 passes wrong extra shape.
         take_protocol_wire_trace();
@@ -990,17 +1036,18 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
                 Err(SpatialRemapError::CollectivePreconditionFailed)
             ));
         }
-        let mut expected_views_fail = vec![header()];
-        expected_views_fail.extend(chunked(WORD_CHUNK, "u64", multi_len));
-        expected_views_fail.push(gate());
+        let mut expected_views_fail = vec![header(cart)];
+        expected_views_fail.extend(chunked(WORD_CHUNK, "u64", multi_len, cart));
+        expected_views_fail.push(gate(cart));
         assert_eq!(take_protocol_wire_trace(), expected_views_fail);
     }
 
-    // 6. Plan.key, Plan.layout, Plan.sumTrace via global_sum (int ok, int overflow, f64 ok) and gather.
-    let layout_prefix = |c| -> Vec<ProtocolWireCall> {
-        let mut out = vec![header_on(c), gate_on(c)];
-        out.extend(compare_on("u32", 64, c));
-        out.push(gate_on(c));
+    // 6. Plan.key, Plan.layout, and complete Plan.sumTrace via global_sum across int ok (i64/i32),
+    // int localSum overflow, int partials reservation failure, f64 ok, Complex<f64> ok, and gather.
+    let layout_prefix = |halves: usize, c| -> Vec<ProtocolWireCall> {
+        let mut out = vec![header(c), gate(c)];
+        out.extend(compare_words("u32", halves, c));
+        out.push(gate(c));
         out
     };
     let ints = PencilArray::from_elem(Arc::clone(&source), ExtraShape::scalar(), 1_i64).unwrap();
@@ -1008,9 +1055,26 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     take_header_keys();
     assert_eq!(global_sum(&ints.view()), Ok(120));
     assert_eq!(take_header_keys(), [(4, 0x4152_0001, cart)]);
-    let mut expected_int_ok = layout_prefix(cart);
-    expected_int_ok.extend([gate(), gate()]);
+    let mut expected_int_ok = layout_prefix(64, cart);
+    expected_int_ok.extend([
+        gate(cart),
+        gate(cart),
+        ("Allgather", "-", "i64", Some(1usize), cart),
+    ]);
     assert_eq!(take_protocol_wire_trace(), expected_int_ok);
+
+    let ints32 = PencilArray::from_elem(Arc::clone(&source), ExtraShape::scalar(), 1_i32).unwrap();
+    take_protocol_wire_trace();
+    take_header_keys();
+    assert_eq!(global_sum(&ints32.view()), Ok(120));
+    assert_eq!(take_header_keys(), [(4, 0x4152_0001, cart)]);
+    let mut expected_i32_ok = layout_prefix(64, cart);
+    expected_i32_ok.extend([
+        gate(cart),
+        gate(cart),
+        ("Allgather", "-", "i32", Some(1usize), cart),
+    ]);
+    assert_eq!(take_protocol_wire_trace(), expected_i32_ok);
 
     let mut overflow_ints =
         PencilArray::from_elem(Arc::clone(&source), ExtraShape::scalar(), 0_i64).unwrap();
@@ -1025,9 +1089,33 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
         Err(CollectiveError::IntegerOverflow)
     );
     assert_eq!(take_header_keys(), [(4, 0x4152_0001, cart)]);
-    let mut expected_int_overflow = layout_prefix(cart);
-    expected_int_overflow.push(gate());
+    let mut expected_int_overflow = layout_prefix(64, cart);
+    expected_int_overflow.extend([gate(cart), ("Allreduce", "MAX", "i32", Some(1usize), cart)]);
     assert_eq!(take_protocol_wire_trace(), expected_int_overflow);
+
+    // Integer partials reservation failure: stops at gate("partials") without issuing Allgather.
+    take_protocol_wire_trace();
+    take_header_keys();
+    if rank0 {
+        set_fail_next_collective_reserve(true);
+    }
+    let partials_alloc_err = global_sum(&ints.view());
+    set_fail_next_collective_reserve(false);
+    if rank0 {
+        assert_eq!(
+            partials_alloc_err,
+            Err(CollectiveError::AllocationFailed { elements: size })
+        );
+    } else {
+        assert_eq!(
+            partials_alloc_err,
+            Err(CollectiveError::CollectivePreconditionFailed)
+        );
+    }
+    assert_eq!(take_header_keys(), [(4, 0x4152_0001, cart)]);
+    let mut expected_partials_fail = layout_prefix(64, cart);
+    expected_partials_fail.extend([gate(cart), gate(cart)]);
+    assert_eq!(take_protocol_wire_trace(), expected_partials_fail);
 
     let floats =
         PencilArray::from_elem(Arc::clone(&source), ExtraShape::scalar(), 1.0_f64).unwrap();
@@ -1035,9 +1123,41 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     take_header_keys();
     assert_eq!(global_sum(&floats.view()), Ok(120.0));
     assert_eq!(take_header_keys(), [(4, 0x4152_0001, cart)]);
-    let mut expected_float_ok = layout_prefix(cart);
-    expected_float_ok.extend([gate(), ("Allreduce", "MAX", "u32", Some(6), cart)]);
+    let mut expected_float_ok = layout_prefix(64, cart);
+    expected_float_ok.extend([
+        gate(cart),
+        ("Allreduce", "SUM", "f64", Some(1usize), cart),
+        ("Allreduce", "MAX", "u32", Some(6usize), cart),
+    ]);
     assert_eq!(take_protocol_wire_trace(), expected_float_ok);
+
+    let complexes = PencilArray::from_elem(
+        Arc::clone(&source),
+        ExtraShape::scalar(),
+        Complex::new(1.0_f64, 2.0_f64),
+    )
+    .unwrap();
+    take_protocol_wire_trace();
+    take_header_keys();
+    assert_eq!(
+        global_sum(&complexes.view()),
+        Ok(Complex::new(120.0_f64, 240.0_f64))
+    );
+    assert_eq!(take_header_keys(), [(4, 0x4152_0001, cart)]);
+    let complex_halves = 64 + 4 * (std::any::type_name::<Complex<f64>>().len() - "f64".len());
+    let mut expected_complex_ok = layout_prefix(complex_halves, cart);
+    expected_complex_ok.extend([
+        gate(cart),
+        (
+            "Allreduce",
+            "SUM",
+            std::any::type_name::<Complex<f64>>(),
+            Some(1usize),
+            cart,
+        ),
+        ("Allreduce", "MAX", "u32", Some(6usize), cart),
+    ]);
+    assert_eq!(take_protocol_wire_trace(), expected_complex_ok);
 
     take_protocol_wire_trace();
     take_header_keys();
@@ -1050,9 +1170,15 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
     assert!(agree_words::<_, WORD_CHUNK>(comm, &[]));
     assert!(take_protocol_wire_trace().is_empty());
     assert!(agree_words::<_, WORD_CHUNK>(comm, &[7u64; 64]));
-    assert_eq!(take_protocol_wire_trace(), chunked(WORD_CHUNK, "u64", 64));
+    assert_eq!(
+        take_protocol_wire_trace(),
+        chunked(WORD_CHUNK, "u64", 64, cart)
+    );
     assert!(agree_words::<_, WORD_CHUNK>(comm, &[7u64; 65]));
-    assert_eq!(take_protocol_wire_trace(), chunked(WORD_CHUNK, "u64", 65));
+    assert_eq!(
+        take_protocol_wire_trace(),
+        chunked(WORD_CHUNK, "u64", 65, cart)
+    );
 
     // 8. Asymmetric shape gate failure on rank 0 -> DifferentShape / CollectivePreconditionFailed.
     if size > 1 {
@@ -1078,9 +1204,9 @@ fn mpi_wire_calls_match_spatial_remap_plan() {
                 Err(SpatialRemapError::CollectivePreconditionFailed)
             ));
         }
-        let mut expected_shape_fail = vec![header()];
-        expected_shape_fail.extend(chunked(WORD_CHUNK, "u64", 3));
-        expected_shape_fail.extend([gate(), gate(), gate()]);
+        let mut expected_shape_fail = vec![header(cart)];
+        expected_shape_fail.extend(chunked(WORD_CHUNK, "u64", 3, cart));
+        expected_shape_fail.extend([gate(cart), gate(cart), gate(cart)]);
         assert_eq!(take_protocol_wire_trace(), expected_shape_fail);
     }
 }
