@@ -73,6 +73,7 @@ struct Probe {
     matching: Cell<usize>,
     largest: Cell<usize>,
     inject_size: Cell<Option<usize>>,
+    inject_skip: Cell<usize>,
     injected_size: Cell<Option<usize>>,
 }
 
@@ -84,16 +85,18 @@ impl Probe {
             matching: Cell::new(0),
             largest: Cell::new(0),
             inject_size: Cell::new(None),
+            inject_skip: Cell::new(0),
             injected_size: Cell::new(None),
         }
     }
 
-    fn start(&self, threshold: usize, inject_size: Option<usize>) {
+    fn start(&self, threshold: usize, inject_size: Option<usize>, inject_skip: usize) {
         self.enabled.set(true);
         self.threshold.set(threshold);
         self.matching.set(0);
         self.largest.set(0);
         self.inject_size.set(inject_size);
+        self.inject_skip.set(inject_skip);
         self.injected_size.set(None);
     }
 
@@ -108,8 +111,12 @@ impl Probe {
             self.largest.set(size);
         }
         if self.injected_size.get().is_none() && self.inject_size.get() == Some(size) {
-            self.injected_size.set(Some(size));
-            return true;
+            let skip = self.inject_skip.get();
+            if skip == 0 {
+                self.injected_size.set(Some(size));
+                return true;
+            }
+            self.inject_skip.set(skip - 1);
         }
         false
     }
@@ -141,7 +148,11 @@ struct ProbeGuard {
 
 impl ProbeGuard {
     fn new(threshold: usize, inject_size: Option<usize>) -> Self {
-        PROBE.with(|probe| probe.start(threshold, inject_size));
+        Self::new_nth(threshold, inject_size, 0)
+    }
+
+    fn new_nth(threshold: usize, inject_size: Option<usize>, inject_skip: usize) -> Self {
+        PROBE.with(|probe| probe.start(threshold, inject_size, inject_skip));
         Self { active: true }
     }
 
@@ -165,7 +176,15 @@ pub(crate) fn with_injected_allocation_failure<T>(
     size: Option<usize>,
     f: impl FnOnce() -> T,
 ) -> (T, Option<usize>) {
-    let guard = ProbeGuard::new(usize::MAX, size);
+    with_injected_nth_allocation_failure(size, 0, f)
+}
+
+pub(crate) fn with_injected_nth_allocation_failure<T>(
+    size: Option<usize>,
+    skip: usize,
+    f: impl FnOnce() -> T,
+) -> (T, Option<usize>) {
+    let guard = ProbeGuard::new_nth(usize::MAX, size, skip);
     let out = f();
     let snap = guard.finish();
     (out, snap.injected_size)

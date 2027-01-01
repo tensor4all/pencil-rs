@@ -25,8 +25,8 @@ Finals for the four MPI v1 header protocol rows:
 - `catalog_alloc_failure_final` (`catalog.rs::read_mpi_catalog`, `V1File.catalog`, `domain=alloc-failure`)
 - `read_composed_final` (`mpi_io.rs::read_mpi_inner`, `V1File.read`, `domain=all`)
 
-Every final stages its kernel checks, allocation gates, native reads and MPI collectives strictly
-in Rust execution order: late buffers, slices, broadcast bytes and downstream kernel results are
+Every final stages its kernel checks, allocation gates, native reads, and MPI collectives strictly
+in Rust execution order: late buffers, slices, broadcast bytes, and downstream kernel results are
 bound only inside the continuation branch that reaches them.
 -/
 
@@ -106,12 +106,26 @@ private lemma le64_inj {a b : ℕ} (ha : a < 2 ^ 64) (hb : b < 2 ^ 64) (h : le64
     omega
   omega
 
+private lemma usize_lt_2_64 (x : Std.Usize) : x.val < 2 ^ 64 := by
+  have h1 := usize_val_le_max x
+  have h2 := usize_max_le
+  omega
+
 private lemma listN_eq_of_toList_eq {α : Type} :
     ∀ {n : ℕ} {a b : Aeneas.Data.ListN.ListN α n}, a.toList = b.toList → a = b
   | 0, .nil, .nil, _ => rfl
   | _ + 1, .cons x xs, .cons y ys, h => by
     simp only [Aeneas.Data.ListN.ListN.toList, List.cons.injEq] at h
     rw [h.1, listN_eq_of_toList_eq h.2]
+
+private lemma phase_step (sem : MpiSemantics k) (localOk : Fin k → Bool) (r : Fin k) :
+    ∃ w : Fin k → Std.I32,
+      (∀ s, phase_word (localOk s) = ok (w s)) ∧
+      ∀ red : Std.I32,
+        [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
+        ∃ okB, phase_passed red = ok okB ∧ (okB = true ↔ ∀ s, localOk s = true) := by
+  obtain ⟨w, hw, hrest⟩ := phase_final sem localOk r
+  exact ⟨w, hw, fun red hred => ⟨Agreement.phase localOk, hrest red hred, Agreement.phase_iff localOk⟩⟩
 
 private lemma bcast_array96_eq (sem : MpiSemantics k) (root : Fin k)
     (src dst : Fin k → Array Std.U8 96#usize)
@@ -131,13 +145,6 @@ private lemma bcast_array96_eq (sem : MpiSemantics k) (root : Fin k)
   simp only [hs, hr] at h3
   exact congrArg Std.Array.mk (listN_eq_of_toList_eq h3)
 
-private lemma phase_step (sem : MpiSemantics k) (flags : Fin k → Bool) (r : Fin k) :
-    ∃ w : Fin k → Std.I32, (∀ s, phase_word (flags s) = ok (w s)) ∧
-      ∀ red : Std.I32, [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
-        ∃ okB, phase_passed red = ok okB ∧ (okB = true ↔ ∀ s, flags s = true) := by
-  obtain ⟨w, hw, hrest⟩ := phase_final sem flags r
-  exact ⟨w, hw, fun red hred => ⟨Agreement.phase flags, hrest red hred, Agreement.phase_iff flags⟩⟩
-
 private lemma bcast_slice_val_eq (sem : MpiSemantics k) (root : Fin k) (len : ℕ)
     (src dst : Fin k → Slice Std.U8) (hlen : ∀ t, (src t).length = len)
     (hb : ∀ s, wireU8 (dst s) = sem.bcast root (fun t => wireU8 (src t)) s) :
@@ -151,22 +158,10 @@ private lemma bcast_slice_val_eq (sem : MpiSemantics k) (root : Fin k) (len : �
 
 /-! ## 1. `V1File.lengthOk` at `catalog::read_mpi_catalog` (Row 5) -/
 
-/-- **`HeaderDecisions.V1File.lengthOk`** at `catalog::read_mpi_catalog` (`domain=all`):
-`read_mpi_catalog` validates the declared header length in two stages:
-1. `v1_header_len` calls `read_v1_prefix_fields` and `v1_declared_header_len(header_len, file_size)`.
-   - If `header_len > usize::MAX` (`InvalidHeader`, mapped by `declaredOf` to `Malformed("header")`)
-     or `header_len < 96 ∨ header_len > 1024 * 1024` (`InvalidHeaderLength`, `Malformed("header bounds")`),
-     then `V1File.lengthOk = false` (since every valid `usize` target has `Usize.max ≥ 2^32 - 1 > 1024 * 1024`,
-     and `96 + 8 * (...) ≥ 96`).
-   - If `96 ≤ header_len ≤ 1024 * 1024` and `file_size < header_len`, `v1_declared_header_len`
-     rejects early as a truncated header (`InvalidHeaderLength`, `Malformed("header bounds")`)
-     before `decode_v1_catalog` is reached.
-2. Once `v1_declared_header_len` accepts (`Ok hl`), `decode_v1_catalog -> Header::decode_inner ->
-   Header::parse_prefix(prefix, true)` runs `combined_rank_in_range`, `v1_ranks_valid(..., true)`
-   and `v1_prefix_check(..., true)`: when ranks fail, `d = .Err .RankBound`; when ranks pass,
-   `v1_expected_header_len` returns `Ok len`, `d = .Err .HeaderLength ↔ V1File.lengthOk = false`,
-   and `HeaderLength` maps via `catalogCheckOf` to `Malformed("header bounds")`. -/
-theorem catalog_lengthOk_final (pfx : Array Std.U8 96#usize) (file_size : Std.U64)
+/-- Local kernel-level relation between `v1_declared_header_len`, `v1_prefix_check`,
+`v1_expected_header_len`, and `V1File.lengthOk`, reached only after `v1_prefix_in_file` and
+`v1_check_identity` accept. -/
+private lemma catalog_lengthOk_local (pfx : Array Std.U8 96#usize) (file_size : Std.U64)
     (global extra grid perm : List ℕ) (sup ret : Std.U64) :
     ∃ fields decl,
       read_v1_prefix_fields pfx = ok fields ∧
@@ -184,6 +179,7 @@ theorem catalog_lengthOk_final (pfx : Array Std.U8 96#usize) (file_size : Std.U6
       (∀ hl, decl = .Ok hl →
         hl.val = fields.header_len.val ∧ 96 ≤ hl.val ∧ hl.val ≤ 1024 * 1024 ∧
         hl.val ≤ file_size.val ∧
+        ∀ hdr : List Std.U8, hdr.length = hl.val → hdr.take 96 = pfx.val →
         ∃ a b d,
           SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
           v1_ranks_valid fields.n fields.extra_rank fields.grid_rank true = ok b ∧
@@ -224,12 +220,10 @@ theorem catalog_lengthOk_final (pfx : Array Std.U8 96#usize) (file_size : Std.U6
           rw [V1File.lengthOk, decide_eq_false_iff_not]
           simp only [v1FileOf]
           omega
-        · right
-          omega
-      · rw [ite_eq_right h2] at hdv
-        cases hdv
-  · intro hl hok
-    subst hok
+        · right; omega
+      · rw [ite_eq_right h2] at hdv; cases hdv
+  · intro hl hdo
+    subst hdo
     simp only [resultVal, v1DeclaredSpec] at hdv
     by_cases h1 : Usize.max < fields.header_len.val
     · rw [ite_eq_left h1] at hdv; cases hdv
@@ -238,117 +232,333 @@ theorem catalog_lengthOk_final (pfx : Array Std.U8 96#usize) (file_size : Std.U6
           file_size.val < fields.header_len.val
       · rw [ite_eq_left h2] at hdv; cases hdv
       · rw [ite_eq_right h2] at hdv
-        have hval : hl.val = fields.header_len.val := by
-          simpa [core.result.Result.Ok.injEq] using hdv
-        obtain ⟨fields', a, b, d, hread', ha, hb, hd, hfail, hpass⟩ :=
+        simp only [core.result.Result.Ok.injEq] at hdv
+        obtain ⟨fields', a, b, d, hread', ha, hb, hd, hrb, hlenOk⟩ :=
           lengthOk_final pfx file_size.val global extra grid perm sup ret true
         rw [hread, ok.injEq] at hread'; subst hread'
-        refine ⟨hval, by omega, by omega, by omega, a, b, d, ha, hb, hd, ?_, ?_⟩
-        · intro hne
-          have hrb := hfail hne
-          exact ⟨hrb, by rw [hrb]; rfl⟩
-        · intro hok'
-          obtain ⟨len, hlen', hiff⟩ := hpass hok'
-          exact ⟨len, hlen', hiff, fun hhl => by rw [hhl]; rfl⟩
+        refine ⟨hdv, by omega, by omega, by omega, fun _ _ _ =>
+          ⟨a, b, d, ha, hb, hd, ?_, ?_⟩⟩
+        · intro hfalse
+          have hrb' := hrb hfalse
+          exact ⟨hrb', by rw [hrb']; rfl⟩
+        · intro htrue
+          obtain ⟨len, hlenE, hiff⟩ := hlenOk htrue
+          exact ⟨len, hlenE, hiff, fun he => by rw [he]; rfl⟩
 
-/-! ## 2. Exact runtime outcome types for `read_mpi_catalog` (composed & alloc-failure) -/
+/-- **`HeaderDecisions.V1File.lengthOk`** at `catalog::read_mpi_catalog` (`domain=all`):
+stages the actual entry guards of `read_mpi_catalog` in Rust execution order before binding
+`catalog_lengthOk_local`:
+1. `v1_prefix_in_file(file_size)`: if `false` (`file_size < 96`), `read_mpi_catalog` returns
+   `Malformed("header")` before reading the prefix or calling `v1_header_len`.
+2. `v1_header_len(&pre, file_size)` runs `v1_check_identity` FIRST (`check_v1_magic_and_version`,
+   `read_v1_commit_word`, `commit_state`): if `catalogIdentityOf m s_com ≠ .ok ()` (e.g. a
+   128-byte zero fixture), `v1_header_len` returns `Malformed("header")` BEFORE
+   `v1_declared_header_len` is called.
+3. Only when identity accepts does `v1_header_len` run `read_v1_prefix_fields` and
+   `v1_declared_header_len`: rejecting `header_len > usize::MAX` (`Malformed("header")`,
+   `lengthOk = false`), `header_len < 96 ∨ header_len > 1 MiB` (`Malformed("header bounds")`,
+   `lengthOk = false`), or `file_size < header_len` (`Malformed("header bounds")`).
+4. Only when `v1_declared_header_len` accepts (`Ok hl`) AND `read_at(0, hl)` delivers a full
+   header `hdr` (`hdr.length = hl`, `hdr.take 96 = pfx`) does `decode_v1_catalog -> parse_prefix`
+   run `combined_rank_in_range`, `v1_ranks_valid`, `v1_prefix_check`, and `v1_expected_header_len`,
+   where `d = .Err .HeaderLength ↔ V1File.lengthOk = false` (`Malformed("header bounds")`). -/
+theorem catalog_lengthOk_final (file_size : Std.U64) (global extra grid perm : List ℕ)
+    (sup ret : Std.U64) :
+    ∃ pin, v1_prefix_in_file file_size = ok pin ∧
+      (pin = false → file_size.val < 96 ∧
+        ∀ pfx : Array Std.U8 96#usize,
+          (v1FileOf pfx file_size.val global extra grid perm).size < 96) ∧
+      (pin = true → 96 ≤ file_size.val ∧
+        ∀ pfx : Array Std.U8 96#usize,
+          ∃ m w s_com,
+            check_v1_magic_and_version pfx = ok m ∧
+            read_v1_commit_word pfx = ok w ∧
+            SchemaKernel.commit_state w = ok s_com ∧
+            (catalogIdentityOf m s_com ≠ .ok () →
+              catalogIdentityOf m s_com = .error (.malformed .header)) ∧
+            (catalogIdentityOf m s_com = .ok () →
+              ∃ fields decl,
+                read_v1_prefix_fields pfx = ok fields ∧
+                v1_declared_header_len fields.header_len file_size = ok decl ∧
+                (∀ e, decl = .Err e →
+                  (e = .InvalidHeader ∧ Usize.max < fields.header_len.val ∧
+                    declaredOf decl = .error (.malformed .header) ∧
+                    (v1FileOf pfx file_size.val global extra grid perm).lengthOk = false) ∨
+                  (e = .InvalidHeaderLength ∧ fields.header_len.val ≤ Usize.max ∧
+                    declaredOf decl = .error (.malformed .headerBounds) ∧
+                    ((fields.header_len.val < 96 ∨ 1024 * 1024 < fields.header_len.val) ∧
+                      (v1FileOf pfx file_size.val global extra grid perm).lengthOk = false ∨
+                     96 ≤ fields.header_len.val ∧ fields.header_len.val ≤ 1024 * 1024 ∧
+                      file_size.val < fields.header_len.val))) ∧
+                (∀ hl, decl = .Ok hl →
+                  hl.val = fields.header_len.val ∧ 96 ≤ hl.val ∧ hl.val ≤ 1024 * 1024 ∧
+                  hl.val ≤ file_size.val ∧
+                  ∀ hdr : List Std.U8, hdr.length = hl.val → hdr.take 96 = pfx.val →
+                  ∃ a b d,
+                    SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
+                    v1_ranks_valid fields.n fields.extra_rank fields.grid_rank true = ok b ∧
+                    v1_prefix_check fields a sup ret true = ok d ∧
+                    ((a && b) = false → d = .Err .RankBound ∧
+                      catalogCheckOf fields.type_code.val d = .error (.malformed .headerBounds)) ∧
+                    ((a && b) = true → ∃ len,
+                      v1_expected_header_len fields.n fields.extra_rank fields.grid_rank = ok (.Ok len) ∧
+                      (d = .Err .HeaderLength ↔
+                        (v1FileOf pfx file_size.val global extra grid perm).lengthOk = false) ∧
+                      (d = .Err .HeaderLength →
+                        catalogCheckOf fields.type_code.val d = .error (.malformed .headerBounds)))))) := by
+  have hpin := V1HeaderRefinement.v1_prefix_in_file_eq file_size
+  refine ⟨decide (96 ≤ file_size.val), hpin, ?_, ?_⟩
+  · intro hf
+    have hlt : file_size.val < 96 := by
+      have := of_decide_eq_false hf; omega
+    exact ⟨hlt, fun _ => hlt⟩
+  · intro ht
+    have hge : 96 ≤ file_size.val := of_decide_eq_true ht
+    refine ⟨hge, fun pfx => ?_⟩
+    have hm := check_v1_magic_and_version_spec pfx
+    obtain ⟨w, hw, -⟩ := MpiProtocolKernelRefinement.read_v1_commit_word_spec pfx
+    obtain ⟨s_com, hs_com, -⟩ := SchemaKernelRefinement.commit_state_refines_commitState w
+    refine ⟨_, w, s_com, hm, hw, hs_com, ?_, ?_⟩
+    · intro hne
+      unfold catalogIdentityOf at hne ⊢
+      split_ifs at hne ⊢ <;> try rfl
+      cases s_com <;> simp at hne ⊢
+    · intro _
+      exact catalog_lengthOk_local pfx file_size global extra grid perm sup ret
 
-/-- Runtime error/result of `catalog.rs::read_mpi_catalog` inside `with_catalog_file` when all
-native file reads succeed (`file_get_size` and `root_read_broadcast`), modeling every catalog
-header check (`V1File.catalog`), cross-rank file-size agreement (`agree_bytes`), all four
-heap-allocation failure gates (`read_at` prefix, `read_at` header, `decode_inner::read_vec` × 4,
-`decode_v1_catalog::provenance`), and `with_catalog_file`'s closing result validation agreement. -/
+/-! ## 2. Exact runtime outcome types for `catalog::read_mpi_catalog` -/
+
+/-- Exact runtime outcome of `catalog::read_mpi_catalog` across header validation, `agree_bytes`
+file-size agreement, heap-allocation failures, and `with_catalog_file`'s closing agreement. -/
 inductive CatalogAllocOutcome where
   | ok
   | checkErr (err : HeaderError)
-  | sizeMismatch
+  | descriptorMismatch
+  | sizeConversionDivergence32
   | allocMetaPrecondition
   | allocFailed (requested : ℕ)
   | resultValidationPrecondition
   deriving DecidableEq
 
-/-- Lift a `Check` (`V1File.catalog`) directly into `CatalogAllocOutcome`. -/
+/-- Lift a `HeaderDecisions.Check` result into `CatalogAllocOutcome`. -/
 def CatalogAllocOutcome.ofCheck : Check → CatalogAllocOutcome
   | .ok () => .ok
   | .error e => .checkErr e
 
-/-- Local result of `decode_v1_catalog` after `v1_prefix_check`, `check_v1_reserved` and
-`check_payload_tail` have passed: four `read_vec` reservations (`global`, `extra`, `grid`, `perm`),
-then `validate_catalog_arrays` (`arraysRes`), then `provenance.try_reserve_exact((gr + n) * 8)`. -/
-def decodeAllocLocal (n er gr : ℕ) (allocG allocE allocGr allocP allocProv : Bool)
-    (arraysRes : Check) : CatalogAllocOutcome :=
-  if !allocG then .allocFailed (n * 8)
-  else if !allocE then .allocFailed (er * 8)
-  else if !allocGr then .allocFailed (gr * 8)
-  else if !allocP then .allocFailed (n * 8)
-  else match arraysRes with
-    | .error e => .checkErr e
-    | .ok () => if !allocProv then .allocFailed ((gr + n) * 8) else .ok
-
-/-- `with_catalog_file`'s closing `agree(c, r.is_ok(), "catalog result validation")`:
-a rank whose body returned `Err` keeps its own error; a rank whose body returned `Ok` fails with
-`CollectivePrecondition("catalog result validation")` if any rank failed. -/
-def finishCatalogResult (localRes : Fin k → CatalogAllocOutcome) (allOk : Bool) (r : Fin k) :
+/-- `with_catalog_file` closing agreement (`catalog.rs:242-253`):
+```rust
+let agreement = agree(c, r.is_ok(), "catalog result validation");
+finish_resources(c, d, f, None);
+if r.is_ok() { agreement?; }
+r
+```
+When rank `r`'s local body returned `Ok`, a failed closing agreement (`endOk = false`) turns its
+result into `CollectivePrecondition("catalog result validation")`; any local `Err` is returned
+unchanged regardless of `endOk`. -/
+def finishCatalogResult (localOut : Fin k → CatalogAllocOutcome) (endOk : Bool) (r : Fin k) :
     CatalogAllocOutcome :=
-  match localRes r with
-  | .ok => if allOk then .ok else .resultValidationPrecondition
-  | e => e
+  match localOut r with
+  | .ok => if endOk then .ok else .resultValidationPrecondition
+  | err => err
 
-private lemma decodeAllocLocal_eq_ok_iff (n er gr : ℕ) (aG aE aGr aP aProv : Bool) (c : Check) :
-    decodeAllocLocal n er gr aG aE aGr aP aProv c = .ok ↔
-      aG = true ∧ aE = true ∧ aGr = true ∧ aP = true ∧ aProv = true ∧ c = .ok () := by
-  unfold decodeAllocLocal
-  cases aG <;> cases aE <;> cases aGr <;> cases aP <;> cases c <;> cases aProv <;> simp
+/-- Local outcome of the four `read_vec` reservations in `decode_inner` (`mpi_io.rs:1880-1897`),
+evaluated BEFORE any decoded slices or array validation exist. -/
+def readVecAllocFailure (n er gr : ℕ) (allocG allocE allocGr allocP : Bool) :
+    Option CatalogAllocOutcome :=
+  if !allocG then some (.allocFailed (n * 8))
+  else if !allocE then some (.allocFailed (er * 8))
+  else if !allocGr then some (.allocFailed (gr * 8))
+  else if !allocP then some (.allocFailed (n * 8))
+  else none
+
+private lemma readVecAllocFailure_eq_none_iff (n er gr : ℕ) (aG aE aGr aP : Bool) :
+    readVecAllocFailure n er gr aG aE aGr aP = none ↔
+      aG = true ∧ aE = true ∧ aGr = true ∧ aP = true := by
+  unfold readVecAllocFailure
+  cases aG <;> cases aE <;> cases aGr <;> cases aP <;> simp
+
+private lemma readVecAllocFailure_some_ne_ok (n er gr : ℕ) (aG aE aGr aP : Bool)
+    (err : CatalogAllocOutcome) (h : readVecAllocFailure n er gr aG aE aGr aP = some err) :
+    err ≠ .ok := by
+  unfold readVecAllocFailure at h
+  cases aG <;> cases aE <;> cases aGr <;> cases aP <;> simp at h <;> subst h <;> simp
 
 omit [NeZero k] in
-private lemma finishCatalogResult_uniform (c : Check) (r : Fin k) :
-    finishCatalogResult (fun _ => CatalogAllocOutcome.ofCheck c) (decide (c = .ok ())) r =
-      CatalogAllocOutcome.ofCheck c := by
-  cases c with
-  | ok u => cases u; rfl
-  | error e => rfl
+/-- Helper: prove `v1_catalog_size` 32-bit mixed conversion split facts. -/
+private lemma v1_catalog_size_split_facts (native : Fin k → Std.I64)
+    (hnat : ∀ s, 0 ≤ (native s).val) (szOpt : Fin k → Option Std.Usize)
+    (hszOpt : ∀ s, v1_catalog_size (native s) = ok (szOpt s))
+    (hnone : ∃ s, szOpt s = none) (hsome : ∃ t, (szOpt t).isSome) :
+    Usize.max < 2 ^ 63 - 1 ∧
+      (∃ s, Usize.max < (native s).val.toNat ∧
+        ∀ (pfx : Array Std.U8 96#usize) G E GR P,
+          (v1FileOf pfx (native s).val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
+      (∃ t, (native t).val.toNat ≤ Usize.max) ∧
+      (∃ s t, (native s).val ≠ (native t).val) := by
+  obtain ⟨s, hs⟩ := hnone
+  obtain ⟨t, ht⟩ := hsome
+  obtain ⟨o_s, ho_s, hm_s⟩ := v1_catalog_size_eq (native s) (hnat s)
+  rw [hszOpt s, ok.injEq] at ho_s; subst ho_s
+  obtain ⟨o_t, ho_t, hm_t⟩ := v1_catalog_size_eq (native t) (hnat t)
+  rw [hszOpt t, ok.injEq] at ho_t; subst ho_t
+  have hgt : Usize.max < (native s).val.toNat := by
+    by_contra hle
+    rw [not_lt] at hle
+    rw [hs, ite_eq_left hle] at hm_s
+    cases hm_s
+  have hle : (native t).val.toNat ≤ Usize.max := by
+    by_contra hgt'
+    rw [not_le] at hgt'
+    rw [ite_eq_right (not_le.mpr hgt')] at hm_t
+    cases hst : szOpt t with
+    | none => rw [hst] at ht; cases ht
+    | some v => rw [hst] at hm_t; cases hm_t
+  have hbound : (native s).val < 2 ^ 63 := by
+    have := (native s).hBounds
+    have h64 : (2 : ℤ) ^ (UScalarTy.U64.numBits - 1) = 2 ^ 63 := by decide
+    have h := (native s).hBounds
+    simpa [IScalar.max] using h.2
+  have hnat_lt : (native s).val.toNat ≤ 2 ^ 63 - 1 := by
+    have := hnat s; omega
+  obtain ⟨o_s', ho_s', hcat_none, -⟩ := catalog_local_final (native s) (hnat s)
+  rw [hszOpt s, ok.injEq] at ho_s'; subst ho_s'
+  refine ⟨by omega, ⟨s, hgt, hcat_none hs⟩, ⟨t, hle⟩, ⟨s, t, ?_⟩⟩
+  have hns := hnat s; have hnt := hnat t
+  omega
+
+/-- Helper: `agree_bytes` on the 8-byte little-endian file size `file_size.to_le_bytes()`. -/
+private lemma catalog_agree_file_size (sem : MpiSemantics k) (sz : Fin k → Std.Usize) (r : Fin k)
+    (lenSlice : Fin k → Slice Std.U64) (hlenW : ∀ s, wireU64 (lenSlice s) = [8])
+    (minL maxL : Slice Std.U64)
+    (hminL : wireU64 minL = sem.allreduceMin (fun s => wireU64 (lenSlice s)) r)
+    (hmaxL : wireU64 maxL = sem.allreduceMax (fun s => wireU64 (lenSlice s)) r)
+    (szBytes : Fin k → Slice Std.U8) (hszB : ∀ s, toBytes (szBytes s) = le64 (sz s).val)
+    (minC maxC : Slice Std.U8)
+    (hminC : wireU8 minC = sem.allreduceMin (fun s => wireU8 (szBytes s)) r)
+    (hmaxC : wireU8 maxC = sem.allreduceMax (fun s => wireU8 (szBytes s)) r) :
+    values_equal_u64 minL maxL = ok true ∧
+    ∃ chunks : Std.Usize, agreement_chunk_count 8#usize = ok chunks ∧ chunks.val = 1 ∧
+    ∃ stop : Std.Usize, agreement_chunk_bounds 8#usize 0#usize = ok (0#usize, stop) ∧ stop.val = 8 ∧
+    ∃ eq8 : Bool, bytes_equal_u8 minC maxC = ok eq8 ∧
+      (eq8 = true ↔ ∀ s, sz s = sz r) := by
+  have hszLen : ∀ s, (szBytes s).length = 8 := fun s => by
+    have h := congrArg List.length (hszB s)
+    rw [toBytes_length, le64_length] at h; exact h
+  have hlenSlice : ∀ s, wireU64 (lenSlice s) = [((szBytes s).length : ℤ)] := fun s => by
+    rw [hlenW s, hszLen s]; rfl
+  obtain ⟨lenEq, hlenEq, hagree⟩ := agreeBytes_final sem szBytes r lenSlice hlenSlice minL maxL hminL hmaxL
+  have hlenEqT : lenEq = true := by
+    cases hle : lenEq
+    · exfalso
+      have hveq := valuesEqual_final (K := 1) sem lenSlice (fun s => by
+        have := congrArg List.length (hlenW s); rwa [AgreementProtocolRefinement.wireU64, List.length_map] at this)
+        r minL maxL hminL hmaxL
+      rw [hlenEq, ok.injEq] at hveq
+      have hfalse : ¬ Agreement.valuesEqual (fun s (i : Fin 1) => ((lenSlice s).val[i.val]!).val) := by
+        intro h; rw [decide_eq_true h, hle] at hveq; cases hveq
+      apply hfalse
+      rw [Agreement.valuesEqual_iff]
+      intro s t; funext i; fin_cases i
+      have hs := congrArg (fun l => l.getD 0 0) (hlenW s)
+      have ht := congrArg (fun l => l.getD 0 0) (hlenW t)
+      have hget : ∀ u : Fin k, (wireU64 (lenSlice u)).getD 0 0 = (((lenSlice u).val[0]!).val : ℤ) := fun u => by
+        unfold wireU64
+        rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem!_eq_getElem?_getD]
+        cases (lenSlice u).val[0]? <;> rfl
+      rw [hget s] at hs; rw [hget t] at ht
+      exact Int.ofNat.inj (hs.trans ht.symm)
+    · rfl
+  rw [hlenEqT] at hlenEq hagree
+  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hagree
+  obtain ⟨_, cnt, hcnt, hcntVal, hchunks, _⟩ := hagree
+  have hlen8 : Slice.len (szBytes r) = 8#usize := UScalar.eq_of_val_eq (by simpa [Slice.len_val] using hszLen r)
+  rw [hlen8] at hcnt
+  have hcnt1 : cnt.val = 1 := by rw [hcntVal, hszLen r]
+  have h0lt : (0#usize).val < cnt.val := by rw [hcnt1]; decide
+  obtain ⟨start, stop, hbnd, hstart, hstop, -, hchunk0⟩ := hchunks 0#usize h0lt (fun _ hj => by simp at hj)
+  rw [hlen8] at hbnd
+  have hstart0 : start = 0#usize := UScalar.eq_of_val_eq (by rw [hstart]; rfl)
+  subst hstart0
+  have hstop8 : stop.val = 8 := by rw [hstop, hszLen r]; decide
+  have htake : ∀ s, toBytes (szBytes s) = ((toBytes (szBytes s)).drop (0#usize).val).take (stop.val - (0#usize).val) := fun s => by
+    have h0v : (0#usize).val = 0 := rfl
+    rw [h0v, hstop8, Nat.sub_zero, List.drop_zero, List.take_of_length_le (by rw [toBytes_length, hszLen s])]
+  obtain ⟨eq8, heq8, heq8Iff, _⟩ := hchunk0 szBytes htake minC maxC hminC hmaxC
+  refine ⟨hlenEq, cnt, hcnt, hcnt1, stop, hbnd, hstop8, eq8, heq8, ?_⟩
+  constructor
+  · intro ht s
+    have hbyte : ∀ i : Fin 8, (toBytes (szBytes s))[i.val]! = (toBytes (szBytes r))[i.val]! := by
+      intro i
+      have hilt : i.val < min 512 ((szBytes r).length - (0#usize).val * 512) := by
+        rw [hszLen r]; change i.val < min 512 (8 - 0 * 512); omega
+      have hci := heq8Iff.mp ht i.val hilt
+      have h0 : (0#usize).val * 512 + i.val = i.val := by simp
+      simp only [h0] at hci
+      have hle_s : (univ.inf' univ_nonempty fun x => (List.getD (toBytes (szBytes x)) i.val 0).toNat) ≤
+          ((toBytes (szBytes s)).getD i.val 0).toNat := Finset.inf'_le _ (Finset.mem_univ s)
+      have hge_s : ((toBytes (szBytes s)).getD i.val 0).toNat ≤
+          univ.sup' univ_nonempty fun x => (List.getD (toBytes (szBytes x)) i.val 0).toNat :=
+        Finset.le_sup' (fun x => (List.getD (toBytes (szBytes x)) i.val 0).toNat) (Finset.mem_univ s)
+      have hle_r : (univ.inf' univ_nonempty fun x => (List.getD (toBytes (szBytes x)) i.val 0).toNat) ≤
+          ((toBytes (szBytes r)).getD i.val 0).toNat := Finset.inf'_le _ (Finset.mem_univ r)
+      have hge_r : ((toBytes (szBytes r)).getD i.val 0).toNat ≤
+          univ.sup' univ_nonempty fun x => (List.getD (toBytes (szBytes x)) i.val 0).toNat :=
+        Finset.le_sup' (fun x => (List.getD (toBytes (szBytes x)) i.val 0).toNat) (Finset.mem_univ r)
+      have heqNat : ((toBytes (szBytes s)).getD i.val 0).toNat =
+          ((toBytes (szBytes r)).getD i.val 0).toNat := by omega
+      have heqU8 := UInt8.toNat_inj.mp heqNat
+      rw [List.getElem!_eq_getElem?_getD, List.getElem!_eq_getElem?_getD]
+      rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD] at heqU8
+      exact heqU8
+    have hbytesEq : toBytes (szBytes s) = toBytes (szBytes r) := by
+      apply List.ext_getElem (by rw [toBytes_length, toBytes_length, hszLen s, hszLen r])
+      intro i hi1 hi2
+      have hb := hbyte ⟨i, by rw [toBytes_length, hszLen s] at hi1; exact hi1⟩
+      simpa [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hi1, List.getElem?_eq_getElem hi2] using hb
+    rw [hszB s, hszB r] at hbytesEq
+    exact UScalar.eq_of_val_eq (le64_inj (usize_lt_2_64 _) (usize_lt_2_64 _) hbytesEq)
+  · intro hall
+    apply heq8Iff.mpr
+    intro i hi
+    have hfn : (fun x => (List.getD (toBytes (szBytes x)) ((0#usize).val * 512 + i) 0).toNat) =
+        fun _ => (List.getD (toBytes (szBytes r)) ((0#usize).val * 512 + i) 0).toNat := by
+      funext x; rw [hszB x, hszB r, hall x]
+    rw [hfn]
+    simp [Finset.inf'_const, Finset.sup'_const]
 
 /-! ## 3. `V1File.catalog` composed (`reads-and-alloc-ok`, Row 2) -/
 
-/-- **`HeaderDecisions.V1File.catalog`** (`proto`, `composed`, `reads-and-alloc-ok`):
-Composes `catalog::read_mpi_catalog` inside `with_catalog_file` under `MpiSemantics`:
-1. `agree(c, native_size.is_ok(), "MPI_File_get_size")` (`phase_word`, `allreduceMin`, `phase_passed`)
-   passes on the reads-ok domain.
-2. `v1_catalog_size (native s)` converts each rank's nonnegative native size to `usize`; if all
-   ranks fail conversion, every rank returns `Malformed("size") = V1File.catalog` and runs the
-   closing result agreement.
-3. When all ranks convert to `sz s`, `agree_bytes` (`values_equal_u64`, `agreement_chunk_count`,
-   `agreement_chunk_bounds`, `bytes_equal_u8` over `allreduceMin`/`allreduceMax`) checks equality
-   of `(sz s as u64).to_le_bytes()` across all ranks; any disagreement returns
-   `CollectiveDescriptorMismatch` on every rank before reading the file.
-4. Once `sz` agrees (`∀ s, sz s = sz r`), `v1_prefix_in_file` rejects short `<96B` files with
-   `Malformed("header") = V1File.catalog`.
-5. `read_at(0, 96)` runs `reserve_agreed_with` (`agree_phase`) and `root_read_broadcast`
-   (`agree_phase` + `MpiSemantics.bcast 0`), delivering identical `pfx` to every rank.
-6. `v1_header_len` (`read_v1_prefix_fields`, `check_v1_magic_and_version`, `read_v1_commit_word`,
-   `commit_state`, `v1_declared_header_len`) decides identically on every rank; rejection returns
-   `V1File.catalog`.
-7. `read_at(0, hl)` runs `reserve_agreed_with` (`agree_phase`) and `root_read_broadcast`
-   (`agree_phase` + `MpiSemantics.bcast 0`), delivering identical `hdr` (`hdr.length = hl`,
-   `hdr.take 96 = pfx`) to every rank.
-8. `decode_v1_catalog` (`combined_rank_in_range`, `scalar_width`, `retired_scalar_width`,
-   `v1_prefix_check`, `check_v1_reserved`, `check_payload_tail`, `valid_shape`,
-   `check_writer_grid`, `is_permutation`, `element_count_u64_two`, `v1_catalog_arrays_check`)
-   decides identically on every rank, equal to `V1File.catalog`.
-9. `with_catalog_file`'s closing `agree(c, r.is_ok(), "catalog result validation")` passes iff
-   `V1File.catalog = .ok ()`, preserving `V1File.catalog` on every rank. -/
+/-- **`HeaderDecisions.V1File.catalog`** composed protocol at `catalog::read_mpi_catalog`
+(`observation=composed`, `domain=reads-and-alloc-ok`):
+Composes `V1HeaderRefinement.catalog_local_final` with `MpiSemantics` collectives strictly in
+Rust execution order (`catalog.rs:242-287`):
+1. `MPI_File_get_size` agreement (`agree` = `phase_word` + `allreduceMin` + `phase_passed`).
+2. `v1_catalog_size(native s)` on every rank — covering ALL THREE exhaustive cases:
+   - all `none`: every rank returns `Malformed("size")` and agrees `false` in `with_catalog_file`;
+   - mixed 32-bit straddling split (`(∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)`): provably
+     impossible on 64-bit (`Usize.max < 2^63 - 1`) and impossible whenever `MPI_File_get_size`
+     returns uniform sizes across ranks (`∃ s t, native s ≠ native t`), with failing ranks exiting
+     to `with_catalog_file`'s closing `agree` (`Malformed("size")`) while converting ranks enter
+     `agree_bytes` (`CatalogAllocOutcome.sizeConversionDivergence32`);
+   - all `some`: proceeds to `agree_bytes(c, &file_size.to_le_bytes())`.
+3. `agree_bytes`: length `values_equal_u64` + 1-chunk `agreement_chunk_count`/`bounds`/`bytes_equal_u8`:
+   disagreement returns `CollectiveDescriptorMismatch` and closes with `agree(false)`; agreement
+   proves `∀ s, sz s = sz r ∧ native s = native r`.
+4. `v1_prefix_in_file`, `read_at(0, 96)` (`bcast 0`), `v1_header_len` (identity → declared length),
+   `read_at(0, hl)` (`bcast 0`), `decode_v1_catalog` (ranks/type/offset → reserved/tail → arrays →
+   provenance), and `with_catalog_file`'s closing `agree(c, r.is_ok(), "catalog result validation")`. -/
 theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I64)
     (hnat : ∀ s, 0 ≤ (native s).val) (r : Fin k) :
-    -- Stage 1: MPI_File_get_size agreement (reads-ok domain)
+    -- Stage 1: agree(c, native_size.is_ok(), "MPI_File_get_size")
     ∃ wGetSz : Fin k → Std.I32,
       (∀ s, phase_word true = ok (wGetSz s)) ∧
       ∀ redGetSz : Std.I32,
         [redGetSz.val] = sem.allreduceMin (fun s => [(wGetSz s).val]) r →
         ∃ getSzOk, phase_passed redGetSz = ok getSzOk ∧ getSzOk = true ∧
-        -- Stage 2: v1_catalog_size per rank
+        -- Stage 2: v1_catalog_size per rank (3 exhaustive cases)
         ∃ szOpt : Fin k → Option Std.Usize,
           (∀ s, v1_catalog_size (native s) = ok (szOpt s)) ∧
-          -- Branch 2a: all ranks overflow usize (e.g. > 4 GiB on 32-bit target)
+          -- Case 2a: all ranks overflow usize -> Malformed("size") + closing agree(false)
           ((∀ s, szOpt s = none) →
             (∀ (pfx : Array Std.U8 96#usize) G E GR P,
               (v1FileOf pfx (native r).val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
@@ -356,169 +566,194 @@ theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I6
               (∀ s, phase_word false = ok (wEnd s)) ∧
               ∀ redEnd : Std.I32,
                 [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false) ∧
-          -- Branch 2b: all ranks fit usize -> agree_bytes on file_size.to_le_bytes()
+                ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                finishCatalogResult (fun _ => .checkErr (.malformed .size)) endOk r =
+                  .checkErr (.malformed .size)) ∧
+          -- Case 2b: mixed 32-bit straddling conversion (impossible on 64-bit or uniform native sizes)
+          (((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)) →
+            Usize.max < 2 ^ 63 - 1 ∧
+            (∃ s, Usize.max < (native s).val.toNat ∧
+              ∀ (pfx : Array Std.U8 96#usize) G E GR P,
+                (v1FileOf pfx (native s).val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
+            (∃ t, (native t).val.toNat ≤ Usize.max) ∧
+            (∃ s t, (native s).val ≠ (native t).val)) ∧
+          -- Case 2c: all ranks convert -> Stage 3: agree_bytes(c, &file_size.to_le_bytes())
           (∀ sz : Fin k → Std.Usize, (∀ s, szOpt s = some (sz s)) →
             (∀ s, (sz s).val = (native s).val.toNat) ∧
-            ∀ sizeBytes : Fin k → Slice Std.U8,
-              (∀ s, toBytes (sizeBytes s) = le64 (sz s).val) →
-              ∀ lenSlice : Fin k → Slice Std.U64,
-                (∀ s, wireU64 (lenSlice s) = [((sizeBytes s).length : ℤ)]) →
-                ∀ minLen maxLen : Slice Std.U64,
-                  wireU64 minLen = sem.allreduceMin (fun s => wireU64 (lenSlice s)) r →
-                  wireU64 maxLen = sem.allreduceMax (fun s => wireU64 (lenSlice s)) r →
-                  ∃ lenEq, values_equal_u64 minLen maxLen = ok lenEq ∧ lenEq = true ∧
-                    ∃ cnt, agreement_chunk_count (sizeBytes r).len = ok cnt ∧ cnt.val = 1 ∧
-                      ∃ start stop, agreement_chunk_bounds (sizeBytes r).len 0#usize = ok (start, stop) ∧
-                        start.val = 0 ∧ stop.val = 8 ∧
-                        ∀ minB maxB : Slice Std.U8,
-                          wireU8 minB = sem.allreduceMin (fun s => wireU8 (sizeBytes s)) r →
-                          wireU8 maxB = sem.allreduceMax (fun s => wireU8 (sizeBytes s)) r →
-                          ∃ szEq, bytes_equal_u8 minB maxB = ok szEq ∧
-                            -- Branch 3a: ranks disagree on file_size -> CollectiveDescriptorMismatch
-                            (szEq = false →
-                              Agreement.agreeBytes (fun s => toBytes (sizeBytes s)) r =
-                                .error .collectiveDescriptorMismatch ∧
-                              ∃ wEnd : Fin k → Std.I32,
-                                (∀ s, phase_word false = ok (wEnd s)) ∧
-                                ∀ redEnd : Std.I32,
-                                  [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                  ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false) ∧
-                            -- Branch 3b: ranks agree on file_size
-                            (szEq = true →
-                              (∀ s, sz s = sz r) ∧
-                              -- Stage 4: v1_prefix_in_file
-                              ∃ pin, v1_prefix_in_file (UScalar.cast .U64 (sz r)) = ok pin ∧
-                                (pin = false →
-                                  (∀ (pfx : Array Std.U8 96#usize) G E GR P,
-                                    (v1FileOf pfx (native r).val.toNat G E GR P).catalog =
-                                      .error (.malformed .header)) ∧
-                                  ∃ wEnd : Fin k → Std.I32,
-                                    (∀ s, phase_word false = ok (wEnd s)) ∧
-                                    ∀ redEnd : Std.I32,
-                                      [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                      ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false) ∧
-                                (pin = true →
-                                  -- Stage 5: read_at(0, 96): alloc + root_read_broadcast (alloc & read ok)
-                                  ∃ wAllocPfx : Fin k → Std.I32,
-                                    (∀ s, phase_word true = ok (wAllocPfx s)) ∧
-                                    ∀ redAllocPfx : Std.I32,
-                                      [redAllocPfx.val] = sem.allreduceMin (fun s => [(wAllocPfx s).val]) r →
-                                      ∃ allocPfxOk, phase_passed redAllocPfx = ok allocPfxOk ∧ allocPfxOk = true ∧
-                                      ∃ wReadPfx : Fin k → Std.I32,
-                                        (∀ s, phase_word true = ok (wReadPfx s)) ∧
-                                        ∀ redReadPfx : Std.I32,
-                                          [redReadPfx.val] = sem.allreduceMin (fun s => [(wReadPfx s).val]) r →
-                                          ∃ readPfxOk, phase_passed redReadPfx = ok readPfxOk ∧ readPfxOk = true ∧
-                                          ∀ (pfxIn pfxOut : Fin k → Array Std.U8 96#usize),
-                                            (∀ s, wireU8 (pfxOut s).to_slice =
-                                              sem.bcast 0 (fun t => wireU8 (pfxIn t).to_slice) s) →
-                                            -- Every rank now holds pfx = pfxIn 0
-                                            (∀ s, pfxOut s = pfxIn 0) ∧
-                                            -- Stage 6: v1_header_len on broadcast prefix
-                                            ∃ fields m w s_com decl,
-                                              read_v1_prefix_fields (pfxOut r) = ok fields ∧
-                                              check_v1_magic_and_version (pfxOut r) = ok m ∧
-                                              read_v1_commit_word (pfxOut r) = ok w ∧
-                                              SchemaKernel.commit_state w = ok s_com ∧
-                                              v1_declared_header_len fields.header_len
-                                                (UScalar.cast .U64 (sz r)) = ok decl ∧
-                                              ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) ≠ .ok () →
-                                                (∀ G E GR P,
-                                                  (v1FileOf (pfxIn 0) (native r).val.toNat G E GR P).catalog =
-                                                    (catalogIdentityOf m s_com).bind (fun _ => declaredOf decl)) ∧
-                                                ∃ wEnd : Fin k → Std.I32,
-                                                  (∀ s, phase_word false = ok (wEnd s)) ∧
-                                                  ∀ redEnd : Std.I32,
-                                                    [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                                    ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false) ∧
-                                              ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) = .ok () →
-                                                ∃ hl, decl = .Ok hl ∧ hl.val = fields.header_len.val ∧
-                                                  96 ≤ hl.val ∧ hl.val ≤ 1024 * 1024 ∧ hl.val ≤ (sz r).val ∧
-                                                  -- Stage 7: read_at(0, hl): alloc + root_read_broadcast
-                                                  ∃ wAllocHdr : Fin k → Std.I32,
-                                                    (∀ s, phase_word true = ok (wAllocHdr s)) ∧
-                                                    ∀ redAllocHdr : Std.I32,
-                                                      [redAllocHdr.val] = sem.allreduceMin (fun s => [(wAllocHdr s).val]) r →
-                                                      ∃ allocHdrOk, phase_passed redAllocHdr = ok allocHdrOk ∧ allocHdrOk = true ∧
-                                                      ∃ wReadHdr : Fin k → Std.I32,
-                                                        (∀ s, phase_word true = ok (wReadHdr s)) ∧
-                                                        ∀ redReadHdr : Std.I32,
-                                                          [redReadHdr.val] = sem.allreduceMin (fun s => [(wReadHdr s).val]) r →
-                                                          ∃ readHdrOk, phase_passed redReadHdr = ok readHdrOk ∧ readHdrOk = true ∧
-                                                          ∀ (hdrIn hdrOut : Fin k → Slice Std.U8),
-                                                            (∀ s, (hdrIn s).length = hl.val) →
-                                                            (hdrIn 0).val.take 96 = (pfxIn 0).val →
-                                                            (∀ s, wireU8 (hdrOut s) =
-                                                              sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
-                                                            (∀ s, (hdrOut s).val = (hdrIn 0).val) ∧
-                                                            -- Stage 8: decode_v1_catalog
-                                                            ∃ a sw rw d,
-                                                              SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
-                                                              ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
-                                                              FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
-                                                              v1_prefix_check fields a (widthU64 sw) (widthU64 rw) true = ok d ∧
-                                                              (catalogCheckOf fields.type_code.val d ≠ .ok () →
-                                                                (∀ G E GR P,
-                                                                  (v1FileOf (pfxIn 0) (native r).val.toNat G E GR P).catalog =
-                                                                    catalogCheckOf fields.type_code.val d) ∧
-                                                                ∃ wEnd : Fin k → Std.I32,
-                                                                  (∀ s, phase_word false = ok (wEnd s)) ∧
-                                                                  ∀ redEnd : Std.I32,
-                                                                    [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                                                    ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false) ∧
-                                                              (catalogCheckOf fields.type_code.val d = .ok () →
-                                                                ∃ rs tl,
-                                                                  check_v1_reserved (pfxOut r) = ok rs ∧
-                                                                  check_payload_tail fields.payload_offset fields.payload_bytes
-                                                                    (UScalar.cast .U64 (sz r)) = ok tl ∧
-                                                                  ((rs && tl) = false →
-                                                                    (∀ G E GR P,
-                                                                      (v1FileOf (pfxIn 0) (native r).val.toNat G E GR P).catalog =
-                                                                        .error (.malformed .tail)) ∧
-                                                                    ∃ wEnd : Fin k → Std.I32,
-                                                                      (∀ s, phase_word false = ok (wEnd s)) ∧
-                                                                      ∀ redEnd : Std.I32,
-                                                                        [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                                                        ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false) ∧
-                                                                  ((rs && tl) = true →
-                                                                    ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
-                                                                      global.val.map (·.val) = wordsAt (hdrOut r).val 96 fields.n.val →
-                                                                      extra.val.map (·.val) = wordsAt (hdrOut r).val
-                                                                        (96 + 8 * fields.n.val) fields.extra_rank.val →
-                                                                      grid.val.map (·.val) = wordsAt (hdrOut r).val
-                                                                        (96 + 8 * (fields.n.val + fields.extra_rank.val))
-                                                                        fields.grid_rank.val →
-                                                                      perm.val.map (·.val) = wordsAt (hdrOut r).val
-                                                                        (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
-                                                                        fields.n.val →
-                                                                      width.val = fields.width.val →
-                                                                      ∃ sh g p e ac,
-                                                                        FormatKernel.valid_shape global = ok sh ∧
-                                                                        SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
-                                                                        FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
-                                                                        FormatKernel.element_count_u64_two global extra = ok e ∧
-                                                                        v1_catalog_arrays_check (Slice.len global) sh (isOverflow g)
-                                                                          (isOk g) (sh && isOk g && p) e (UScalar.cast .U64 width)
-                                                                          fields.payload_bytes = ok ac ∧
-                                                                        catalogCheckOf fields.type_code.val ac =
-                                                                          (v1FileOf (pfxIn 0) (native r).val.toNat
-                                                                            (global.val.map (·.val)) (extra.val.map (·.val))
-                                                                            (grid.val.map (·.val)) (perm.val.map (·.val))).catalog ∧
-                                                                        -- Stage 9: with_catalog_file closing agreement
-                                                                        ∃ wEnd : Fin k → Std.I32,
-                                                                          (∀ s, phase_word (decide (catalogCheckOf fields.type_code.val ac = .ok ())) = ok (wEnd s)) ∧
-                                                                          ∀ redEnd : Std.I32,
-                                                                            [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                                                            ∃ endOk, phase_passed redEnd = ok endOk ∧
-                                                                              endOk = decide (catalogCheckOf fields.type_code.val ac = .ok ()) ∧
-                                                                              finishCatalogResult
-                                                                                (fun _ => CatalogAllocOutcome.ofCheck (catalogCheckOf fields.type_code.val ac))
-                                                                                endOk r =
-                                                                                CatalogAllocOutcome.ofCheck
-                                                                                  (v1FileOf (pfxIn 0) (native r).val.toNat
-                                                                                    (global.val.map (·.val)) (extra.val.map (·.val))
-                                                                                    (grid.val.map (·.val)) (perm.val.map (·.val))).catalog)))))) := by
+            ∀ (lenSlice : Fin k → Slice Std.U64),
+              (∀ s, wireU64 (lenSlice s) = [8]) →
+              ∀ (minL maxL : Slice Std.U64),
+                wireU64 minL = sem.allreduceMin (fun s => wireU64 (lenSlice s)) r →
+                wireU64 maxL = sem.allreduceMax (fun s => wireU64 (lenSlice s)) r →
+                ∀ (szBytes : Fin k → Slice Std.U8),
+                  (∀ s, toBytes (szBytes s) = le64 (sz s).val) →
+                  ∀ (minC maxC : Slice Std.U8),
+                    wireU8 minC = sem.allreduceMin (fun s => wireU8 (szBytes s)) r →
+                    wireU8 maxC = sem.allreduceMax (fun s => wireU8 (szBytes s)) r →
+                    values_equal_u64 minL maxL = ok true ∧
+                    ∃ chunks : Std.Usize, agreement_chunk_count 8#usize = ok chunks ∧ chunks.val = 1 ∧
+                    ∃ stop : Std.Usize, agreement_chunk_bounds 8#usize 0#usize = ok (0#usize, stop) ∧ stop.val = 8 ∧
+                    ∃ eq8 : Bool, bytes_equal_u8 minC maxC = ok eq8 ∧
+                      (eq8 = true ↔ ∀ s, sz s = sz r) ∧
+                      -- Size disagreement -> CollectiveDescriptorMismatch + closing agree(false)
+                      (eq8 = false →
+                        (∃ s t, (native s).val ≠ (native t).val) ∧
+                        ∃ wEnd : Fin k → Std.I32,
+                          (∀ s, phase_word false = ok (wEnd s)) ∧
+                          ∀ redEnd : Std.I32,
+                            [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                            ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                            finishCatalogResult (fun _ => .descriptorMismatch) endOk r =
+                              .descriptorMismatch) ∧
+                      -- Size agreed -> Stage 4: v1_prefix_in_file
+                      (eq8 = true →
+                        (∀ s, (native s).val = (native r).val) ∧
+                        ∃ pin, v1_prefix_in_file (UScalar.cast .U64 (sz r)) = ok pin ∧
+                          (pin = false →
+                            (∀ (pfx : Array Std.U8 96#usize) G E GR P,
+                              (v1FileOf pfx (native r).val.toNat G E GR P).catalog =
+                                .error (.malformed .header)) ∧
+                            ∃ wEnd : Fin k → Std.I32,
+                              (∀ s, phase_word false = ok (wEnd s)) ∧
+                              ∀ redEnd : Std.I32,
+                                [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                finishCatalogResult (fun _ => .checkErr (.malformed .header)) endOk r =
+                                  .checkErr (.malformed .header)) ∧
+                          -- Stage 5: read_at(0, 96) + bcast 0
+                          (pin = true →
+                            ∃ wAllocPfx : Fin k → Std.I32,
+                              (∀ s, phase_word true = ok (wAllocPfx s)) ∧
+                              ∀ redAllocPfx : Std.I32,
+                                [redAllocPfx.val] = sem.allreduceMin (fun s => [(wAllocPfx s).val]) r →
+                                ∃ allocPfxOk, phase_passed redAllocPfx = ok allocPfxOk ∧ allocPfxOk = true ∧
+                                ∃ wReadPfx : Fin k → Std.I32,
+                                  (∀ s, phase_word true = ok (wReadPfx s)) ∧
+                                  ∀ redReadPfx : Std.I32,
+                                    [redReadPfx.val] = sem.allreduceMin (fun s => [(wReadPfx s).val]) r →
+                                    ∃ readPfxOk, phase_passed redReadPfx = ok readPfxOk ∧ readPfxOk = true ∧
+                                    ∀ (pfxIn pfxOut : Fin k → Array Std.U8 96#usize),
+                                      (∀ s, wireU8 (pfxOut s).to_slice =
+                                        sem.bcast 0 (fun t => wireU8 (pfxIn t).to_slice) s) →
+                                      (∀ s, pfxOut s = pfxIn 0) ∧
+                                      -- Stage 6: v1_header_len (identity -> declared length)
+                                      ∃ fields m w s_com decl,
+                                        check_v1_magic_and_version (pfxOut r) = ok m ∧
+                                        read_v1_commit_word (pfxOut r) = ok w ∧
+                                        SchemaKernel.commit_state w = ok s_com ∧
+                                        read_v1_prefix_fields (pfxOut r) = ok fields ∧
+                                        v1_declared_header_len fields.header_len
+                                          (UScalar.cast .U64 (sz r)) = ok decl ∧
+                                        ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) ≠ .ok () →
+                                          (∀ G E GR P,
+                                            (v1FileOf (pfxIn 0) (native r).val.toNat G E GR P).catalog =
+                                              (catalogIdentityOf m s_com).bind (fun _ => declaredOf decl)) ∧
+                                          ∃ wEnd : Fin k → Std.I32,
+                                            (∀ s, phase_word false = ok (wEnd s)) ∧
+                                            ∀ redEnd : Std.I32,
+                                              [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                              ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                              finishCatalogResult
+                                                (fun _ => CatalogAllocOutcome.ofCheck
+                                                  ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl)))
+                                                endOk r =
+                                                CatalogAllocOutcome.ofCheck
+                                                  ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl))) ∧
+                                        -- Stage 7: read_at(0, hl) + bcast 0
+                                        ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) = .ok () →
+                                          ∃ hl, decl = .Ok hl ∧ hl.val = fields.header_len.val ∧
+                                            96 ≤ hl.val ∧ hl.val ≤ 1024 * 1024 ∧ hl.val ≤ (sz r).val ∧
+                                            ∃ wAllocHdr : Fin k → Std.I32,
+                                              (∀ s, phase_word true = ok (wAllocHdr s)) ∧
+                                              ∀ redAllocHdr : Std.I32,
+                                                [redAllocHdr.val] = sem.allreduceMin (fun s => [(wAllocHdr s).val]) r →
+                                                ∃ allocHdrOk, phase_passed redAllocHdr = ok allocHdrOk ∧ allocHdrOk = true ∧
+                                                ∃ wReadHdr : Fin k → Std.I32,
+                                                  (∀ s, phase_word true = ok (wReadHdr s)) ∧
+                                                  ∀ redReadHdr : Std.I32,
+                                                    [redReadHdr.val] = sem.allreduceMin (fun s => [(wReadHdr s).val]) r →
+                                                    ∃ readHdrOk, phase_passed redReadHdr = ok readHdrOk ∧ readHdrOk = true ∧
+                                                    ∀ (hdrIn hdrOut : Fin k → Slice Std.U8),
+                                                      (∀ s, (hdrIn s).length = hl.val) →
+                                                      (hdrIn 0).val.take 96 = (pfxIn 0).val →
+                                                      (∀ s, wireU8 (hdrOut s) =
+                                                        sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
+                                                      (∀ s, (hdrOut s).val = (hdrIn 0).val) ∧
+                                                      -- Stage 8: decode_v1_catalog
+                                                      ∃ a sw rw d,
+                                                        SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
+                                                        ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
+                                                        FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
+                                                        v1_prefix_check fields a (widthU64 sw) (widthU64 rw) true = ok d ∧
+                                                        (catalogCheckOf fields.type_code.val d ≠ .ok () →
+                                                          (∀ G E GR P,
+                                                            (v1FileOf (pfxIn 0) (native r).val.toNat G E GR P).catalog =
+                                                              catalogCheckOf fields.type_code.val d) ∧
+                                                          ∃ wEnd : Fin k → Std.I32,
+                                                            (∀ s, phase_word false = ok (wEnd s)) ∧
+                                                            ∀ redEnd : Std.I32,
+                                                              [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                              ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                                              finishCatalogResult
+                                                                (fun _ => CatalogAllocOutcome.ofCheck
+                                                                  (catalogCheckOf fields.type_code.val d))
+                                                                endOk r =
+                                                                CatalogAllocOutcome.ofCheck
+                                                                  (catalogCheckOf fields.type_code.val d)) ∧
+                                                        (catalogCheckOf fields.type_code.val d = .ok () →
+                                                          ∃ rs tl,
+                                                            check_v1_reserved (pfxOut r) = ok rs ∧
+                                                            check_payload_tail fields.payload_offset fields.payload_bytes
+                                                              (UScalar.cast .U64 (sz r)) = ok tl ∧
+                                                            ((rs && tl) = false →
+                                                              (∀ G E GR P,
+                                                                (v1FileOf (pfxIn 0) (native r).val.toNat G E GR P).catalog =
+                                                                  .error (.malformed .tail)) ∧
+                                                              ∃ wEnd : Fin k → Std.I32,
+                                                                (∀ s, phase_word false = ok (wEnd s)) ∧
+                                                                ∀ redEnd : Std.I32,
+                                                                  [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                                  ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                                                  finishCatalogResult (fun _ => .checkErr (.malformed .tail)) endOk r =
+                                                                    .checkErr (.malformed .tail)) ∧
+                                                            ((rs && tl) = true →
+                                                              ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
+                                                                global.val.map (·.val) = wordsAt (hdrOut r).val 96 fields.n.val →
+                                                                extra.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                  (96 + 8 * fields.n.val) fields.extra_rank.val →
+                                                                grid.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                  (96 + 8 * (fields.n.val + fields.extra_rank.val))
+                                                                  fields.grid_rank.val →
+                                                                perm.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                  (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
+                                                                  fields.n.val →
+                                                                width.val = fields.width.val →
+                                                                ∃ sh g p e ac,
+                                                                  FormatKernel.valid_shape global = ok sh ∧
+                                                                  SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
+                                                                  FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
+                                                                  FormatKernel.element_count_u64_two global extra = ok e ∧
+                                                                  v1_catalog_arrays_check (Slice.len global) sh (isOverflow g)
+                                                                    (isOk g) (sh && isOk g && p) e (UScalar.cast .U64 width)
+                                                                    fields.payload_bytes = ok ac ∧
+                                                                  catalogCheckOf fields.type_code.val ac =
+                                                                    (v1FileOf (pfxIn 0) (native r).val.toNat
+                                                                      (global.val.map (·.val)) (extra.val.map (·.val))
+                                                                      (grid.val.map (·.val)) (perm.val.map (·.val))).catalog ∧
+                                                                  -- Stage 9: with_catalog_file closing agreement
+                                                                  ∃ wEnd : Fin k → Std.I32,
+                                                                    (∀ s, phase_word (decide (catalogCheckOf fields.type_code.val ac = .ok ())) = ok (wEnd s)) ∧
+                                                                    ∀ redEnd : Std.I32,
+                                                                      [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                                      ∃ endOk, phase_passed redEnd = ok endOk ∧
+                                                                        endOk = decide (catalogCheckOf fields.type_code.val ac = .ok ()) ∧
+                                                                        finishCatalogResult
+                                                                          (fun _ => CatalogAllocOutcome.ofCheck (catalogCheckOf fields.type_code.val ac))
+                                                                          endOk r =
+                                                                          CatalogAllocOutcome.ofCheck
+                                                                            (v1FileOf (pfxIn 0) (native r).val.toNat
+                                                                              (global.val.map (·.val)) (extra.val.map (·.val))
+                                                                              (grid.val.map (·.val)) (perm.val.map (·.val))).catalog)))))) := by
   have phaseConst : ∀ b : Bool, ∃ w : Fin k → Std.I32, (∀ s, phase_word b = ok (w s)) ∧
       ∀ red : Std.I32, [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
         ∃ okB, phase_passed red = ok okB ∧ okB = b := by
@@ -531,111 +766,55 @@ theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I6
       · rw [Bool.eq_false_iff]; intro ht; exact absurd (hiff.mp ht r) (by simp)
       · exact hiff.mpr (fun _ => rfl)
     exact ⟨okB, hokB, heq⟩
+  have phaseErr : ∀ e : CatalogAllocOutcome, e ≠ .ok →
+      ∃ w : Fin k → Std.I32, (∀ s, phase_word false = ok (w s)) ∧
+        ∀ red : Std.I32, [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
+          ∃ okB, phase_passed red = ok okB ∧ okB = false ∧
+            finishCatalogResult (fun _ => e) okB r = e := by
+    intro e he
+    obtain ⟨w, hw, hrest⟩ := phaseConst false
+    refine ⟨w, hw, fun red hred => ?_⟩
+    obtain ⟨okB, hokB, hf⟩ := hrest red hred
+    exact ⟨okB, hokB, hf, by cases e <;> simp [finishCatalogResult] at he ⊢⟩
   obtain ⟨wGetSz, hwGetSz, hGetSz⟩ := phaseConst true
   refine ⟨wGetSz, hwGetSz, fun redGetSz hredGetSz => ?_⟩
   obtain ⟨getSzOk, hgetSzOk, hgetSzT⟩ := hGetSz redGetSz hredGetSz
   choose szOpt hszOpt hszMap using fun s => v1_catalog_size_eq (native s) (hnat s)
-  refine ⟨getSzOk, hgetSzOk, hgetSzT, szOpt, hszOpt, ?_, ?_⟩
+  refine ⟨getSzOk, hgetSzOk, hgetSzT, szOpt, hszOpt, ?_, ?_, ?_⟩
   · intro hallNone
     obtain ⟨o, ho, hnone, -⟩ := catalog_local_final (native r) (hnat r)
     rw [hszOpt r, ok.injEq] at ho; subst ho
-    exact ⟨hnone (hallNone r), phaseConst false⟩
+    exact ⟨hnone (hallNone r), phaseErr (.checkErr (.malformed .size)) (by simp)⟩
+  · rintro ⟨hnone, hsome⟩
+    exact v1_catalog_size_split_facts native hnat szOpt hszOpt hnone hsome
   · intro sz hszSome
     have hszVal : ∀ s, (sz s).val = (native s).val.toNat := fun s => by
-      have hm := hszMap s
-      rw [hszSome s] at hm
-      simp only [Option.map_some] at hm
-      by_cases hle : (native s).val.toNat ≤ Usize.max
-      · rw [ite_eq_left hle] at hm; exact Option.some.inj hm
-      · rw [ite_eq_right hle] at hm; cases hm
-    refine ⟨hszVal, fun sizeBytes hsizeBytes lenSlice hlenSlice minLen maxLen hminLen hmaxLen => ?_⟩
-    have hsbLen : ∀ s, (sizeBytes s).length = 8 := fun s => by
-      have := congrArg List.length (hsizeBytes s)
-      rw [toBytes_length] at this
-      simpa [le64] using this
-    obtain ⟨lenEq, hlenEq, hagree⟩ := agreeBytes_final sem sizeBytes r lenSlice hlenSlice minLen maxLen hminLen hmaxLen
-    have hlenEqT : lenEq = true := by
-      cases hle : lenEq
-      · exfalso
-        have hveq := valuesEqual_final (K := 1) sem lenSlice (fun s => by
-          have := congrArg List.length (hlenSlice s); rwa [AgreementProtocolRefinement.wireU64, List.length_map] at this)
-          r minLen maxLen hminLen hmaxLen
-        rw [hlenEq, ok.injEq] at hveq
-        have hfalse : ¬ Agreement.valuesEqual (fun s (i : Fin 1) => ((lenSlice s).val[i.val]!).val) := by
-          intro h; rw [decide_eq_true h, hle] at hveq; cases hveq
-        apply hfalse
-        rw [Agreement.valuesEqual_iff]
-        intro s t; funext i; fin_cases i
-        have hs := congrArg (fun l => l.getD 0 0) (hlenSlice s)
-        have ht := congrArg (fun l => l.getD 0 0) (hlenSlice t)
-        have hget : ∀ u : Fin k, (wireU64 (lenSlice u)).getD 0 0 = (((lenSlice u).val[0]!).val : ℤ) := fun u => by
-          unfold wireU64
-          rw [List.getD_eq_getElem?_getD, List.getElem?_map, List.getElem!_eq_getElem?_getD]
-          cases (lenSlice u).val[0]? <;> rfl
-        rw [hget s, hsbLen s] at hs
-        rw [hget t, hsbLen t] at ht
-        exact Int.ofNat.inj (hs.trans ht.symm)
-      · rfl
-    rw [hlenEqT] at hagree
-    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hagree
-    obtain ⟨hsameLen, cnt, hcnt, hcntVal, hchunks, hallChunks⟩ := hagree
-    have hcnt1 : cnt.val = 1 := by rw [hcntVal, hsbLen r]
-    have h0lt : (0#usize).val < cnt.val := by rw [hcnt1]; decide
-    obtain ⟨start, stop, hbnd, hstart, hstop, -, hchunk0⟩ := hchunks 0#usize h0lt (fun _ hj => by simp at hj)
-    have hstart0 : start.val = 0 := by rw [hstart]; rfl
-    have hstop8 : stop.val = 8 := by rw [hstop, hstart0, hsbLen r]; decide
-    have htake : ∀ s, toBytes (sizeBytes s) = ((toBytes (sizeBytes s)).drop start.val).take (stop.val - start.val) := fun s => by
-      rw [hstart0, hstop8, Nat.sub_zero, List.drop_zero, List.take_of_length_le (by rw [toBytes_length, hsbLen s])]
-    refine ⟨lenEq, hlenEq, hlenEqT, cnt, hcnt, hcnt1, start, stop, hbnd, hstart0, hstop8,
-      fun minB maxB hminB hmaxB => ?_⟩
-    obtain ⟨szEq, hszEq, hszIff, hszFalse⟩ := hchunk0 sizeBytes htake minB maxB hminB hmaxB
-    refine ⟨szEq, hszEq, ?_, ?_⟩
-    · intro hf
-      exact ⟨hszFalse hf, phaseConst false⟩
-    · intro ht
-      have hagreeAll : Agreement.agreeBytes (fun s => toBytes (sizeBytes s)) r = .ok () := by
-        apply hallChunks
-        intro c hc
-        have hc0 : c = 0 := by omega
-        subst hc0
-        exact hszIff.mp ht
-      have hszEqAll : ∀ s, sz s = sz r := fun s => by
-        have hbyte : ∀ i : Fin 8, (toBytes (sizeBytes s))[i.val]! = (toBytes (sizeBytes r))[i.val]! := by
-          intro i
-          have hilt : i.val < min 512 ((sizeBytes r).length - (0#usize).val * 512) := by
-            rw [hsbLen r]; change i.val < min 512 (8 - 0 * 512); omega
-          have hci := hszIff.mp ht i.val hilt
-          have h0 : (0#usize).val * 512 + i.val = i.val := by simp
-          simp only [h0] at hci
-          have hle_s : (univ.inf' univ_nonempty fun x => (List.getD (toBytes (sizeBytes x)) i.val 0).toNat) ≤
-              ((toBytes (sizeBytes s)).getD i.val 0).toNat := Finset.inf'_le _ (Finset.mem_univ s)
-          have hge_s : ((toBytes (sizeBytes s)).getD i.val 0).toNat ≤
-              univ.sup' univ_nonempty fun x => (List.getD (toBytes (sizeBytes x)) i.val 0).toNat :=
-            Finset.le_sup' (fun x => (List.getD (toBytes (sizeBytes x)) i.val 0).toNat) (Finset.mem_univ s)
-          have hle_r : (univ.inf' univ_nonempty fun x => (List.getD (toBytes (sizeBytes x)) i.val 0).toNat) ≤
-              ((toBytes (sizeBytes r)).getD i.val 0).toNat := Finset.inf'_le _ (Finset.mem_univ r)
-          have hge_r : ((toBytes (sizeBytes r)).getD i.val 0).toNat ≤
-              univ.sup' univ_nonempty fun x => (List.getD (toBytes (sizeBytes x)) i.val 0).toNat :=
-            Finset.le_sup' (fun x => (List.getD (toBytes (sizeBytes x)) i.val 0).toNat) (Finset.mem_univ r)
-          have heqNat : ((toBytes (sizeBytes s)).getD i.val 0).toNat =
-              ((toBytes (sizeBytes r)).getD i.val 0).toNat := by omega
-          have heqU8 := UInt8.toNat_inj.mp heqNat
-          rw [List.getElem!_eq_getElem?_getD, List.getElem!_eq_getElem?_getD]
-          rw [List.getD_eq_getElem?_getD, List.getD_eq_getElem?_getD] at heqU8
-          exact heqU8
-        have hlist : toBytes (sizeBytes s) = toBytes (sizeBytes r) := by
-          apply List.ext_getElem (by rw [toBytes_length, toBytes_length, hsbLen s, hsbLen r])
-          intro i hi1 hi2
-          have := hbyte ⟨i, by rw [toBytes_length, hsbLen s] at hi1; exact hi1⟩
-          simpa [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hi1, List.getElem?_eq_getElem hi2] using this
-        rw [hsizeBytes s, hsizeBytes r] at hlist
-        have hlt : ∀ u : Fin k, (sz u).val < 2 ^ 64 := fun u => by
-          have := usize_val_le_max (sz u); have := usize_max_le; omega
-        exact UScalar.eq_of_val_eq (le64_inj (hlt s) (hlt r) hlist)
+      obtain ⟨o, ho, -, hsome⟩ := catalog_local_final (native s) (hnat s)
+      rw [hszOpt s, ok.injEq] at ho; subst ho
+      exact (hsome (sz s) (hszSome s)).1
+    refine ⟨hszVal, fun lenSlice hlenW minL maxL hminL hmaxL szBytes hszB minC maxC hminC hmaxC => ?_⟩
+    obtain ⟨h1, chunks, hchunks, hch1, stop, hcbEq, hspEq, eq8, heq8, heq8Iff⟩ :=
+      catalog_agree_file_size sem sz r lenSlice hlenW minL maxL hminL hmaxL szBytes hszB minC maxC hminC hmaxC
+    refine ⟨h1, chunks, hchunks, hch1, stop, hcbEq, hspEq, eq8, heq8, heq8Iff, ?_, ?_⟩
+    · intro heqF
+      refine ⟨?_, phaseErr .descriptorMismatch (by simp)⟩
+      by_contra hno
+      push Not at hno
+      have hall : ∀ s, sz s = sz r := fun s =>
+        UScalar.eq_of_val_eq (by rw [hszVal s, hszVal r, hno s r])
+      have := heq8Iff.mpr hall; rw [heqF] at this; cases this
+    · intro heqT
+      have hszEq : ∀ s, sz s = sz r := heq8Iff.mp heqT
+      have hnatEq : ∀ s, (native s).val = (native r).val := fun s => by
+        have h1' := hszVal s; have h2' := hszVal r
+        rw [hszEq s] at h1'
+        have hn1 := hnat s; have hn2 := hnat r
+        omega
       obtain ⟨o, ho, -, hsome⟩ := catalog_local_final (native r) (hnat r)
       rw [hszOpt r, ok.injEq] at ho; subst ho
       obtain ⟨-, pin, hpin, hpinF, hpinT⟩ := hsome (sz r) (hszSome r)
-      refine ⟨hszEqAll, pin, hpin, fun hpf => ⟨hpinF hpf, phaseConst false⟩, fun hpt => ?_⟩
+      refine ⟨hnatEq, pin, hpin, fun hpf => ⟨hpinF hpf, phaseErr (.checkErr (.malformed .header)) (by simp)⟩,
+        fun hpt => ?_⟩
       obtain ⟨wAP, hwAP, hAP⟩ := phaseConst true
       refine ⟨wAP, hwAP, fun redAP hredAP => ?_⟩
       obtain ⟨apOk, hapOk, hapT⟩ := hAP redAP hredAP
@@ -646,110 +825,126 @@ theorem catalog_composed_final (sem : MpiSemantics k) (native : Fin k → Std.I6
       have hpfxEq := bcast_array96_eq sem 0 pfxIn pfxOut hbpfx
       obtain ⟨fields, m, w, s_com, decl, hrf, hm, hw, hs_com, hdecl, -, hdeclErr, hdeclOk⟩ :=
         hpinT hpt (pfxIn 0)
-      refine ⟨hpfxEq, fields, m, w, s_com, decl, by rw [hpfxEq r]; exact hrf,
-        by rw [hpfxEq r]; exact hm, by rw [hpfxEq r]; exact hw, hs_com, hdecl,
-        fun hne => ⟨hdeclErr hne, phaseConst false⟩, fun hok => ?_⟩
-      obtain ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, hrestHdr⟩ := hdeclOk hok
-      obtain ⟨wAH, hwAH, hAH⟩ := phaseConst true
-      refine ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, wAH, hwAH, fun redAH hredAH => ?_⟩
-      obtain ⟨ahOk, hahOk, hahT⟩ := hAH redAH hredAH
-      obtain ⟨wRH, hwRH, hRH⟩ := phaseConst true
-      refine ⟨ahOk, hahOk, hahT, wRH, hwRH, fun redRH hredRH => ?_⟩
-      obtain ⟨rhOk, hrhOk, hrhT⟩ := hRH redRH hredRH
-      refine ⟨rhOk, hrhOk, hrhT, fun hdrIn hdrOut hhdrLen hhdrTake hbhdr => ?_⟩
-      have hhdrEq := bcast_slice_val_eq sem 0 hl.val hdrIn hdrOut hhdrLen hbhdr
-      obtain ⟨a, sw, rw_, d, ha, hsw, hrw, hd, hdErr, hdOk⟩ :=
-        hrestHdr (hdrIn 0).val (hhdrLen 0) hhdrTake
-      refine ⟨hhdrEq, a, sw, rw_, d, ha, hsw, hrw, hd,
-        fun hne => ⟨hdErr hne, phaseConst false⟩, fun hok2 => ?_⟩
-      obtain ⟨-, -, -, -, rs, tl, hrs, htl, hrtF, hrtT⟩ := hdOk hok2
-      refine ⟨rs, tl, by rw [hpfxEq r]; exact hrs, htl,
-        fun hrf' => ⟨hrtF hrf', phaseConst false⟩, fun hrt' => ?_⟩
-      intro global extra grid perm width hgl hex hgr hpm hwd
-      rw [hhdrEq r] at hgl hex hgr hpm
-      obtain ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq⟩ :=
-        hrtT hrt' global extra grid perm width hgl hex hgr hpm hwd
-      refine ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq, ?_⟩
-      obtain ⟨wEnd, hwEnd, hEnd⟩ := phaseConst (decide (catalogCheckOf fields.type_code.val ac = .ok ()))
-      refine ⟨wEnd, hwEnd, fun redEnd hredEnd => ?_⟩
-      obtain ⟨endOk, hendOk, hendEq⟩ := hEnd redEnd hredEnd
-      refine ⟨endOk, hendOk, hendEq, ?_⟩
-      rw [hendEq, finishCatalogResult_uniform, hceq]
+      refine ⟨hpfxEq, fields, m, w, s_com, decl,
+        by rw [hpfxEq r]; exact hm, by rw [hpfxEq r]; exact hw, hs_com,
+        by rw [hpfxEq r]; exact hrf, hdecl, ?_, ?_⟩
+      · intro herr
+        have hne : CatalogAllocOutcome.ofCheck ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl)) ≠ .ok := by
+          cases h : (catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) with
+          | ok u => cases u; exact absurd h herr
+          | error e => simp [CatalogAllocOutcome.ofCheck]
+        exact ⟨hdeclErr herr, phaseErr _ hne⟩
+      · intro hok
+        obtain ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, hrestHdr⟩ := hdeclOk hok
+        obtain ⟨wAH, hwAH, hAH⟩ := phaseConst true
+        refine ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, wAH, hwAH, fun redAH hredAH => ?_⟩
+        obtain ⟨ahOk, hahOk, hahT⟩ := hAH redAH hredAH
+        obtain ⟨wRH, hwRH, hRH⟩ := phaseConst true
+        refine ⟨ahOk, hahOk, hahT, wRH, hwRH, fun redRH hredRH => ?_⟩
+        obtain ⟨rhOk, hrhOk, hrhT⟩ := hRH redRH hredRH
+        refine ⟨rhOk, hrhOk, hrhT, fun hdrIn hdrOut hhdrLen hhdrTake hbhdr => ?_⟩
+        have hhdrEq := bcast_slice_val_eq sem 0 hl.val hdrIn hdrOut hhdrLen hbhdr
+        obtain ⟨a, sw, rw_, d, ha, hsw, hrw, hd, hdErr, hdOk⟩ :=
+          hrestHdr (hdrIn 0).val (hhdrLen 0) hhdrTake
+        refine ⟨hhdrEq, a, sw, rw_, d, ha, hsw, hrw, hd, ?_, ?_⟩
+        · intro herr
+          have hne : CatalogAllocOutcome.ofCheck (catalogCheckOf fields.type_code.val d) ≠ .ok := by
+            cases h : catalogCheckOf fields.type_code.val d with
+            | ok u => cases u; exact absurd h herr
+            | error e => simp [CatalogAllocOutcome.ofCheck]
+          exact ⟨hdErr herr, phaseErr _ hne⟩
+        · intro hok2
+          obtain ⟨-, -, -, -, rs, tl, hrs, htl, hrtF, hrtT⟩ := hdOk hok2
+          refine ⟨rs, tl, by rw [hpfxEq r]; exact hrs, htl,
+            fun hrf' => ⟨hrtF hrf', phaseErr (.checkErr (.malformed .tail)) (by simp)⟩,
+            fun hrt' => ?_⟩
+          intro global extra grid perm width hgl hex hgr hpm hwd
+          rw [hhdrEq r] at hgl hex hgr hpm
+          obtain ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq⟩ :=
+            hrtT hrt' global extra grid perm width hgl hex hgr hpm hwd
+          obtain ⟨wEnd, hwEnd, hEnd⟩ :=
+            phaseConst (decide (catalogCheckOf fields.type_code.val ac = .ok ()))
+          refine ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq, wEnd, hwEnd, fun redEnd hredEnd => ?_⟩
+          obtain ⟨endOk, hendOk, hendEq⟩ := hEnd redEnd hredEnd
+          refine ⟨endOk, hendOk, hendEq, ?_⟩
+          rw [hendEq, ← hceq]
+          cases catalogCheckOf fields.type_code.val ac <;> rfl
 
-/-! ## 4. `V1File.catalog` allocation-failure refinement (Row 3, F19) -/
+/-! ## 4. `V1File.catalog` heap-allocation failure refinement (`alloc-failure`, Row 3) -/
 
-/-- **`HeaderDecisions.V1File.catalog`** (`rust`, `result`, `alloc-failure`):
-Refines all four heap-allocation failure gates of `catalog::read_mpi_catalog` inside
-`with_catalog_file` under `MpiSemantics` (with native file reads succeeding):
-1. Prefix buffer reservation in `read_at(0, 96)` (`reserve_agreed_with` -> `agree_phase`):
-   if any rank fails `try_reserve_exact(96)`, EVERY rank returns
-   `CatalogError::Io(CollectivePrecondition("catalog metadata allocation"))`.
-2. Full-header buffer reservation in `read_at(0, hl)` (`reserve_agreed_with` -> `agree_phase`),
-   reached only after `v1_header_len` accepts: if any rank fails `try_reserve_exact(hl)`, EVERY
-   rank returns `CatalogError::Io(CollectivePrecondition("catalog metadata allocation"))`.
-3. `Header::decode_inner`'s four `read_vec` reservations (`global`: `n*8`, `extra`: `er*8`,
-   `writer_grid`: `gr*8`, `writer_permutation`: `n*8`), reached only after `v1_prefix_check`,
-   `check_v1_reserved` and `check_payload_tail` accept: a failing rank returns
-   `CatalogError::Io(AllocationFailed { requested })` for its first failing vector.
-4. `decode_v1_catalog`'s `provenance` reservation (`(gr + n) * 8` bytes), reached only after
-   `validate_catalog_arrays` (`v1_catalog_arrays_check`, matching `V1File.catalog`) accepts:
-   a failing rank returns `CatalogError::Io(AllocationFailed { requested: (gr + n) * 8 })`.
-5. `with_catalog_file`'s closing `agree(c, r.is_ok(), "catalog result validation")` converts any
-   rank whose local body returned `Ok` into `CollectivePrecondition("catalog result validation")`
-   when any peer failed a `read_vec` or `provenance` reservation, while preserving every failing
-   rank's own error (`AllocationFailed` or `V1File.catalog` error). -/
+/-- **`HeaderDecisions.V1File.catalog`** heap-allocation failure refinement (`domain=alloc-failure`):
+Models ALL preceding agreements AND ALL FOUR `try_reserve_exact` heap-allocation gates in
+`catalog::read_mpi_catalog` strictly in Rust execution order — never binding decoded slices
+(`global, extra, grid, perm`) or array checks before the four `read_vec` reservations succeed,
+and never binding `allocProv` before `validate_catalog_arrays` returns `Ok(())`:
+1. `MPI_File_get_size` agreement, 3-way `v1_catalog_size` (including the explicit 32-bit mixed
+   conversion split), `agree_bytes` on `file_size.to_le_bytes()`, and `v1_prefix_in_file`.
+2. **Gate 1 (`read_at(0, 96)` `reserve_agreed_with`)**: if any rank fails 96B reservation, every
+   rank returns `CollectivePrecondition("catalog metadata allocation")` and agrees `false`.
+3. Prefix read agreement + `bcast 0`, `v1_header_len` (identity → declared length).
+4. **Gate 2 (`read_at(0, hl)` `reserve_agreed_with`)**: if any rank fails `hl` reservation, every
+   rank returns `CollectivePrecondition("catalog metadata allocation")` and agrees `false`.
+5. Full header read agreement + `bcast 0`, `decode_inner` prefix check + `check_v1_reserved` +
+   `check_payload_tail`.
+6. **Gate 3 (`decode_inner` four `read_vec` reservations)**: evaluated BEFORE `global/extra/grid/perm`
+   slices exist. If rank `r` fails any of the four reservations, rank `r` exits directly to
+   `with_catalog_file`'s closing agreement (`endOk = false`) with `AllocationFailed { requested }`
+   (`count * 8`).
+7. Only when rank `r` succeeds all four `read_vec` reservations are `global/extra/grid/perm`
+   slices bound and checked via `validate_catalog_arrays`: if `catRes = .error err`, rank `r`
+   never reaches provenance allocation and returns `.checkErr err`; if `catRes = .ok ()`, **Gate 4
+   (`provenance` reservation)** runs, and `with_catalog_file`'s closing agreement yields
+   `.allocFailed ((grid_rank + n) * 8)` on failing ranks, `.ok` when all ranks succeeded all five
+   allocations, and `.resultValidationPrecondition` on locally-ok peers when another rank failed. -/
 theorem catalog_alloc_failure_final (sem : MpiSemantics k) (native : Fin k → Std.I64)
     (hnat : ∀ s, 0 ≤ (native s).val) (r : Fin k) :
-    ∃ szOpt : Fin k → Option Std.Usize,
-      (∀ s, v1_catalog_size (native s) = ok (szOpt s)) ∧
-      ∀ sz : Fin k → Std.Usize, (∀ s, szOpt s = some (sz s)) →
-      (∀ s, sz s = sz r) →
-      ∃ pin, v1_prefix_in_file (UScalar.cast .U64 (sz r)) = ok pin ∧
-        (pin = true →
-          -- Allocation gate 1: read_at(0, 96) reserve_agreed_with
-          ∀ allocPrefix : Fin k → Bool,
-            ∃ wAP : Fin k → Std.I32,
-              (∀ s, phase_word (allocPrefix s) = ok (wAP s)) ∧
-              ∀ redAP : Std.I32,
-                [redAP.val] = sem.allreduceMin (fun s => [(wAP s).val]) r →
-                ∃ apOk, phase_passed redAP = ok apOk ∧
-                  (apOk = true ↔ ∀ s, allocPrefix s = true) ∧
-                  -- Gate 1 failure: every rank returns CollectivePrecondition("catalog metadata allocation")
-                  (apOk = false →
-                    (∃ s, allocPrefix s = false) ∧
-                    ∃ wEnd : Fin k → Std.I32,
-                      (∀ s, phase_word false = ok (wEnd s)) ∧
-                      ∀ redEnd : Std.I32,
-                        [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                        ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
-                        finishCatalogResult (fun _ => .allocMetaPrecondition) endOk r =
-                          .allocMetaPrecondition) ∧
-                  -- Gate 1 passed -> prefix read/broadcast and v1_header_len
-                  (apOk = true →
-                    ∀ (pfxIn pfxOut : Fin k → Array Std.U8 96#usize),
-                      (∀ s, wireU8 (pfxOut s).to_slice =
-                        sem.bcast 0 (fun t => wireU8 (pfxIn t).to_slice) s) →
-                      ∃ fields m w s_com decl,
-                        read_v1_prefix_fields (pfxOut r) = ok fields ∧
-                        check_v1_magic_and_version (pfxOut r) = ok m ∧
-                        read_v1_commit_word (pfxOut r) = ok w ∧
-                        SchemaKernel.commit_state w = ok s_com ∧
-                        v1_declared_header_len fields.header_len
-                          (UScalar.cast .U64 (sz r)) = ok decl ∧
-                        ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) = .ok () →
-                          ∃ hl, decl = .Ok hl ∧ hl.val = fields.header_len.val ∧
-                            96 ≤ hl.val ∧ hl.val ≤ 1024 * 1024 ∧ hl.val ≤ (sz r).val ∧
-                            -- Allocation gate 2: read_at(0, hl) reserve_agreed_with
-                            ∀ allocHeader : Fin k → Bool,
-                              ∃ wAH : Fin k → Std.I32,
-                                (∀ s, phase_word (allocHeader s) = ok (wAH s)) ∧
-                                ∀ redAH : Std.I32,
-                                  [redAH.val] = sem.allreduceMin (fun s => [(wAH s).val]) r →
-                                  ∃ ahOk, phase_passed redAH = ok ahOk ∧
-                                    (ahOk = true ↔ ∀ s, allocHeader s = true) ∧
-                                    -- Gate 2 failure: every rank returns CollectivePrecondition("catalog metadata allocation")
-                                    (ahOk = false →
-                                      (∃ s, allocHeader s = false) ∧
+    -- Stage 1: MPI_File_get_size agreement (succeeded on all ranks; native-read-failure is sibling row)
+    ∃ wGetSz : Fin k → Std.I32,
+      (∀ s, phase_word true = ok (wGetSz s)) ∧
+      ∀ redGetSz : Std.I32,
+        [redGetSz.val] = sem.allreduceMin (fun s => [(wGetSz s).val]) r →
+        ∃ getSzOk, phase_passed redGetSz = ok getSzOk ∧ getSzOk = true ∧
+        -- Stage 2: v1_catalog_size per rank (3 exhaustive cases)
+        ∃ szOpt : Fin k → Option Std.Usize,
+          (∀ s, v1_catalog_size (native s) = ok (szOpt s)) ∧
+          (((∃ s, szOpt s = none) ∧ (∃ t, (szOpt t).isSome)) →
+            Usize.max < 2 ^ 63 - 1 ∧
+            (∃ s, Usize.max < (native s).val.toNat ∧
+              ∀ (pfx : Array Std.U8 96#usize) G E GR P,
+                (v1FileOf pfx (native s).val.toNat G E GR P).catalog = .error (.malformed .size)) ∧
+            (∃ t, (native t).val.toNat ≤ Usize.max) ∧
+            (∃ s t, (native s).val ≠ (native t).val)) ∧
+          ∀ sz : Fin k → Std.Usize, (∀ s, szOpt s = some (sz s)) →
+            -- Stage 3: agree_bytes(c, &file_size.to_le_bytes())
+            ∀ (lenSlice : Fin k → Slice Std.U64),
+              (∀ s, wireU64 (lenSlice s) = [8]) →
+              ∀ (minL maxL : Slice Std.U64),
+                wireU64 minL = sem.allreduceMin (fun s => wireU64 (lenSlice s)) r →
+                wireU64 maxL = sem.allreduceMax (fun s => wireU64 (lenSlice s)) r →
+                ∀ (szBytes : Fin k → Slice Std.U8),
+                  (∀ s, toBytes (szBytes s) = le64 (sz s).val) →
+                  ∀ (minC maxC : Slice Std.U8),
+                    wireU8 minC = sem.allreduceMin (fun s => wireU8 (szBytes s)) r →
+                    wireU8 maxC = sem.allreduceMax (fun s => wireU8 (szBytes s)) r →
+                    values_equal_u64 minL maxL = ok true ∧
+                    ∃ chunks : Std.Usize, agreement_chunk_count 8#usize = ok chunks ∧ chunks.val = 1 ∧
+                    ∃ stop : Std.Usize, agreement_chunk_bounds 8#usize 0#usize = ok (0#usize, stop) ∧ stop.val = 8 ∧
+                    ∃ eq8 : Bool, bytes_equal_u8 minC maxC = ok eq8 ∧
+                      (eq8 = true ↔ ∀ s, sz s = sz r) ∧
+                      (eq8 = true →
+                        ∃ pin, v1_prefix_in_file (UScalar.cast .U64 (sz r)) = ok pin ∧
+                          (pin = true →
+                            -- Allocation gate 1: read_at(0, 96) reserve_agreed_with
+                            ∀ allocPrefix : Fin k → Bool,
+                              ∃ wAP : Fin k → Std.I32,
+                                (∀ s, phase_word (allocPrefix s) = ok (wAP s)) ∧
+                                ∀ redAP : Std.I32,
+                                  [redAP.val] = sem.allreduceMin (fun s => [(wAP s).val]) r →
+                                  ∃ apOk, phase_passed redAP = ok apOk ∧
+                                    (apOk = true ↔ ∀ s, allocPrefix s = true) ∧
+                                    -- Gate 1 failure: every rank returns CollectivePrecondition("catalog metadata allocation")
+                                    (apOk = false →
+                                      (∃ s, allocPrefix s = false) ∧
                                       ∃ wEnd : Fin k → Std.I32,
                                         (∀ s, phase_word false = ok (wEnd s)) ∧
                                         ∀ redEnd : Std.I32,
@@ -757,167 +952,295 @@ theorem catalog_alloc_failure_final (sem : MpiSemantics k) (native : Fin k → S
                                           ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
                                           finishCatalogResult (fun _ => .allocMetaPrecondition) endOk r =
                                             .allocMetaPrecondition) ∧
-                                    -- Gate 2 passed -> full header read/broadcast and decode_v1_catalog
-                                    (ahOk = true →
-                                      ∀ (hdrIn hdrOut : Fin k → Slice Std.U8),
-                                        (∀ s, (hdrIn s).length = hl.val) →
-                                        (hdrIn 0).val.take 96 = (pfxIn 0).val →
-                                        (∀ s, wireU8 (hdrOut s) =
-                                          sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
-                                        ∃ a sw rw d,
-                                          SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
-                                          ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
-                                          FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
-                                          v1_prefix_check fields a (widthU64 sw) (widthU64 rw) true = ok d ∧
-                                          (catalogCheckOf fields.type_code.val d = .ok () →
-                                            ∃ rs tl,
-                                              check_v1_reserved (pfxOut r) = ok rs ∧
-                                              check_payload_tail fields.payload_offset fields.payload_bytes
-                                                (UScalar.cast .U64 (sz r)) = ok tl ∧
-                                              ((rs && tl) = true →
-                                                ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
-                                                  global.val.map (·.val) = wordsAt (hdrOut r).val 96 fields.n.val →
-                                                  extra.val.map (·.val) = wordsAt (hdrOut r).val
-                                                    (96 + 8 * fields.n.val) fields.extra_rank.val →
-                                                  grid.val.map (·.val) = wordsAt (hdrOut r).val
-                                                    (96 + 8 * (fields.n.val + fields.extra_rank.val))
-                                                    fields.grid_rank.val →
-                                                  perm.val.map (·.val) = wordsAt (hdrOut r).val
-                                                    (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
-                                                    fields.n.val →
-                                                  width.val = fields.width.val →
-                                                  ∃ sh g p e ac,
-                                                    FormatKernel.valid_shape global = ok sh ∧
-                                                    SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
-                                                    FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
-                                                    FormatKernel.element_count_u64_two global extra = ok e ∧
-                                                    v1_catalog_arrays_check (Slice.len global) sh (isOverflow g)
-                                                      (isOk g) (sh && isOk g && p) e (UScalar.cast .U64 width)
-                                                      fields.payload_bytes = ok ac ∧
-                                                    catalogCheckOf fields.type_code.val ac =
-                                                      (v1FileOf (pfxIn 0) (native r).val.toNat
-                                                        (global.val.map (·.val)) (extra.val.map (·.val))
-                                                        (grid.val.map (·.val)) (perm.val.map (·.val))).catalog ∧
-                                                    -- Allocation gates 3 & 4: read_vec × 4 and provenance, then closing agreement
-                                                    ∀ allocG allocE allocGr allocP allocProv : Fin k → Bool,
-                                                      let catRes := (v1FileOf (pfxIn 0) (native r).val.toNat
-                                                        (global.val.map (·.val)) (extra.val.map (·.val))
-                                                        (grid.val.map (·.val)) (perm.val.map (·.val))).catalog
-                                                      let localOut : Fin k → CatalogAllocOutcome := fun s =>
-                                                        decodeAllocLocal fields.n.val fields.extra_rank.val
-                                                          fields.grid_rank.val (allocG s) (allocE s)
-                                                          (allocGr s) (allocP s) (allocProv s)
-                                                          (catalogCheckOf fields.type_code.val ac)
-                                                      ∃ wEnd : Fin k → Std.I32,
-                                                        (∀ s, phase_word (decide (localOut s = .ok)) = ok (wEnd s)) ∧
-                                                        ∀ redEnd : Std.I32,
-                                                          [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
-                                                          ∃ endOk, phase_passed redEnd = ok endOk ∧
-                                                            (endOk = true ↔
-                                                              catRes = .ok () ∧
-                                                              ∀ s, allocG s = true ∧ allocE s = true ∧
-                                                                allocGr s = true ∧ allocP s = true ∧
-                                                                allocProv s = true) ∧
-                                                            (finishCatalogResult localOut endOk r =
-                                                              if !allocG r then .allocFailed (fields.n.val * 8)
-                                                              else if !allocE r then .allocFailed (fields.extra_rank.val * 8)
-                                                              else if !allocGr r then .allocFailed (fields.grid_rank.val * 8)
-                                                              else if !allocP r then .allocFailed (fields.n.val * 8)
-                                                              else match catRes with
-                                                                | .error err => .checkErr err
-                                                                | .ok () =>
-                                                                  if !allocProv r then
-                                                                    .allocFailed ((fields.grid_rank.val + fields.n.val) * 8)
-                                                                  else if endOk then .ok
-                                                                  else .resultValidationPrecondition))))))) := by
-  have phaseFalse : ∃ w : Fin k → Std.I32, (∀ s, phase_word false = ok (w s)) ∧
+                                    -- Gate 1 passed -> prefix read agreement + bcast 0 + v1_header_len
+                                    (apOk = true →
+                                      ∃ wRP : Fin k → Std.I32,
+                                        (∀ s, phase_word true = ok (wRP s)) ∧
+                                        ∀ redRP : Std.I32,
+                                          [redRP.val] = sem.allreduceMin (fun s => [(wRP s).val]) r →
+                                          ∃ rpOk, phase_passed redRP = ok rpOk ∧ rpOk = true ∧
+                                          ∀ (pfxIn pfxOut : Fin k → Array Std.U8 96#usize),
+                                            (∀ s, wireU8 (pfxOut s).to_slice =
+                                              sem.bcast 0 (fun t => wireU8 (pfxIn t).to_slice) s) →
+                                            ∃ fields m w s_com decl,
+                                              check_v1_magic_and_version (pfxOut r) = ok m ∧
+                                              read_v1_commit_word (pfxOut r) = ok w ∧
+                                              SchemaKernel.commit_state w = ok s_com ∧
+                                              read_v1_prefix_fields (pfxOut r) = ok fields ∧
+                                              v1_declared_header_len fields.header_len
+                                                (UScalar.cast .U64 (sz r)) = ok decl ∧
+                                              ((catalogIdentityOf m s_com).bind (fun _ => declaredOf decl) = .ok () →
+                                                ∃ hl, decl = .Ok hl ∧ hl.val = fields.header_len.val ∧
+                                                  96 ≤ hl.val ∧ hl.val ≤ 1024 * 1024 ∧ hl.val ≤ (sz r).val ∧
+                                                  -- Allocation gate 2: read_at(0, hl) reserve_agreed_with
+                                                  ∀ allocHeader : Fin k → Bool,
+                                                    ∃ wAH : Fin k → Std.I32,
+                                                      (∀ s, phase_word (allocHeader s) = ok (wAH s)) ∧
+                                                      ∀ redAH : Std.I32,
+                                                        [redAH.val] = sem.allreduceMin (fun s => [(wAH s).val]) r →
+                                                        ∃ ahOk, phase_passed redAH = ok ahOk ∧
+                                                          (ahOk = true ↔ ∀ s, allocHeader s = true) ∧
+                                                          -- Gate 2 failure
+                                                          (ahOk = false →
+                                                            (∃ s, allocHeader s = false) ∧
+                                                            ∃ wEnd : Fin k → Std.I32,
+                                                              (∀ s, phase_word false = ok (wEnd s)) ∧
+                                                              ∀ redEnd : Std.I32,
+                                                                [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                                ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                                                finishCatalogResult (fun _ => .allocMetaPrecondition) endOk r =
+                                                                  .allocMetaPrecondition) ∧
+                                                          -- Gate 2 passed -> full header read agreement + bcast 0 + decode_v1_catalog
+                                                          (ahOk = true →
+                                                            ∃ wRH : Fin k → Std.I32,
+                                                              (∀ s, phase_word true = ok (wRH s)) ∧
+                                                              ∀ redRH : Std.I32,
+                                                                [redRH.val] = sem.allreduceMin (fun s => [(wRH s).val]) r →
+                                                                ∃ rhOk, phase_passed redRH = ok rhOk ∧ rhOk = true ∧
+                                                                ∀ (hdrIn hdrOut : Fin k → Slice Std.U8),
+                                                                  (∀ s, (hdrIn s).length = hl.val) →
+                                                                  (hdrIn 0).val.take 96 = (pfxIn 0).val →
+                                                                  (∀ s, wireU8 (hdrOut s) =
+                                                                    sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
+                                                                  ∃ a sw rw d,
+                                                                    SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
+                                                                    ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
+                                                                    FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
+                                                                    v1_prefix_check fields a (widthU64 sw) (widthU64 rw) true = ok d ∧
+                                                                    (catalogCheckOf fields.type_code.val d = .ok () →
+                                                                      ∃ rs tl,
+                                                                        check_v1_reserved (pfxOut r) = ok rs ∧
+                                                                        check_payload_tail fields.payload_offset fields.payload_bytes
+                                                                          (UScalar.cast .U64 (sz r)) = ok tl ∧
+                                                                        ((rs && tl) = true →
+                                                                          -- Allocation gate 3: four read_vec reservations BEFORE slices/arrays exist!
+                                                                          ∀ allocG allocE allocGr allocP : Fin k → Bool,
+                                                                            -- Branch 3a: rank r failed a read_vec reservation -> never reaches array checks or provenance
+                                                                            (∀ err : CatalogAllocOutcome,
+                                                                              readVecAllocFailure fields.n.val fields.extra_rank.val fields.grid_rank.val
+                                                                                (allocG r) (allocE r) (allocGr r) (allocP r) = some err →
+                                                                              err = (if !allocG r then .allocFailed (fields.n.val * 8)
+                                                                                else if !allocE r then .allocFailed (fields.extra_rank.val * 8)
+                                                                                else if !allocGr r then .allocFailed (fields.grid_rank.val * 8)
+                                                                                else .allocFailed (fields.n.val * 8)) ∧
+                                                                              ∀ peerOk : Fin k → Bool, peerOk r = false →
+                                                                                ∃ wEnd : Fin k → Std.I32,
+                                                                                  (∀ s, phase_word (peerOk s) = ok (wEnd s)) ∧
+                                                                                  ∀ redEnd : Std.I32,
+                                                                                    [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                                                    ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                                                                    ∀ localOut : Fin k → CatalogAllocOutcome,
+                                                                                      localOut r = err →
+                                                                                      finishCatalogResult localOut endOk r = err) ∧
+                                                                            -- Branch 3b: rank r succeeded all four read_vec reservations -> slices now exist
+                                                                            (readVecAllocFailure fields.n.val fields.extra_rank.val fields.grid_rank.val
+                                                                              (allocG r) (allocE r) (allocGr r) (allocP r) = none →
+                                                                              ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
+                                                                                global.val.map (·.val) = wordsAt (hdrOut r).val 96 fields.n.val →
+                                                                                extra.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                                  (96 + 8 * fields.n.val) fields.extra_rank.val →
+                                                                                grid.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                                  (96 + 8 * (fields.n.val + fields.extra_rank.val))
+                                                                                  fields.grid_rank.val →
+                                                                                perm.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                                  (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
+                                                                                  fields.n.val →
+                                                                                width.val = fields.width.val →
+                                                                                ∃ sh g p e ac,
+                                                                                  FormatKernel.valid_shape global = ok sh ∧
+                                                                                  SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
+                                                                                  FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
+                                                                                  FormatKernel.element_count_u64_two global extra = ok e ∧
+                                                                                  v1_catalog_arrays_check (Slice.len global) sh (isOverflow g)
+                                                                                    (isOk g) (sh && isOk g && p) e (UScalar.cast .U64 width)
+                                                                                    fields.payload_bytes = ok ac ∧
+                                                                                  let catRes := (v1FileOf (pfxIn 0) (native r).val.toNat
+                                                                                    (global.val.map (·.val)) (extra.val.map (·.val))
+                                                                                    (grid.val.map (·.val)) (perm.val.map (·.val))).catalog
+                                                                                  catalogCheckOf fields.type_code.val ac = catRes ∧
+                                                                                  -- Branch 3b1: array validation failed -> never reaches provenance reservation
+                                                                                  (∀ cerr, catRes = .error cerr →
+                                                                                    ∀ peerOk : Fin k → Bool, peerOk r = false →
+                                                                                      ∃ wEnd : Fin k → Std.I32,
+                                                                                        (∀ s, phase_word (peerOk s) = ok (wEnd s)) ∧
+                                                                                        ∀ redEnd : Std.I32,
+                                                                                          [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                                                          ∃ endOk, phase_passed redEnd = ok endOk ∧ endOk = false ∧
+                                                                                          ∀ localOut : Fin k → CatalogAllocOutcome,
+                                                                                            localOut r = .checkErr cerr →
+                                                                                            finishCatalogResult localOut endOk r = .checkErr cerr) ∧
+                                                                                  -- Branch 3b2: array validation succeeded -> Gate 4: provenance reservation + closing agree
+                                                                                  (catRes = .ok () →
+                                                                                    ∀ allocProv : Fin k → Bool,
+                                                                                      let localOut : Fin k → CatalogAllocOutcome := fun s =>
+                                                                                        match readVecAllocFailure fields.n.val fields.extra_rank.val
+                                                                                            fields.grid_rank.val (allocG s) (allocE s) (allocGr s) (allocP s) with
+                                                                                        | some err => err
+                                                                                        | none =>
+                                                                                          if !allocProv s then
+                                                                                            .allocFailed ((fields.grid_rank.val + fields.n.val) * 8)
+                                                                                          else .ok
+                                                                                      ∃ wEnd : Fin k → Std.I32,
+                                                                                        (∀ s, phase_word (decide (localOut s = .ok)) = ok (wEnd s)) ∧
+                                                                                        ∀ redEnd : Std.I32,
+                                                                                          [redEnd.val] = sem.allreduceMin (fun s => [(wEnd s).val]) r →
+                                                                                          ∃ endOk, phase_passed redEnd = ok endOk ∧
+                                                                                            (endOk = true ↔
+                                                                                              ∀ s, allocG s = true ∧ allocE s = true ∧
+                                                                                                allocGr s = true ∧ allocP s = true ∧
+                                                                                                allocProv s = true) ∧
+                                                                                            finishCatalogResult localOut endOk r =
+                                                                                              if !allocProv r then
+                                                                                                .allocFailed ((fields.grid_rank.val + fields.n.val) * 8)
+                                                                                              else if endOk then .ok
+                                                                                              else .resultValidationPrecondition))))))))) := by
+  have phaseConst : ∀ b : Bool, ∃ w : Fin k → Std.I32, (∀ s, phase_word b = ok (w s)) ∧
+      ∀ red : Std.I32, [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
+        ∃ okB, phase_passed red = ok okB ∧ okB = b := by
+    intro b
+    obtain ⟨w, hw, hrest⟩ := phase_step sem (fun _ : Fin k => b) r
+    refine ⟨w, hw, fun red hred => ?_⟩
+    obtain ⟨okB, hokB, hiff⟩ := hrest red hred
+    have heq : okB = b := by
+      cases b
+      · rw [Bool.eq_false_iff]; intro ht; exact absurd (hiff.mp ht r) (by simp)
+      · exact hiff.mpr (fun _ => rfl)
+    exact ⟨okB, hokB, heq⟩
+  have phaseFalseMeta : ∃ w : Fin k → Std.I32, (∀ s, phase_word false = ok (w s)) ∧
       ∀ red : Std.I32, [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
         ∃ okB, phase_passed red = ok okB ∧ okB = false ∧
           finishCatalogResult (fun _ => .allocMetaPrecondition) okB r = .allocMetaPrecondition := by
-    obtain ⟨w, hw, hrest⟩ := phase_step sem (fun _ : Fin k => false) r
+    obtain ⟨w, hw, hrest⟩ := phaseConst false
     refine ⟨w, hw, fun red hred => ?_⟩
-    obtain ⟨okB, hokB, hiff⟩ := hrest red hred
-    have hf : okB = false := Bool.eq_false_iff.mpr fun ht => absurd (hiff.mp ht r) (by simp)
+    obtain ⟨okB, hokB, hf⟩ := hrest red hred
     exact ⟨okB, hokB, hf, rfl⟩
+  obtain ⟨wGetSz, hwGetSz, hGetSz⟩ := phaseConst true
+  refine ⟨wGetSz, hwGetSz, fun redGetSz hredGetSz => ?_⟩
+  obtain ⟨getSzOk, hgetSzOk, hgetSzT⟩ := hGetSz redGetSz hredGetSz
   choose szOpt hszOpt _ using fun s => v1_catalog_size_eq (native s) (hnat s)
-  refine ⟨szOpt, hszOpt, fun sz hszSome _ => ?_⟩
-  obtain ⟨o, ho, -, hsome⟩ := catalog_local_final (native r) (hnat r)
-  rw [hszOpt r, ok.injEq] at ho; subst ho
-  obtain ⟨-, pin, hpin, -, hpinT⟩ := hsome (sz r) (hszSome r)
-  refine ⟨pin, hpin, fun hpt allocPrefix => ?_⟩
-  obtain ⟨wAP, hwAP, hAP⟩ := phase_step sem allocPrefix r
-  refine ⟨wAP, hwAP, fun redAP hredAP => ?_⟩
-  obtain ⟨apOk, hapOk, hapIff⟩ := hAP redAP hredAP
-  refine ⟨apOk, hapOk, hapIff, fun hapF => ?_, fun hapT => ?_⟩
-  · refine ⟨?_, phaseFalse⟩
-    by_contra hno
-    have hall : ∀ s, allocPrefix s = true := fun s =>
-      Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
-    have := hapIff.mpr hall
-    rw [hapF] at this; cases this
-  · intro pfxIn pfxOut hbpfx
-    have hpfxEq := bcast_array96_eq sem 0 pfxIn pfxOut hbpfx
-    obtain ⟨fields, m, w, s_com, decl, hrf, hm, hw, hs_com, hdecl, -, -, hdeclOk⟩ :=
-      hpinT hpt (pfxIn 0)
-    refine ⟨fields, m, w, s_com, decl, by rw [hpfxEq r]; exact hrf,
-      by rw [hpfxEq r]; exact hm, by rw [hpfxEq r]; exact hw, hs_com, hdecl, fun hok => ?_⟩
-    obtain ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, hrestHdr⟩ := hdeclOk hok
-    refine ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, fun allocHeader => ?_⟩
-    obtain ⟨wAH, hwAH, hAH⟩ := phase_step sem allocHeader r
-    refine ⟨wAH, hwAH, fun redAH hredAH => ?_⟩
-    obtain ⟨ahOk, hahOk, hahIff⟩ := hAH redAH hredAH
-    refine ⟨ahOk, hahOk, hahIff, fun hahF => ?_, fun hahT => ?_⟩
-    · refine ⟨?_, phaseFalse⟩
+  refine ⟨getSzOk, hgetSzOk, hgetSzT, szOpt, hszOpt, ?_, ?_⟩
+  · rintro ⟨hnone, hsome⟩
+    exact v1_catalog_size_split_facts native hnat szOpt hszOpt hnone hsome
+  · intro sz hszSome lenSlice hlenW minL maxL hminL hmaxL szBytes hszB minC maxC hminC hmaxC
+    obtain ⟨h1, chunks, hchunks, hch1, stop, hcbEq, hspEq, eq8, heq8, heq8Iff⟩ :=
+      catalog_agree_file_size sem sz r lenSlice hlenW minL maxL hminL hmaxL szBytes hszB minC maxC hminC hmaxC
+    refine ⟨h1, chunks, hchunks, hch1, stop, hcbEq, hspEq, eq8, heq8, heq8Iff, fun heqT => ?_⟩
+    obtain ⟨o, ho, -, hsome⟩ := catalog_local_final (native r) (hnat r)
+    rw [hszOpt r, ok.injEq] at ho; subst ho
+    obtain ⟨-, pin, hpin, -, hpinT⟩ := hsome (sz r) (hszSome r)
+    refine ⟨pin, hpin, fun hpt allocPrefix => ?_⟩
+    obtain ⟨wAP, hwAP, hAP⟩ := phase_step sem allocPrefix r
+    refine ⟨wAP, hwAP, fun redAP hredAP => ?_⟩
+    obtain ⟨apOk, hapOk, hapIff⟩ := hAP redAP hredAP
+    refine ⟨apOk, hapOk, hapIff, fun hapF => ?_, fun hapT => ?_⟩
+    · refine ⟨?_, phaseFalseMeta⟩
       by_contra hno
-      have hall : ∀ s, allocHeader s = true := fun s =>
+      have hall : ∀ s, allocPrefix s = true := fun s =>
         Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
-      have := hahIff.mpr hall
-      rw [hahF] at this; cases this
-    · intro hdrIn hdrOut hhdrLen hhdrTake hbhdr
-      have hhdrEq := bcast_slice_val_eq sem 0 hl.val hdrIn hdrOut hhdrLen hbhdr
-      obtain ⟨a, sw, rw_, d, ha, hsw, hrw, hd, -, hdOk⟩ :=
-        hrestHdr (hdrIn 0).val (hhdrLen 0) hhdrTake
-      refine ⟨a, sw, rw_, d, ha, hsw, hrw, hd, fun hok2 => ?_⟩
-      obtain ⟨-, -, -, -, rs, tl, hrs, htl, -, hrtT⟩ := hdOk hok2
-      refine ⟨rs, tl, by rw [hpfxEq r]; exact hrs, htl, fun hrt' => ?_⟩
-      intro global extra grid perm width hgl hex hgr hpm hwd
-      rw [hhdrEq r] at hgl hex hgr hpm
-      obtain ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq⟩ :=
-        hrtT hrt' global extra grid perm width hgl hex hgr hpm hwd
-      refine ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq,
-        fun allocG allocE allocGr allocP allocProv => ?_⟩
-      dsimp only
-      set localOut : Fin k → CatalogAllocOutcome := fun s =>
-        decodeAllocLocal fields.n.val fields.extra_rank.val fields.grid_rank.val
-          (allocG s) (allocE s) (allocGr s) (allocP s) (allocProv s)
-          (catalogCheckOf fields.type_code.val ac)
-      obtain ⟨wEnd, hwEnd, hEnd⟩ := phase_step sem (fun s => decide (localOut s = .ok)) r
-      refine ⟨wEnd, hwEnd, fun redEnd hredEnd => ?_⟩
-      obtain ⟨endOk, hendOk, hendIff⟩ := hEnd redEnd hredEnd
-      refine ⟨endOk, hendOk, ?_, ?_⟩
-      · rw [hendIff]
-        constructor
-        · intro hall
-          have hr' := (decodeAllocLocal_eq_ok_iff _ _ _ _ _ _ _ _ _).mp (of_decide_eq_true (hall r))
-          refine ⟨hceq ▸ hr'.2.2.2.2.2, fun s => ?_⟩
-          have hs' := (decodeAllocLocal_eq_ok_iff _ _ _ _ _ _ _ _ _).mp (of_decide_eq_true (hall s))
-          exact ⟨hs'.1, hs'.2.1, hs'.2.2.1, hs'.2.2.2.1, hs'.2.2.2.2.1⟩
-        · rintro ⟨hcat, hall⟩ s
-          obtain ⟨h1, h2, h3, h4, h5⟩ := hall s
-          exact decide_eq_true ((decodeAllocLocal_eq_ok_iff _ _ _ _ _ _ _ _ _).mpr
-            ⟨h1, h2, h3, h4, h5, hceq.symm ▸ hcat⟩)
-      · unfold finishCatalogResult
-        dsimp only [localOut]
-        rw [hceq]
-        generalize (v1FileOf (pfxIn 0) (native r).val.toNat (global.val.map (·.val))
-          (extra.val.map (·.val)) (grid.val.map (·.val)) (perm.val.map (·.val))).catalog = catRes
-        unfold decodeAllocLocal
-        cases allocG r <;> cases allocE r <;> cases allocGr r <;> cases allocP r <;>
-          cases catRes <;> cases allocProv r <;> cases endOk <;> rfl
+      have := hapIff.mpr hall; rw [hapF] at this; cases this
+    · obtain ⟨wRP, hwRP, hRP⟩ := phaseConst true
+      refine ⟨wRP, hwRP, fun redRP hredRP => ?_⟩
+      obtain ⟨rpOk, hrpOk, hrpT⟩ := hRP redRP hredRP
+      refine ⟨rpOk, hrpOk, hrpT, fun pfxIn pfxOut hbpfx => ?_⟩
+      have hpfxEq := bcast_array96_eq sem 0 pfxIn pfxOut hbpfx
+      obtain ⟨fields, m, w, s_com, decl, hrf, hm, hw, hs_com, hdecl, -, -, hdeclOk⟩ :=
+        hpinT hpt (pfxIn 0)
+      refine ⟨fields, m, w, s_com, decl,
+        by rw [hpfxEq r]; exact hm, by rw [hpfxEq r]; exact hw, hs_com,
+        by rw [hpfxEq r]; exact hrf, hdecl, fun hok => ?_⟩
+      obtain ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, hrestHdr⟩ := hdeclOk hok
+      refine ⟨hl, hhlEq, hhlVal, hhl96, hhlMax, hhlSz, fun allocHeader => ?_⟩
+      obtain ⟨wAH, hwAH, hAH⟩ := phase_step sem allocHeader r
+      refine ⟨wAH, hwAH, fun redAH hredAH => ?_⟩
+      obtain ⟨ahOk, hahOk, hahIff⟩ := hAH redAH hredAH
+      refine ⟨ahOk, hahOk, hahIff, fun hahF => ?_, fun hahT => ?_⟩
+      · refine ⟨?_, phaseFalseMeta⟩
+        by_contra hno
+        have hall : ∀ s, allocHeader s = true := fun s =>
+          Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
+        have := hahIff.mpr hall; rw [hahF] at this; cases this
+      · obtain ⟨wRH, hwRH, hRH⟩ := phaseConst true
+        refine ⟨wRH, hwRH, fun redRH hredRH => ?_⟩
+        obtain ⟨rhOk, hrhOk, hrhT⟩ := hRH redRH hredRH
+        refine ⟨rhOk, hrhOk, hrhT, fun hdrIn hdrOut hhdrLen hhdrTake hbhdr => ?_⟩
+        have hhdrEq := bcast_slice_val_eq sem 0 hl.val hdrIn hdrOut hhdrLen hbhdr
+        obtain ⟨a, sw, rw_, d, ha, hsw, hrw, hd, -, hdOk⟩ :=
+          hrestHdr (hdrIn 0).val (hhdrLen 0) hhdrTake
+        refine ⟨a, sw, rw_, d, ha, hsw, hrw, hd, fun hok2 => ?_⟩
+        obtain ⟨-, -, -, -, rs, tl, hrs, htl, -, hrtT⟩ := hdOk hok2
+        refine ⟨rs, tl, by rw [hpfxEq r]; exact hrs, htl, fun hrt' allocG allocE allocGr allocP => ?_⟩
+        refine ⟨?_, ?_⟩
+        · intro err herr
+          have herrEq : err = (if !allocG r then .allocFailed (fields.n.val * 8)
+              else if !allocE r then .allocFailed (fields.extra_rank.val * 8)
+              else if !allocGr r then .allocFailed (fields.grid_rank.val * 8)
+              else .allocFailed (fields.n.val * 8)) := by
+            unfold readVecAllocFailure at herr
+            cases hG : allocG r <;> cases hE : allocE r <;> cases hGr : allocGr r <;>
+              cases hP : allocP r <;> simp [hG, hE, hGr, hP] at herr <;> exact herr.symm
+          have herrNe : err ≠ .ok := by
+            rw [herrEq]; cases allocG r <;> cases allocE r <;> cases allocGr r <;> simp
+          refine ⟨herrEq, fun peerOk hpeerF => ?_⟩
+          obtain ⟨wEnd, hwEnd, hEnd⟩ := phase_step sem peerOk r
+          refine ⟨wEnd, hwEnd, fun redEnd hredEnd => ?_⟩
+          obtain ⟨endOk, hendOk, hendIff⟩ := hEnd redEnd hredEnd
+          have hendF : endOk = false := Bool.eq_false_iff.mpr fun ht => by
+            have := hendIff.mp ht r; rw [hpeerF] at this; cases this
+          refine ⟨endOk, hendOk, hendF, fun localOut hloc => ?_⟩
+          unfold finishCatalogResult; rw [hloc]
+          cases err <;> simp at herrNe ⊢
+        · intro hrvNone global extra grid perm width hgl hex hgr hpm hwd
+          rw [hhdrEq r] at hgl hex hgr hpm
+          obtain ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq⟩ :=
+            hrtT hrt' global extra grid perm width hgl hex hgr hpm hwd
+          refine ⟨sh, g, p, e, ac, hsh, hgr', hp, he', hac, hceq, ?_, ?_⟩
+          · intro cerr _ peerOk hpeerF
+            obtain ⟨wEnd, hwEnd, hEnd⟩ := phase_step sem peerOk r
+            refine ⟨wEnd, hwEnd, fun redEnd hredEnd => ?_⟩
+            obtain ⟨endOk, hendOk, hendIff⟩ := hEnd redEnd hredEnd
+            have hendF : endOk = false := Bool.eq_false_iff.mpr fun ht => by
+              have := hendIff.mp ht r; rw [hpeerF] at this; cases this
+            refine ⟨endOk, hendOk, hendF, fun localOut hloc => ?_⟩
+            unfold finishCatalogResult; rw [hloc]
+          · intro _ allocProv
+            dsimp only
+            set localOut : Fin k → CatalogAllocOutcome := fun s =>
+              match readVecAllocFailure fields.n.val fields.extra_rank.val
+                  fields.grid_rank.val (allocG s) (allocE s) (allocGr s) (allocP s) with
+              | some err => err
+              | none =>
+                if !allocProv s then .allocFailed ((fields.grid_rank.val + fields.n.val) * 8)
+                else .ok
+            obtain ⟨wEnd, hwEnd, hEnd⟩ := phase_step sem (fun s => decide (localOut s = .ok)) r
+            refine ⟨wEnd, hwEnd, fun redEnd hredEnd => ?_⟩
+            obtain ⟨endOk, hendOk, hendIff⟩ := hEnd redEnd hredEnd
+            have hlocOkIff : ∀ s, localOut s = .ok ↔
+                allocG s = true ∧ allocE s = true ∧ allocGr s = true ∧ allocP s = true ∧ allocProv s = true := by
+              intro s
+              dsimp only [localOut]
+              cases hrv : readVecAllocFailure fields.n.val fields.extra_rank.val fields.grid_rank.val
+                  (allocG s) (allocE s) (allocGr s) (allocP s) with
+              | none =>
+                have h4 := (readVecAllocFailure_eq_none_iff _ _ _ _ _ _ _).mp hrv
+                cases hp' : allocProv s <;> simp [h4]
+              | some err =>
+                have hnot4 : ¬ (allocG s = true ∧ allocE s = true ∧ allocGr s = true ∧ allocP s = true) := fun h4 => by
+                  rw [(readVecAllocFailure_eq_none_iff _ _ _ _ _ _ _).mpr h4] at hrv; cases hrv
+                have herrNe : err ≠ .ok :=
+                  readVecAllocFailure_some_ne_ok _ _ _ _ _ _ _ err hrv
+                exact ⟨fun h => absurd h herrNe, fun h => absurd ⟨h.1, h.2.1, h.2.2.1, h.2.2.2.1⟩ hnot4⟩
+            refine ⟨endOk, hendOk, ?_, ?_⟩
+            · rw [hendIff]
+              exact ⟨fun hall s => (hlocOkIff s).mp (of_decide_eq_true (hall s)),
+                fun hall s => decide_eq_true ((hlocOkIff s).mpr (hall s))⟩
+            · unfold finishCatalogResult
+              dsimp only [localOut]
+              rw [hrvNone]
+              cases allocProv r <;> cases endOk <;> rfl
 
-/-! ## 5. `V1File.read` composed (`mpi_io::read_mpi_inner`, Row 6) -/
+/-! ## 5. `V1File.read` composed metadata protocol (`mpi_io::read_mpi_inner`, Row 6) -/
 
-/-- Native/collective phase identifiers of `mpi_io::read_mpi_inner`'s header stages. -/
+/-- Native/collective phase identifiers of `mpi_io::read_mpi_inner`'s metadata stages. -/
 inductive V1ReadPhase where
   | fileSize
   | prefixRead
@@ -928,275 +1251,379 @@ inductive V1ReadPhase where
   | headerMeta
   deriving DecidableEq
 
-/-- Exact runtime outcome of `mpi_io::read_mpi_inner` from `agreed_u64_file_size` through the
-`header metadata validation` agreement, modeling every `V1File.read` decision, native file-size /
-read / broadcast failure, and heap-allocation failure (`reserve_agreed` header buffer and
-`decode_inner::read_vec` × 4). -/
+/-- Exact per-rank runtime outcome of `mpi_io::read_mpi_inner` from `agreed_u64_file_size` through
+the `header metadata validation` agreement (`mpi_io.rs:596-661, 805-833, 1111-1154, 1325-1365`),
+preserving every distinct per-rank error:
+- `invalidFileSize` (`InvalidFile { reason: "file size" }`) vs peer `precondition .fileSize`
+- `fileSizeDiffers` (`InvalidFile { reason: "file size differs between ranks" }`)
+- `mpiBcast phase code` (`IoError::Mpi { operation, code }` on failing rank) vs peer `precondition phase`
+- `allocFailed requested` (`IoError::AllocationFailed { requested }` on failing rank) vs peer `precondition`
+- `checkErr e` (every `V1File.read` defect: `InvalidFile`, `IncompleteFile`, `UnsupportedScalar`, `MetadataMismatch`)
+- `ok` (metadata accepted on all ranks; byte-subarray setup, payload read, physical staging,
+  post-read cleanup, and destination publication follow this metadata-only stage). -/
 inductive V1ReadMetaOutcome where
   | ok
   | checkErr (err : HeaderError)
-  | fileSizeInvalid
-  | bcastMpiError (completeHeader : Bool)
+  | invalidFileSize
+  | fileSizeDiffers
+  | mpiBcast (phase : V1ReadPhase) (code : ℤ)
   | allocFailed (requested : ℕ)
   | precondition (phase : V1ReadPhase)
   deriving DecidableEq
 
-/-- Lift a `Check` (`V1File.read`) directly into `V1ReadMetaOutcome`. -/
+/-- Lift `HeaderDecisions.Check` (`V1File.read`) into `V1ReadMetaOutcome`. -/
 def V1ReadMetaOutcome.ofCheck : Check → V1ReadMetaOutcome
   | .ok () => .ok
   | .error e => .checkErr e
 
-/-- Local result of `Header::decode_inner(&full_header, None).and_then(validate_arrays,
-matches_view, check_payload_extent)` after `check_v1_reserved` has accepted: four `read_vec`
-reservations, then the array/view/tail checks (`checkRes`). -/
-def readMetaLocal (n er gr : ℕ) (allocG allocE allocGr allocP : Bool) (checkRes : Check) :
+/-- `agreed_u64_file_size` gate 1 (`mpi_io.rs:1330-1342`): failing rank returns
+`InvalidFile("file size")`, ok peer returns `CollectivePrecondition("MPI-IO file size")`. -/
+def v1ReadFileSizeResult (nativeSize : Fin k → Option Std.U64) (szOk : Bool) (r : Fin k) :
     V1ReadMetaOutcome :=
-  if !allocG then .allocFailed (n * 8)
-  else if !allocE then .allocFailed (er * 8)
-  else if !allocGr then .allocFailed (gr * 8)
-  else if !allocP then .allocFailed (n * 8)
-  else V1ReadMetaOutcome.ofCheck checkRes
+  if szOk then .ok
+  else if (nativeSize r).isSome then .precondition .fileSize
+  else .invalidFileSize
 
-private lemma readMetaLocal_eq_ok_iff (n er gr : ℕ) (aG aE aGr aP : Bool) (c : Check) :
-    readMetaLocal n er gr aG aE aGr aP c = .ok ↔
-      aG = true ∧ aE = true ∧ aGr = true ∧ aP = true ∧ c = .ok () := by
-  unfold readMetaLocal V1ReadMetaOutcome.ofCheck
-  cases aG <;> cases aE <;> cases aGr <;> cases aP <;> cases c <;> simp
+/-- `root_read_broadcast` checked broadcast (`mpi_io.rs:823-832`): runs `ffi::bcast_bytes` on the
+duplicate communicator (`semDup`), agrees `sent.is_ok()` on the original communicator (`sem`),
+returning `IoError::Mpi { operation, code }` on failing ranks and `CollectivePrecondition` on peers. -/
+def v1ReadBcastResult (phase : V1ReadPhase) (bcastErr : Fin k → Option Std.I32) (bOk : Bool)
+    (r : Fin k) : V1ReadMetaOutcome :=
+  if bOk then .ok
+  else match bcastErr r with
+    | some code => .mpiBcast phase code.val
+    | none => .precondition phase
 
-/-- `agree_local` around the metadata validation closure: on failure, each rank returns its own
-local error if it failed, else `CollectivePrecondition("header metadata validation")`. -/
-def agreeMetaResult (localRes : Fin k → V1ReadMetaOutcome) (allOk : Bool) (r : Fin k) :
+/-- `reserve_agreed` (`mpi_io.rs:1111-1154`): failing rank returns `AllocationFailed { requested }`,
+ok peer returns `CollectivePrecondition(phase)`. -/
+def v1ReadAllocResult (phase : V1ReadPhase) (req : ℕ) (allocOk : Fin k → Bool) (aOk : Bool)
+    (r : Fin k) : V1ReadMetaOutcome :=
+  if aOk then .ok
+  else if allocOk r then .precondition phase
+  else .allocFailed req
+
+/-- Local `read_vec` failure inside `Header::decode_inner` (`mpi_io.rs:1880-1897`), evaluated
+BEFORE decoded slices or `validate_arrays`/`matches_view`/`check_payload_extent` exist. -/
+def v1ReadVecAllocFailure (n er gr : ℕ) (allocG allocE allocGr allocP : Bool) :
+    Option V1ReadMetaOutcome :=
+  if !allocG then some (.allocFailed (n * 8))
+  else if !allocE then some (.allocFailed (er * 8))
+  else if !allocGr then some (.allocFailed (gr * 8))
+  else if !allocP then some (.allocFailed (n * 8))
+  else none
+
+private lemma v1ReadVecAllocFailure_eq_none_iff (n er gr : ℕ) (aG aE aGr aP : Bool) :
+    v1ReadVecAllocFailure n er gr aG aE aGr aP = none ↔
+      aG = true ∧ aE = true ∧ aGr = true ∧ aP = true := by
+  unfold v1ReadVecAllocFailure
+  cases aG <;> cases aE <;> cases aGr <;> cases aP <;> simp
+
+private lemma v1ReadVecAllocFailure_some_ne_ok (n er gr : ℕ) (aG aE aGr aP : Bool)
+    (err : V1ReadMetaOutcome) (h : v1ReadVecAllocFailure n er gr aG aE aGr aP = some err) :
+    err ≠ .ok := by
+  unfold v1ReadVecAllocFailure at h
+  cases aG <;> cases aE <;> cases aGr <;> cases aP <;> simp at h <;> subst h <;> simp
+
+/-- `agree_local(..., "header metadata validation")` (`mpi_io.rs:644-659, 1347-1356`). -/
+def agreeMetaResult (localRes : Fin k → V1ReadMetaOutcome) (mOk : Bool) (r : Fin k) :
     V1ReadMetaOutcome :=
-  match localRes r with
-  | .ok => if allOk then .ok else .precondition .headerMeta
-  | e => e
+  if mOk then .ok
+  else match localRes r with
+    | .ok => .precondition .headerMeta
+    | err => err
 
-/-- **`HeaderDecisions.V1File.read`** (`proto`, `composed`, `domain=all`):
-Composes `mpi_io::read_mpi_inner` from `agreed_u64_file_size` through `header metadata validation`
-under `MpiSemantics`:
-1. `agreed_u64_file_size`: `agree_phase` on `(nativeSize s).isSome` (`phase_word`, `allreduceMin`,
-   `phase_passed`), then `agree_file_size_value` (`agree_values` -> `values_equal_u64` over
-   `allreduceMin`/`allreduceMax`). Failing ranks get `InvalidFile("file size")` while peers get
-   `CollectivePrecondition("MPI-IO file size")`; unequal sizes yield `InvalidFile` on every rank.
-2. `v1_prefix_in_file fs`: rejects `<96B` files with `InvalidFile` = `V1File.read`.
-3. `root_read_broadcast` (96B prefix): `agree_phase` on `prefixReadOk`, then checked broadcast
-   `agree_phase` on `prefixBcastOk` + `MpiSemantics.bcast 0` delivering identical `pfx` to every rank.
-4. `agree_local` around `Header::parse_prefix(&prefix, false)`: every rank runs
-   `read_v1_prefix_fields`, `check_v1_magic_and_version`, `read_v1_commit_word`, `commit_state`,
-   `combined_rank_in_range`, `scalar_width`, `retired_scalar_width`, `v1_prefix_check(..., false)`
-   on identical `pfx`, followed by `agree_phase`; rejection returns `V1File.read` on every rank.
-5. `v1_header_in_file fields.header_len fs`: rejects truncated headers with `InvalidFile` = `V1File.read`.
-6. `reserve_agreed` (`header allocation`): `agree_phase` on `allocHdrOk`; failing ranks return
-   `AllocationFailed { requested: header_len }`, peers return `CollectivePrecondition("header allocation")`.
-7. `root_read_broadcast` (`header_len` bytes): `agree_phase` on `hdrReadOk`, then checked broadcast
-   `agree_phase` on `hdrBcastOk` + `MpiSemantics.bcast 0` delivering identical `hdr` to every rank.
-8. `agree_local` around `decode_inner -> validate_arrays -> matches_view -> check_payload_extent`:
-   `check_v1_reserved` runs before any `read_vec` allocation; after it passes, each rank runs the
-   four `read_vec` reservations and `valid_shape`, `check_writer_grid`, `is_permutation`,
-   `element_count_u64_two`, `v1_arrays_check`, `same_extents`, `v1_view_check`, `check_payload_tail`,
-   then `agree_phase`. When all four `read_vec` reservations succeed on all ranks, every rank
-   returns exact `V1File.read`; when any rank fails a reservation, failing ranks return
-   `AllocationFailed { requested }` and peers whose local checks succeeded return
-   `CollectivePrecondition("header metadata validation")`. -/
-theorem read_composed_final (sem : MpiSemantics k) (nativeSize : Fin k → Option Std.U64)
+/-- **`HeaderDecisions.V1File.read`** composed metadata protocol at `mpi_io::read_mpi_inner`
+(`observation=composed`, `domain=all`):
+Composes `V1HeaderRefinement.read_local_final` with `MpiSemantics` on BOTH the original
+communicator `sem` (agreements) and the duplicate error-return communicator `semDup` (checked
+broadcasts `MPI_Bcast`), producing one explicit per-rank `V1ReadMetaOutcome` at EVERY gate:
+1. `agreed_u64_file_size`: `file_get_size` agreement (`invalidFileSize` on failing ranks,
+   `precondition .fileSize` on ok peers), then `values_equal_u64` (`fileSizeDiffers` on all ranks
+   when sizes disagree).
+2. `v1_prefix_in_file`: `false` returns `V1ReadMetaOutcome.ofCheck (f.read v)` (`InvalidFile`).
+3. `root_read_broadcast` (prefix): read agreement (`precondition .prefixRead` on all ranks on
+   failure), then `bcast` on `semDup` bound to `agree_phase` on `sem` (`.mpiBcast .prefixBcast code`
+   on failing rank, `.precondition .prefixBcast` on ok peers; `semDup.bcast` equality on success).
+4. `agree_local` on `Header::parse_prefix(&prefix, false)`: error returns `ofCheck (f.read v)`.
+5. `v1_header_in_file`: `false` returns `ofCheck (f.read v)`.
+6. `reserve_agreed` (`header allocation`): failing rank returns `.allocFailed header_len`, ok peer
+   returns `.precondition .headerAlloc`.
+7. `root_read_broadcast` (full header): read agreement (`precondition .headerRead`), then `bcast`
+   on `semDup` bound to `agree_phase` on `sem` (`.mpiBcast .headerBcast code` on failing rank,
+   `.precondition .headerBcast` on ok peers; `semDup.bcast` equality on success).
+8. `agree_local` (`header metadata validation`): `check_v1_reserved` FIRST (before any `read_vec`),
+   then the four `read_vec` reservations BEFORE quantifying `global/extra/grid/perm` slices
+   (failing rank returns `.allocFailed (count * 8)` without touching slices/arrays), then on ranks
+   where all four reservations succeed, `validate_arrays`/`matches_view`/`check_payload_extent`
+   and closing agreement yielding `ofCheck (f.read v)` when `f.read v` fails, `.ok` when all ranks
+   succeed, or `.precondition .headerMeta` on locally-ok ranks when a peer failed `read_vec`.
+
+Scope note: this theorem observes the metadata protocol through `header metadata validation`.
+Byte-subarray setup, payload read, physical staging, post-read cleanup, and destination
+publication follow downstream of this stage. -/
+theorem read_composed_final (sem semDup : MpiSemantics k)
+    (nativeSize : Fin k → Option Std.U64)
     (vglobal vextra : Slice Std.Usize) (vcode : Std.U64) (vwidth : Std.Usize) (r : Fin k) :
-    -- Stage 1a: agreed_u64_file_size -> agree_phase on nativeSize.isSome
+    -- Stage 1a: agreed_u64_file_size -> agree_phase(comm, size.is_some(), "MPI-IO file size")
     ∃ wSz : Fin k → Std.I32,
       (∀ s, phase_word (nativeSize s).isSome = ok (wSz s)) ∧
       ∀ redSz : Std.I32,
         [redSz.val] = sem.allreduceMin (fun s => [(wSz s).val]) r →
         ∃ szOk, phase_passed redSz = ok szOk ∧
           (szOk = true ↔ ∀ s, (nativeSize s).isSome = true) ∧
+          -- Stage 1a failure: exact per-rank outcome
           (szOk = false →
-            (if (nativeSize r).isSome then V1ReadMetaOutcome.precondition .fileSize
-             else .fileSizeInvalid) =
-              match nativeSize r with
-              | some _ => .precondition .fileSize
-              | none => .fileSizeInvalid) ∧
+            (∃ s, nativeSize s = none) ∧
+            (nativeSize r = none → v1ReadFileSizeResult nativeSize szOk r = .invalidFileSize) ∧
+            (∀ v, nativeSize r = some v → v1ReadFileSizeResult nativeSize szOk r = .precondition .fileSize)) ∧
+          -- Stage 1b: agree_file_size_value -> values_equal_u64
           (szOk = true →
             ∀ fs : Fin k → Std.U64, (∀ s, nativeSize s = some (fs s)) →
-            -- Stage 1b: agree_file_size_value (agree_values on 1 u64)
-            ∀ fsSlice : Fin k → Slice Std.U64,
-              (∀ s, wireU64 (fsSlice s) = [((fs s).val : ℤ)]) →
-              ∀ minFs maxFs : Slice Std.U64,
-                wireU64 minFs = sem.allreduceMin (fun s => wireU64 (fsSlice s)) r →
-                wireU64 maxFs = sem.allreduceMax (fun s => wireU64 (fsSlice s)) r →
-                ∃ fsEq, values_equal_u64 minFs maxFs = ok fsEq ∧
-                  (fsEq = true ↔ ∀ s, fs s = fs r) ∧
-                  -- Stage 2: v1_prefix_in_file
-                  (fsEq = true →
-                    ∃ pin, v1_prefix_in_file (fs r) = ok pin ∧
-                      (pin = false → ∀ (pfx : Array Std.U8 96#usize) G E GR P,
-                        (v1FileOf pfx (fs r).val G E GR P).read
-                          ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩ =
-                            .error (.failed .invalidFile)) ∧
-                      (pin = true →
-                        -- Stage 3: root_read_broadcast (96B prefix, checked bcast)
-                        ∀ pfxReadOk : Fin k → Bool,
-                          ∃ wPR : Fin k → Std.I32,
-                            (∀ s, phase_word (pfxReadOk s) = ok (wPR s)) ∧
-                            ∀ redPR : Std.I32,
-                              [redPR.val] = sem.allreduceMin (fun s => [(wPR s).val]) r →
-                              ∃ prOk, phase_passed redPR = ok prOk ∧
-                                (prOk = true ↔ ∀ s, pfxReadOk s = true) ∧
-                                (prOk = true →
-                                  ∀ pfxBcastOk : Fin k → Bool,
-                                    ∃ wPB : Fin k → Std.I32,
-                                      (∀ s, phase_word (pfxBcastOk s) = ok (wPB s)) ∧
-                                      ∀ redPB : Std.I32,
-                                        [redPB.val] = sem.allreduceMin (fun s => [(wPB s).val]) r →
-                                        ∃ pbOk, phase_passed redPB = ok pbOk ∧
-                                          (pbOk = true ↔ ∀ s, pfxBcastOk s = true) ∧
-                                          (pbOk = false →
-                                            (if pfxBcastOk r then V1ReadMetaOutcome.precondition .prefixBcast
-                                             else .bcastMpiError false) =
-                                              if pfxBcastOk r then .precondition .prefixBcast
-                                              else .bcastMpiError false) ∧
-                                          (pbOk = true →
-                                            ∀ (pfxIn pfxOut : Fin k → Array Std.U8 96#usize),
-                                              (∀ s, wireU8 (pfxOut s).to_slice =
-                                                sem.bcast 0 (fun t => wireU8 (pfxIn t).to_slice) s) →
-                                              (∀ s, pfxOut s = pfxIn 0) ∧
-                                              -- Stage 4: agree_local(Header::parse_prefix(&prefix, false))
-                                              ∃ fields m w s_com a sw rw d,
-                                                read_v1_prefix_fields (pfxOut r) = ok fields ∧
-                                                check_v1_magic_and_version (pfxOut r) = ok m ∧
-                                                read_v1_commit_word (pfxOut r) = ok w ∧
-                                                SchemaKernel.commit_state w = ok s_com ∧
-                                                SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
-                                                ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
-                                                FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
-                                                v1_prefix_check fields a (widthU64 sw) (widthU64 rw) false = ok d ∧
-                                                let parseRes := (identityOf m s_com).bind
-                                                  (fun _ => checkOf fields.type_code.val d)
-                                                ∃ wPP : Fin k → Std.I32,
-                                                  (∀ s, phase_word (decide (parseRes = .ok ())) = ok (wPP s)) ∧
-                                                  ∀ redPP : Std.I32,
-                                                    [redPP.val] = sem.allreduceMin (fun s => [(wPP s).val]) r →
-                                                    ∃ ppOk, phase_passed redPP = ok ppOk ∧
-                                                      ppOk = decide (parseRes = .ok ()) ∧
-                                                      (ppOk = false → ∀ G E GR P,
-                                                        (v1FileOf (pfxIn 0) (fs r).val G E GR P).read
-                                                          ⟨vglobal.val.map (·.val), vextra.val.map (·.val),
-                                                            vcode.val, vwidth.val⟩ = parseRes) ∧
-                                                      (ppOk = true →
-                                                        96 ≤ fields.header_len.val ∧
-                                                        fields.header_len.val ≤ 1024 * 1024 ∧
-                                                        fields.header_len.val ≤ Usize.max ∧
+              ∀ fsSlice : Fin k → Slice Std.U64,
+                (∀ s, wireU64 (fsSlice s) = [((fs s).val : ℤ)]) →
+                ∀ minFs maxFs : Slice Std.U64,
+                  wireU64 minFs = sem.allreduceMin (fun s => wireU64 (fsSlice s)) r →
+                  wireU64 maxFs = sem.allreduceMax (fun s => wireU64 (fsSlice s)) r →
+                  ∃ fsEq, values_equal_u64 minFs maxFs = ok fsEq ∧
+                    (fsEq = true ↔ ∀ s, fs s = fs r) ∧
+                    -- Stage 1b failure: file size differs between ranks on every rank
+                    (fsEq = false →
+                      (∃ s t, fs s ≠ fs t) ∧
+                      (if fsEq then V1ReadMetaOutcome.ok else .fileSizeDiffers) = .fileSizeDiffers) ∧
+                    -- Stage 2: v1_prefix_in_file
+                    (fsEq = true →
+                      ∃ pin, v1_prefix_in_file (fs r) = ok pin ∧
+                        (pin = false →
+                          ∀ (pfx : Array Std.U8 96#usize) G E GR P,
+                            V1ReadMetaOutcome.ofCheck
+                              ((v1FileOf pfx (fs r).val G E GR P).read
+                                ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩) =
+                              .checkErr (.failed .invalidFile)) ∧
+                        -- Stage 3: root_read_broadcast (prefix read on sem, checked bcast on semDup + agree on sem)
+                        (pin = true →
+                          ∀ pfxReadOk : Fin k → Bool,
+                            ∃ wPR : Fin k → Std.I32,
+                              (∀ s, phase_word (pfxReadOk s) = ok (wPR s)) ∧
+                              ∀ redPR : Std.I32,
+                                [redPR.val] = sem.allreduceMin (fun s => [(wPR s).val]) r →
+                                ∃ prOk, phase_passed redPR = ok prOk ∧
+                                  (prOk = true ↔ ∀ s, pfxReadOk s = true) ∧
+                                  -- Stage 3a failure: prefix native read failed -> CollectivePrecondition on every rank
+                                  (prOk = false →
+                                    (∃ s, pfxReadOk s = false) ∧
+                                    (if prOk then V1ReadMetaOutcome.ok else .precondition .prefixRead) =
+                                      .precondition .prefixRead) ∧
+                                  -- Stage 3b: checked bcast on dup_raw (semDup) + agree_phase on comm (sem)
+                                  (prOk = true →
+                                    ∀ pfxBcastErr : Fin k → Option Std.I32,
+                                      ∃ wPB : Fin k → Std.I32,
+                                        (∀ s, phase_word (pfxBcastErr s).isNone = ok (wPB s)) ∧
+                                        ∀ redPB : Std.I32,
+                                          [redPB.val] = sem.allreduceMin (fun s => [(wPB s).val]) r →
+                                          ∃ pbOk, phase_passed redPB = ok pbOk ∧
+                                            (pbOk = true ↔ ∀ s, pfxBcastErr s = none) ∧
+                                            -- Stage 3b failure: exact MPI_Bcast code on failing rank, precondition on peers
+                                            (pbOk = false →
+                                              (∃ s, (pfxBcastErr s).isSome) ∧
+                                              (∀ code, pfxBcastErr r = some code →
+                                                v1ReadBcastResult .prefixBcast pfxBcastErr pbOk r =
+                                                  .mpiBcast .prefixBcast code.val) ∧
+                                              (pfxBcastErr r = none →
+                                                v1ReadBcastResult .prefixBcast pfxBcastErr pbOk r =
+                                                  .precondition .prefixBcast)) ∧
+                                            -- Stage 3b passed: semDup.bcast delivers identical prefix -> Stage 4: parse_prefix
+                                            (pbOk = true →
+                                              ∀ (pfxIn pfxOut : Fin k → Array Std.U8 96#usize),
+                                                (∀ s, wireU8 (pfxOut s).to_slice =
+                                                  semDup.bcast 0 (fun t => wireU8 (pfxIn t).to_slice) s) →
+                                                (∀ s, pfxOut s = pfxIn 0) ∧
+                                                ∃ fields m w s_com a sw rw d,
+                                                  read_v1_prefix_fields (pfxOut r) = ok fields ∧
+                                                  check_v1_magic_and_version (pfxOut r) = ok m ∧
+                                                  read_v1_commit_word (pfxOut r) = ok w ∧
+                                                  SchemaKernel.commit_state w = ok s_com ∧
+                                                  SchemaKernel.combined_rank_in_range fields.n fields.extra_rank = ok a ∧
+                                                  ScalarCodeKernel.scalar_width fields.type_code = ok sw ∧
+                                                  FormatKernel.retired_scalar_width fields.type_code = ok rw ∧
+                                                  v1_prefix_check fields a (widthU64 sw) (widthU64 rw) false = ok d ∧
+                                                  let parseRes := (identityOf m s_com).bind (fun _ => checkOf fields.type_code.val d)
+                                                  ∃ wPP : Fin k → Std.I32,
+                                                    (∀ s, phase_word (decide (parseRes = .ok ())) = ok (wPP s)) ∧
+                                                    ∀ redPP : Std.I32,
+                                                      [redPP.val] = sem.allreduceMin (fun s => [(wPP s).val]) r →
+                                                      ∃ ppOk, phase_passed redPP = ok ppOk ∧
+                                                        ppOk = decide (parseRes = .ok ()) ∧
+                                                        (ppOk = false →
+                                                          ∀ G E GR P,
+                                                            V1ReadMetaOutcome.ofCheck
+                                                              ((v1FileOf (pfxIn 0) (fs r).val G E GR P).read
+                                                                ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩) =
+                                                              V1ReadMetaOutcome.ofCheck parseRes) ∧
                                                         -- Stage 5: v1_header_in_file
-                                                        ∃ hi, v1_header_in_file fields.header_len (fs r) = ok hi ∧
-                                                          (hi = false → ∀ G E GR P,
-                                                            (v1FileOf (pfxIn 0) (fs r).val G E GR P).read
-                                                              ⟨vglobal.val.map (·.val), vextra.val.map (·.val),
-                                                                vcode.val, vwidth.val⟩ = .error (.failed .invalidFile)) ∧
-                                                          (hi = true →
-                                                            -- Stage 6: reserve_agreed(header_len, "header allocation")
-                                                            ∀ allocHdrOk : Fin k → Bool,
-                                                              ∃ wAH : Fin k → Std.I32,
-                                                                (∀ s, phase_word (allocHdrOk s) = ok (wAH s)) ∧
-                                                                ∀ redAH : Std.I32,
-                                                                  [redAH.val] = sem.allreduceMin (fun s => [(wAH s).val]) r →
-                                                                  ∃ ahOk, phase_passed redAH = ok ahOk ∧
-                                                                    (ahOk = true ↔ ∀ s, allocHdrOk s = true) ∧
-                                                                    (ahOk = false →
-                                                                      (if allocHdrOk r then V1ReadMetaOutcome.precondition .headerAlloc
-                                                                       else .allocFailed fields.header_len.val) =
-                                                                        if allocHdrOk r then .precondition .headerAlloc
-                                                                        else .allocFailed fields.header_len.val) ∧
-                                                                    (ahOk = true →
-                                                                      -- Stage 7: root_read_broadcast (header_len bytes, checked bcast)
-                                                                      ∀ hdrReadOk : Fin k → Bool,
-                                                                        ∃ wHR : Fin k → Std.I32,
-                                                                          (∀ s, phase_word (hdrReadOk s) = ok (wHR s)) ∧
-                                                                          ∀ redHR : Std.I32,
-                                                                            [redHR.val] = sem.allreduceMin (fun s => [(wHR s).val]) r →
-                                                                            ∃ hrOk, phase_passed redHR = ok hrOk ∧
-                                                                              (hrOk = true ↔ ∀ s, hdrReadOk s = true) ∧
-                                                                              (hrOk = true →
-                                                                                ∀ hdrBcastOk : Fin k → Bool,
-                                                                                  ∃ wHB : Fin k → Std.I32,
-                                                                                    (∀ s, phase_word (hdrBcastOk s) = ok (wHB s)) ∧
-                                                                                    ∀ redHB : Std.I32,
-                                                                                      [redHB.val] = sem.allreduceMin (fun s => [(wHB s).val]) r →
-                                                                                      ∃ hbOk, phase_passed redHB = ok hbOk ∧
-                                                                                        (hbOk = true ↔ ∀ s, hdrBcastOk s = true) ∧
-                                                                                        (hbOk = true →
-                                                                                          ∀ (hdrIn hdrOut : Fin k → Slice Std.U8),
-                                                                                            (∀ s, (hdrIn s).length = fields.header_len.val) →
-                                                                                            (hdrIn 0).val.take 96 = (pfxIn 0).val →
-                                                                                            (∀ s, wireU8 (hdrOut s) =
-                                                                                              sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
-                                                                                            (∀ s, (hdrOut s).val = (hdrIn 0).val) ∧
-                                                                                            -- Stage 8: check_v1_reserved, read_vec × 4, validate_arrays, matches_view, check_payload_tail, agree_local
-                                                                                            ∃ res, check_v1_reserved (pfxOut r) = ok res ∧
-                                                                                              (res = false →
-                                                                                                (∀ G E GR P,
-                                                                                                  (v1FileOf (pfxIn 0) (fs r).val G E GR P).read
-                                                                                                    ⟨vglobal.val.map (·.val), vextra.val.map (·.val),
-                                                                                                      vcode.val, vwidth.val⟩ = .error (.failed .invalidFile)) ∧
-                                                                                                ∃ wM : Fin k → Std.I32,
-                                                                                                  (∀ s, phase_word false = ok (wM s)) ∧
-                                                                                                  ∀ redM : Std.I32,
-                                                                                                    [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
-                                                                                                    ∃ mOk, phase_passed redM = ok mOk ∧ mOk = false) ∧
-                                                                                              (res = true →
-                                                                                                ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
-                                                                                                  global.val.map (·.val) = wordsAt (hdrOut r).val 96 fields.n.val →
-                                                                                                  extra.val.map (·.val) = wordsAt (hdrOut r).val
-                                                                                                    (96 + 8 * fields.n.val) fields.extra_rank.val →
-                                                                                                  grid.val.map (·.val) = wordsAt (hdrOut r).val
-                                                                                                    (96 + 8 * (fields.n.val + fields.extra_rank.val))
-                                                                                                    fields.grid_rank.val →
-                                                                                                  perm.val.map (·.val) = wordsAt (hdrOut r).val
-                                                                                                    (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
-                                                                                                    fields.n.val →
-                                                                                                  width.val = fields.width.val →
-                                                                                                  ∃ sh g p e ar,
-                                                                                                    FormatKernel.valid_shape global = ok sh ∧
-                                                                                                    SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
-                                                                                                    FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
-                                                                                                    FormatKernel.element_count_u64_two global extra = ok e ∧
-                                                                                                    v1_arrays_check sh (sh && isOk g) (sh && isOk g && p)
-                                                                                                      (if sh && isOk g && p then e else none)
-                                                                                                      (UScalar.cast .U64 width) fields.payload_bytes = ok ar ∧
-                                                                                                    let f := v1FileOf (pfxIn 0) (fs r).val
-                                                                                                      (global.val.map (·.val)) (extra.val.map (·.val))
-                                                                                                      (grid.val.map (·.val)) (perm.val.map (·.val))
-                                                                                                    let v := (⟨vglobal.val.map (·.val), vextra.val.map (·.val),
-                                                                                                      vcode.val, vwidth.val⟩ : Requested)
-                                                                                                    (ar ≠ .Ok () → f.read v = checkOf fields.type_code.val ar) ∧
-                                                                                                    (ar = .Ok () →
-                                                                                                      ∃ es gs vw,
-                                                                                                        SchemaKernel.same_extents extra vextra = ok es ∧
-                                                                                                        SchemaKernel.same_extents global vglobal = ok gs ∧
-                                                                                                        v1_view_check (Slice.len global) (Slice.len vglobal)
-                                                                                                          fields.type_code vcode width vwidth
-                                                                                                          (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth && es)
-                                                                                                          (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth && es && gs)
-                                                                                                          (if viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth && es && gs then e else none)
-                                                                                                          fields.payload_bytes = ok vw ∧
-                                                                                                        (vw ≠ .Ok () → f.read v = viewOf vw) ∧
-                                                                                                        (vw = .Ok () →
-                                                                                                          ∃ tl, check_payload_tail fields.payload_offset fields.payload_bytes (fs r) = ok tl ∧
-                                                                                                            f.read v = require tl (.failed .invalidFile))) ∧
-                                                                                                    -- agree_local over read_vec allocations + f.read v
-                                                                                                    ∀ allocG allocE allocGr allocP : Fin k → Bool,
-                                                                                                      let localRes : Fin k → V1ReadMetaOutcome := fun s =>
-                                                                                                        readMetaLocal fields.n.val fields.extra_rank.val fields.grid_rank.val
-                                                                                                          (allocG s) (allocE s) (allocGr s) (allocP s) (f.read v)
-                                                                                                      ∃ wM : Fin k → Std.I32,
-                                                                                                        (∀ s, phase_word (decide (localRes s = .ok)) = ok (wM s)) ∧
-                                                                                                        ∀ redM : Std.I32,
-                                                                                                          [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
-                                                                                                          ∃ mOk, phase_passed redM = ok mOk ∧
-                                                                                                            (mOk = true ↔
-                                                                                                              f.read v = .ok () ∧
-                                                                                                              ∀ s, allocG s = true ∧ allocE s = true ∧
-                                                                                                                allocGr s = true ∧ allocP s = true) ∧
-                                                                                                            ((∀ s, allocG s = true ∧ allocE s = true ∧
-                                                                                                                allocGr s = true ∧ allocP s = true) →
-                                                                                                              agreeMetaResult localRes mOk r =
-                                                                                                                V1ReadMetaOutcome.ofCheck (f.read v))))))))))))) := by
+                                                        (ppOk = true →
+                                                          96 ≤ fields.header_len.val ∧ fields.header_len.val ≤ 1024 * 1024 ∧
+                                                          fields.header_len.val ≤ Usize.max ∧
+                                                          ∃ hi, v1_header_in_file fields.header_len (fs r) = ok hi ∧
+                                                            (hi = false →
+                                                              ∀ G E GR P,
+                                                                V1ReadMetaOutcome.ofCheck
+                                                                  ((v1FileOf (pfxIn 0) (fs r).val G E GR P).read
+                                                                    ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩) =
+                                                                  .checkErr (.failed .invalidFile)) ∧
+                                                            -- Stage 6: reserve_agreed(..., "header allocation")
+                                                            (hi = true →
+                                                              ∀ allocHdrOk : Fin k → Bool,
+                                                                ∃ wAH : Fin k → Std.I32,
+                                                                  (∀ s, phase_word (allocHdrOk s) = ok (wAH s)) ∧
+                                                                  ∀ redAH : Std.I32,
+                                                                    [redAH.val] = sem.allreduceMin (fun s => [(wAH s).val]) r →
+                                                                    ∃ ahOk, phase_passed redAH = ok ahOk ∧
+                                                                      (ahOk = true ↔ ∀ s, allocHdrOk s = true) ∧
+                                                                      -- Stage 6 failure: exact per-rank AllocationFailed vs CollectivePrecondition
+                                                                      (ahOk = false →
+                                                                        (∃ s, allocHdrOk s = false) ∧
+                                                                        (allocHdrOk r = false →
+                                                                          v1ReadAllocResult .headerAlloc fields.header_len.val allocHdrOk ahOk r =
+                                                                            .allocFailed fields.header_len.val) ∧
+                                                                        (allocHdrOk r = true →
+                                                                          v1ReadAllocResult .headerAlloc fields.header_len.val allocHdrOk ahOk r =
+                                                                            .precondition .headerAlloc)) ∧
+                                                                      -- Stage 7: root_read_broadcast (full header read on sem, checked bcast on semDup + agree on sem)
+                                                                      (ahOk = true →
+                                                                        ∀ hdrReadOk : Fin k → Bool,
+                                                                          ∃ wHR : Fin k → Std.I32,
+                                                                            (∀ s, phase_word (hdrReadOk s) = ok (wHR s)) ∧
+                                                                            ∀ redHR : Std.I32,
+                                                                              [redHR.val] = sem.allreduceMin (fun s => [(wHR s).val]) r →
+                                                                              ∃ hrOk, phase_passed redHR = ok hrOk ∧
+                                                                                (hrOk = true ↔ ∀ s, hdrReadOk s = true) ∧
+                                                                                -- Stage 7a failure
+                                                                                (hrOk = false →
+                                                                                  (∃ s, hdrReadOk s = false) ∧
+                                                                                  (if hrOk then V1ReadMetaOutcome.ok else .precondition .headerRead) =
+                                                                                    .precondition .headerRead) ∧
+                                                                                -- Stage 7b: checked full-header bcast on semDup + agree on sem
+                                                                                (hrOk = true →
+                                                                                  ∀ hdrBcastErr : Fin k → Option Std.I32,
+                                                                                    ∃ wHB : Fin k → Std.I32,
+                                                                                      (∀ s, phase_word (hdrBcastErr s).isNone = ok (wHB s)) ∧
+                                                                                      ∀ redHB : Std.I32,
+                                                                                        [redHB.val] = sem.allreduceMin (fun s => [(wHB s).val]) r →
+                                                                                        ∃ hbOk, phase_passed redHB = ok hbOk ∧
+                                                                                          (hbOk = true ↔ ∀ s, hdrBcastErr s = none) ∧
+                                                                                          -- Stage 7b failure: exact MPI_Bcast code on failing rank, precondition on peers
+                                                                                          (hbOk = false →
+                                                                                            (∃ s, (hdrBcastErr s).isSome) ∧
+                                                                                            (∀ code, hdrBcastErr r = some code →
+                                                                                              v1ReadBcastResult .headerBcast hdrBcastErr hbOk r =
+                                                                                                .mpiBcast .headerBcast code.val) ∧
+                                                                                            (hdrBcastErr r = none →
+                                                                                              v1ReadBcastResult .headerBcast hdrBcastErr hbOk r =
+                                                                                                .precondition .headerBcast)) ∧
+                                                                                          -- Stage 7b passed: semDup.bcast delivers full header -> Stage 8: header metadata validation
+                                                                                          (hbOk = true →
+                                                                                            ∀ (hdrIn hdrOut : Fin k → Slice Std.U8),
+                                                                                              (∀ s, (hdrIn s).length = fields.header_len.val) →
+                                                                                              (hdrIn 0).val.take 96 = (pfxIn 0).val →
+                                                                                              (∀ s, wireU8 (hdrOut s) =
+                                                                                                semDup.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
+                                                                                              (∀ s, (hdrOut s).val = (hdrIn 0).val) ∧
+                                                                                              ∃ res, check_v1_reserved (pfxOut r) = ok res ∧
+                                                                                                -- Stage 8a: reserved field check BEFORE any read_vec reservation
+                                                                                                (res = false →
+                                                                                                  (∀ G E GR P,
+                                                                                                    V1ReadMetaOutcome.ofCheck
+                                                                                                      ((v1FileOf (pfxIn 0) (fs r).val G E GR P).read
+                                                                                                        ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩) =
+                                                                                                      .checkErr (.failed .invalidFile)) ∧
+                                                                                                  ∃ wM : Fin k → Std.I32,
+                                                                                                    (∀ s, phase_word false = ok (wM s)) ∧
+                                                                                                    ∀ redM : Std.I32,
+                                                                                                      [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
+                                                                                                      ∃ mOk, phase_passed redM = ok mOk ∧ mOk = false ∧
+                                                                                                      agreeMetaResult (fun _ => .checkErr (.failed .invalidFile)) mOk r =
+                                                                                                        .checkErr (.failed .invalidFile)) ∧
+                                                                                                -- Stage 8b: four read_vec reservations BEFORE slices/arrays exist!
+                                                                                                (res = true →
+                                                                                                  ∀ allocG allocE allocGr allocP : Fin k → Bool,
+                                                                                                    -- Branch 8b1: rank r failed read_vec -> no slices created, exact AllocationFailed
+                                                                                                    (∀ err : V1ReadMetaOutcome,
+                                                                                                      v1ReadVecAllocFailure fields.n.val fields.extra_rank.val fields.grid_rank.val
+                                                                                                        (allocG r) (allocE r) (allocGr r) (allocP r) = some err →
+                                                                                                      err = (if !allocG r then .allocFailed (fields.n.val * 8)
+                                                                                                        else if !allocE r then .allocFailed (fields.extra_rank.val * 8)
+                                                                                                        else if !allocGr r then .allocFailed (fields.grid_rank.val * 8)
+                                                                                                        else .allocFailed (fields.n.val * 8)) ∧
+                                                                                                      ∀ peerOk : Fin k → Bool, peerOk r = false →
+                                                                                                        ∃ wM : Fin k → Std.I32,
+                                                                                                          (∀ s, phase_word (peerOk s) = ok (wM s)) ∧
+                                                                                                          ∀ redM : Std.I32,
+                                                                                                            [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
+                                                                                                            ∃ mOk, phase_passed redM = ok mOk ∧ mOk = false ∧
+                                                                                                            ∀ localRes : Fin k → V1ReadMetaOutcome,
+                                                                                                              localRes r = err →
+                                                                                                              agreeMetaResult localRes mOk r = err) ∧
+                                                                                                    -- Branch 8b2: rank r succeeded all four read_vec reservations -> slices now exist
+                                                                                                    (v1ReadVecAllocFailure fields.n.val fields.extra_rank.val fields.grid_rank.val
+                                                                                                      (allocG r) (allocE r) (allocGr r) (allocP r) = none →
+                                                                                                      ∀ (global extra grid perm : Slice Std.U64) (width : Std.Usize),
+                                                                                                        global.val.map (·.val) = wordsAt (hdrOut r).val 96 fields.n.val →
+                                                                                                        extra.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                                                          (96 + 8 * fields.n.val) fields.extra_rank.val →
+                                                                                                        grid.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                                                          (96 + 8 * (fields.n.val + fields.extra_rank.val))
+                                                                                                          fields.grid_rank.val →
+                                                                                                        perm.val.map (·.val) = wordsAt (hdrOut r).val
+                                                                                                          (96 + 8 * (fields.n.val + fields.extra_rank.val + fields.grid_rank.val))
+                                                                                                          fields.n.val →
+                                                                                                        width.val = fields.width.val →
+                                                                                                        let f := v1FileOf (pfxIn 0) (fs r).val (global.val.map (·.val))
+                                                                                                          (extra.val.map (·.val)) (grid.val.map (·.val)) (perm.val.map (·.val))
+                                                                                                        let v : Requested := ⟨vglobal.val.map (·.val), vextra.val.map (·.val),
+                                                                                                          vcode.val, vwidth.val⟩
+                                                                                                        ∃ sh g p e ar,
+                                                                                                          FormatKernel.valid_shape global = ok sh ∧
+                                                                                                          SchemaKernel.check_writer_grid grid (Slice.len global) = ok g ∧
+                                                                                                          FormatKernel.is_permutation perm (Slice.len global) = ok p ∧
+                                                                                                          FormatKernel.element_count_u64_two global extra = ok e ∧
+                                                                                                          v1_arrays_check sh (sh && isOk g) (sh && isOk g && p)
+                                                                                                            (if sh && isOk g && p then e else none)
+                                                                                                            (UScalar.cast .U64 width) fields.payload_bytes = ok ar ∧
+                                                                                                          (ar ≠ .Ok () → f.read v = checkOf fields.type_code.val ar) ∧
+                                                                                                          (ar = .Ok () →
+                                                                                                            ∃ es gs vw,
+                                                                                                              SchemaKernel.same_extents extra vextra = ok es ∧
+                                                                                                              SchemaKernel.same_extents global vglobal = ok gs ∧
+                                                                                                              v1_view_check (Slice.len global) (Slice.len vglobal)
+                                                                                                                fields.type_code vcode width vwidth
+                                                                                                                (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth && es)
+                                                                                                                (viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth && es && gs)
+                                                                                                                (if viewHead (Slice.len global) (Slice.len vglobal) fields.type_code vcode width vwidth && es && gs then e else none)
+                                                                                                                fields.payload_bytes = ok vw ∧
+                                                                                                              (vw ≠ .Ok () → f.read v = viewOf vw) ∧
+                                                                                                              (vw = .Ok () →
+                                                                                                                ∃ tl, check_payload_tail fields.payload_offset
+                                                                                                                  fields.payload_bytes (fs r) = ok tl ∧
+                                                                                                                  f.read v = require tl (.failed .invalidFile))) ∧
+                                                                                                          -- Closing agree_local over read_vec + f.read v (UNCONDITIONAL on peer allocs!)
+                                                                                                          let localRes : Fin k → V1ReadMetaOutcome := fun s =>
+                                                                                                            match v1ReadVecAllocFailure fields.n.val fields.extra_rank.val
+                                                                                                                fields.grid_rank.val (allocG s) (allocE s) (allocGr s) (allocP s) with
+                                                                                                            | some err => err
+                                                                                                            | none => V1ReadMetaOutcome.ofCheck (f.read v)
+                                                                                                          ∃ wM : Fin k → Std.I32,
+                                                                                                            (∀ s, phase_word (decide (localRes s = .ok)) = ok (wM s)) ∧
+                                                                                                            ∀ redM : Std.I32,
+                                                                                                              [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
+                                                                                                              ∃ mOk, phase_passed redM = ok mOk ∧
+                                                                                                                (mOk = true ↔
+                                                                                                                  f.read v = .ok () ∧
+                                                                                                                  ∀ s, allocG s = true ∧ allocE s = true ∧
+                                                                                                                    allocGr s = true ∧ allocP s = true) ∧
+                                                                                                                agreeMetaResult localRes mOk r =
+                                                                                                                  match f.read v with
+                                                                                                                  | .error err => .checkErr err
+                                                                                                                  | .ok () => if mOk then .ok else .precondition .headerMeta)))))))))))) := by
   have phaseConst : ∀ b : Bool, ∃ w : Fin k → Std.I32, (∀ s, phase_word b = ok (w s)) ∧
       ∀ red : Std.I32, [red.val] = sem.allreduceMin (fun s => [(w s).val]) r →
         ∃ okB, phase_passed red = ok okB ∧ okB = b := by
@@ -1213,7 +1640,14 @@ theorem read_composed_final (sem : MpiSemantics k) (nativeSize : Fin k → Optio
   refine ⟨wSz, hwSz, fun redSz hredSz => ?_⟩
   obtain ⟨szOk, hszOk, hszIff⟩ := hSz redSz hredSz
   refine ⟨szOk, hszOk, hszIff, ?_, ?_⟩
-  · intro _; cases nativeSize r <;> rfl
+  · intro hszF
+    refine ⟨?_, ?_, ?_⟩
+    · by_contra hno
+      have hall : ∀ s, (nativeSize s).isSome = true := fun s =>
+        Option.isSome_iff_ne_none.mpr fun hn => hno ⟨s, hn⟩
+      have := hszIff.mpr hall; rw [hszF] at this; cases this
+    · intro hr; simp [v1ReadFileSizeResult, hszF, hr]
+    · intro v hr; simp [v1ReadFileSizeResult, hszF, hr]
   · intro _ fs hfs fsSlice hfsSlice minFs maxFs hminFs hmaxFs
     have hfsLen : ∀ s, (fsSlice s).length = 1 := fun s => by
       have := congrArg List.length (hfsSlice s)
@@ -1229,103 +1663,197 @@ theorem read_composed_final (sem : MpiSemantics k) (nativeSize : Fin k → Optio
       rw [hget] at hi
       exact Int.ofNat.inj hi
     rw [hval1] at hveq
-    refine ⟨_, hveq, ?_, ?_⟩
+    refine ⟨_, hveq, ?_, ?_, ?_⟩
     · rw [decide_eq_true_eq, Agreement.valuesEqual_iff]
       constructor
       · intro h s
         exact UScalar.eq_of_val_eq (congrFun (h s r) 0)
       · intro h s t; funext _; rw [h s, h t]
+    · intro hfsF
+      refine ⟨?_, by simp [hfsF]⟩
+      by_contra hno
+      push Not at hno
+      have hveqT : Agreement.valuesEqual (fun s (_ : Fin 1) => (fs s).val) :=
+        (Agreement.valuesEqual_iff _).mpr fun s t => by funext _; rw [hno s t]
+      exact absurd (decide_eq_true hveqT) (by rw [hfsF]; decide)
     · intro hfsEq
       obtain ⟨pin, hpin, hpinF, hpinT⟩ := read_local_final (fs r) vglobal vextra vcode vwidth
-      refine ⟨pin, hpin, hpinF, fun hpt pfxReadOk => ?_⟩
+      refine ⟨pin, hpin, fun hpf pfx G E GR P => by rw [hpinF hpf]; rfl, fun hpt pfxReadOk => ?_⟩
       obtain ⟨wPR, hwPR, hPR⟩ := phase_step sem pfxReadOk r
       refine ⟨wPR, hwPR, fun redPR hredPR => ?_⟩
       obtain ⟨prOk, hprOk, hprIff⟩ := hPR redPR hredPR
-      refine ⟨prOk, hprOk, hprIff, fun _ pfxBcastOk => ?_⟩
-      obtain ⟨wPB, hwPB, hPB⟩ := phase_step sem pfxBcastOk r
-      refine ⟨wPB, hwPB, fun redPB hredPB => ?_⟩
-      obtain ⟨pbOk, hpbOk, hpbIff⟩ := hPB redPB hredPB
-      refine ⟨pbOk, hpbOk, hpbIff, fun _ => rfl, fun _ pfxIn pfxOut hbpfx => ?_⟩
-      have hpfxEq := bcast_array96_eq sem 0 pfxIn pfxOut hbpfx
-      obtain ⟨fields, m, w, s_com, a, sw, rw_, d, hrf, hm, hw, hs_com, ha, hsw, hrw, hd,
-        hparseErr, hparseOk⟩ := hpinT hpt (pfxIn 0)
-      set parseRes := (identityOf m s_com).bind (fun _ => checkOf fields.type_code.val d)
-      obtain ⟨wPP, hwPP, hPP⟩ := phaseConst (decide (parseRes = .ok ()))
-      refine ⟨hpfxEq, fields, m, w, s_com, a, sw, rw_, d, by rw [hpfxEq r]; exact hrf,
-        by rw [hpfxEq r]; exact hm, by rw [hpfxEq r]; exact hw, hs_com, ha, hsw, hrw, hd,
-        wPP, hwPP, fun redPP hredPP => ?_⟩
-      obtain ⟨ppOk, hppOk, hppEq⟩ := hPP redPP hredPP
-      refine ⟨ppOk, hppOk, hppEq, fun hppF => ?_, fun hppT => ?_⟩
-      · exact hparseErr (by rw [hppF] at hppEq; exact of_decide_eq_false hppEq.symm)
-      · have hpok : parseRes = .ok () := by
-          rw [hppT] at hppEq; exact of_decide_eq_true hppEq.symm
-        obtain ⟨h96, hmax, -, -, -, -, -, hi, hhi, hhiF, hhiT⟩ := hparseOk hpok
-        have hlenUsize : fields.header_len.val ≤ Usize.max := by
-          have := usize_max_ge; omega
-        refine ⟨h96, hmax, hlenUsize, hi, hhi, hhiF, fun hhiOk allocHdrOk => ?_⟩
-        obtain ⟨wAH, hwAH, hAH⟩ := phase_step sem allocHdrOk r
-        refine ⟨wAH, hwAH, fun redAH hredAH => ?_⟩
-        obtain ⟨ahOk, hahOk, hahIff⟩ := hAH redAH hredAH
-        refine ⟨ahOk, hahOk, hahIff, fun _ => rfl, fun _ hdrReadOk => ?_⟩
-        obtain ⟨wHR, hwHR, hHR⟩ := phase_step sem hdrReadOk r
-        refine ⟨wHR, hwHR, fun redHR hredHR => ?_⟩
-        obtain ⟨hrOk, hhrOk, hhrIff⟩ := hHR redHR hredHR
-        refine ⟨hrOk, hhrOk, hhrIff, fun _ hdrBcastOk => ?_⟩
-        obtain ⟨wHB, hwHB, hHB⟩ := phase_step sem hdrBcastOk r
-        refine ⟨wHB, hwHB, fun redHB hredHB => ?_⟩
-        obtain ⟨hbOk, hhbOk, hhbIff⟩ := hHB redHB hredHB
-        refine ⟨hbOk, hhbOk, hhbIff, fun _ hdrIn hdrOut hhdrLen hhdrTake hbhdr => ?_⟩
-        have hhdrEq := bcast_slice_val_eq sem 0 fields.header_len.val hdrIn hdrOut hhdrLen hbhdr
-        obtain ⟨res, hres, hresF, hresT⟩ := hhiT hhiOk (hdrIn 0).val (hhdrLen 0) hhdrTake
-        refine ⟨hhdrEq, res, by rw [hpfxEq r]; exact hres,
-          fun hrf' => ⟨hresF hrf', phaseConst false⟩, fun hrt' => ?_⟩
-        intro global extra grid perm width hgl hex hgr hpm hwd
-        rw [hhdrEq r] at hgl hex hgr hpm
-        obtain ⟨sh, g, p, e, ar, hsh, hgr', hp, he', har, harF, harT⟩ :=
-          hresT hrt' global extra grid perm width hgl hex hgr hpm hwd
-        refine ⟨sh, g, p, e, ar, hsh, hgr', hp, he', har, harF, fun harOk => ?_,
-          fun allocG allocE allocGr allocP => ?_⟩
-        · obtain ⟨es, gs, vw, hes, hgs, hvw, -, hvwF, hvwT⟩ := harT harOk
-          exact ⟨es, gs, vw, hes, hgs, hvw, hvwF, hvwT⟩
-        · dsimp only
-          set f := v1FileOf (pfxIn 0) (fs r).val (global.val.map (·.val)) (extra.val.map (·.val))
-            (grid.val.map (·.val)) (perm.val.map (·.val))
-          set v : Requested := ⟨vglobal.val.map (·.val), vextra.val.map (·.val), vcode.val, vwidth.val⟩
-          set localRes : Fin k → V1ReadMetaOutcome := fun s =>
-            readMetaLocal fields.n.val fields.extra_rank.val fields.grid_rank.val
-              (allocG s) (allocE s) (allocGr s) (allocP s) (f.read v) with hlrDef
-          obtain ⟨wM, hwM, hM⟩ := phase_step sem (fun s => decide (localRes s = .ok)) r
-          refine ⟨wM, hwM, fun redM hredM => ?_⟩
-          obtain ⟨mOk, hmOk, hmIff⟩ := hM redM hredM
-          refine ⟨mOk, hmOk, ?_, ?_⟩
-          · rw [hmIff]
-            constructor
-            · intro hall
-              have hr' := (readMetaLocal_eq_ok_iff _ _ _ _ _ _ _ _).mp (of_decide_eq_true (hall r))
-              refine ⟨hr'.2.2.2.2, fun s => ?_⟩
-              have hs' := (readMetaLocal_eq_ok_iff _ _ _ _ _ _ _ _).mp (of_decide_eq_true (hall s))
-              exact ⟨hs'.1, hs'.2.1, hs'.2.2.1, hs'.2.2.2.1⟩
-            · rintro ⟨hfr, hall⟩ s
-              obtain ⟨h1, h2, h3, h4⟩ := hall s
-              exact decide_eq_true ((readMetaLocal_eq_ok_iff _ _ _ _ _ _ _ _).mpr ⟨h1, h2, h3, h4, hfr⟩)
-          · intro hall
-            have hloc : ∀ s, localRes s = V1ReadMetaOutcome.ofCheck (f.read v) := fun s => by
-              obtain ⟨h1, h2, h3, h4⟩ := hall s
-              simp [localRes, readMetaLocal, h1, h2, h3, h4]
-            unfold agreeMetaResult
-            change (match localRes r with | .ok => if mOk = true then .ok else .precondition .headerMeta | e => e) =
-              V1ReadMetaOutcome.ofCheck (f.read v)
-            rw [hloc r]
-            cases hfr : f.read v with
-            | error err => rfl
-            | ok u =>
-              cases u
-              have hmT : mOk = true := hmIff.mpr fun s => by simp [hloc s, hfr, V1ReadMetaOutcome.ofCheck]
-              simp [hmT, V1ReadMetaOutcome.ofCheck]
+      refine ⟨prOk, hprOk, hprIff, ?_, ?_⟩
+      · intro hprF
+        refine ⟨?_, by simp [hprF]⟩
+        by_contra hno
+        have hall : ∀ s, pfxReadOk s = true := fun s =>
+          Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
+        have := hprIff.mpr hall; rw [hprF] at this; cases this
+      · intro _ pfxBcastErr
+        obtain ⟨wPB, hwPB, hPB⟩ := phase_step sem (fun s => (pfxBcastErr s).isNone) r
+        refine ⟨wPB, hwPB, fun redPB hredPB => ?_⟩
+        obtain ⟨pbOk, hpbOk, hpbIff⟩ := hPB redPB hredPB
+        have hpbIff' : pbOk = true ↔ ∀ s, pfxBcastErr s = none := by
+          rw [hpbIff]; exact ⟨fun h s => Option.isNone_iff_eq_none.mp (h s),
+            fun h s => Option.isNone_iff_eq_none.mpr (h s)⟩
+        refine ⟨pbOk, hpbOk, hpbIff', ?_, ?_⟩
+        · intro hpbF
+          refine ⟨?_, ?_, ?_⟩
+          · by_contra hno
+            have hall : ∀ s, pfxBcastErr s = none := fun s =>
+              Option.not_isSome_iff_eq_none.mp fun hs => hno ⟨s, hs⟩
+            have := hpbIff'.mpr hall; rw [hpbF] at this; cases this
+          · intro code hrc; simp [v1ReadBcastResult, hpbF, hrc]
+          · intro hrn; simp [v1ReadBcastResult, hpbF, hrn]
+        · intro _ pfxIn pfxOut hbpfx
+          have hpfxEq := bcast_array96_eq semDup 0 pfxIn pfxOut hbpfx
+          obtain ⟨fields, m, w, s_com, a, sw, rw_, d, hrf, hm, hw, hs_com, ha, hsw, hrw, hd,
+            hparseErr, hparseOk⟩ := hpinT hpt (pfxIn 0)
+          set parseRes := (identityOf m s_com).bind (fun _ => checkOf fields.type_code.val d)
+          obtain ⟨wPP, hwPP, hPP⟩ := phaseConst (decide (parseRes = .ok ()))
+          refine ⟨hpfxEq, fields, m, w, s_com, a, sw, rw_, d, by rw [hpfxEq r]; exact hrf,
+            by rw [hpfxEq r]; exact hm, by rw [hpfxEq r]; exact hw, hs_com, ha, hsw, hrw, hd,
+            wPP, hwPP, fun redPP hredPP => ?_⟩
+          obtain ⟨ppOk, hppOk, hppEq⟩ := hPP redPP hredPP
+          refine ⟨ppOk, hppOk, hppEq, fun hppF G E GR P => ?_, fun hppT => ?_⟩
+          · rw [hparseErr (by rw [hppF] at hppEq; exact of_decide_eq_false hppEq.symm)]
+          · have hpok : parseRes = .ok () := by
+              rw [hppT] at hppEq; exact of_decide_eq_true hppEq.symm
+            obtain ⟨h96, hmax, -, -, -, -, -, hi, hhi, hhiF, hhiT⟩ := hparseOk hpok
+            have hlenUsize : fields.header_len.val ≤ Usize.max := by
+              have := usize_max_ge; omega
+            refine ⟨h96, hmax, hlenUsize, hi, hhi, fun hhif G E GR P => by rw [hhiF hhif]; rfl,
+              fun hhiOk allocHdrOk => ?_⟩
+            obtain ⟨wAH, hwAH, hAH⟩ := phase_step sem allocHdrOk r
+            refine ⟨wAH, hwAH, fun redAH hredAH => ?_⟩
+            obtain ⟨ahOk, hahOk, hahIff⟩ := hAH redAH hredAH
+            refine ⟨ahOk, hahOk, hahIff, ?_, ?_⟩
+            · intro hahF
+              refine ⟨?_, ?_, ?_⟩
+              · by_contra hno
+                have hall : ∀ s, allocHdrOk s = true := fun s =>
+                  Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
+                have := hahIff.mpr hall; rw [hahF] at this; cases this
+              · intro hrf'; simp [v1ReadAllocResult, hahF, hrf']
+              · intro hrt'; simp [v1ReadAllocResult, hahF, hrt']
+            · intro _ hdrReadOk
+              obtain ⟨wHR, hwHR, hHR⟩ := phase_step sem hdrReadOk r
+              refine ⟨wHR, hwHR, fun redHR hredHR => ?_⟩
+              obtain ⟨hrOk, hhrOk, hhrIff⟩ := hHR redHR hredHR
+              refine ⟨hrOk, hhrOk, hhrIff, ?_, ?_⟩
+              · intro hhrF
+                refine ⟨?_, by simp [hhrF]⟩
+                by_contra hno
+                have hall : ∀ s, hdrReadOk s = true := fun s =>
+                  Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
+                have := hhrIff.mpr hall; rw [hhrF] at this; cases this
+              · intro _ hdrBcastErr
+                obtain ⟨wHB, hwHB, hHB⟩ := phase_step sem (fun s => (hdrBcastErr s).isNone) r
+                refine ⟨wHB, hwHB, fun redHB hredHB => ?_⟩
+                obtain ⟨hbOk, hhbOk, hhbIff⟩ := hHB redHB hredHB
+                have hhbIff' : hbOk = true ↔ ∀ s, hdrBcastErr s = none := by
+                  rw [hhbIff]; exact ⟨fun h s => Option.isNone_iff_eq_none.mp (h s),
+                    fun h s => Option.isNone_iff_eq_none.mpr (h s)⟩
+                refine ⟨hbOk, hhbOk, hhbIff', ?_, ?_⟩
+                · intro hhbF
+                  refine ⟨?_, ?_, ?_⟩
+                  · by_contra hno
+                    have hall : ∀ s, hdrBcastErr s = none := fun s =>
+                      Option.not_isSome_iff_eq_none.mp fun hs => hno ⟨s, hs⟩
+                    have := hhbIff'.mpr hall; rw [hhbF] at this; cases this
+                  · intro code hrc; simp [v1ReadBcastResult, hhbF, hrc]
+                  · intro hrn; simp [v1ReadBcastResult, hhbF, hrn]
+                · intro _ hdrIn hdrOut hhdrLen hhdrTake hbhdr
+                  have hhdrEq := bcast_slice_val_eq semDup 0 fields.header_len.val hdrIn hdrOut hhdrLen hbhdr
+                  obtain ⟨res, hres, hresF, hresT⟩ := hhiT hhiOk (hdrIn 0).val (hhdrLen 0) hhdrTake
+                  refine ⟨hhdrEq, res, by rw [hpfxEq r]; exact hres, ?_, ?_⟩
+                  · intro hrf'
+                    obtain ⟨wM, hwM, hM⟩ := phaseConst false
+                    refine ⟨fun G E GR P => by rw [hresF hrf']; rfl, wM, hwM, fun redM hredM => ?_⟩
+                    obtain ⟨mOk, hmOk, hmF⟩ := hM redM hredM
+                    exact ⟨mOk, hmOk, hmF, by simp [agreeMetaResult, hmF]⟩
+                  · intro hrt' allocG allocE allocGr allocP
+                    refine ⟨?_, ?_⟩
+                    · intro err herr
+                      have herrEq : err = (if !allocG r then .allocFailed (fields.n.val * 8)
+                          else if !allocE r then .allocFailed (fields.extra_rank.val * 8)
+                          else if !allocGr r then .allocFailed (fields.grid_rank.val * 8)
+                          else .allocFailed (fields.n.val * 8)) := by
+                        unfold v1ReadVecAllocFailure at herr
+                        cases hG : allocG r <;> cases hE : allocE r <;> cases hGr : allocGr r <;>
+                          cases hP : allocP r <;> simp [hG, hE, hGr, hP] at herr <;> exact herr.symm
+                      have herrNe : err ≠ .ok := by
+                        rw [herrEq]; cases allocG r <;> cases allocE r <;> cases allocGr r <;> simp
+                      refine ⟨herrEq, fun peerOk hpeerF => ?_⟩
+                      obtain ⟨wM, hwM, hM⟩ := phase_step sem peerOk r
+                      refine ⟨wM, hwM, fun redM hredM => ?_⟩
+                      obtain ⟨mOk, hmOk, hmIff⟩ := hM redM hredM
+                      have hmF : mOk = false := Bool.eq_false_iff.mpr fun ht => by
+                        have := hmIff.mp ht r; rw [hpeerF] at this; cases this
+                      refine ⟨mOk, hmOk, hmF, fun localRes hloc => ?_⟩
+                      unfold agreeMetaResult; rw [hmF, hloc]
+                      cases err <;> simp at herrNe ⊢
+                    · intro hrvNone global extra grid perm width hgl hex hgr hpm hwd
+                      rw [hhdrEq r] at hgl hex hgr hpm
+                      obtain ⟨sh, g, p, e, ar, hsh, hgr', hp, he', har, harF, harT⟩ :=
+                        hresT hrt' global extra grid perm width hgl hex hgr hpm hwd
+                      dsimp only
+                      set f := v1FileOf (pfxIn 0) (fs r).val (global.val.map (·.val))
+                        (extra.val.map (·.val)) (grid.val.map (·.val)) (perm.val.map (·.val))
+                      set v : Requested := ⟨vglobal.val.map (·.val), vextra.val.map (·.val),
+                        vcode.val, vwidth.val⟩
+                      set localRes : Fin k → V1ReadMetaOutcome := fun s =>
+                        match v1ReadVecAllocFailure fields.n.val fields.extra_rank.val
+                            fields.grid_rank.val (allocG s) (allocE s) (allocGr s) (allocP s) with
+                        | some err => err
+                        | none => V1ReadMetaOutcome.ofCheck (f.read v)
+                      obtain ⟨wM, hwM, hM⟩ := phase_step sem (fun s => decide (localRes s = .ok)) r
+                      have hlocOkIff : ∀ s, localRes s = .ok ↔
+                          f.read v = .ok () ∧
+                            allocG s = true ∧ allocE s = true ∧ allocGr s = true ∧ allocP s = true := by
+                        intro s
+                        dsimp only [localRes]
+                        cases hrv : v1ReadVecAllocFailure fields.n.val fields.extra_rank.val
+                            fields.grid_rank.val (allocG s) (allocE s) (allocGr s) (allocP s) with
+                        | none =>
+                          have h4 := (v1ReadVecAllocFailure_eq_none_iff _ _ _ _ _ _ _).mp hrv
+                          cases hf : f.read v with
+                          | ok u => cases u; simp [V1ReadMetaOutcome.ofCheck, h4]
+                          | error e' => simp [V1ReadMetaOutcome.ofCheck]
+                        | some err =>
+                          have hnot4 : ¬ (allocG s = true ∧ allocE s = true ∧ allocGr s = true ∧ allocP s = true) := fun h4 => by
+                            rw [(v1ReadVecAllocFailure_eq_none_iff _ _ _ _ _ _ _).mpr h4] at hrv; cases hrv
+                          have herrNe : err ≠ .ok :=
+                            v1ReadVecAllocFailure_some_ne_ok _ _ _ _ _ _ _ err hrv
+                          exact ⟨fun h => absurd h herrNe, fun h => absurd h.2 hnot4⟩
+                      refine ⟨sh, g, p, e, ar, hsh, hgr', hp, he', har, harF, fun harOk => ?_,
+                        wM, hwM, fun redM hredM => ?_⟩
+                      · obtain ⟨es, gs, vw, hes, hgs, hvw, -, hvwF, hvwT⟩ := harT harOk
+                        exact ⟨es, gs, vw, hes, hgs, hvw, hvwF, hvwT⟩
+                      · obtain ⟨mOk, hmOk, hmIff⟩ := hM redM hredM
+                        refine ⟨mOk, hmOk, ?_, ?_⟩
+                        · rw [hmIff]
+                          constructor
+                          · intro hall
+                            have hr' := (hlocOkIff r).mp (of_decide_eq_true (hall r))
+                            refine ⟨hr'.1, fun s => ((hlocOkIff s).mp (of_decide_eq_true (hall s))).2⟩
+                          · rintro ⟨hfr, hall⟩ s
+                            exact decide_eq_true ((hlocOkIff s).mpr ⟨hfr, hall s⟩)
+                        · unfold agreeMetaResult
+                          dsimp only [localRes]
+                          rw [hrvNone]
+                          cases hf : f.read v with
+                          | ok u => cases u; cases mOk <;> rfl
+                          | error e' =>
+                            have hmF : mOk = false := Bool.eq_false_iff.mpr fun ht => by
+                              have := (hlocOkIff r).mp (of_decide_eq_true (hmIff.mp ht r))
+                              rw [hf] at this; cases this.1
+                            simp [hmF, V1ReadMetaOutcome.ofCheck]
 
-/-! ## 6. Concrete finite-list satisfiability witnesses (happy path, alloc failure, short/bad file) -/
+/-! ## 6. Concrete finite-list `MpiSemantics 2` satisfiability witnesses -/
 
-private def listMpiSem2 : MpiSemantics 2 where
+/-- Canonical 2-rank finite-list `MpiSemantics` instance. -/
+def listMpiSem2 : MpiSemantics 2 where
   allreduceMax send _ := List.ofFn fun i : Fin (send 0).length =>
     univ.sup' univ_nonempty fun s => (send s).getD i 0
   allreduceMin send _ := List.ofFn fun i : Fin (send 0).length =>
@@ -1352,97 +1880,34 @@ private def mkSlice {α : Type} (l : List α) (h : l.length ≤ Usize.max) : Sli
 private lemma mkSlice_val {α : Type} (l : List α) (h : l.length ≤ Usize.max) :
     (mkSlice l h).val = l := listToListN_toList l
 
-private lemma mkSlice_length {α : Type} (l : List α) (h : l.length ≤ Usize.max) :
-    (mkSlice l h).length = l.length := by
-  simp [Slice.length, mkSlice_val]
-
-private def zeroPrefix96 : Array Std.U8 96#usize :=
-  Std.Array.mk (by rw [show (96#usize).val = 96 from rfl]; exact listToListN (List.replicate 96 0#u8))
-
-private lemma zeroPrefix96_val : zeroPrefix96.val = List.replicate 96 0#u8 := by
-  change (listToListN (List.replicate 96 0#u8)).toList = _
-  exact listToListN_toList _
-
-/-- Concrete witness for `catalog_lengthOk_final`: a zero prefix (declared length `0 < 96`) is
-rejected by `v1_declared_header_len` with `InvalidHeaderLength`, `Malformed("header bounds")`,
-and `V1File.lengthOk = false`. -/
-theorem catalog_lengthOk_witness_short_declared :
-    ∃ fields decl,
-      read_v1_prefix_fields zeroPrefix96 = ok fields ∧
-      v1_declared_header_len fields.header_len 128#u64 = ok decl ∧
-      decl = .Err .InvalidHeaderLength ∧
-      declaredOf decl = .error (.malformed .headerBounds) ∧
-      (v1FileOf zeroPrefix96 128 [] [] [] []).lengthOk = false := by
-  obtain ⟨fields, decl, hrf, hdecl, herr, hok⟩ :=
-    catalog_lengthOk_final zeroPrefix96 128#u64 [] [] [] [] 0#u64 0#u64
-  obtain ⟨fields', hrf', hlen, -, -, -, -, -, -, -⟩ := read_v1_prefix_fields_spec zeroPrefix96
-  rw [hrf, ok.injEq] at hrf'; subst hrf'
-  have hlen0 : fields.header_len.val = 0 := by
-    rw [hlen, zeroPrefix96_val]; decide
-  cases h : decl with
-  | Ok hl =>
-    obtain ⟨hval, h96, -⟩ := hok hl h
-    omega
-  | Err e =>
-    rcases herr e h with ⟨rfl, hgt, -⟩ | ⟨rfl, _, hdo, hcases⟩
-    · have := usize_max_ge; omega
-    · rcases hcases with ⟨_, hlo⟩ | ⟨h96, -⟩
-      · exact ⟨fields, .Err .InvalidHeaderLength, hrf, h ▸ hdecl, rfl, h ▸ hdo, hlo⟩
-      · omega
-
-/-- Concrete 2-rank witness for `catalog_alloc_failure_final`: when rank 0 fails the 96-byte
-prefix reservation (`allocPrefix = ![false, true]`), BOTH ranks exit at Gate 1 with
-`CatalogAllocOutcome.allocMetaPrecondition` (`CollectivePrecondition("catalog metadata allocation")`). -/
-theorem catalog_alloc_failure_witness_prefix_rank0 (r : Fin 2) :
-    let allocPrefix : Fin 2 → Bool := ![false, true]
-    ∃ (wAP : Fin 2 → Std.I32) (apOk : Bool) (wEnd : Fin 2 → Std.I32) (endOk : Bool),
-      (∀ s, phase_word (allocPrefix s) = ok (wAP s)) ∧
-      [(0#i32).val] = listMpiSem2.allreduceMin (fun s => [(wAP s).val]) r ∧
-      phase_passed 0#i32 = ok apOk ∧ apOk = false ∧
-      (∀ s, phase_word false = ok (wEnd s)) ∧
-      [(0#i32).val] = listMpiSem2.allreduceMin (fun s => [(wEnd s).val]) r ∧
-      phase_passed 0#i32 = ok endOk ∧ endOk = false ∧
-      finishCatalogResult (fun _ => .allocMetaPrecondition) endOk r = .allocMetaPrecondition := by
-  intro allocPrefix
-  obtain ⟨szOpt, hszOpt, hrest⟩ :=
-    catalog_alloc_failure_final listMpiSem2 (fun _ => 128#i64) (fun _ => by decide) r
-  have h128 : ∀ s : Fin 2, szOpt s = some 128#usize := fun s => by
-    obtain ⟨o, ho, hmap⟩ := v1_catalog_size_eq 128#i64 (by decide)
-    rw [hszOpt s, ok.injEq] at ho; subst ho
-    have hle : (128#i64).val.toNat ≤ Usize.max := by have := usize_max_ge; simp; omega
-    simp only [hle, ↓reduceIte] at hmap
-    cases hsz : szOpt s with
-    | none => rw [hsz] at hmap; cases hmap
-    | some v =>
-      rw [hsz] at hmap
-      simp only [Option.map_some, Option.some.injEq] at hmap
-      congr 1; exact UScalar.eq_of_val_eq (by simpa using hmap)
-  obtain ⟨pin, hpin, hpinT⟩ := hrest (fun _ => 128#usize) h128 (fun _ => rfl)
-  have hpinTrue : pin = true := by
-    have hspec := V1HeaderRefinement.v1_prefix_in_file_eq (UScalar.cast .U64 128#usize)
-    rw [hpin, ok.injEq] at hspec
-    rw [hspec]
-    have hc : (UScalar.cast .U64 128#usize).val = 128 := by rw [cast_u64_val]; rfl
-    rw [hc]; decide
-  obtain ⟨wAP, hwAP, hAP⟩ := hpinT hpinTrue allocPrefix
-  have hw0 : wAP 0 = 0#i32 := ok_inj ((hwAP 0).symm.trans rfl)
-  have hw1 : wAP 1 = 1#i32 := ok_inj ((hwAP 1).symm.trans rfl)
-  have hmin0 : [(0#i32).val] = listMpiSem2.allreduceMin (fun s => [(wAP s).val]) r := by
-    rw [listMpiSem2.allreduceMin_lanes 1 _ (fun _ => rfl) r]
-    simp [Fin.univ_succ, hw0, hw1]
-  obtain ⟨apOk, hapOk, hapIff, hapF, -⟩ := hAP 0#i32 hmin0
-  have hapFalse : apOk = false := Bool.eq_false_iff.mpr fun ht => by
-    have := hapIff.mp ht 0; simp [allocPrefix] at this
-  obtain ⟨-, wEnd, hwEnd, hEnd⟩ := hapF hapFalse
-  have hwe : ∀ s, wEnd s = 0#i32 := fun s => ok_inj ((hwEnd s).symm.trans rfl)
-  have hminE : [(0#i32).val] = listMpiSem2.allreduceMin (fun s => [(wEnd s).val]) r := by
-    rw [listMpiSem2.allreduceMin_lanes 1 _ (fun _ => rfl) r]
-    simp [Fin.univ_succ, hwe]
-  obtain ⟨endOk, hendOk, hendF, hfin⟩ := hEnd 0#i32 hminE
-  exact ⟨wAP, apOk, wEnd, endOk, hwAP, hmin0, hapOk, hapFalse, hwEnd, hminE, hendOk, hendF, hfin⟩
+/-- Concrete witness for `catalog_lengthOk_final`: a 128-byte all-zero fixture is rejected at
+`v1_check_identity` with `Malformed("header")`, NOT `Malformed("header bounds")`. -/
+theorem catalog_lengthOk_witness_zero_identity :
+    let pfx : Array Std.U8 96#usize := Array.repeat 96#usize 0#u8
+    ∃ pin m w s_com,
+      v1_prefix_in_file 128#u64 = ok pin ∧ pin = true ∧
+      check_v1_magic_and_version pfx = ok m ∧
+      read_v1_commit_word pfx = ok w ∧
+      SchemaKernel.commit_state w = ok s_com ∧
+      catalogIdentityOf m s_com = .error (.malformed .header) := by
+  intro pfx
+  obtain ⟨pin, hpin, _, hpinT⟩ := catalog_lengthOk_final 128#u64 [] [] [] [] 8#u64 0#u64
+  have hpt : pin = true := by
+    have hs := V1HeaderRefinement.v1_prefix_in_file_eq 128#u64
+    rw [hpin, ok.injEq] at hs; rw [hs]; decide
+  obtain ⟨_, hrest⟩ := hpinT hpt
+  obtain ⟨m, w, s_com, hm, hw, hs_com, hbad, _⟩ := hrest pfx
+  have hne : catalogIdentityOf m s_com ≠ .ok () := by
+    have hm' := check_v1_magic_and_version_spec pfx
+    rw [hm, ok.injEq] at hm'
+    have hbadM : (pfx.val.take 8).map (·.val) ≠ MpiProtocolKernelRefinement.v1Magic := by
+      decide
+    rw [ite_eq_left hbadM] at hm'
+    rw [hm']; simp [catalogIdentityOf]
+  exact ⟨pin, m, w, s_com, hpin, hpt, hm, hw, hs_com, hbad hne⟩
 
 /-- Concrete 2-rank witness for `read_composed_final`: when ranks disagree on file size
-(`128` vs `256`), `values_equal_u64` returns `false` on both ranks before any file read. -/
+(`128` vs `256`), `values_equal_u64` returns `false` and both ranks return `.fileSizeDiffers`. -/
 theorem read_composed_witness_size_mismatch (r : Fin 2) :
     let fs : Fin 2 → Std.U64 := ![128#u64, 256#u64]
     let fsSlice : Fin 2 → Slice Std.U64 := fun s => mkSlice [fs s] (by have := usize_max_ge; simp; omega)
@@ -1450,7 +1915,8 @@ theorem read_composed_witness_size_mismatch (r : Fin 2) :
     let maxFs : Slice Std.U64 := mkSlice [256#u64] (by have := usize_max_ge; simp; omega)
     wireU64 minFs = listMpiSem2.allreduceMin (fun s => wireU64 (fsSlice s)) r ∧
     wireU64 maxFs = listMpiSem2.allreduceMax (fun s => wireU64 (fsSlice s)) r ∧
-    values_equal_u64 minFs maxFs = ok false := by
+    values_equal_u64 minFs maxFs = ok false ∧
+    (if false then V1ReadMetaOutcome.ok else .fileSizeDiffers) = .fileSizeDiffers := by
   intro fs fsSlice minFs maxFs
   have hwire : ∀ s, wireU64 (fsSlice s) = [((fs s).val : ℤ)] := fun s => by
     simp [fsSlice, wireU64, mkSlice_val]
@@ -1464,17 +1930,30 @@ theorem read_composed_witness_size_mismatch (r : Fin 2) :
     simp [maxFs, wireU64, mkSlice_val, Fin.univ_succ, fs]
   have emptySlice : Slice Std.Usize := mkSlice [] (Nat.zero_le _)
   obtain ⟨wSz, hwSz, hSz⟩ :=
-    read_composed_final listMpiSem2 (fun s => some (fs s)) emptySlice emptySlice 10#u64 8#usize r
+    read_composed_final listMpiSem2 listMpiSem2 (fun s => some (fs s)) emptySlice emptySlice 10#u64 8#usize r
   have hw1 : ∀ s, wSz s = 1#i32 := fun s => ok_inj ((hwSz s).symm.trans rfl)
   have hred1 : [(1#i32).val] = listMpiSem2.allreduceMin (fun s => [(wSz s).val]) r := by
     rw [listMpiSem2.allreduceMin_lanes 1 _ (fun _ => rfl) r]
     simp [Fin.univ_succ, hw1]
-  obtain ⟨szOk, hszOk, hszIff, -, hszT⟩ := hSz 1#i32 hred1
+  obtain ⟨szOk, _, hszIff, -, hszT⟩ := hSz 1#i32 hred1
   have hszTrue : szOk = true := hszIff.mpr (fun _ => rfl)
-  obtain ⟨fsEq, hfsEq, hfsIff, -⟩ := hszT hszTrue fs (fun _ => rfl) fsSlice hwire minFs maxFs hmin hmax
+  obtain ⟨fsEq, hfsEq, hfsIff, hfsF, -⟩ :=
+    hszT hszTrue fs (fun _ => rfl) fsSlice hwire minFs maxFs hmin hmax
   have hfsFalse : fsEq = false := Bool.eq_false_iff.mpr fun ht => by
     have h01 := congrArg (·.val) ((hfsIff.mp ht 0).trans (hfsIff.mp ht 1).symm)
     simp [fs] at h01
-  exact ⟨hmin, hmax, hfsFalse ▸ hfsEq⟩
+  have hres := (hfsF hfsFalse).2
+  rw [hfsFalse] at hfsEq hres
+  exact ⟨hmin, hmax, hfsEq, hres⟩
+
+/-- Concrete 2-rank witness for `read_composed_final`: when rank 1 fails `MPI_Bcast` on the
+duplicate communicator with error code `-5`, rank 1 returns `.mpiBcast .prefixBcast (-5)` and
+rank 0 returns `.precondition .prefixBcast`. -/
+theorem read_composed_witness_prefix_bcast_error :
+    let code : Std.I32 := IScalar.ofIntCore (ty := .I32) (-5) (by decide)
+    let bcastErr : Fin 2 → Option Std.I32 := ![none, some code]
+    v1ReadBcastResult .prefixBcast bcastErr false 0 = .precondition .prefixBcast ∧
+    v1ReadBcastResult .prefixBcast bcastErr false 1 = .mpiBcast .prefixBcast (-5) := by
+  decide
 
 end PencilSpec.Impl.Io.V1ProtocolRefinement
