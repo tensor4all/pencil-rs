@@ -2587,14 +2587,17 @@ impl H5Layout {
     }
 }
 
+const _: () =
+    assert!(crate::MAX_DESCRIPTOR_BYTES == hdf5_control_kernel::MAX_SESSION_DESCRIPTOR_BYTES);
+
 /// Agrees a session descriptor under the session bound and error phase.
-fn agree_session_descriptor(
+pub(crate) fn agree_session_descriptor(
     comm: &mpi::topology::CartesianCommunicator,
     bytes: &[u8],
 ) -> Result<(), IoError> {
     agree_phase(
         comm,
-        bytes.len() <= crate::MAX_DESCRIPTOR_BYTES,
+        hdf5_control_kernel::session_descriptor_within_bound(bytes.len()),
         "session descriptor bound",
     )?;
     crate::mpi_io::agree_bytes(comm, bytes).map_err(|_| IoError::CollectivePrecondition {
