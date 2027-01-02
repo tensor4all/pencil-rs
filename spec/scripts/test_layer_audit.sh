@@ -186,16 +186,23 @@ expect_rejected unimported_registered_kernel "$case_dir" \
 reject tests_extra_theorem PencilSpecTests/Extra 'expected 195 soundness theorems, found 196' '' \
   'private theorem extra : True := trivial'
 
-# An Impl theorem cannot name a private Algorithm definition.
-case_dir=$(new_case private_algorithm_def)
+# An Impl theorem cannot name a private Algorithm definition, and a public one needs a ledger row,
+# even if its name looks generated.
+case_dir=$(new_case hidden_algorithm_def)
 cp impl_coverage.tsv impl_coverage_pairs.tsv impl_coverage_finals.tsv "$case_dir/"
-write_mod "$case_dir" PencilSpec/Algorithm/Hidden 'private def PencilSpec.Algorithm.Hidden.helper : Nat := 0'
 add_import "$case_dir" PencilSpec/Algorithm/Hidden
-if (cd "$case_dir" && lake build PencilSpec && bash scripts/impl_coverage_audit.sh) >"$tmp/private.out" 2>&1 ||
-    ! grep -F 'private definitions in Algorithm' "$tmp/private.out" >/dev/null; then
-  echo "private_algorithm_def: not rejected" >&2; tail -20 "$tmp/private.out" >&2; exit 1
-fi
-printf 'private_algorithm_def: rejected\n'
+expect_ledger_rejected() {
+  write_mod "$case_dir" PencilSpec/Algorithm/Hidden "$2"
+  if (cd "$case_dir" && lake build PencilSpec && bash scripts/impl_coverage_audit.sh) >"$tmp/hidden.out" 2>&1 ||
+    ! grep -E "$3" "$tmp/hidden.out" >/dev/null; then
+    echo "$1: not rejected" >&2; tail -20 "$tmp/hidden.out" >&2; exit 1
+  fi
+  printf '%s: rejected\n' "$1"
+}
+expect_ledger_rejected private_algorithm_def $'def PencilSpec.Algorithm.Hidden.parent : Nat := 0\nprivate def PencilSpec.Algorithm.Hidden.parent.match_5 : Nat := 0' \
+  'private definitions in Algorithm.*Hidden\.parent\.match_5'
+expect_ledger_rejected unlisted_algorithm_def $'import PencilSpec.Algorithm.Io.IoControls\ndef PencilSpec.Algorithm.Io.IoControls.SerialLayoutError.below_limit : Nat := 0' \
+  'missing from the ledger: .*SerialLayoutError\.below_limit'
 rm -rf -- "$case_dir"
 
 # Protocol statement mutations preserving the layer graph.

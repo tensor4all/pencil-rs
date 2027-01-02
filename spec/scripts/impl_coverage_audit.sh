@@ -25,10 +25,6 @@ fi
 dirs="$(printf '%s\n' "$@")"
 
 kernel_map="$(python3 -B scripts/aeneas_kernels.py namespaces)"
-# A private Algorithm definition cannot be named by an Impl theorem; the source scan rejects every
-# explicit private header, including names that look like Lean's generated auxiliaries.
-python3 -B scripts/impl_coverage_count.py --private
-src_count="$(python3 -B scripts/impl_coverage_count.py)"
 
 { cat <<'LEAN'
 import PencilSpec
@@ -85,15 +81,6 @@ def glueKinds : List String :=
 def reasons : List String :=
   ["tenferro", "ieee754", "mpi-native", "hdf5-native", "program-order", "unwind", "threads"]
 
-def digitTail (s p : String) : Bool :=
-  s.startsWith p && (let t := (s.drop p.length).toString; !t.isEmpty && t.all Char.isDigit)
-
-/-- Names Lean generates for auxiliary definitions (`match_1`, `proof_2`, `eq_3`, ...). -/
-def skipSeg (s : String) : Bool :=
-  ["_unary", "_mutual", "_sunfold", "splitter", "eq_def", "congr_simp"].contains s ||
-  ["match_", "proof_", "eq_", "congr_eq_", "_sparseCasesOn_", "below_", "ibelow_", "brecOn_",
-   "binductionOn_"].any (digitTail s)
-
 def inductChild : List String :=
   ["casesOn", "recOn", "rec", "noConfusion", "noConfusionType", "toCtorIdx", "ctorIdx", "ctorElim",
    "brecOn", "below", "ibelow", "binductionOn", "mk", "sizeOf_spec"]
@@ -114,9 +101,7 @@ def qualifying : MetaM (Std.HashMap String String × Array String) := do
       if isInstanceCore env n then continue
       if env.isProjectionFn n then continue
       let user := privateToUserName n
-      -- A source-declared private definition is rejected before any auxiliary-name filtering.
-      if isPrivateName n && !(match user with | .str _ seg => skipSeg seg | _ => false) then
-        privates := privates.push user.toString
+      if isPrivateName n then privates := privates.push user.toString
       let mut bad := false
       let mut p := user.getPrefix
       while !p.isAnonymous do
@@ -124,8 +109,8 @@ def qualifying : MetaM (Std.HashMap String String × Array String) := do
         if let some (.ctorInfo _) := env.find? p then bad := true
         p := p.getPrefix
       if let .str parent seg := user then
-        if skipSeg seg then bad := true
-        if inductChild.contains seg || seg.startsWith "noConfusion" then
+        if inductChild.contains seg || seg.startsWith "noConfusion" ||
+            ["below_", "brecOn_"].any (fun p => seg.startsWith p && (seg.drop p.length).toString.isNat) then
           if let some (.inductInfo _) := env.find? parent then bad := true
       if bad then continue
       let sort ← match info with
@@ -302,10 +287,8 @@ def PencilSpec.Impl.ScalarKernel.squatter : Nat := 0
 #eval show MetaM Unit from do
   deepProbe
   let (qual, privates) ← qualifying
+  -- An Impl theorem cannot name a private Algorithm definition.
   unless privates.isEmpty do throwError "private definitions in Algorithm (promote or inline): {privates}"
-  let srcCount := ((← IO.getEnv "SRC_COUNT").getD "0").toNat!
-  if srcCount != qual.size then
-    throwError "qualifying set has {qual.size} declarations but the source headers count {srcCount}"
   let mut kmap : Std.HashMap String String := {}
   for l in ((← IO.getEnv "KERNEL_MAP").getD "").splitOn "\n" do
     match l.splitOn "\t" with
@@ -356,4 +339,4 @@ def PencilSpec.Impl.ScalarKernel.squatter : Nat := 0
       unless (e.splitOn exp).length > 1 do throwError "fixture {dir} failed with '{e}', expected '{exp}'"
       IO.println s!"fixture {dir}: rejected as expected"
 LEAN
-} | SRC_COUNT="$src_count" KERNEL_MAP="$kernel_map" LEDGER_DIRS="$dirs" UPDATE_FINALS="$UPDATE" lake env lean --stdin
+} | KERNEL_MAP="$kernel_map" LEDGER_DIRS="$dirs" UPDATE_FINALS="$UPDATE" lake env lean --stdin
