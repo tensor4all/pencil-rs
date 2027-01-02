@@ -315,11 +315,12 @@ def chunkedScan (f : ChunkedFileView N M ranks) (grid : Fin M → ℕ)
 /-- `read_inner`: scan with the reader's communicator, then `found.bytes == h.bytes` against the
 reader's own header, then the payload read. The destination changes only on success. -/
 def chunkedRead {α : Type} (f : ChunkedFileView N M ranks) (reader : ChunkedLayout N M ranks)
+    (storedScalar readerScalar : ℕ × ℕ)
     (before src : Fin ranks → List α) : Option Failure × (Fin ranks → List α) :=
   let error := match chunkedScan f reader.grid reader.rankCoord with
     | some e => some e
     | none =>
-      if chunkedLayoutWords (withRankCoord f.writer reader.rankCoord) 1 =
+      if storedScalar = readerScalar ∧ chunkedLayoutWords (withRankCoord f.writer reader.rankCoord) 1 =
           chunkedLayoutWords reader 1 then none
       else some .collectivePrecondition
   (error, if error = none then src else before)
@@ -353,14 +354,14 @@ theorem chunked_scan_and_read_refines_spec {α : Type} (f : ChunkedFileView N M 
     PublicChunkedFile f.available (if f.framingOk then none else some .malformed)
       (markerOf f.marker) (chunkedScan f f.writer.grid f.writer.rankCoord) ∧
     (PublicChunkedPrefixBytes ≤ f.available → ∀ (reader : ChunkedLayout N M ranks)
-      (before src : Fin ranks → List α),
+      (scalar : ℕ × ℕ) (before src : Fin ranks → List α),
       ChunkedReadContract f.writer reader (f.framingOk && f.marker == 1) src
-        (chunkedRead f reader before src).2 (chunkedRead f reader before src).1 ∧
-      ReadErrorPreservesDestination (resultOf (chunkedRead f reader before src).1) before
-        (chunkedRead f reader before src).2) := by
+        (chunkedRead f reader scalar scalar before src).2 (chunkedRead f reader scalar scalar before src).1 ∧
+      ReadErrorPreservesDestination (resultOf (chunkedRead f reader scalar scalar before src).1) before
+        (chunkedRead f reader scalar scalar before src).2) := by
   have hm : ∀ k : ℕ, markerOf k = .committed ↔ k = 1 := by
     intro k; unfold markerOf; split_ifs <;> simp_all
-  refine ⟨?_, fun havail reader before src => ⟨?_, ?_⟩⟩
+  refine ⟨?_, fun havail reader scalar before src => ⟨?_, ?_⟩⟩
   · unfold PublicChunkedFile ChunkedFileContract
     rw [chunkedScan_eq]
     by_cases ha : f.available < PublicChunkedPrefixBytes
@@ -369,7 +370,7 @@ theorem chunked_scan_and_read_refines_spec {α : Type} (f : ChunkedFileView N M 
   · have hna : ¬ f.available < PublicChunkedPrefixBytes := by omega
     unfold ChunkedReadContract chunkedRead
     rw [chunkedScan_eq]
-    simp only [hna, ite_false, chunkedLayoutWords_inj, and_true]
+    simp only [hna, ite_false, chunkedLayoutWords_inj, and_true, true_and]
     by_cases hf : f.framingOk = true
     · by_cases hg : f.writer.grid = reader.grid
       · by_cases hc : f.writer.rankCoord = reader.rankCoord
@@ -388,8 +389,8 @@ theorem chunked_scan_and_read_refines_spec {α : Type} (f : ChunkedFileView N M 
     unfold resultOf at herr
     split at herr
     · rename_i e he
-      rw [show (chunkedRead f reader before src).2 =
-        if (chunkedRead f reader before src).1 = none then src else before from rfl, he]
+      rw [show (chunkedRead f reader scalar scalar before src).2 =
+        if (chunkedRead f reader scalar scalar before src).1 = none then src else before from rfl, he]
       simp
     · exact absurd herr (by simp)
 
