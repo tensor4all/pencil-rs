@@ -169,6 +169,33 @@ pub fn session_descriptor_within_bound(len: usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Named HDF5 link absence and original-name equality (#445, PR 11f).
+// ---------------------------------------------------------------------------
+
+/// Collective decision for `hdf5_io::check_named_absent`.
+pub enum NamedLinkAbsence {
+    Absent,
+    Duplicate,
+    Mixed,
+}
+
+/// Classifies `(all_exist, mixed)` from `collective_state` in `check_named_absent`.
+pub fn classify_named_link_absence(all_exist: bool, mixed: bool) -> NamedLinkAbsence {
+    if mixed {
+        NamedLinkAbsence::Mixed
+    } else if all_exist {
+        NamedLinkAbsence::Duplicate
+    } else {
+        NamedLinkAbsence::Absent
+    }
+}
+
+/// Byte-slice equality for HDF5 original-name validation (`validate_and_open_dataset`).
+pub fn named_bytes_equal(actual: &[u8], expected: &[u8]) -> bool {
+    actual == expected
+}
+
+// ---------------------------------------------------------------------------
 // Collective HDF5 session tree-walk budget kernels (#445, PR 11b1).
 // ---------------------------------------------------------------------------
 

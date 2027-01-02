@@ -2942,6 +2942,29 @@ pub fn find_record_by_name<N: RecordNames>(names: &N, records: usize) -> Option<
 }
 
 // ---------------------------------------------------------------------------
+// Named MPI record metadata match (`named_mpi::find_matching_record`, #445, PR 11f).
+// ---------------------------------------------------------------------------
+
+/// Compares a located named MPI record's scalar type, width, global shape, and extra shape
+/// against the caller's target in `named_mpi::find_matching_record`.
+#[allow(clippy::too_many_arguments)]
+pub fn named_record_metadata_matches(
+    rec_typ: u64,
+    rec_width: usize,
+    rec_global: &[usize],
+    rec_extra: &[usize],
+    expected_typ: u64,
+    expected_width: usize,
+    expected_global: &[usize],
+    expected_extra: &[usize],
+) -> bool {
+    rec_typ == expected_typ
+        && rec_width == expected_width
+        && rec_global == expected_global
+        && rec_extra == expected_extra
+}
+
+// ---------------------------------------------------------------------------
 // Collective boolean state decoding (#445, PR 11b1).
 // ---------------------------------------------------------------------------
 

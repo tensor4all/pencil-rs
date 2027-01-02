@@ -500,4 +500,24 @@ theorem fill_descriptor_descriptor_final {N M : ℕ} (c : Call N M) (q : Request
       realLen norm spec tag out hshape hgrid hextra hwidth haxes hcomplex hrealAxis hrealLen hnorm
       hspec htag (by omega)
 
+/-- The constructor's fixed `Pencil` arrays (shape and decomposition) and the
+`ExtraShape` slice fit Rust's signed object-size limit, separately. Even two
+copies of the shape count plus the grid, extra rank and 13 fields fit `usize`. -/
+lemma descriptor_len_storage_fit (n m extra : Nat)
+    (pencil : (n + m) * (System.Platform.numBits / 8) ≤ Isize.max.toNat)
+    (extras : extra * (System.Platform.numBits / 8) ≤ Isize.max.toNat) :
+    2 * n + m + extra + 13 ≤ Usize.max := by
+  rw [usize_max_eq]
+  rcases System.Platform.numBits_eq with h | h <;>
+    simp [Isize.max, Isize.numBits, h] at pencil extras ⊢ <;> omega
+
+lemma descriptor_len_fit (n m extra : Std.Usize)
+    (fit : 2 * n.val + m.val + extra.val + 13 ≤ Usize.max) :
+    ∃ len, descriptor_len n m extra = ok (some len) ∧
+      len.val = 2 * n.val + m.val + extra.val + 13 := by
+  obtain ⟨out, hr, h⟩ := wp_spec_to_exists (descriptor_len_spec n m extra)
+  cases out with
+  | none => simp only at h; omega
+  | some len => exact ⟨len, hr, h⟩
+
 end PencilSpec.Impl.Fft.FftRoute.Descriptor

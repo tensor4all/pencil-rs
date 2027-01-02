@@ -1075,8 +1075,16 @@ pub(crate) fn find_matching_record<T: IoElement>(
     agree_metadata: Option<&'static str>,
 ) -> Result<usize, RecordError> {
     let rec = find_record(records, name).map_err(RecordError::Named)?;
-    let matches =
-        rec.typ == T::CODE && rec.width == T::WIDTH && rec.global == global && rec.extra == extra;
+    let matches = mpi_protocol_kernel::named_record_metadata_matches(
+        rec.typ,
+        rec.width,
+        &rec.global,
+        &rec.extra,
+        T::CODE,
+        T::WIDTH,
+        global,
+        extra,
+    );
     match agree_metadata {
         Some(phase) => agree_phase(comm, matches, phase).map_err(RecordError::Io)?,
         None if !matches => {
@@ -1254,7 +1262,7 @@ pub(crate) fn write_named<T: IoElement, const N: usize, const M: usize>(
         });
     let cleanup = post_cleanup_gate(
         comm,
-        inject_post_cleanup_failure,
+        crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure),
         IoError::CommitUncertain {
             stage: "named post-cleanup result",
         },

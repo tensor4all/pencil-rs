@@ -18,6 +18,16 @@ set_option maxRecDepth 2048
 
 namespace PencilSpec.Impl.Hdf5ControlKernel
 
+/-- Trait implementation: [core::slice::cmp::{impl core::cmp::PartialEq<[U]> for [T]}]
+    Source: '/rustc/library/core/src/slice/cmp.rs', lines 14:0-16:28
+    Name pattern: [core::cmp::PartialEq<[@T], [@U]>] -/
+@[reducible, rust_trait_impl "core::cmp::PartialEq<[@T], [@U]>"]
+def Slice.Insts.CoreCmpPartialEqSlice {T : Type _} {U : Type _}
+  (cmpPartialEqInst : core.cmp.PartialEq T U) : core.cmp.PartialEq (Slice T)
+  (Slice U) := {
+  eq := core.slice.cmp.PartialEqSlice.eq cmpPartialEqInst
+}
+
 /-- [hdf5_control_kernel::HDF5_MAX_RANK]
     Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 3:0-3:36
     Visibility: public -/
@@ -494,13 +504,41 @@ def session_descriptor_within_bound (len : Std.Usize) : Result Bool := do
   let i ← MAX_SESSION_DESCRIPTOR_BYTES
   ok (len <= i)
 
+/-- [hdf5_control_kernel::NamedLinkAbsence]
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 176:0-180:1
+    Visibility: public -/
+@[discriminant isize]
+inductive NamedLinkAbsence where
+| Absent : NamedLinkAbsence
+| Duplicate : NamedLinkAbsence
+| Mixed : NamedLinkAbsence
+
+/-- [hdf5_control_kernel::classify_named_link_absence]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 183:0-191:1
+    Visibility: public -/
+def classify_named_link_absence
+  (all_exist : Bool) (mixed : Bool) : Result NamedLinkAbsence := do
+  if mixed
+  then ok NamedLinkAbsence.Mixed
+  else
+    if all_exist
+    then ok NamedLinkAbsence.Duplicate
+    else ok NamedLinkAbsence.Absent
+
+/-- [hdf5_control_kernel::named_bytes_equal]:
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 194:0-196:1
+    Visibility: public -/
+def named_bytes_equal
+  (actual : Slice Std.U8) (expected : Slice Std.U8) : Result Bool := do
+  core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqU8 actual expected
+
 /-- [hdf5_control_kernel::MAX_TREE_OBJECTS]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 176:0-176:43
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 203:0-203:43
     Visibility: public -/
 @[global_simps, irreducible] def MAX_TREE_OBJECTS : Std.Usize := 65536#usize
 
 /-- [hdf5_control_kernel::MAX_TREE_BYTES]
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 180:0-180:51
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 207:0-207:51
     Visibility: public -/
 @[global_simps, irreducible]
 def MAX_TREE_BYTES : Result Std.Usize := do
@@ -508,7 +546,7 @@ def MAX_TREE_BYTES : Result Std.Usize := do
   i * 1024#usize
 
 /-- [hdf5_control_kernel::tree_child_count_within_bound]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 184:0-186:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 211:0-213:1
     Visibility: public -/
 def tree_child_count_within_bound
   (count : Std.U64) (seen_len : Std.Usize) (max_objects : Std.Usize) :
@@ -522,7 +560,7 @@ def tree_child_count_within_bound
   else ok false
 
 /-- [hdf5_control_kernel::tree_admit_object]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 190:0-192:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 217:0-219:1
     Visibility: public -/
 def tree_admit_object
   (seen_len : Std.Usize) (fresh : Bool) (max_objects : Std.Usize) :
@@ -533,7 +571,7 @@ def tree_admit_object
   else ok false
 
 /-- [hdf5_control_kernel::tree_add_bytes]:
-    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 196:0-201:1
+    Source: 'crates/pencil-io/src/hdf5_control_kernel.rs', lines 223:0-228:1
     Visibility: public -/
 def tree_add_bytes
   (used : Std.Usize) (add : Std.Usize) (max_bytes : Std.Usize) :
