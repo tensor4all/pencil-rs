@@ -22,27 +22,14 @@ import PencilSpec.Impl.Io.IoDecisionsRefinement
 import PencilSpec.Impl.Io.NamedRecordRefinement
 
 /-!
-# Format gates, parallel HDF5 attribute reads, and collection check-order refinement (#445, PR 11b1)
+# Collective format gates and supporting lemmas (#445, PR 11b1a)
 
-Finals for the two collective format gates and staged support for parallel attributes and
-collection checks. The ledger keeps the staged rows pending where entry inputs or outcomes have
-not been bound to the Rust producer:
-- `anyOk_final` (`mpi_io.rs::collective_state`: `IoFormat.anyOk`)
-- `metadataGateImpl_final` (`hdf5_io.rs::metadata_gate`: `IoFormat.metadataGateImpl`)
-- `readParallel_final` (`hdf5_io.rs::read_schema_metadata`: `HeaderDecisions.Attributes.readParallel`),
-  composing every per-attribute gate (`agreed_attr_exists`, `metadata_gate`, handle acquisition,
-  `attribute_length` with 32-bit `InvalidFile` before length mismatch, `checked_mul(8)` `SizeLimit`
-  with real-bound proofs for `maxLen ≤ 1024`, reservation, `H5Aread`, slot cleanup, and `agree_bytes`) and `attribute_absent_phase` in exact Rust order.
-- `bytesOk_final` (`collections.rs::prepare_metadata`: `IoFormat.Checks.bytesOk`), refining
-  `Collections.prepareMembers true calls r` directly.
-- `checksRun_anonMpi_final`, `checksRun_namedMpi_final`, `checksRun_anonHdf5_final`,
-  `checksRun_namedHdf5_final` (`IoFormat.Checks.run` across `collections::{mpi_read,
-  named_read_collection, hdf5_read, hdf5_named_read}`), composing `prepare_final`, `agreeName_final`,
-  `agreeControls_final`, `validate_hdf5_controls_refines_spec`, `prepareMembers_final` (including
-  dimension reservation, layout/global-size checks, descriptor/path agreement, and decomposition
-  agreement with zero staging calls on pre-staging rejection), and `stage_collection`.
-  The HDF5 rank and reservation errors are computed before the descriptor; MPI layout errors
-  and backend terminal flags still need entry producers.
+`anyOk_final` refines the decision in `mpi_io::collective_state`.
+`metadataGateImpl_final` refines the result of `hdf5_io::metadata_gate`.
+
+The parallel attribute and collection lemmas are staged support, not ledger finals.
+The attribute read still needs the entry result projection. The collection lemmas
+still need the MPI local preparation errors and the four backend terminal results.
 -/
 
 namespace PencilSpec.Impl.Io.FormatGatesRefinement
@@ -228,7 +215,7 @@ theorem metadataGateImpl_final (sem : MpiSemantics k) {α : Type} (mismatch : α
 
 /-! ## 3. Shared parallel HDF5 attribute-read and handle-cleanup staging (`hdf5_io.rs`) -/
 
-/-- Every observable outcome of `hdf5_io::read_schema_metadata` (`SchemaReadMode::Read`) and
+/-- Outcomes of the staged attribute model for `hdf5_io::read_schema_metadata` (`SchemaReadMode::Read`) and
 `read_agreed_attr_phase` (`hdf5_io.rs:1825-2136,2334-2380`): distinguishes `Check` outcomes from
 native HDF5 failures, allocation failures, collective-precondition mismatches, and fail-stop aborts
 instead of collapsing them to `none`. -/
@@ -670,8 +657,8 @@ lemma slice_eq_one_of_length_one (s : Slice Std.U64) (h : s.length = 1) :
     rfl
 
 /-- **`HeaderDecisions.Attributes.readParallel`** (`hdf5_io.rs::read_schema_metadata`,
-`SchemaReadMode::Read`): stages every attribute read and every kernel/collective gate in exact
-Rust order (`hdf5_io.rs:1825-2136,2334-2380`):
+`SchemaReadMode::Read`): stages attribute reads and their checks. This lemma does not
+establish the entry's full result projection (`hdf5_io.rs:1825-2136,2334-2380`):
 1. `readAgreedAttrPhaseStage` for `Version`, `Commit`, `Rank`, `TypeCode` (each with
    `expectedLen = some 1, maxLen = 1`, where `1 * 8 = 8 ≤ Usize.max` is proved unreachable to
    overflow, while native/missing/type/shape/32-bit-`InvalidFile`/alloc/cleanup/`agree_bytes` exits
@@ -693,7 +680,7 @@ Rust order (`hdf5_io.rs:1825-2136,2334-2380`):
    proved!), and `WriterPermutation`; then `metadata_acceptance` (`element_count_u64_two`,
    `shape_bytes_fit`, `valid_shape`, `same_extents` ×2, `check_writer_grid`, `is_permutation`) and
    the final `metadata_gate` matching `Attributes.readParallel`. -/
-theorem readParallel_final (sem : MpiSemantics k) (vglobal vextra : Slice Std.Usize)
+theorem readParallel_support (sem : MpiSemantics k) (vglobal vextra : Slice Std.Usize)
     (vcode : Std.U64) (vwidth : Std.Usize) (r : Fin k) :
     -- 1. Version
     readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
@@ -1123,7 +1110,7 @@ refines `Collections.prepareMembers true calls r` (when members are compatible) 
   non-priority error (or `.collectivePrecondition`); if `∀ s, otherErr s = none`,
   `preparation_outcome = .Ok` and `prepare_metadata` proceeds to `descriptor_agreement` and
   `agree_decomposition`. -/
-theorem bytesOk_final (sem : MpiSemantics k) {N M : ℕ} {count : Std.Usize} [NeZero count.val]
+theorem bytesOk_support (sem : MpiSemantics k) {N M : ℕ} {count : Std.Usize} [NeZero count.val]
     (c : IoFormat.Checks k count.val)
     (calls : Fin k → Collections.Call N M count.val)
     (hcompatAll : ∀ s i, (calls s).compatible i = true)
@@ -1787,8 +1774,8 @@ composes `header` (`collection_fixed_header`, `values_equal_u64`, `collection_is
 `prepare_metadata` (`first_incompatible`, `incompatible_index`, `checked_local_byte_count` +
 `otherErr` + `agree_prepared`, `descriptor_agreement`, `agree_decomposition` — rejecting any
 pre-staging mismatch such as divergent paths with **0 staging calls**), `stage_collection`
-(`phase_word`, `phase_passed`), and target options/validation/cleanup/publish in exact Rust order. -/
-theorem checksRun_anonMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+(`phase_word`, `phase_passed`), and the abstract target options, validation, cleanup, and publish outcomes. -/
+theorem checksRun_anonMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -1913,7 +1900,7 @@ theorem checksRun_anonMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks
 `agree_options` (`agreeControls_final`), `prepare_metadata` (`first_incompatible`,
 `incompatible_index`, `checked_local_byte_count` + `otherErr` + `agree_prepared`,
 `descriptor_agreement`, `agree_decomposition`), `stage_collection`, and target validation/cleanup/publish. -/
-theorem checksRun_namedMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -2080,7 +2067,7 @@ skips the MPI local byte cap (`preflight = None`), while STILL composing `header
 `first_incompatible`/`incompatible_index`, rank/dimension-reservation `agree_local`,
 `descriptor_agreement` (so divergent paths across ranks reject with **0 staging calls**),
 `agree_decomposition`, `stage_collection`, and target options/validation/cleanup/publish. -/
-theorem checksRun_anonHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+theorem checksRun_anonHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -2190,7 +2177,7 @@ composes `header`, `agree_name` (`agreeName_final`), `hdf5_io::validate_controls
 (`validate_hdf5_controls`), `prepare_metadata` (`first_incompatible`, `incompatible_index`,
 rank/dim-alloc `agree_local`, `descriptor_agreement`, `agree_decomposition`), `stage_collection`,
 and target validation/cleanup/publish. -/
-theorem checksRun_namedHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+theorem checksRun_namedHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)

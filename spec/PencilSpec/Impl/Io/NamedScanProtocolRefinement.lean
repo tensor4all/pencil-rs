@@ -15,16 +15,14 @@ import PencilSpec.Impl.Io.AgreementProtocolRefinement
 import PencilSpec.Impl.Io.SerialHdf5Refinement
 
 /-!
-# Named MPI scan protocol and ScanContracts error-mapping refinement (#445, PR 11b1)
+# Named MPI scan error reporting and staged scan support (#445, PR 11b1a)
 
-Finals and support theorems for named-scan and `ScanContracts` declarations:
-- `scanLimitError_final` (`named_mpi.rs::failure_status`: `ScanContracts.scanLimitError`)
+- `scanLimitError_final` covers the catalog limit reported by `named_mpi::failure_status`.
 - `reportedCatalog_final` and `reportedAppend_final` separate the scan and append producers of
   `ScanContracts.reported`.
-- `scanFileBounded_final` (`named_mpi.rs::scan_file_bounded`: `NamedScan.scanFileBounded`),
-  composing `NamedScanRootRefinement.scanRoot_final` with `COMMIT_MARKER` (`0x434f4d4d49545445`),
-  `containerForUsize`, host allocation exits, and transport, reservation, and decode gates.
-  The report and chunk agreements bind received bytes to the root's broadcasts before decoding.
+
+`scanFileBounded_support` stages the bounded scan and its report and catalog delivery.
+It does not establish the complete public error projection; the ledger row remains pending.
 -/
 
 namespace PencilSpec.Impl.Io.NamedScanProtocolRefinement
@@ -510,7 +508,7 @@ def scanReturn (records : List NamedScan.Record) (fields : Array Std.U64 5#usize
     (nativeSize : Option Std.Usize) : List NamedScan.Record × ℕ × ℕ :=
   (records, (UScalar.cast .Usize fields.val[3]!).val, (nativeSize.getD 0#usize).val)
 
-/-- Every observable outcome of `named_mpi::scan_file_bounded` (`named_mpi.rs:681-775`). -/
+/-- Outcomes of the staged scan model, before projection to the public Rust result. -/
 inductive ScanBoundedOutcome (k : ℕ) where
   | ok (reports : Fin k → NamedScan.Report)
   | scanError (status : NamedScan.ScanStatus)
@@ -609,7 +607,8 @@ private theorem stageReportBcast_holds (sem : MpiSemantics k) (r : Fin k)
   exact h.symm ▸ hDone
 
 /-- **`NamedScan.scanFileBounded`** (`named_mpi.rs::scan_file_bounded`):
-stages every gate of `scan_file_bounded` in exact Rust order (`named_mpi.rs:681-775`):
+stages the gates below without establishing the full public error projection
+(`named_mpi.rs:681-775`):
 1. `MPI_File_get_size` agreement via `scan_agree` (`phase_word`, `MPI_Allreduce(MIN)`, `phase_passed`)
    — file sizes are NOT bound unless this query gate passes;
 2. `agree_file_size_value` via `agree_values` (`MPI_Allreduce(MIN/MAX, u64, 1)` + `values_equal_u64`):
@@ -633,7 +632,7 @@ stages every gate of `scan_file_bounded` in exact Rust order (`named_mpi.rs:681-
    proved from `containerForUsize c`) agreed via `scan_agree`: failure exits with `.peerDecodeFailed`,
    and success equals `NamedScan.scanFileBounded (containerForUsize c)` (and `NamedScan.scanFileBounded c`
    whenever no 32-bit dimension conversion stopped the scan). -/
-theorem scanFileBounded_final (sem : MpiSemantics k)
+theorem scanFileBounded_support (sem : MpiSemantics k)
     (c : NamedScan.Container) (limitU chunkU : Std.Usize) (hchunk : 0 < chunkU.val)
     (nativeSize : Fin k → Except Std.I32 Std.I64)
     (r : Fin k) :

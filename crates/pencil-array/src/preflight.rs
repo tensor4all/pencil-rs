@@ -27,7 +27,7 @@ pub(crate) type ProtocolWireCall = (
 thread_local! {
     static WIRE_TRACE: std::cell::RefCell<Vec<WireCall>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static PROTOCOL_WIRE_TRACE: std::cell::RefCell<Vec<ProtocolWireCall>> =
+    static PROTOCOL_TRACE: std::cell::RefCell<Vec<crate::alltoallv_transpose::AllToAllvStage>> =
         const { std::cell::RefCell::new(Vec::new()) };
     static HEADER_KEYS: std::cell::RefCell<Vec<(u64, u64, mpi::ffi::MPI_Comm)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -72,12 +72,31 @@ pub(crate) fn record_protocol_wire_call(
     count: Option<usize>,
     comm: mpi::ffi::MPI_Comm,
 ) {
-    PROTOCOL_WIRE_TRACE.with(|trace| trace.borrow_mut().push((kind, op, dtype, count, comm)));
+    record_protocol_stage(crate::alltoallv_transpose::AllToAllvStage::Wire((
+        kind, op, dtype, count, comm,
+    )));
+}
+
+#[cfg(test)]
+pub(crate) fn record_protocol_stage(stage: crate::alltoallv_transpose::AllToAllvStage) {
+    PROTOCOL_TRACE.with(|trace| trace.borrow_mut().push(stage));
+}
+
+#[cfg(test)]
+pub(crate) fn take_protocol_trace() -> Vec<crate::alltoallv_transpose::AllToAllvStage> {
+    PROTOCOL_TRACE.with(|trace| trace.take())
 }
 
 #[cfg(test)]
 pub(crate) fn take_protocol_wire_trace() -> Vec<ProtocolWireCall> {
-    PROTOCOL_WIRE_TRACE.with(|trace| trace.take())
+    use crate::alltoallv_transpose::AllToAllvStage;
+    take_protocol_trace()
+        .into_iter()
+        .filter_map(|event| match event {
+            AllToAllvStage::Wire(call) => Some(call),
+            _ => None,
+        })
+        .collect()
 }
 
 #[cfg(test)]

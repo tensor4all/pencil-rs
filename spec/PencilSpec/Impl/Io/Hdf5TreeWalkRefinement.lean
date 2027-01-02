@@ -20,16 +20,10 @@ import PencilSpec.Impl.Io.AgreementEntryRefinement
 import PencilSpec.Impl.Io.FormatGatesRefinement
 
 /-!
-# HDF5 session tree walk and leaf metadata refinement (#445, PR 11b1)
+# HDF5 handle acquisition and tree-walk support (#445, PR 11b1a)
 
-The handle acquisition final and staged support for the remaining `Hdf5TreeWalk` declarations:
-- `acquire_final` (`hdf5_io.rs::collective_handle_phase`: `Hdf5TreeWalk.acquire`)
-- `readLeafMetadata_final` (`hdf5_io.rs::read_leaf_metadata`: `Hdf5TreeWalk.readLeafMetadata`)
-- `enter_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`: `Hdf5TreeWalk.enter`)
-- `tick_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`: `Hdf5TreeWalk.tick`)
-- `unwind_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`: `Hdf5TreeWalk.unwind`)
-- `walkDfs_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`: `Hdf5TreeWalk.walkDfs`)
-- `inspectTree_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::inspect_tree`: `Hdf5TreeWalk.inspectTree`)
+`acquire_final` refines `Hdf5TreeWalk.acquire` at `hdf5_io::collective_handle_phase`.
+The leaf and tree-walk lemmas below are staged support, not ledger finals.
 
 The staged lemmas separate these gates in `crates/pencil-io/src/hdf5_io.rs` and
 `crates/pencil-io/src/hdf5_io/session/tree.rs`. The ledger keeps the walk and leaf rows pending
@@ -570,7 +564,7 @@ inductive LeafNameMode where
   | hexLink
   deriving DecidableEq
 
-/-- Every observable outcome of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:1825-2020,2207-2329`). -/
+/-- Outcomes of the staged leaf model, before projection to the public Rust result. -/
 inductive LeafReadOutcome where
   | ok (md : Metadata) (rec : Rec)
   | err
@@ -1167,7 +1161,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
     exact agreePhaseStage_holds sem r nativeConvOk (fun _ => hResErr .empty) (fun _ => hAfterNat)
   | session => exact hAfterNat
 
-/-- Full staged specification of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:1825-2020,2207-2329`),
+/-- Staged model of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:1825-2020,2207-2329`),
 parameterized by `kind : LeafCatalogKind` (`parallel` vs `session`) and `nameMode : LeafNameMode`.
 Attributes are bound after the native reads. Attribute cleanup agrees all slots and closes the
 live handles; the native shape check precedes datatype acquisition and provenance reservation. -/
@@ -1536,9 +1530,9 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
     | session => exact hAfterPar
 
 /-- **`Hdf5TreeWalk.readLeafMetadata`** (`hdf5_io.rs::read_leaf_metadata`):
-fully staged refinement for both `LeafCatalogKind.parallel` and `.session` and all three
-`LeafNameMode` variants, matching Rust's exact gate order (`hdf5_io.rs:1825-2020,2207-2329`). -/
-theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
+staged support for both catalog modes and all three name modes. The model projection
+below does not establish the returned `DatasetInfo` or the public error variants. -/
+theorem readLeafMetadata_support (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ) :
     let onResult : LeafOuterSlots k → LeafReadOutcome → Prop := fun _ o =>
       match o with
@@ -1970,7 +1964,7 @@ private theorem enterDatasetBranchStage_holds (sem : MpiSemantics k) (lim : Tree
       rw [hCostValEq]
       exact hOkDataset m hValid hCostLe
 
-/-- Full staged specification of one child step inside `Hdf5FileSession::walk`
+/-- Staged model of one child step inside `Hdf5FileSession::walk`
 (`hdf5_io/session/tree.rs:47-139`), exposing all 7 tree-walk kernels syntactically without
 pre-binding path/ids/childCount or duplicating dataset/pre-path boilerplate. -/
 def enterStage (sem : MpiSemantics k) (_lim : TreeLimits)
@@ -2161,7 +2155,7 @@ UTF-8 -> `valid_hdf5_path_bytes` -> `tree_add_bytes` -> `agreed_link_kind`/`chec
 native `u64` `read_group_link_count` OR `read_leaf_metadata` + `close_hdf5_resources` BEFORE
 metadata `tree_add_bytes` and separate `out.try_reserve(1)`).
 Every reachable outcome equals `Hdf5TreeWalk.enter lim s v` for the matching `v : Visit k`. -/
-theorem enter_final (sem : MpiSemantics k) (lim : TreeLimits)
+theorem enter_support (sem : MpiSemantics k) (lim : TreeLimits)
     (maxObjects maxBytes : Std.Usize)
     (hmaxObj : maxObjects.val = lim.objects) (hmaxBytes : maxBytes.val = lim.bytes)
     (s : Cursor k) (usedU seenLenU : Std.Usize)
@@ -2334,7 +2328,7 @@ private theorem tickStage_holds (sem : MpiSemantics k) (lim : TreeLimits)
 /-- **`Hdf5TreeWalk.tick`** (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`):
 composes the full staged `enterStage` on `.enter` (zero `rfl` shortcut!) and `closeGroupStage` on
 `.leave`. -/
-theorem tick_final (sem : MpiSemantics k) (lim : TreeLimits)
+theorem tick_support (sem : MpiSemantics k) (lim : TreeLimits)
     (maxObjects maxBytes : Std.Usize)
     (hmaxObj : maxObjects.val = lim.objects) (hmaxBytes : maxBytes.val = lim.bytes)
     (s : Cursor k) (usedU seenLenU : Std.Usize)
@@ -2503,7 +2497,7 @@ def nativeUnwindCursor (s : Cursor k) (frames : List (Path × (Fin k → Bool)))
 
 /-- **`Hdf5TreeWalk.unwind`**: the frame list is in pop order. Each reached `close_group` agrees
 only that frame's local close outcomes; a failure returns no continuation for later frames. -/
-theorem unwind_final (sem : MpiSemantics k) (s : Cursor k) (r : Fin k)
+theorem unwind_support (sem : MpiSemantics k) (s : Cursor k) (r : Fin k)
     (frames : List (Path × (Fin k → Bool))) :
     let cursor := nativeUnwindCursor s frames
     match frames with
@@ -2652,10 +2646,10 @@ private theorem walkDfsStage_holds (sem : MpiSemantics k) (lim : TreeLimits)
           hOk t ⟨e' :: es', by simp [hlen], by simp [Hdf5TreeWalk.walkDfs, htick, hwalk]⟩)
 
 /-- **`Hdf5TreeWalk.walkDfs`** (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`):
-folds the verified `tickStage` inductively over `es : List (Event k)` with ZERO assumed `Reaches`,
-invoking sequential `unwindFramesStage` on `.err` and fail-stopping immediately on `.aborted`.
-Every reached `.ok t` is witnessed by an exact `Hdf5TreeWalk.walkDfs lim s es' = .ok t`. -/
-theorem walkDfs_final (sem : MpiSemantics k) (lim : TreeLimits)
+folds the staged transitions and closes frames on the staged error path. Success has a
+model witness on a list of equal length, not necessarily the native event list. The
+error and abort results do not yet establish a model witness. -/
+theorem walkDfs_support (sem : MpiSemantics k) (lim : TreeLimits)
     (maxObjects maxBytes : Std.Usize)
     (hmaxObj : maxObjects.val = lim.objects) (hmaxBytes : maxBytes.val = lim.bytes)
     (s : Cursor k) (usedU seenLenU : Std.Usize)
@@ -2849,10 +2843,10 @@ theorem walkDfs_final (sem : MpiSemantics k) (lim : TreeLimits)
 
 /-- **`Hdf5TreeWalk.inspectTree`** (`hdf5_io/session/tree.rs::Hdf5FileSession::inspect_tree`):
 stages root `check_kind`, `acquire_final` (`group_open`), root `identity`, root native-`u64`
-`read_group_link_count` (`tree_child_count_within_bound`), verified inductive `walkDfsStage`, and
-root `close_group` ONLY when DFS did not abort (matching Rust's fail-stop semantics and
-`Hdf5TreeWalk.inspectTree`). -/
-theorem inspectTree_final (sem : MpiSemantics k) (lim : TreeLimits)
+`read_group_link_count` (`tree_child_count_within_bound`), `walkDfsStage`, and root
+`close_group` if DFS does not abort. The success witness does not yet identify the
+actual native child stream. -/
+theorem inspectTree_support (sem : MpiSemantics k) (lim : TreeLimits)
     (maxObjects maxBytes : Std.Usize)
     (hmaxObj : maxObjects.val = lim.objects) (hmaxBytes : maxBytes.val = lim.bytes)
     (tree : Input k) (r : Fin k) :
