@@ -2606,16 +2606,35 @@ theorem mpiWrite_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                                                                                        (.error .duplicateName, some file))
                                                                              | .Err .RecordLimit => False
                                                                              | .Ok _ =>
+                                                                                 let matchesFile :=
+                                                                                   file.tail = (tail.val != size.val) ∧
+                                                                                   file.entries.map (·.1) =
+                                                                                     scanned.map (fun rec =>
+                                                                                       String.fromUTF8! ⟨rec.fields.name.toArray⟩) ∧
+                                                                                   ∀ rec ∈ scanned,
+                                                                                     (String.fromUTF8! ⟨rec.fields.name.toArray⟩).toUTF8.data.toList =
+                                                                                       rec.fields.name
                                                                                  tail.val = size.val ∧
                                                                                  (¬ containerEndFits size.val recordLen.val →
                                                                                    ∃ out : MpiWriteOutcome,
-                                                                                     out = .containerSizeLimit) ∧
-                                                                                 (containerEndFits size.val recordLen.val →
-                                                                                   MpiWriteFinishStage sem r s (fun _ => True)))
+                                                                                     out = .containerSizeLimit ∧
+                                                                                     (matchesFile →
+                                                                                       (mpiWrite (count r).val true (keys r) value
+                                                                                         { s with headerOk := true, prepared := .ok (), transfer := .error .sizeLimit, image := .unchanged }).run before =
+                                                                                         (.error (.io .sizeLimit), some file))) ∧
+                                                                                 (containerEndFits size.val recordLen.val → matchesFile →
+                                                                                   MpiWriteFinishStage sem r s (fun steps =>
+                                                                                     (mpiWrite (count r).val true (keys r) value
+                                                                                       { steps with headerOk := true, prepared := .ok () }).run before =
+                                                                                       (steps.finish, some (file.write (keys r) value
+                                                                                         (if s.transfer.isOk then .committed else s.image))))))
                                                                    else
                                                                      (¬ containerEndFits 32 recordLen.val →
                                                                        ∃ out : MpiWriteOutcome,
-                                                                         out = .containerSizeLimit) ∧
+                                                                         out = .containerSizeLimit ∧
+                                                                         (mpiWrite (count r).val false (keys r) value
+                                                                           { s with headerOk := true, prepared := .ok (), transfer := .error .sizeLimit, image := .unchanged }).run before =
+                                                                           (.error (.io .sizeLimit), some file)) ∧
                                                                      (containerEndFits 32 recordLen.val →
                                                                        MpiWriteFinishStage sem r s fun steps =>
                                                                          (mpiWrite (count r).val false (keys r) value
@@ -2788,16 +2807,53 @@ theorem mpiWrite_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                             by_contra hne
                             simp only [hne, ↓reduceIte, Option.some_or] at htgtRes
                             cases htgtRes
-                          exact ⟨hts, fun _ => ⟨.containerSizeLimit, rfl⟩,
-                            fun _ => mpiWriteFinishStage_holds sem r s _ (fun _ => trivial)⟩
+                          have hscan : scanned.any (fun rec => rec.fields.name == (keys r).toUTF8.data.toList) = false := by
+                            simp only [hts, ↓reduceIte, Option.none_or] at htgtRes
+                            split_ifs at htgtRes with hdup
+                            exact Bool.eq_false_iff.mpr hdup
+                          dsimp only
+                          have htarget (htail : file.tail = (tail.val != size.val))
+                              (hnames : file.entries.map (·.1) = scanned.map (fun rec =>
+                                String.fromUTF8! ⟨rec.fields.name.toArray⟩))
+                              (hutf : ∀ rec ∈ scanned,
+                                (String.fromUTF8! ⟨rec.fields.name.toArray⟩).toUTF8.data.toList = rec.fields.name) :
+                              file.checkTarget true (keys r) = .ok () := by
+                            have hft : file.tail = false := by simp [htail, hts]
+                            have hnone : (file.entries.any fun e => e.1 == keys r) = false := by
+                              apply Bool.eq_false_iff.mpr
+                              intro hdup
+                              obtain ⟨e, he, hk⟩ := List.any_eq_true.mp hdup
+                              have hmem : keys r ∈ scanned.map (fun rec =>
+                                  String.fromUTF8! ⟨rec.fields.name.toArray⟩) := by
+                                rw [← hnames, ← beq_iff_eq.mp hk]
+                                exact List.mem_map.mpr ⟨e, he, rfl⟩
+                              obtain ⟨rec, hrec, hkey⟩ := List.mem_map.mp hmem
+                              have hdupScan : scanned.any (fun rec => rec.fields.name == (keys r).toUTF8.data.toList) = true :=
+                                List.any_eq_true.mpr ⟨rec, hrec,
+                                  beq_iff_eq.mpr ((hutf rec hrec).symm.trans (congrArg (·.toUTF8.data.toList) hkey))⟩
+                              rw [hscan] at hdupScan; cases hdupScan
+                            simp [MpiFile.checkTarget, hft, hnone]
+                          refine ⟨hts, fun _ => ⟨.containerSizeLimit, rfl, ?_⟩, ?_⟩
+                          · rintro ⟨htail, hnames, hutf⟩
+                            rw [mpiWrite_run]
+                            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk,
+                              hopen, htarget htail hnames hutf]; rfl
+                          · rintro _ ⟨htail, hnames, hutf⟩
+                            apply mpiWriteFinishStage_holds
+                            intro cleanup
+                            rw [mpiWrite_run]
+                            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk,
+                              hopen, htarget htail hnames hutf]; rfl
                       | false =>
                         simp only [Bool.false_eq_true, ↓reduceIte] at hopen ⊢
-                        refine ⟨fun _ => ⟨.containerSizeLimit, rfl⟩, fun _ => ?_⟩
-                        apply mpiWriteFinishStage_holds
-                        intro cleanup
                         have hnonApp : file.checkTarget false (keys r) = .ok () := rfl
-                        rw [mpiWrite_run]
-                        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hnonApp]; rfl
+                        refine ⟨fun _ => ⟨.containerSizeLimit, rfl, ?_⟩, fun _ => ?_⟩
+                        · rw [mpiWrite_run]
+                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hnonApp]; rfl
+                        · apply mpiWriteFinishStage_holds
+                          intro cleanup
+                          rw [mpiWrite_run]
+                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hnonApp]; rfl
 
 /-! ## 6. `NamedCollections.mpiRead` (`collections.rs::named_read_collection`) -/
 
