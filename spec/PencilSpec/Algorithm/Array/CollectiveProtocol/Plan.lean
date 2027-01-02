@@ -214,6 +214,8 @@ structure Inputs (n : ℕ) where
   nonempty : Finset (Fin n)
   batches : ℕ
   shape : WireShape := {}
+  /-- Rank-local gather block counts when provided; `none` uses the default `i + 1` witness weights. -/
+  counts : Option (Fin n → ℕ) := none
 
 variable {n : ℕ} [NeZero n] (p : Inputs n)
 
@@ -234,7 +236,11 @@ def allowedFault : Bool :=
     (!properOnly.contains p.fault || p.bad != Finset.univ)
 
 def scenario : Bool :=
-  p.shape.valid && if mixed p then
+  p.shape.valid &&
+  (match p.counts with
+   | none => true
+   | some c => decide (∀ i, i ∈ p.nonempty ↔ c i ≠ 0)) &&
+  if mixed p then
     p.fault == "none" && p.bad == ∅ && p.root == 0 && p.nonempty == ∅ && p.batches == 1
   else allowedFault p && match p.api 0 with
     | .gather => p.batches == 1 && (p.fault != "allocation" || p.bad == {p.root}) &&
@@ -252,7 +258,8 @@ theorem failure_iff (valid : scenario p = true) : failed p = true ↔ p.fault �
   by_cases h : p.fault = "none"
   · simp [failed, h, no_fault]
   unfold scenario at valid
-  obtain ⟨shape, valid⟩ := Bool.and_eq_true_iff.mp valid
+  obtain ⟨sc, valid⟩ := Bool.and_eq_true_iff.mp valid
+  obtain ⟨shape, _⟩ := Bool.and_eq_true_iff.mp sc
   have hf : p.fault ∈ faultNames p.shape (p.api 0) := by
     split at valid
     · simp [h] at valid

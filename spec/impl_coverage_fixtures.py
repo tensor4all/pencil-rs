@@ -61,8 +61,10 @@ def main() -> None:
     pending = next(r for r in ledger if r["status"] == "pending")
     typed = next(r for r in ledger if r["class"] == "vocab" and r["note"] == "")
 
-    def swap(decl: str, new: dict[str, str]) -> list[dict[str, str]]:
-        return [new if r["decl"] == decl else r for r in ledger]
+    def swap(target: str | dict[str, str], new: dict[str, str]) -> list[dict[str, str]]:
+        if isinstance(target, dict):
+            return [new if r is target else r for r in ledger]
+        return [new if r["decl"] == target else r for r in ledger]
 
     def pair_rows(cls: str, composed_refined: bool) -> list[dict[str, str]]:
         """partStart as a designated pair: a refined local row and a composed row."""
@@ -94,15 +96,15 @@ def main() -> None:
         "duplicate_key": (ledger + [ledger[0]], pairs, finals, "duplicate key"),
         "whitespace_cell": (swap(PART_START, dict(refined, status=" refined")), pairs, finals,
                             "surrounding whitespace"),
-        "bad_class": (swap(pending["decl"], dict(pending, **{"class": "kernel"})), pairs, finals, "bad class"),
-        "bad_status": (swap(pending["decl"], dict(pending, status="done")), pairs, finals, "bad status"),
-        "bad_reason": (swap(pending["decl"], dict(pending, status="trusted:review", note="x")), pairs, finals,
+        "bad_class": (swap(pending, dict(pending, **{"class": "kernel"})), pairs, finals, "bad class"),
+        "bad_status": (swap(pending, dict(pending, status="done")), pairs, finals, "bad status"),
+        "bad_reason": (swap(pending, dict(pending, status="trusted:review", note="x")), pairs, finals,
                        "unknown trusted reason"),
         "bad_glue_kind": (swap(SERIAL, dict(glue, status="glue:element-copy")), pairs,
                           finals, "unknown glue kind"),
-        "pending_no_target": (swap(pending["decl"], dict(pending, target="")), pairs, finals,
+        "pending_no_target": (swap(pending, dict(pending, target="")), pairs, finals,
                               "without a valid target"),
-        "no_observation": (swap(pending["decl"], dict(pending, observation="")), pairs, finals,
+        "no_observation": (swap(pending, dict(pending, observation="")), pairs, finals,
                            "without an observation or domain"),
         "vocab_no_note": (swap(vocab_data["decl"], dict(vocab_data, note="")), pairs, finals,
                           "without a note"),
