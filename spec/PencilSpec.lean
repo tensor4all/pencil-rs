@@ -106,6 +106,8 @@ import PencilSpec.Impl.Array.TopologyProtocolRefinement
 import PencilSpec.Impl.Array.LayoutPreflightRefinement
 import PencilSpec.Impl.Array.MapReduceProtocolRefinement
 import PencilSpec.Impl.Array.NormProtocolRefinement
+import PencilSpec.Impl.Array.CollectivesProtocolRefinement
+import PencilSpec.Impl.Array.GatherProtocolRefinement
 import PencilSpec.Impl.Array.CollectiveProtocol.Lockstep
 import PencilSpec.Impl.Array.SpatialRemapProtocolRefinement
 import PencilSpec.Impl.ScalarCodeKernel
@@ -156,6 +158,9 @@ import PencilSpec.Impl.Array.Transpose.PeerWalks
 import PencilSpec.Impl.Array.Transpose.TransferBounds
 import PencilSpec.Impl.Array.Transpose.ExchangeBuffers
 import PencilSpec.Impl.Array.Transpose.ExecutionSteps
+import PencilSpec.Impl.Array.Transpose.P2pPreflight
+import PencilSpec.Impl.Array.Transpose.P2pExchange
+import PencilSpec.Impl.Array.Transpose.P2pExecution
 import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.Array.SpatialRemap.Coords
 import PencilSpec.Impl.Array.SpatialRemap.Partition

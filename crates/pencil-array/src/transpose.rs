@@ -791,6 +791,26 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         });
     }
 
+    #[cfg(test)]
+    pub(crate) fn validated_key(&self) -> Option<transpose_kernel::ExchangeKey> {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .validated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn execute_descriptor_len_for<T: Equivalence>(&self, extra: &ExtraShape) -> usize {
+        let dims = extra.dimensions();
+        transpose_kernel::execute_descriptor_len(
+            self.descriptor.len(),
+            dims.len(),
+            dims.len(),
+            type_name::<T>().len(),
+            type_name::<<T as Equivalence>::Out>().len(),
+        )
+    }
+
     pub(crate) fn begin_execute_agreement<T: Equivalence>(
         &self,
         source_extra_shape: &ExtraShape,
