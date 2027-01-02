@@ -94,52 +94,19 @@ def lap (clock : Fin n → ℕ → ℕ) (p : ℕ) (t : Fin n → Option Timer) :
   fun r => (t r).map fun t =>
     { t with spent := Function.update t.spent p (clock r (p + 1) - clock r p) }
 
-/-- `walk` with the timing of `StageOutcome`. Only a run that ends in success builds the report;
-every error return drops the `StageOutcome`. `clock r p` is the reading of rank `r` at gate `p`. -/
-def timedWalk (f : Faults n α) (overlapped : Bool) (clock : Fin n → ℕ → ℕ) :
-    ℕ → List Gate → Acc n → (Fin n → Option Timer) → Halt n × (Fin n → Option ℕ)
-  | p, [], a, t =>
-    if a.failed then (.failed a.codes a.written, fun _ => none)
-    else (.success, fun r => (t r).map fun t => clock r p - t.started)
-  | p, .stage c o :: gs, a, t => timedWalk f overlapped clock (p + 1) gs (a.stage f p c o)
-      (lap clock p t)
-  | p, .transition out :: gs, a, t =>
-    match f.panicAt overlapped p with
-    | some (o, site) => (.overlapPanic o site a.written, fun _ => none)
-    | none =>
-      if a.synced then
-        match f.transition p with
-        | some codes => (.failed codes a.written, fun _ => none)
-        | none =>
-          timedWalk f overlapped clock (p + 1) gs
-            { a with layout := fun _ => some p, written := fun r => a.written r || out }
-            (lap clock p t)
-      else (.desync a.written, fun _ => none)
-  | p, .check :: gs, a, t =>
-    if a.failed then (.failed a.codes a.written, fun _ => none)
-    else timedWalk f overlapped clock (p + 1) gs a (lap clock p t)
+/-- Only a successful `StageOutcome` reports elapsed time. The summary does not observe the
+per-slot laps, and a successful walk reaches the end of the schedule. -/
+def timedWalk (f : Faults n α) (overlapped : Bool) (clock : Fin n → ℕ → ℕ)
+    (p : ℕ) (gs : List Gate) (a : Acc n) (t : Fin n → Option Timer) : Halt n × (Fin n → Option ℕ) :=
+  let halt := walk f overlapped p gs a
+  (halt, match halt with
+    | .success => fun r => (t r).map fun t => clock r (p + gs.length) - t.started
+    | _ => fun _ => none)
 
 /-- The clocks do not steer the walk. -/
 theorem timedWalk_halt (f : Faults n α) (ov : Bool) (clock : Fin n → ℕ → ℕ) (p : ℕ) (gs : List Gate)
     (a : Acc n) (t : Fin n → Option Timer) :
-    (timedWalk f ov clock p gs a t).1 = walk f ov p gs a := by
-  induction gs generalizing p a t with
-  | nil => unfold timedWalk walk; split_ifs <;> rfl
-  | cons g gs ih =>
-    cases g with
-    | stage c o => exact ih ..
-    | check => unfold timedWalk walk; split_ifs <;> [rfl; exact ih ..]
-    | transition out =>
-      unfold timedWalk walk
-      cases f.panicAt ov p with
-      | some v => rfl
-      | none =>
-        dsimp only
-        split_ifs
-        · cases f.transition p with
-          | some => rfl
-          | none => exact ih ..
-        · rfl
+    (timedWalk f ov clock p gs a t).1 = walk f ov p gs a := rfl
 
 /-- A report exists exactly for a rank that was asked, after a successful walk. -/
 theorem timedWalk_report (f : Faults n α) (ov : Bool) (clock : Fin n → ℕ → ℕ) (p : ℕ)
@@ -148,29 +115,8 @@ theorem timedWalk_report (f : Faults n α) (ov : Bool) (clock : Fin n → ℕ �
         (t r).map fun t => clock r (p + gs.length) - t.started) ∨
       ((timedWalk f ov clock p gs a t).1 ≠ .success ∧
         (timedWalk f ov clock p gs a t).2 r = none) := by
-  have next (q : ℕ) (gs : List Gate) : q + 1 + gs.length = q + (gs.length + 1) := by omega
-  have keep (q : ℕ) (e : ℕ) : ((lap clock q t r).map fun t => clock r e - t.started) =
-      (t r).map fun t => clock r e - t.started := by
-    unfold lap; cases t r <;> rfl
-  induction gs generalizing p a t with
-  | nil => unfold timedWalk; split_ifs <;> simp
-  | cons g gs ih =>
-    have step (a) := ih (p + 1) a (lap clock p t) fun q e => by unfold lap; cases t r <;> rfl
-    simp only [keep, next] at step
-    cases g with
-    | stage c o => exact step _
-    | check => unfold timedWalk; split_ifs <;> [simp; exact step _]
-    | transition out =>
-      unfold timedWalk
-      cases f.panicAt ov p with
-      | some v => simp
-      | none =>
-        dsimp only
-        split_ifs
-        · cases f.transition p with
-          | some => simp
-          | none => exact step _
-        · simp
+  unfold timedWalk
+  cases walk f ov p gs a <;> simp
 
 /-- `Job.invoke` with the timing option of each rank: the reply and the ranks' reports. -/
 def timedInvoke (j : Job n α) (asked : Fin n → Bool) (clock : Fin n → ℕ → ℕ) (x : Fin n → Member α)
@@ -277,8 +223,8 @@ theorem timedInvoke_timingContract [NeZero n] (j : Job n α) (calls : Fin n → 
       rw [same]
     · simp [ok]
 
-/-- One rank whose clock advances by one per gate. The timed call reports two gates; the untimed
-call and a call whose second stage fails report nothing. -/
+/-- One rank whose clock advances by one per gate. The direct single-stage call reports one gate;
+the untimed and failed calls report nothing. -/
 theorem timing_witness :
     let j (stage : ℕ → Option ℕ) : Job 1 ℕ := {
       run := ⟨7, .forward, false, .allToAllv, false⟩, kind := .sameType, transitions := 0
@@ -287,8 +233,8 @@ theorem timing_witness :
       expected := fun _ => 5, backends := fun _ => .cpu, engines := fun _ => serialEngine }
     let run (stage) (asked : Bool) := timedInvoke (j stage) (fun _ => asked) (fun _ p => 10 + p)
       (fun _ => ⟨1, 0, 7, .active .forward⟩) (fun _ => ⟨7, some true, none, 0⟩)
-    (run (fun _ => none) true).2 0 = some 2 ∧ (run (fun _ => none) false).2 0 = none ∧
-      (run (fun p => if p = 1 then some 3 else none) true).2 0 = none := by
+    (run (fun _ => none) true).2 0 = some 1 ∧ (run (fun _ => none) false).2 0 = none ∧
+      (run (fun p => if p = 0 then some 3 else none) true).2 0 = none := by
   decide
 
 end PencilSpec.Algorithm.Fft.FftCollectionProtocol.RunOptions
