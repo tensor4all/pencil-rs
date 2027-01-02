@@ -1,11 +1,12 @@
 use super::{
     CarrierState, FftError, MpiFftError, MpiFftInPlaceArray, MpiFftPlan, MpiFftRunOptions,
     MpiFftRunReport, MpiFftWorkspace, RunDirection, StageOutcome, Transition, UnifiedCore,
-    begin_run, collections, copy_into, copy_out, execute_out_of_place, map_array,
+    begin_run, collections, copy_into, copy_out, execute_out_of_place, map_array, map_fold_err,
     preflight_out_of_place, run_c2c_stage, run_transition, run_transition_and_stage,
     validate_transpose_lengths,
 };
 use crate::distributed::CollectionError;
+use crate::route_kernel::{self, RunAction};
 use crate::{Complex, FftReal, R2rScalar};
 use mpi::datatype::Equivalence;
 use pencil_array::{ManyPencilArray, PencilArray};
@@ -13,20 +14,18 @@ use std::sync::Arc;
 use tenferro_cpu::CpuEngine;
 use tenferro_tensor::TensorScalar;
 
-pub(super) enum StageBuffers<'a, T> {
+pub enum StageBuffers<'a, T> {
     Split(&'a [T], &'a mut [T]),
     InPlace(&'a mut [T]),
 }
 
-pub(super) type StageFn<T, const N: usize, const M: usize> = dyn Fn(
-    &UnifiedCore<N, M>,
-    usize,
-    RunDirection,
-    StageBuffers<'_, T>,
-    &mut CpuEngine,
-) -> Result<(), MpiFftError>;
+pub(crate) enum SameTypeStage {
+    C2c,
+    R2r(super::r2r_stage::R2rStages),
+}
 
-pub(super) fn c2c<R: FftReal, const N: usize, const M: usize>(
+#[inline(never)]
+pub(crate) fn c2c<R: FftReal, const N: usize, const M: usize>(
     core: &UnifiedCore<N, M>,
     index: usize,
     direction: RunDirection,
@@ -47,19 +46,27 @@ where
     })
 }
 
+#[inline(never)]
+pub(crate) fn r2r<T: TensorScalar, const N: usize, const M: usize>(
+    stages: &super::r2r_stage::R2rStages,
+    core: &UnifiedCore<N, M>,
+    index: usize,
+    direction: RunDirection,
+    buffers: StageBuffers<'_, T>,
+    engine: &mut CpuEngine,
+) -> Result<(), MpiFftError> {
+    #[cfg(test)]
+    if super::consume_stage_failure() {
+        return Err(FftError::PreparationFailed.into());
+    }
+    core.with_local(engine, |exec| {
+        stages.run(exec, index, core.stages[index].fold, direction, buffers)
+    })
+}
+
 impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T, N, M> {
-    pub(super) fn with_stage(
-        mut self,
-        stages: impl Fn(
-            &UnifiedCore<N, M>,
-            usize,
-            RunDirection,
-            StageBuffers<'_, T>,
-            &mut CpuEngine,
-        ) -> Result<(), MpiFftError>
-        + 'static,
-    ) -> Self {
-        self.same_type = Some(Box::new(stages));
+    pub(super) fn with_same_type(mut self, stages: SameTypeStage) -> Self {
+        self.same_type = Some(stages);
         self
     }
 
@@ -70,11 +77,16 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
         buffers: StageBuffers<'_, T>,
         engine: &mut CpuEngine,
     ) -> Result<(), MpiFftError> {
-        self.same_type
+        match self
+            .same_type
             .as_ref()
-            .expect("same-type plan has local stages")(
-            &self.core, index, direction, buffers, engine,
-        )
+            .expect("same-type plan has local stages")
+        {
+            SameTypeStage::C2c => T::run_c2c_stage(&self.core, index, direction, buffers, engine),
+            SameTypeStage::R2r(stages) => {
+                T::run_r2r_stage(stages, &self.core, index, direction, buffers, engine)
+            }
+        }
     }
 
     fn stage_on(
@@ -455,28 +467,42 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                     .intermediate
                     .as_mut()
                     .expect("the agreed out-of-place preflight requires an intermediate");
-                let last = core.stages.len() - 1;
+                let stage_count = core.stages.len();
+                let last = stage_count - 1;
                 match direction {
-                    RunDirection::Forward
-                        if last == 0
-                            && matches!(core.initial_transition.forward, Transition::Identity) =>
-                    {
-                        outcome.stage(0, || {
-                            self.stage(
-                                0,
-                                direction,
-                                StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
-                                engine,
-                            )
-                        });
-                        Ok(())
-                    }
                     RunDirection::Forward => {
+                        let RunAction::Move {
+                            transition: 0,
+                            backward: false,
+                        } = map_fold_err(route_kernel::run_action(stage_count, false, 0))?
+                        else {
+                            return Err(FftError::PreparationFailed.into());
+                        };
+                        let RunAction::Stage { stage: first } =
+                            map_fold_err(route_kernel::run_action(stage_count, false, 1))?
+                        else {
+                            return Err(FftError::PreparationFailed.into());
+                        };
+                        if last == 0
+                            && matches!(core.initial_transition.forward, Transition::Identity)
+                        {
+                            outcome.stage(first, || {
+                                self.stage(
+                                    first,
+                                    direction,
+                                    StageBuffers::Split(src.as_slice(), dst.as_mut_slice()),
+                                    engine,
+                                )
+                            });
+                            return Ok(());
+                        }
                         outcome.local(|| {
-                            copy_into(intermediate, &core.stages[0].input, src.as_slice())
+                            copy_into(intermediate, &core.stages[first].input, src.as_slice())
                         });
                         if matches!(core.initial_transition.forward, Transition::Identity) {
-                            outcome.stage(0, || self.stage_on(0, direction, intermediate, engine));
+                            outcome.stage(first, || {
+                                self.stage_on(first, direction, intermediate, engine)
+                            });
                         } else {
                             run_transition_and_stage(
                                 outcome,
@@ -484,10 +510,15 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
                                 intermediate,
                                 &mut ws.transpose,
                                 core.initial_slot(),
-                                0,
+                                first,
                                 engine,
                                 |data, engine| {
-                                    self.stage(0, direction, StageBuffers::InPlace(data), engine)
+                                    self.stage(
+                                        first,
+                                        direction,
+                                        StageBuffers::InPlace(data),
+                                        engine,
+                                    )
                                 },
                             )?;
                         }
@@ -575,59 +606,55 @@ impl<T: R2rScalar + Equivalence, const N: usize, const M: usize> MpiFftPlan<T, T
     ) -> Result<(), MpiFftError> {
         let core = &self.core;
         let transpose = &mut ws.transpose;
-        let init = match direction {
-            RunDirection::Forward => &core.initial_transition.forward,
-            RunDirection::Inverse => &core.initial_transition.backward,
-        };
-        let has_init = !matches!(init, Transition::Identity);
-        if direction == RunDirection::Forward && has_init {
-            run_transition(
-                outcome,
-                init,
-                &mut carrier.array,
-                transpose,
-                core.initial_slot(),
-                engine,
-            )?;
-        }
-        let first = if direction == RunDirection::Forward {
-            0
-        } else {
-            core.stages.len() - 1
-        };
-        outcome.stage(first, || {
-            self.stage_on(first, direction, &mut carrier.array, engine)
-        });
-        let steps = core.transitions.len();
-        for k in 0..steps {
-            let (step, transition, exit) = match direction {
-                RunDirection::Forward => (k, &core.transitions[k].forward, k + 1),
-                RunDirection::Inverse => {
-                    let s = steps - 1 - k;
-                    (s, &core.transitions[s].backward, s)
+        let stage_count = core.stages.len();
+        let inverse = direction == RunDirection::Inverse;
+        for step in 0..2 * stage_count {
+            match map_fold_err(route_kernel::run_action(stage_count, inverse, step))? {
+                RunAction::Move {
+                    transition: 0,
+                    backward,
+                } => {
+                    let init = if backward {
+                        &core.initial_transition.backward
+                    } else {
+                        &core.initial_transition.forward
+                    };
+                    if !matches!(init, Transition::Identity) {
+                        run_transition(
+                            outcome,
+                            init,
+                            &mut carrier.array,
+                            transpose,
+                            core.initial_slot(),
+                            engine,
+                        )?;
+                    }
                 }
-            };
-            run_transition(
-                outcome,
-                transition,
-                &mut carrier.array,
-                transpose,
-                Some(step),
-                engine,
-            )?;
-            outcome.stage(exit, || {
-                self.stage_on(exit, direction, &mut carrier.array, engine)
-            });
-        }
-        if direction == RunDirection::Inverse && has_init {
-            run_transition(
-                outcome,
-                init,
-                &mut carrier.array,
-                transpose,
-                core.initial_slot(),
-                engine,
-            )?;
+                RunAction::Move {
+                    transition,
+                    backward,
+                } => {
+                    let step_index = transition - 1;
+                    let step_transition = if backward {
+                        &core.transitions[step_index].backward
+                    } else {
+                        &core.transitions[step_index].forward
+                    };
+                    run_transition(
+                        outcome,
+                        step_transition,
+                        &mut carrier.array,
+                        transpose,
+                        Some(step_index),
+                        engine,
+                    )?;
+                }
+                RunAction::Stage { stage } => {
+                    outcome.stage(stage, || {
+                        self.stage_on(stage, direction, &mut carrier.array, engine)
+                    });
+                }
+            }
         }
         Ok(())
     }
