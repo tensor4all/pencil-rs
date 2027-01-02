@@ -9,8 +9,8 @@ declaration's `:=` or a `|` alternative introduces local definitions, on the fol
 the same line (`def foo := bar where bar := 1`); a `where` right after the type
 (`def x : S where field := ..`) is structure-instance notation and introduces none.
 
-Usage (from spec/): python3 -B impl_coverage_count.py  -> prints the count for PencilSpec/Algorithm
-       python3 -B impl_coverage_count.py --private  -> lists `private` def/abbrev/structure/
+Usage (from spec/): python3 -B scripts/impl_coverage_count.py  -> prints the count for PencilSpec/Algorithm
+       python3 -B scripts/impl_coverage_count.py --private  -> lists `private` def/abbrev/structure/
        inductive/class/opaque headers there (outside comments and strings); exits 1 if any
 """
 

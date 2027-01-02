@@ -11,7 +11,7 @@ from __future__ import annotations
 import pathlib
 import sys
 
-HERE = pathlib.Path(__file__).resolve().parent
+HERE = pathlib.Path(__file__).resolve().parents[1]
 COLS = ("decl class status entry observation domain kernels chain features final support "
         "hypotheses premises test glue_item target note").split()
 A = "PencilSpec.Algorithm."
