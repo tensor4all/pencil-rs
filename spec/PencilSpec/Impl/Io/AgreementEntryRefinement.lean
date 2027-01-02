@@ -1931,9 +1931,11 @@ private def listMpiSem2 : MpiSemantics 2 where
   allreduceMin send _ := List.ofFn fun i : Fin (send 0).length =>
     univ.inf' univ_nonempty fun s => (send s).getD i 0
   allgather send _ := (List.ofFn send).flatten
+  bcast root buf _ := buf root
   allreduceMax_lanes n send h _ := by obtain rfl := h 0; rfl
   allreduceMin_lanes n send h _ := by obtain rfl := h 0; rfl
   allgather_concat _ _ _ _ := rfl
+  bcast_root _ _ _ _ _ := rfl
 
 private def listToListN {α : Type} : (l : List α) → Aeneas.Data.ListN.ListN α l.length
   | [] => .nil

@@ -991,9 +991,11 @@ private def listMpiSem2 : MpiSemantics 2 where
   allreduceMin send _ := List.ofFn fun i : Fin (send 0).length =>
     univ.inf' univ_nonempty fun s => (send s).getD i 0
   allgather send _ := (List.ofFn send).flatten
+  bcast root buf _ := buf root
   allreduceMax_lanes n send h _ := by obtain rfl := h 0; rfl
   allreduceMin_lanes n send h _ := by obtain rfl := h 0; rfl
   allgather_concat _ _ _ _ := rfl
+  bcast_root _ _ _ _ _ := rfl
 
 private def mkU64Slice5 (a b c d e : Std.U64) : Slice Std.U64 :=
   (Array.make 5#usize [a, b, c, d, e]).to_slice

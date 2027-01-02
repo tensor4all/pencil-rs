@@ -37,6 +37,9 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   is the payload rank `r` receives from rank `s` after its matching `MPI_Irecv` and `MPI_Wait`. -/
   p2pRecv : ∀ {α : Type}, (Fin k → Fin k → List α) → Fin k → Fin k → List α :=
     fun send r s => send s r
+  /-- `MPI_Bcast` from `root`: the elements rank `r` receives when `root` broadcasts `buf root`. -/
+  bcast : ∀ {α : Type}, Fin k → (Fin k → List α) → Fin k → List α :=
+    fun root buf _ => buf root
   /-- Every rank receives `n` lanes, lane `i` being the maximum over the ranks of lane `i`. -/
   allreduceMax_lanes : ∀ (n : ℕ) (send : Fin k → List ℤ), (∀ s, (send s).length = n) →
     ∀ r, allreduceMax send r =
@@ -146,6 +149,10 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   p2pRecv_match : ∀ {α : Type} (send : Fin k → Fin k → List α) (s r : Fin k),
     s ≠ r → p2pRecv send r s = send s r :=
     by intro _ _ _ _ _; rfl
+  /-- When every rank supplies a buffer of length `n`, every rank receives `buf root`. -/
+  bcast_root : ∀ {α : Type} (n : ℕ) (root : Fin k) (buf : Fin k → List α),
+    (∀ s, (buf s).length = n) → ∀ r, bcast root buf r = buf root :=
+    by intro _ _ _ _ _ _; rfl
 
 /-- Single-element specialization of `allgather_concat`: when each rank sends one value, every
 rank receives `List.ofFn send` in rank order. -/
@@ -168,9 +175,11 @@ example (k : ℕ) [NeZero k] : PencilSpec.Algorithm.MpiSemantics k where
     univ.inf' univ_nonempty fun s => (send s).getD i 0
   allgather send _ := (List.ofFn send).flatten
   p2pRecv send r s := send s r
+  bcast root buf _ := buf root
   allreduceMax_lanes n send h _ := by obtain rfl := h 0; rfl
   allreduceMin_lanes n send h _ := by obtain rfl := h 0; rfl
   allgather_concat _ _ _ _ := rfl
   p2pRecv_match _ _ _ _ := rfl
+  bcast_root _ _ _ _ _ := rfl
 
 end PencilSpec.Algorithm.MpiSemantics

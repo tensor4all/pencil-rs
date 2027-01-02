@@ -226,3 +226,5 @@ import PencilSpec.Impl.Io.NamedCollectionsProtocolRefinement
 import PencilSpec.Impl.Io.FormatGatesRefinement
 import PencilSpec.Impl.Io.Hdf5TreeWalkRefinement
 import PencilSpec.Impl.Io.NamedScanProtocolRefinement
+import PencilSpec.Impl.Io.V1ProtocolRefinement
+import PencilSpec.Impl.Io.ChunkedProtocolRefinement
