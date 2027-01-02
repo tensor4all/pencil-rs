@@ -4739,4 +4739,124 @@ def local_reservation_failed
   then ok (¬ reserved)
   else ok false
 
+/-- [transpose_kernel::execute_operations]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2632:0-2639:1
+    Visibility: public -/
+def execute_operations
+  (alltoallv : Bool) (in_place : Bool) : Result (Std.U64 × Std.U64) := do
+  if alltoallv
+  then if in_place
+       then ok (3#u64, 65541#u64)
+       else ok (2#u64, 65540#u64)
+  else if in_place
+       then ok (6#u64, 65539#u64)
+       else ok (5#u64, 65538#u64)
+
+/-- [transpose_kernel::execute_operation]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2642:0-2645:1
+    Visibility: public -/
+def execute_operation
+  (alltoallv : Bool) (in_place : Bool) (timed : Bool) : Result Std.U64 := do
+  let (plain, profiled) ← execute_operations alltoallv in_place
+  if timed
+  then ok profiled
+  else ok plain
+
+/-- [transpose_kernel::TimingStep]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2649:0-2657:1
+    Visibility: public -/
+@[discriminant isize]
+inductive TimingStep where
+| Pack : TimingStep
+| PostReceive : TimingStep
+| ReceiveWait : TimingStep
+| CollectiveWait : TimingStep
+| Unpack : TimingStep
+| SendWait : TimingStep
+| Total : TimingStep
+
+/-- [transpose_kernel::{impl core::clone::Clone for transpose_kernel::TimingStep}::clone]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2647:9-2647:14
+    Visibility: public -/
+def TimingStep.Insts.CoreCloneClone.clone
+  (self : TimingStep) : Result TimingStep := do
+  ok self
+
+/-- Trait implementation: [transpose_kernel::{impl core::clone::Clone for transpose_kernel::TimingStep}]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2647:9-2647:14 -/
+@[reducible]
+impl_def TimingStep.Insts.CoreCloneClone : core.clone.Clone TimingStep := {
+  clone := TimingStep.Insts.CoreCloneClone.clone
+  clone_from := core.clone.Clone.clone_from.default
+    TimingStep.Insts.CoreCloneClone
+}
+
+/-- Trait implementation: [transpose_kernel::{impl core::marker::Copy for transpose_kernel::TimingStep}]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2647:16-2647:20 -/
+@[reducible]
+def TimingStep.Insts.CoreMarkerCopy : core.marker.Copy TimingStep := {
+  cloneInst := TimingStep.Insts.CoreCloneClone
+}
+
+/-- [transpose_kernel::alltoallv_timing_steps]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2660:0-2666:1
+    Visibility: public -/
+def alltoallv_timing_steps : Result (Array TimingStep 3#usize) := do
+  ok
+    (Array.make 3#usize [
+      TimingStep.Pack, TimingStep.CollectiveWait, TimingStep.Unpack
+      ])
+
+/-- [transpose_kernel::p2p_timing_steps]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2669:0-2677:1
+    Visibility: public -/
+def p2p_timing_steps : Result (Array TimingStep 5#usize) := do
+  ok
+    (Array.make 5#usize [
+      TimingStep.Pack, TimingStep.PostReceive, TimingStep.ReceiveWait,
+      TimingStep.SendWait, TimingStep.Unpack
+      ])
+
+/-- [transpose_kernel::TimingFields]
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2679:0-2687:1
+    Visibility: public -/
+structure TimingFields (T : Type _) where
+  pack : T
+  post_receive : T
+  receive_wait : T
+  collective_wait : T
+  unpack : T
+  send_wait : T
+  total : T
+
+/-- [transpose_kernel::timing_field]:
+    Source: 'crates/pencil-array/src/transpose_kernel.rs', lines 2690:0-2700:1
+    Visibility: public -/
+def timing_field
+  {T : Type _} (fields : TimingFields T) (step : TimingStep) :
+  Result (T × (T → TimingFields T))
+  := do
+  match step with
+  | TimingStep.Pack =>
+    let back := fun t => { fields with pack := t }
+    ok (fields.pack, back)
+  | TimingStep.PostReceive =>
+    let back := fun t => { fields with post_receive := t }
+    ok (fields.post_receive, back)
+  | TimingStep.ReceiveWait =>
+    let back := fun t => { fields with receive_wait := t }
+    ok (fields.receive_wait, back)
+  | TimingStep.CollectiveWait =>
+    let back := fun t => { fields with collective_wait := t }
+    ok (fields.collective_wait, back)
+  | TimingStep.Unpack =>
+    let back := fun t => { fields with unpack := t }
+    ok (fields.unpack, back)
+  | TimingStep.SendWait =>
+    let back := fun t => { fields with send_wait := t }
+    ok (fields.send_wait, back)
+  | TimingStep.Total =>
+    let back := fun t => { fields with total := t }
+    ok (fields.total, back)
+
 end PencilSpec.Impl.TransposeKernel

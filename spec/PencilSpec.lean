@@ -173,6 +173,7 @@ import PencilSpec.Impl.Array.Transpose.AlltoallvExecution
 import PencilSpec.Impl.Array.Transpose.P2pPreflight
 import PencilSpec.Impl.Array.Transpose.P2pExchange
 import PencilSpec.Impl.Array.Transpose.P2pExecution
+import PencilSpec.Impl.Array.Transpose.Timing
 import PencilSpec.Impl.Array.Transpose.P2pOverlapProtocol
 import PencilSpec.Impl.SpatialRemapKernel
 import PencilSpec.Impl.Array.SpatialRemap.Coords
