@@ -145,6 +145,8 @@ import PencilSpec.Impl.Fft.PlanBuildTransitions
 import PencilSpec.Impl.Fft.PlanBuildGates
 import PencilSpec.Impl.Fft.PlanBuildLocal
 import PencilSpec.Impl.Fft.PlanBuildCore
+import PencilSpec.Impl.RunEntryBegin
+import PencilSpec.Impl.RunEntryStages
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.Io.SchemaKernelRefinement
 import PencilSpec.Impl.TransposeKernel

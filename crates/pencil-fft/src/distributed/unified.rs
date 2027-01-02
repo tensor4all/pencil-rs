@@ -1705,7 +1705,7 @@ struct StageOutcome<const N: usize> {
 impl<const N: usize> StageOutcome<N> {
     fn new(run: MpiFftRunOptions) -> Self {
         Self {
-            first_error: None,
+            first_error: route_kernel::start_stage_error(),
             overlap: run.overlap,
             timing: run
                 .timing
@@ -1715,7 +1715,7 @@ impl<const N: usize> StageOutcome<N> {
 
     /// Runs a local step unless an earlier step already failed.
     fn local(&mut self, step: impl FnOnce() -> Result<(), MpiFftError>) {
-        if self.first_error.is_none() {
+        if route_kernel::stage_pending(&self.first_error) {
             self.record(step());
         }
     }
@@ -1975,6 +1975,9 @@ pub(super) mod collections;
 pub mod r2r_stage;
 mod real;
 pub mod same_type;
+
+#[cfg(test)]
+mod entry_tests;
 
 #[cfg(test)]
 #[path = "unified/tests.rs"]

@@ -629,7 +629,9 @@ fn paired_equal(maxima: &[u64], complemented_minima: &[u64]) -> bool {
     maxima
         .iter()
         .zip(complemented_minima)
-        .all(|(&maximum, &complemented_minimum)| maximum == !complemented_minimum)
+        .all(|(&maximum, &complemented_minimum)| {
+            route_kernel::paired_word_agrees(maximum, complemented_minimum)
+        })
 }
 
 fn agree_words<C: CommunicatorCollectives>(comm: &C, words: &[u64]) -> bool {
