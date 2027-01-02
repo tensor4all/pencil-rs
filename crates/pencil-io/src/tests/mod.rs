@@ -4646,31 +4646,7 @@ fn write_raw_v4_mpi_fixture(path: &std::path::Path, records: &[RawV4Record<'_>],
 #[ignore = "requires a fresh MPI process; run this case under mpiexec"]
 fn named_mpi_write_collection_protocol_and_wire_calls() {
     use crate::mpi_io::take_agreement_wire_trace;
-    use crate::mpi_protocol_kernel::{RecordCommitOutcome, record_commit_outcome};
     use std::sync::Arc;
-
-    // Direct 4-arm truth table for record_commit_outcome (cleanup-failure arms
-    // are only reachable on native MPI close/sync failure).
-    assert!(matches!(
-        record_commit_outcome(true, false, false),
-        RecordCommitOutcome::Primary
-    ));
-    assert!(matches!(
-        record_commit_outcome(true, true, true),
-        RecordCommitOutcome::Primary
-    ));
-    assert!(matches!(
-        record_commit_outcome(false, true, true),
-        RecordCommitOutcome::CommitUncertain
-    ));
-    assert!(matches!(
-        record_commit_outcome(false, true, false),
-        RecordCommitOutcome::Cleanup
-    ));
-    assert!(matches!(
-        record_commit_outcome(false, false, true),
-        RecordCommitOutcome::Committed
-    ));
 
     let universe = mpi::initialize().expect("MPI must initialize once");
     let world = universe.world();
@@ -4812,7 +4788,49 @@ fn named_mpi_write_collection_protocol_and_wire_calls() {
                 )
             });
             assert!(!take_agreement_wire_trace().is_empty());
+
+            // Multi-chunk name (> 512 B) disagreeing only in the last byte of the last chunk.
+            let name_long = if rank == 0 {
+                format!("{}a", "x".repeat(599))
+            } else {
+                format!("{}b", "x".repeat(599))
+            };
+            let res = super::write_mpi_named_collection(
+                directory.join("name_long.pio"),
+                &name_long,
+                comm,
+                &[a0.view(), a1.view()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectivePrecondition {
+                            phase: "named key agreement"
+                        }
+                    )))
+                )
+            });
         }
+
+        // Member incompatibility (rank 0/all ranks pass mismatched ExtraShape at index 1).
+        let a_bad = PencilArray::<i32, 1, 1>::from_elem(
+            Arc::clone(&pencil),
+            ExtraShape::new([2]).unwrap(),
+            0,
+        )
+        .unwrap();
+        let res = super::write_mpi_named_collection(
+            directory.join("incompat.pio"),
+            "alpha",
+            comm,
+            &[a0.view(), a_bad.view()],
+            &opts,
+        );
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+        });
 
         // Create happy path + exclusive-create refusal on existing file.
         let created = directory.join("created.pio");
@@ -4923,6 +4941,47 @@ fn named_mpi_write_collection_protocol_and_wire_calls() {
         if rank == 0 {
             assert!(std::fs::metadata(&clean_fixture).unwrap().len() > len_before);
         }
+
+        // Entry-level record_commit_outcome coverage inside write/append_mpi_named_collection:
+        // (a) cleanup failure after commit marker -> CommitUncertain { stage: "named commit or cleanup" }
+        //     (distinguishes CommitUncertain from Committed and Cleanup).
+        let uncertain_path = directory.join("commit_uncertain.pio");
+        crate::mpi_io::POST_CLEANUP_FAILURE.with(|f| f.set(rank == 0));
+        let uncertain = super::write_mpi_named_collection(
+            &uncertain_path,
+            "gamma",
+            comm,
+            &[a0.view(), a1.view()],
+            &opts,
+        );
+        crate::mpi_io::POST_CLEANUP_FAILURE.with(|f| f.set(false));
+        every_rank(&world, || {
+            matches!(
+                uncertain,
+                Err(CollectionIoError::Named(NamedIoError::Io(
+                    IoError::CommitUncertain {
+                        stage: "named commit or cleanup"
+                    }
+                )))
+            )
+        });
+
+        // (b) primary error (DuplicateName) + cleanup failure -> Primary wins.
+        crate::mpi_io::POST_CLEANUP_FAILURE.with(|f| f.set(rank == 0));
+        let primary_wins = super::append_mpi_named_collection(
+            &clean_fixture,
+            "alpha",
+            comm,
+            &[a0.view(), a1.view()],
+            &opts,
+        );
+        crate::mpi_io::POST_CLEANUP_FAILURE.with(|f| f.set(false));
+        every_rank(&world, || {
+            matches!(
+                primary_wins,
+                Err(CollectionIoError::Named(NamedIoError::DuplicateName))
+            )
+        });
     }
     cleanup_owned_temp_dir(&world, &directory);
 }
@@ -5078,6 +5137,65 @@ fn named_mpi_read_collection_protocol_and_wire_calls() {
                 ("MIN", "i32", 1, raw),
             ]
         );
+
+        // Cross-rank name mismatch (length and >512 B last-byte mismatch) + member incompatibility.
+        if size > 1 {
+            let name_len = if rank == 0 { "a" } else { "ab" };
+            let res = super::read_mpi_named_collection(
+                &fixture,
+                name_len,
+                comm,
+                &mut [d0.view_mut(), d1.view_mut()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectiveDescriptorMismatch
+                    )))
+                )
+            });
+
+            let name_long = if rank == 0 {
+                format!("{}a", "x".repeat(599))
+            } else {
+                format!("{}b", "x".repeat(599))
+            };
+            let res = super::read_mpi_named_collection(
+                &fixture,
+                &name_long,
+                comm,
+                &mut [d0.view_mut(), d1.view_mut()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectivePrecondition {
+                            phase: "named key agreement"
+                        }
+                    )))
+                )
+            });
+        }
+        let mut d_bad = PencilArray::<i32, 1, 1>::from_elem(
+            Arc::clone(&pencil),
+            ExtraShape::new([2]).unwrap(),
+            -999,
+        )
+        .unwrap();
+        let res = super::read_mpi_named_collection(
+            &fixture,
+            "good",
+            comm,
+            &mut [d0.view_mut(), d_bad.view_mut()],
+            &opts,
+        );
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+        });
 
         // NotFound leaves destination intact.
         let res = super::read_mpi_named_collection(
@@ -5379,11 +5497,25 @@ fn hdf5_check_named_absent_protocol_and_decisions() {
         }
         world.barrier();
 
-        // Absent link returns Ok(()) after exact 6 agree_phase calls
-        // (descriptor_path, duplicate_comm, plist_create, fapl_set_mpio, link_query, cleanup).
+        // Absent link returns Ok(()) after the 6 instrumented agree_phase calls
+        // (descriptor_path, duplicate_comm, plist_create, fapl_set_mpio, link_query, cleanup);
+        // collective_state runs all_reduce_into directly outside the wire-trace recorder.
         take_agreement_wire_trace();
         crate::hdf5_io::check_named_absent(comm, &fixture, c"62", &[]).unwrap();
         assert_eq!(take_agreement_wire_trace(), [("MIN", "i32", 1, raw); 6]);
+
+        // Missing file returns native H5Fopen failure (-1).
+        let missing = directory.join("does_not_exist.h5");
+        let res = crate::hdf5_io::check_named_absent(comm, &missing, c"62", &[]);
+        every_rank(&world, || {
+            matches!(
+                res,
+                Err(NamedIoError::Io(IoError::Native {
+                    operation: "H5Fopen",
+                    code: -1
+                }))
+            )
+        });
 
         // Present link returns DuplicateName with the same exact collective sequence.
         take_agreement_wire_trace();
@@ -5676,6 +5808,174 @@ fn hdf5_find_dataset_and_f18_n5_precedence() {
             dst.as_slice(),
             &[(10 + rank * 2) as i32, (10 + rank * 2 + 1) as i32]
         );
+
+        // Raw staged attribute-order & non-UTF-8 edge cases (built via HDF5 C APIs directly):
+        // - "l" (link "6c"): retired scalar (type 1) + omitted commit -> MetadataMismatch
+        // - "m" (link "6d"): retired scalar (type 1) + omitted width -> UnsupportedScalar { code: 1 }
+        // - "n" (link "6e"): non-UTF-8 raw original name bytes [0xFF, 0xFE] -> MetadataMismatch
+        // - "o" (link "6f"): valid scalars + complete commit + wrong global_shape -> MetadataMismatch
+        let raw_edges = directory.join("find_raw_edges.h5");
+        if rank == 0 {
+            use hdf5_metno_sys::{h5a, h5d, h5f, h5g, h5p, h5s, h5t};
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::ptr;
+
+            unsafe fn w_u64(obj: hdf5_metno_sys::h5i::hid_t, name: &std::ffi::CStr, vals: &[u64]) {
+                unsafe {
+                    let space = if vals.len() == 1 {
+                        h5s::H5Screate(h5s::H5S_class_t::H5S_SCALAR)
+                    } else {
+                        let d = vals.len() as hdf5_metno_sys::h5::hsize_t;
+                        h5s::H5Screate_simple(1, &d, ptr::null())
+                    };
+                    let tid = h5t::H5Tcopy(*hdf5_metno::globals::H5T_STD_U64LE);
+                    let attr = h5a::H5Acreate2(
+                        obj,
+                        name.as_ptr(),
+                        tid,
+                        space,
+                        h5p::H5P_DEFAULT,
+                        h5p::H5P_DEFAULT,
+                    );
+                    let buf: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    assert!(h5a::H5Awrite(attr, tid, buf.as_ptr().cast()) >= 0);
+                    assert!(h5a::H5Aclose(attr) >= 0);
+                    assert!(h5t::H5Tclose(tid) >= 0);
+                    assert!(h5s::H5Sclose(space) >= 0);
+                }
+            }
+
+            let cpath = CString::new(raw_edges.as_os_str().as_bytes()).unwrap();
+            let raw_cases = [
+                ("6c", b"l".as_slice(), None, 1, Some(1), n_global as u64),
+                (
+                    "6d",
+                    b"m",
+                    Some(crate::COMMIT_MARKER),
+                    1,
+                    None,
+                    n_global as u64,
+                ),
+                (
+                    "6e",
+                    &[0xFF, 0xFE],
+                    Some(crate::COMMIT_MARKER),
+                    5,
+                    Some(4),
+                    n_global as u64,
+                ),
+                (
+                    "6f",
+                    b"o",
+                    Some(crate::COMMIT_MARKER),
+                    5,
+                    Some(4),
+                    n_global as u64 + 1,
+                ),
+            ];
+            // SAFETY: serial rank-0 raw fixture creation; every HDF5 handle is closed.
+            unsafe {
+                let file = h5f::H5Fcreate(
+                    cpath.as_ptr(),
+                    h5f::H5F_ACC_TRUNC,
+                    h5p::H5P_DEFAULT,
+                    h5p::H5P_DEFAULT,
+                );
+                let group = h5g::H5Gcreate2(
+                    file,
+                    c"/pencil_io_named_v4".as_ptr(),
+                    h5p::H5P_DEFAULT,
+                    h5p::H5P_DEFAULT,
+                    h5p::H5P_DEFAULT,
+                );
+                for (link, orig_bytes, commit, type_code, width, gdim) in raw_cases {
+                    let clink = CString::new(link).unwrap();
+                    let space = h5s::H5Screate_simple(1, g.as_ptr(), ptr::null());
+                    let dtype = h5t::H5Tcopy(*hdf5_metno::globals::H5T_STD_I32LE);
+                    let dset = h5d::H5Dcreate2(
+                        group,
+                        clink.as_ptr(),
+                        dtype,
+                        space,
+                        h5p::H5P_DEFAULT,
+                        h5p::H5P_DEFAULT,
+                        h5p::H5P_DEFAULT,
+                    );
+                    let mut name_buf = orig_bytes.to_vec();
+                    name_buf.push(0);
+                    let str_tid = h5t::H5Tcopy(*hdf5_metno::globals::H5T_C_S1);
+                    assert!(h5t::H5Tset_size(str_tid, name_buf.len()) >= 0);
+                    assert!(h5t::H5Tset_cset(str_tid, h5t::H5T_cset_t::H5T_CSET_UTF8) >= 0);
+                    assert!(h5t::H5Tset_strpad(str_tid, h5t::H5T_str_t::H5T_STR_NULLTERM) >= 0);
+                    let str_space = h5s::H5Screate(h5s::H5S_class_t::H5S_SCALAR);
+                    let name_attr = h5a::H5Acreate2(
+                        dset,
+                        c"pencil_io_original_name".as_ptr(),
+                        str_tid,
+                        str_space,
+                        h5p::H5P_DEFAULT,
+                        h5p::H5P_DEFAULT,
+                    );
+                    assert!(h5a::H5Awrite(name_attr, str_tid, name_buf.as_ptr().cast()) >= 0);
+                    assert!(h5a::H5Aclose(name_attr) >= 0);
+                    assert!(h5s::H5Sclose(str_space) >= 0);
+                    assert!(h5t::H5Tclose(str_tid) >= 0);
+
+                    w_u64(dset, c"pencil_io_version", &[4]);
+                    if let Some(c) = commit {
+                        w_u64(dset, c"pencil_io_commit", &[c]);
+                    }
+                    w_u64(dset, c"pencil_io_n", &[1]);
+                    w_u64(dset, c"pencil_io_type", &[type_code]);
+                    if let Some(w) = width {
+                        w_u64(dset, c"pencil_io_width", &[w]);
+                    }
+                    w_u64(dset, c"pencil_io_extra_rank", &[0]);
+                    w_u64(dset, c"pencil_io_global_shape", &[gdim]);
+                    w_u64(dset, c"pencil_io_writer_grid", &[1]);
+                    w_u64(dset, c"pencil_io_writer_permutation", &[0]);
+
+                    assert!(h5d::H5Dclose(dset) >= 0);
+                    assert!(h5t::H5Tclose(dtype) >= 0);
+                    assert!(h5s::H5Sclose(space) >= 0);
+                }
+                assert!(h5g::H5Gclose(group) >= 0);
+                assert!(h5f::H5Fclose(file) >= 0);
+            }
+        }
+        world.barrier();
+
+        let r_omit_commit = super::read_hdf5_named(&raw_edges, "l", dst.view_mut());
+        every_rank(&world, || {
+            matches!(
+                r_omit_commit,
+                Err(NamedIoError::Io(IoError::MetadataMismatch { .. }))
+            )
+        });
+        let r_omit_width = super::read_hdf5_named(&raw_edges, "m", dst.view_mut());
+        every_rank(&world, || {
+            matches!(
+                r_omit_width,
+                Err(NamedIoError::Io(IoError::UnsupportedScalar { code: 1 }))
+            )
+        });
+        let r_non_utf8 = super::read_hdf5_named(&raw_edges, "n", dst.view_mut());
+        every_rank(&world, || {
+            matches!(
+                r_non_utf8,
+                Err(NamedIoError::Io(IoError::MetadataMismatch {
+                    field: "original name"
+                }))
+            )
+        });
+        let r_bad_shape = super::read_hdf5_named(&raw_edges, "o", dst.view_mut());
+        every_rank(&world, || {
+            matches!(
+                r_bad_shape,
+                Err(NamedIoError::Io(IoError::MetadataMismatch { .. }))
+            )
+        });
         // Defensive rank_in_range boundary (in read_schema_metadata, matches_view already
         // bounds erank[0] to the caller's ExtraShape rank <= MAX_PROTOCOL_RANK).
         assert!(crate::schema_kernel::rank_in_range(
@@ -5784,6 +6084,65 @@ fn hdf5_named_write_collection_protocol_and_wire_calls() {
                 ("MIN", "i32", 1, raw),
             ]
         );
+
+        // Cross-rank name mismatch (length and >512 B last-byte mismatch) + member incompatibility.
+        if size > 1 {
+            let name_len = if rank == 0 { "a" } else { "ab" };
+            let res = super::write_hdf5_named_collection(
+                directory.join("name_len.h5"),
+                name_len,
+                comm,
+                &[a0.view(), a1.view()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectiveDescriptorMismatch
+                    )))
+                )
+            });
+
+            let name_long = if rank == 0 {
+                format!("{}a", "x".repeat(599))
+            } else {
+                format!("{}b", "x".repeat(599))
+            };
+            let res = super::write_hdf5_named_collection(
+                directory.join("name_long.h5"),
+                &name_long,
+                comm,
+                &[a0.view(), a1.view()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectivePrecondition {
+                            phase: "named key agreement"
+                        }
+                    )))
+                )
+            });
+        }
+        let a_bad = PencilArray::<i32, 1, 1>::from_elem(
+            Arc::clone(&pencil),
+            ExtraShape::new([2]).unwrap(),
+            0,
+        )
+        .unwrap();
+        let res = super::write_hdf5_named_collection(
+            directory.join("incompat.h5"),
+            "a",
+            comm,
+            &[a0.view(), a_bad.view()],
+            &opts,
+        );
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+        });
 
         // Create happy path verifies hex link encoding ("a\x01" -> "6101") and wire trace.
         let created = directory.join("created.h5");
@@ -6037,6 +6396,65 @@ fn hdf5_named_read_collection_protocol_and_wire_calls() {
                 ("MIN", "i32", 1, raw),
             ]
         );
+
+        // Cross-rank name mismatch (length and >512 B last-byte mismatch) + member incompatibility.
+        if size > 1 {
+            let name_len = if rank == 0 { "a" } else { "ab" };
+            let res = super::read_hdf5_named_collection(
+                &fixture,
+                name_len,
+                comm,
+                &mut [d0.view_mut(), d1.view_mut()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectiveDescriptorMismatch
+                    )))
+                )
+            });
+
+            let name_long = if rank == 0 {
+                format!("{}a", "x".repeat(599))
+            } else {
+                format!("{}b", "x".repeat(599))
+            };
+            let res = super::read_hdf5_named_collection(
+                &fixture,
+                &name_long,
+                comm,
+                &mut [d0.view_mut(), d1.view_mut()],
+                &opts,
+            );
+            every_rank(&world, || {
+                matches!(
+                    res,
+                    Err(CollectionIoError::Named(NamedIoError::Io(
+                        IoError::CollectivePrecondition {
+                            phase: "named key agreement"
+                        }
+                    )))
+                )
+            });
+        }
+        let mut d_bad = PencilArray::<i32, 1, 1>::from_elem(
+            Arc::clone(&pencil),
+            ExtraShape::new([2]).unwrap(),
+            -888,
+        )
+        .unwrap();
+        let res = super::read_hdf5_named_collection(
+            &fixture,
+            "a",
+            comm,
+            &mut [d0.view_mut(), d_bad.view_mut()],
+            &opts,
+        );
+        every_rank(&world, || {
+            matches!(res, Err(CollectionIoError::Incompatible { index: 1 }))
+        });
 
         // Missing link -> NotFound.
         let res = super::read_hdf5_named_collection(

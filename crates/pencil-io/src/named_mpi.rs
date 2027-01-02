@@ -1262,7 +1262,7 @@ pub(crate) fn write_named<T: IoElement, const N: usize, const M: usize>(
         });
     let cleanup = post_cleanup_gate(
         comm,
-        inject_post_cleanup_failure,
+        crate::mpi_io::post_cleanup_failure_injected(inject_post_cleanup_failure),
         IoError::CommitUncertain {
             stage: "named post-cleanup result",
         },
