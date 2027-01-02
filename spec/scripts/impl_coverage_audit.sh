@@ -7,12 +7,12 @@ set -euo pipefail
 # right constants, and that spec/impl_coverage_finals.tsv matches the cited theorem types. Review
 # still decides whether a cited theorem is a refinement.
 #
-# Usage: ./impl_coverage_audit.sh [--update-finals] [ledger-dir ...]
+# Usage: scripts/impl_coverage_audit.sh [--update-finals] [ledger-dir ...]
 # With fixture directories (each holding impl_coverage.tsv, impl_coverage_pairs.tsv,
 # impl_coverage_finals.tsv and `expect` with one error substring), every fixture must fail with
 # its expected message, all in one Lean process.
 
-CDPATH='' cd -- "$(dirname -- "$0")"
+CDPATH='' cd -- "$(dirname -- "$0")/.."
 
 UPDATE=0
 if [[ "${1:-}" == "--update-finals" ]]; then
@@ -24,11 +24,11 @@ if [[ $# -eq 0 ]]; then
 fi
 dirs="$(printf '%s\n' "$@")"
 
-kernel_map="$(python3 -B aeneas_registry.py rows | awk -F '\t' '{print $2 "\tPencilSpec.Impl." $3}')"
+kernel_map="$(python3 -B scripts/aeneas_kernels.py namespaces)"
 # A private Algorithm definition cannot be named by an Impl theorem; the source scan rejects every
 # explicit private header, including names that look like Lean's generated auxiliaries.
-python3 -B impl_coverage_count.py --private
-src_count="$(python3 -B impl_coverage_count.py)"
+python3 -B scripts/impl_coverage_count.py --private
+src_count="$(python3 -B scripts/impl_coverage_count.py)"
 
 { cat <<'LEAN'
 import PencilSpec
@@ -292,7 +292,7 @@ def auditDir (dir : String) (qual : Std.HashMap String String) (kmap : Std.HashM
     lines := lines.push s!"{f}\t{← finalType f.toName}"
   let snapshot := "final\ttype\n" ++ String.join (lines.toList.map (· ++ "\n"))
   if checkFinals && finalsText != snapshot && (← IO.getEnv "UPDATE_FINALS") != some "1" then
-    return .error "impl_coverage_finals.tsv does not match the final theorem types; run ./impl_coverage_audit.sh --update-finals"
+    return .error "impl_coverage_finals.tsv does not match the final theorem types; run scripts/impl_coverage_audit.sh --update-finals"
   return .ok snapshot
 
 /-- Fixture only: a kernel-looking name defined outside the registered module, which the root

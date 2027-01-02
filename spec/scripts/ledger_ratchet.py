@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Git-only baseline ratchet for the implementation coverage ledger (#445 section 4.2 check 7).
 
-Usage: python3 -B spec/ledger_ratchet.py [--base <rev>] [--touched]
+Usage: python3 -B spec/scripts/ledger_ratchet.py [--base <rev>] [--touched]
 
 Compares spec/impl_coverage{,_pairs,_finals,_changes}.tsv in the working tree with the same
 files at <base>. Every regression needs a line in spec/impl_coverage_changes.tsv that is added
@@ -25,12 +25,11 @@ import sys
 from collections import Counter
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 LEDGER = "spec/impl_coverage.tsv"
 PAIRS = "spec/impl_coverage_pairs.tsv"
 FINALS = "spec/impl_coverage_finals.tsv"
 CHANGES = "spec/impl_coverage_changes.tsv"
-SCRIPT = "spec/ledger_ratchet.py"
 COLUMNS = {
     LEDGER: "decl class status entry observation domain kernels chain features final support "
     "hypotheses premises test glue_item target note".split(),
@@ -122,17 +121,12 @@ def at_base(base: str, name: str) -> str | None:
 
 
 def base_tables(base: str) -> dict[str, list[dict[str, str]]]:
-    if at_base(base, LEDGER) is None:
-        if at_base(base, SCRIPT) is not None:
-            raise fail(f"base {base} has {SCRIPT} but no {LEDGER}")
-        return {name: [] for name in COLUMNS}  # PR 0 bootstrap: empty baseline
-    tables = {}
-    for name in COLUMNS:
-        text = at_base(base, name)
-        if text is None:
-            raise fail(f"base {base} has {LEDGER} but no {name}")
-        tables[name] = parse(text, name)
-    return tables
+    texts = {name: at_base(base, name) for name in COLUMNS}
+    if all(text is None for text in texts.values()):
+        return {name: [] for name in COLUMNS}  # a base older than the ledger: empty baseline
+    if missing := [name for name, text in texts.items() if text is None]:
+        raise fail(f"base {base} has a ledger but no {', '.join(missing)}")
+    return {name: parse(text, name) for name, text in texts.items()}
 
 
 def transition(k: tuple, b: dict[str, str], h: dict[str, str], old_finals: dict[str, str],
