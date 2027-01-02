@@ -51,6 +51,98 @@ structure _root_.PencilSpec.Algorithm.MpiSemantics (k : ℕ) [NeZero k] where
   /-- When every rank sends `n` elements, every rank receives all ranks' buffers in rank order. -/
   allgather_concat : ∀ {α : Type} (n : ℕ) (send : Fin k → List α), (∀ s, (send s).length = n) →
     ∀ r, allgather send r = (List.ofFn send).flatten
+  /-- `MPI_Alltoallv` with full typemaps: rank `r`'s receive buffer after pairwise
+  variable-count exchange. The datatype covers every value-bearing field of `α`.
+  Partial typemaps instead retain omitted fields of the old receive value and do not
+  satisfy this whole-value law. Matching is per peer, not per-rank total. -/
+  alltoallv : ∀ {α : Type},
+    (Fin k → List α) →
+    (Fin k → Fin k → ℕ) → (Fin k → Fin k → ℕ) →
+    (Fin k → Fin k → ℕ) → (Fin k → Fin k → ℕ) →
+    (Fin k → List α) → Fin k → List α :=
+    fun sendBuf _ sendDisps recvCounts recvDisps recvBefore r =>
+      List.ofFn fun i : Fin (recvBefore r).length =>
+        match (List.finRange k).find? fun s =>
+          decide (recvDisps r s ≤ i.val ∧ i.val < recvDisps r s + recvCounts r s) with
+        | some s =>
+          ((sendBuf s)[sendDisps s r + (i.val - recvDisps r s)]?).getD
+            ((recvBefore r)[i.val]'i.isLt)
+        | none => (recvBefore r)[i.val]'i.isLt
+  /-- `MPI_Alltoallv` preserves each rank's receive buffer length. -/
+  alltoallv_length : ∀ {α : Type}
+    (sendBuf : Fin k → List α)
+    (sendCounts sendDisps recvCounts recvDisps : Fin k → Fin k → ℕ)
+    (recvBefore : Fin k → List α) (r : Fin k),
+    (alltoallv sendBuf sendCounts sendDisps recvCounts recvDisps recvBefore r).length =
+      (recvBefore r).length := by
+    intro α sendBuf sendCounts sendDisps recvCounts recvDisps recvBefore r
+    simp
+  /-- `MPI_Alltoallv` copies each sender's slice `[sendDisps s r, sendDisps s r + sendCounts s r)`
+  into receiver `r`'s slice `[recvDisps r s, recvDisps r s + recvCounts r s)` whenever pairwise
+  counts match (`sendCounts s r = recvCounts r s`), send and receive slices fit in their buffers,
+  and receiver `r`'s active receive segments are pairwise disjoint. -/
+  alltoallv_recv : ∀ {α : Type}
+    (sendBuf : Fin k → List α)
+    (sendCounts sendDisps recvCounts recvDisps : Fin k → Fin k → ℕ)
+    (recvBefore : Fin k → List α),
+    (∀ s r, sendCounts s r = recvCounts r s) →
+    (∀ s r, 0 < sendCounts s r → sendDisps s r + sendCounts s r ≤ (sendBuf s).length) →
+    (∀ r s, 0 < recvCounts r s → recvDisps r s + recvCounts r s ≤ (recvBefore r).length) →
+    (∀ r s₁ s₂, s₁ ≠ s₂ → ∀ i₁ < recvCounts r s₁, ∀ i₂ < recvCounts r s₂,
+      recvDisps r s₁ + i₁ ≠ recvDisps r s₂ + i₂) →
+    ∀ (r s : Fin k) (off : ℕ), off < recvCounts r s →
+      (alltoallv sendBuf sendCounts sendDisps recvCounts recvDisps recvBefore r)[recvDisps r s + off]? =
+        (sendBuf s)[sendDisps s r + off]? := by
+    intro α sendBuf sendCounts sendDisps recvCounts recvDisps recvBefore
+      hmatch hsend hrecv hdisj r s off hoff
+    have hposR : 0 < recvCounts r s := by omega
+    have hltR : recvDisps r s + off < (recvBefore r).length := by
+      have := hrecv r s hposR; omega
+    have hposS : 0 < sendCounts s r := by rw [hmatch s r]; exact hposR
+    have hltS : sendDisps s r + off < (sendBuf s).length := by
+      have := hsend s r hposS; have := hmatch s r; omega
+    rw [List.getElem?_ofFn, dite_eq_left hltR]
+    have hpred_s : decide (recvDisps r s ≤ recvDisps r s + off ∧
+        recvDisps r s + off < recvDisps r s + recvCounts r s) = true := by
+      simp [hoff]
+    have hfind : (List.finRange _).find? (fun s' =>
+        decide (recvDisps r s' ≤ recvDisps r s + off ∧
+          recvDisps r s + off < recvDisps r s' + recvCounts r s')) = some s := by
+      cases hf : (List.finRange _).find? (fun s' =>
+          decide (recvDisps r s' ≤ recvDisps r s + off ∧
+            recvDisps r s + off < recvDisps r s' + recvCounts r s')) with
+      | none =>
+        have hnone := List.find?_eq_none.mp hf s (List.mem_finRange s)
+        exact absurd hpred_s hnone
+      | some s' =>
+        have hsat := List.find?_some hf
+        simp only [decide_eq_true_eq] at hsat
+        by_cases hEq : s' = s
+        · rw [hEq]
+        · exfalso
+          exact hdisj r s' s hEq (recvDisps r s + off - recvDisps r s') (by omega) off hoff
+            (by omega)
+    rw [hfind]
+    simp only [Nat.add_sub_cancel_left, List.getElem?_eq_getElem hltS, Option.getD_some]
+  /-- `MPI_Alltoallv` preserves every slot of `recvBefore r` outside every active receive segment
+  (including zeroed self-receive segments and excess receive-buffer tails). -/
+  alltoallv_frame : ∀ {α : Type}
+    (sendBuf : Fin k → List α)
+    (sendCounts sendDisps recvCounts recvDisps : Fin k → Fin k → ℕ)
+    (recvBefore : Fin k → List α)
+    (r : Fin k) (idx : ℕ), idx < (recvBefore r).length →
+    (∀ s : Fin k, ¬ (recvDisps r s ≤ idx ∧ idx < recvDisps r s + recvCounts r s)) →
+    (alltoallv sendBuf sendCounts sendDisps recvCounts recvDisps recvBefore r)[idx]? =
+      (recvBefore r)[idx]? := by
+    intro α sendBuf sendCounts sendDisps recvCounts recvDisps recvBefore r idx hidx hnone
+    rw [List.getElem?_ofFn, dite_eq_left hidx]
+    have hfind : (List.finRange _).find? (fun s =>
+        decide (recvDisps r s ≤ idx ∧ idx < recvDisps r s + recvCounts r s)) = none := by
+      rw [List.find?_eq_none]
+      intro s _
+      simp [hnone s]
+    rw [hfind]
+    simp [List.getElem?_eq_getElem hidx]
   /-- When rank `s ≠ r` posts `MPI_Isend` of `send s r` to `r` and `r` posts a matching
   `MPI_Irecv` of equal length from `s` on the same tag and waits for completion, the received
   buffer equals `send s r` (MPI 4.1 §3.2, §3.4, §3.7). -/

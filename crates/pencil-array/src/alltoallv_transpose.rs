@@ -15,6 +15,9 @@ use crate::{
     },
 };
 
+#[cfg(test)]
+use crate::preflight::record_protocol_stage as record_stage;
+
 /// Checked distributed transpose using one `MPI_Alltoallv`.
 ///
 /// [`Self::new`], [`Self::execute_views`], and [`Self::execute_in_place`] are
@@ -58,7 +61,14 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         )?;
         let extra_count = source.extra_shape().element_count();
         let send_len = prepared.requirements.send_len;
+        #[cfg(test)]
+        record_stage(AllToAllvStage::PreflightOk);
         timed(timing.as_mut().map(|t| &mut t.pack), || {
+            #[cfg(test)]
+            record_stage(AllToAllvStage::Pack {
+                skip_self: true,
+                send_len,
+            });
             self.core.pack_source(
                 true,
                 source.as_slice(),
@@ -69,6 +79,11 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         });
         timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
             execute_exchange(&self.core, &prepared, workspace);
+        });
+        #[cfg(test)]
+        record_stage(AllToAllvStage::UnpackViews {
+            receive_len: prepared.requirements.receive_len,
+            destination_len: destination.as_slice().len(),
         });
         self.core.timed_unpack_views(
             source.as_slice(),
@@ -100,7 +115,14 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         )?;
         let extra_count = array.extra_shape().element_count();
         let send_len = prepared.exchange.requirements.send_len;
+        #[cfg(test)]
+        record_stage(AllToAllvStage::PreflightOk);
         timed(timing.as_mut().map(|t| &mut t.pack), || {
+            #[cfg(test)]
+            record_stage(AllToAllvStage::Pack {
+                skip_self: false,
+                send_len,
+            });
             self.core.pack_source(
                 false,
                 active_source_slice(array),
@@ -144,6 +166,24 @@ fn execute_exchange<T, const N: usize, const M: usize>(
     );
     let send = &workspace.send_buffer[..send_len];
     let receive = &mut workspace.receive_buffer[..receive_len];
+    #[cfg(test)]
+    {
+        use mpi::{raw::AsRaw, traits::Communicator};
+        record_stage(AllToAllvStage::Exchange {
+            comm: subcommunicator.as_raw(),
+            cart: plan.source.topology().cartesian().as_raw(),
+            axis: plan.changed_topology_axis,
+            coords: plan.source.topology().local_coords().to_vec(),
+            sub_rank: subcommunicator.rank(),
+            dtype: std::any::type_name::<T>(),
+            send_len: send.len(),
+            receive_len: receive.len(),
+            send_counts: send_counts.to_vec(),
+            send_displacements: send_displacements.to_vec(),
+            receive_counts: receive_counts.to_vec(),
+            receive_displacements: receive_displacements.to_vec(),
+        });
+    }
     // An empty side needs a real buffer address: some MPI implementations
     // reject a dangling one, and an unallocated Vec<u8> points at address 1,
     // Open MPI's MPI_IN_PLACE. This dummy storage is never exposed as a T
@@ -177,3 +217,67 @@ fn execute_exchange<T, const N: usize, const M: usize>(
         ),
     }
 }
+
+#[cfg(test)]
+#[derive(Debug, PartialEq)]
+pub(crate) enum AllToAllvStage {
+    Wire(crate::preflight::ProtocolWireCall),
+    PreflightOk,
+    Pack {
+        skip_self: bool,
+        send_len: usize,
+    },
+    Exchange {
+        comm: mpi::ffi::MPI_Comm,
+        cart: mpi::ffi::MPI_Comm,
+        axis: usize,
+        coords: Vec<usize>,
+        sub_rank: mpi::Rank,
+        dtype: &'static str,
+        send_len: usize,
+        receive_len: usize,
+        send_counts: Vec<mpi::Count>,
+        send_displacements: Vec<mpi::Count>,
+        receive_counts: Vec<mpi::Count>,
+        receive_displacements: Vec<mpi::Count>,
+    },
+    UnpackViews {
+        receive_len: usize,
+        destination_len: usize,
+    },
+    BeginWrite,
+    UnpackInPlace {
+        send_len: usize,
+        receive_len: usize,
+    },
+    Commit(usize),
+}
+
+#[cfg(test)]
+impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
+    pub(crate) fn validated_key(&self) -> Option<crate::transpose_kernel::ExchangeKey> {
+        self.core.validated_key()
+    }
+
+    pub(crate) fn self_peer_segment(&self) -> crate::transpose_kernel::PeerSegment {
+        self.core.self_peer_segment()
+    }
+
+    pub(crate) fn subcomm_raw(&self) -> mpi::ffi::MPI_Comm {
+        use mpi::raw::AsRaw;
+        self.core
+            .source
+            .topology()
+            .subcommunicator(self.core.changed_topology_axis)
+            .as_raw()
+    }
+
+    pub(crate) fn cart_comm_raw(&self) -> mpi::ffi::MPI_Comm {
+        use mpi::raw::AsRaw;
+        self.core.source.topology().cartesian().as_raw()
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/alltoallv_protocol.rs"]
+mod protocol_tests;
