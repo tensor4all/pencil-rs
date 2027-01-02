@@ -797,6 +797,57 @@ fn agreement_checks(one: &Arc<MpiTopology<1>>, rank: i32, ranks: usize, engine: 
     assert_timing(&report, 2, "complex-to-real timing");
 }
 
+/// Staged C2R (`rfftn` on `[1, 4]`, `axes([1])`, scalar extra, default layout) where
+/// at 4 ranks three ranks have a zero-length boundary scratch slice while holding a
+/// one-element caller destination initialized to `-123.5`.
+fn uneven_staged_c2r_empty_boundary_checks(
+    one: &Arc<MpiTopology<1>>,
+    ranks: usize,
+    engine: &mut CpuEngine,
+) {
+    let input = Pencil::<2, 1>::new_default(Arc::clone(one), [1, 4]).unwrap();
+    let plan = MpiFftPlan::<f64, Complex<f64>, 2, 1>::rfftn(
+        Arc::clone(&input),
+        ExtraShape::scalar(),
+        &FftnOptions::default().axes(vec![1]),
+        DistributedLayout::default(),
+        Ok(engine),
+    )
+    .unwrap();
+    let mut ws = plan.allocate_workspace().unwrap();
+    let run = MpiFftRunOptions::default();
+
+    let src = elem_array(&input, &ExtraShape::scalar(), 2.0, "src");
+    let mut spec = elem_array(
+        plan.output_pencil(),
+        &ExtraShape::scalar(),
+        Complex::new(0.0, 0.0),
+        "spec",
+    );
+    plan.forward_into(&src, &mut spec, &mut ws, &run, engine)
+        .unwrap();
+
+    let mut dst = elem_array(&input, &ExtraShape::scalar(), -123.5, "dst");
+    if ranks == 4 {
+        assert_eq!(dst.as_slice().len(), 1);
+        let expected_spec_len = if one.rank() as usize == ranks - 1 {
+            3
+        } else {
+            0
+        };
+        assert_eq!(spec.as_slice().len(), expected_spec_len);
+    }
+    plan.inverse_into(&spec, &mut dst, &mut ws, &run, engine)
+        .unwrap();
+    for (idx, &got) in dst.as_slice().iter().enumerate() {
+        assert!(
+            (got - 2.0).abs() < 1e-12,
+            "uneven staged C2R mismatch at local slot {idx} on rank {}: got {got}, expected 2.0",
+            one.rank()
+        );
+    }
+}
+
 /// Runs the real-plan matrix, one MPI binary per invocation.
 #[test]
 fn distributed_unified_real_one_mpi_binary() {
@@ -818,6 +869,7 @@ fn distributed_unified_real_one_mpi_binary() {
         .unwrap();
         let mut engine = CpuEngine::serial();
         agreement_checks(&one, rank, ranks, &mut engine);
+        uneven_staged_c2r_empty_boundary_checks(&one, ranks, &mut engine);
         spectrum_policy_checks::<f64>(&two, &mut engine);
         spectrum_policy_checks::<f32>(&two, &mut engine);
         matrix::<f64>(&one, &two, ranks, &mut engine);

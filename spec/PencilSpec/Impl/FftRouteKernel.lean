@@ -2186,4 +2186,279 @@ def stage_lengths
   := do
   stage_lengths_loop logical dims 0#usize 0#usize
 
+/-- [fft_route_kernel::FftStageOp]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1084:0-1089:1
+    Visibility: public -/
+@[discriminant isize]
+inductive FftStageOp where
+| ComplexForward : FftStageOp
+| ComplexBackward : FftStageOp
+| RealToComplex : FftStageOp
+| ComplexToReal : FftStageOp
+
+/-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::FftStageOp}::clone]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:9-1083:14
+    Visibility: public -/
+def FftStageOp.Insts.CoreCloneClone.clone
+  (self : FftStageOp) : Result FftStageOp := do
+  ok self
+
+/-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::FftStageOp}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:9-1083:14 -/
+@[reducible]
+def FftStageOp.Insts.CoreCloneClone : core.clone.Clone FftStageOp := {
+  clone := FftStageOp.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::FftStageOp}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:16-1083:20 -/
+@[reducible]
+def FftStageOp.Insts.CoreMarkerCopy : core.marker.Copy FftStageOp := {
+  cloneInst := FftStageOp.Insts.CoreCloneClone
+}
+
+/-- [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::FftStageOp}::fmt]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:22-1083:27
+    Visibility: public -/
+def FftStageOp.Insts.CoreFmtDebug.fmt
+  (self : FftStageOp) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | FftStageOp.ComplexForward =>
+    core.fmt.Formatter.write_str f (toStr "ComplexForward")
+  | FftStageOp.ComplexBackward =>
+    core.fmt.Formatter.write_str f (toStr "ComplexBackward")
+  | FftStageOp.RealToComplex =>
+    core.fmt.Formatter.write_str f (toStr "RealToComplex")
+  | FftStageOp.ComplexToReal =>
+    core.fmt.Formatter.write_str f (toStr "ComplexToReal")
+
+/-- Trait implementation: [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::FftStageOp}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:22-1083:27 -/
+@[reducible]
+def FftStageOp.Insts.CoreFmtDebug : core.fmt.Debug FftStageOp := {
+  fmt := FftStageOp.Insts.CoreFmtDebug.fmt
+}
+
+/-- [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::FftStageOp> for fft_route_kernel::FftStageOp}::eq]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:29-1083:38
+    Visibility: public -/
+def FftStageOp.Insts.CoreCmpPartialEqFftStageOp.eq
+  (self : FftStageOp) (other : FftStageOp) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::FftStageOp> for fft_route_kernel::FftStageOp}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:29-1083:38 -/
+@[reducible]
+def FftStageOp.Insts.CoreCmpPartialEqFftStageOp : core.cmp.PartialEq FftStageOp
+  FftStageOp := {
+  eq := FftStageOp.Insts.CoreCmpPartialEqFftStageOp.eq
+}
+
+/-- Trait implementation: [fft_route_kernel::{impl core::marker::StructuralPartialEq for fft_route_kernel::FftStageOp}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:29-1083:38 -/
+@[reducible]
+def FftStageOp.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq FftStageOp := {
+}
+
+/-- Trait implementation: [fft_route_kernel::{impl core::cmp::Eq for fft_route_kernel::FftStageOp}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1083:40-1083:42 -/
+@[reducible]
+impl_def FftStageOp.Insts.CoreCmpEq : core.cmp.Eq FftStageOp := {
+  partialEqInst := FftStageOp.Insts.CoreCmpPartialEqFftStageOp
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    FftStageOp.Insts.CoreCmpEq
+}
+
+/-- [fft_route_kernel::RunAction]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1097:0-1100:1
+    Visibility: public -/
+@[discriminant isize]
+inductive RunAction where
+| Move : Std.Usize → Bool → RunAction
+| Stage : Std.Usize → RunAction
+
+/-- [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::RunAction}::clone]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:9-1096:14
+    Visibility: public -/
+def RunAction.Insts.CoreCloneClone.clone
+  (self : RunAction) : Result RunAction := do
+  ok self
+
+/-- Trait implementation: [fft_route_kernel::{impl core::clone::Clone for fft_route_kernel::RunAction}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:9-1096:14 -/
+@[reducible]
+def RunAction.Insts.CoreCloneClone : core.clone.Clone RunAction := {
+  clone := RunAction.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [fft_route_kernel::{impl core::marker::Copy for fft_route_kernel::RunAction}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:16-1096:20 -/
+@[reducible]
+def RunAction.Insts.CoreMarkerCopy : core.marker.Copy RunAction := {
+  cloneInst := RunAction.Insts.CoreCloneClone
+}
+
+/-- [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::RunAction}::fmt]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:22-1096:27
+    Visibility: public -/
+def RunAction.Insts.CoreFmtDebug.fmt
+  (self : RunAction) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | RunAction.Move __self_0 __self_1 =>
+    let __self_01 := Dyn.mk _ core.fmt.DebugUsize __self_0
+    let __self_11 :=
+      Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugBool) __self_1
+    core.fmt.Formatter.debug_struct_field2_finish f (toStr
+      "Move transition backward") __self_01 __self_11
+  | RunAction.Stage __self_0 =>
+    let __self_01 :=
+      Dyn.mk _ (core.fmt.DebugShared core.fmt.DebugUsize) __self_0
+    core.fmt.Formatter.debug_struct_field1_finish f (toStr "Stage stage")
+      __self_01
+
+/-- Trait implementation: [fft_route_kernel::{impl core::fmt::Debug for fft_route_kernel::RunAction}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:22-1096:27 -/
+@[reducible]
+def RunAction.Insts.CoreFmtDebug : core.fmt.Debug RunAction := {
+  fmt := RunAction.Insts.CoreFmtDebug.fmt
+}
+
+/-- [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::RunAction> for fft_route_kernel::RunAction}::eq]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:29-1096:38
+    Visibility: public -/
+def RunAction.Insts.CoreCmpPartialEqRunAction.eq
+  (self : RunAction) (other : RunAction) : Result Bool := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  if self1 = other1
+  then
+    match self with
+    | RunAction.Move __self_0 __self_1 =>
+      match other with
+      | RunAction.Move __arg1_0 __arg1_1 =>
+        let b ← core.cmp.impls.PartialEqBool.eq __self_1 __arg1_1
+        if b
+        then lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+        else ok false
+      | RunAction.Stage _ => fail panic
+    | RunAction.Stage __self_0 =>
+      match other with
+      | RunAction.Move _ _ => fail panic
+      | RunAction.Stage __arg1_0 =>
+        lift (core.cmp.impls.PartialEqUsize.eq __self_0 __arg1_0)
+  else ok false
+
+/-- Trait implementation: [fft_route_kernel::{impl core::cmp::PartialEq<fft_route_kernel::RunAction> for fft_route_kernel::RunAction}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:29-1096:38 -/
+@[reducible]
+def RunAction.Insts.CoreCmpPartialEqRunAction : core.cmp.PartialEq RunAction
+  RunAction := {
+  eq := RunAction.Insts.CoreCmpPartialEqRunAction.eq
+}
+
+/-- Trait implementation: [fft_route_kernel::{impl core::marker::StructuralPartialEq for fft_route_kernel::RunAction}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:29-1096:38 -/
+@[reducible]
+def RunAction.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq RunAction := {
+}
+
+/-- [fft_route_kernel::{impl core::cmp::Eq for fft_route_kernel::RunAction}::assert_fields_are_eq]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:40-1096:42
+    Visibility: public -/
+def RunAction.Insts.CoreCmpEq.assert_fields_are_eq
+  (self : RunAction) : Result Unit := do
+  ok ()
+
+/-- Trait implementation: [fft_route_kernel::{impl core::cmp::Eq for fft_route_kernel::RunAction}]
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1096:40-1096:42 -/
+@[reducible]
+def RunAction.Insts.CoreCmpEq : core.cmp.Eq RunAction := {
+  partialEqInst := RunAction.Insts.CoreCmpPartialEqRunAction
+  assert_fields_are_eq := RunAction.Insts.CoreCmpEq.assert_fields_are_eq
+}
+
+/-- [fft_route_kernel::fft_stage_op]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1106:0-1121:1
+    Visibility: public -/
+def fft_stage_op
+  (orientation : Option Orientation) (inverse : Bool) (is_boundary : Bool) :
+  Result FftStageOp
+  := do
+  let (orientation1, backward) ←
+    match orientation with
+    | none => ok (none, inverse)
+    | some o =>
+      do
+      let b ←
+        match o with
+        | Orientation.R2c => ok inverse
+        | Orientation.C2r => ok (¬ inverse)
+      ok (orientation, b)
+  match orientation1 with
+  | none =>
+    if backward
+    then ok FftStageOp.ComplexBackward
+    else ok FftStageOp.ComplexForward
+  | some _ =>
+    if is_boundary
+    then
+      if backward
+      then ok FftStageOp.ComplexToReal
+      else ok FftStageOp.RealToComplex
+    else
+      if backward
+      then ok FftStageOp.ComplexBackward
+      else ok FftStageOp.ComplexForward
+
+/-- [fft_route_kernel::boundary_stage]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1124:0-1135:1
+    Visibility: public -/
+def boundary_stage
+  (orientation : Orientation) (stage_count : Std.Usize) :
+  Result (core.result.Result Std.Usize RouteKernelError)
+  := do
+  if stage_count = 0#usize
+  then ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+  else
+    match orientation with
+    | Orientation.R2c => ok (core.result.Result.Ok 0#usize)
+    | Orientation.C2r =>
+      let i ← stage_count - 1#usize
+      ok (core.result.Result.Ok i)
+
+/-- [fft_route_kernel::run_action]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1141:0-1174:1
+    Visibility: public -/
+def run_action
+  (stage_count : Std.Usize) (inverse : Bool) (step : Std.Usize) :
+  Result (core.result.Result RunAction RouteKernelError)
+  := do
+  if stage_count = 0#usize
+  then ok (core.result.Result.Err RouteKernelError.PreparationFailed)
+  else
+    let pair ← step / 2#usize
+    if pair >= stage_count
+    then ok (core.result.Result.Err RouteKernelError.LengthMismatch)
+    else
+      let i ← step % 2#usize
+      if inverse
+      then
+        let i1 ← stage_count - 1#usize
+        let stage ← i1 - pair
+        if i = 1#usize
+        then ok (core.result.Result.Ok (RunAction.Move stage true))
+        else ok (core.result.Result.Ok (RunAction.Stage stage))
+      else
+        if i = 1#usize
+        then ok (core.result.Result.Ok (RunAction.Stage pair))
+        else ok (core.result.Result.Ok (RunAction.Move pair false))
+
 end PencilSpec.Impl.FftRouteKernel

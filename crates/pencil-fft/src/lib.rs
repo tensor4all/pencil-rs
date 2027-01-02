@@ -44,20 +44,136 @@ pub use num_complex::Complex;
 
 mod private {
     #[cfg(feature = "distributed")]
-    pub trait DistributedReal: mpi::datatype::Equivalence {}
+    pub trait DistributedReal:
+        mpi::datatype::Equivalence + tenferro_tensor::TensorScalar + Sized
+    {
+        fn run_complex_c2c<const N: usize, const M: usize>(
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, super::Complex<Self>>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError>;
+        fn run_complex_r2r<const N: usize, const M: usize>(
+            stages: &crate::distributed::unified::r2r_stage::R2rStages,
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, super::Complex<Self>>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError>;
+    }
     #[cfg(not(feature = "distributed"))]
     pub trait DistributedReal {}
-    impl DistributedReal for f32 {}
-    impl DistributedReal for f64 {}
+    macro_rules! impl_distributed_real {
+        ($r:ty) => {
+            impl DistributedReal for $r {
+                #[cfg(feature = "distributed")]
+                fn run_complex_c2c<const N: usize, const M: usize>(
+                    core: &crate::distributed::unified::UnifiedCore<N, M>,
+                    index: usize,
+                    direction: crate::distributed::unified::RunDirection,
+                    buffers: crate::distributed::unified::same_type::StageBuffers<
+                        '_,
+                        super::Complex<Self>,
+                    >,
+                    engine: &mut tenferro_cpu::CpuEngine,
+                ) -> Result<(), crate::MpiFftError> {
+                    crate::distributed::unified::same_type::c2c::<Self, N, M>(
+                        core, index, direction, buffers, engine,
+                    )
+                }
+                #[cfg(feature = "distributed")]
+                fn run_complex_r2r<const N: usize, const M: usize>(
+                    stages: &crate::distributed::unified::r2r_stage::R2rStages,
+                    core: &crate::distributed::unified::UnifiedCore<N, M>,
+                    index: usize,
+                    direction: crate::distributed::unified::RunDirection,
+                    buffers: crate::distributed::unified::same_type::StageBuffers<
+                        '_,
+                        super::Complex<Self>,
+                    >,
+                    engine: &mut tenferro_cpu::CpuEngine,
+                ) -> Result<(), crate::MpiFftError> {
+                    crate::distributed::unified::same_type::r2r(
+                        stages, core, index, direction, buffers, engine,
+                    )
+                }
+            }
+        };
+    }
+    impl_distributed_real!(f32);
+    impl_distributed_real!(f64);
 
-    pub trait Sealed {
+    pub trait Sealed: Sized {
         const IS_COMPLEX: bool;
+        #[cfg(feature = "distributed")]
+        fn run_c2c_stage<const N: usize, const M: usize>(
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, Self>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError>;
+        #[cfg(feature = "distributed")]
+        fn run_r2r_stage<const N: usize, const M: usize>(
+            stages: &crate::distributed::unified::r2r_stage::R2rStages,
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, Self>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError>;
     }
     impl<R: super::FftReal> Sealed for R {
         const IS_COMPLEX: bool = false;
+        #[cfg(feature = "distributed")]
+        fn run_c2c_stage<const N: usize, const M: usize>(
+            _core: &crate::distributed::unified::UnifiedCore<N, M>,
+            _index: usize,
+            _direction: crate::distributed::unified::RunDirection,
+            _buffers: crate::distributed::unified::same_type::StageBuffers<'_, Self>,
+            _engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError> {
+            unreachable!("c2c plan requires complex scalars")
+        }
+        #[cfg(feature = "distributed")]
+        fn run_r2r_stage<const N: usize, const M: usize>(
+            stages: &crate::distributed::unified::r2r_stage::R2rStages,
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, Self>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError> {
+            crate::distributed::unified::same_type::r2r(
+                stages, core, index, direction, buffers, engine,
+            )
+        }
     }
     impl<R: super::FftReal> Sealed for super::Complex<R> {
         const IS_COMPLEX: bool = true;
+        #[cfg(feature = "distributed")]
+        fn run_c2c_stage<const N: usize, const M: usize>(
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, Self>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError> {
+            R::run_complex_c2c(core, index, direction, buffers, engine)
+        }
+        #[cfg(feature = "distributed")]
+        fn run_r2r_stage<const N: usize, const M: usize>(
+            stages: &crate::distributed::unified::r2r_stage::R2rStages,
+            core: &crate::distributed::unified::UnifiedCore<N, M>,
+            index: usize,
+            direction: crate::distributed::unified::RunDirection,
+            buffers: crate::distributed::unified::same_type::StageBuffers<'_, Self>,
+            engine: &mut tenferro_cpu::CpuEngine,
+        ) -> Result<(), crate::MpiFftError> {
+            R::run_complex_r2r(stages, core, index, direction, buffers, engine)
+        }
     }
 }
 
