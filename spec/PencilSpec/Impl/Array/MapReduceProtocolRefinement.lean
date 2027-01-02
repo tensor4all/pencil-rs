@@ -169,19 +169,6 @@ private lemma agree_gate_step {γ : Type} (sem : MpiSemantics k)
 
 /-! ## `MapReduce.prepareFixed` -/
 
-/-- **`MapReduce.prepareFixed`** (`prepare_map_reduce_fixed`, `prepare_broadcast_plan`, and
-`reserve_agreed_vec` in `map_reduce2` (`common = false`) and `map_reduce3` (`common = true`)):
-staged composition under `MpiSemantics` of:
-1. `agree_descriptor` (`descriptor_header`, `expand_for_max`, `MPI_Allreduce(MAX, u64, 10)`,
-   `paired_max_agrees`, `descriptor_ready`, readiness gate, `MPI_Allreduce(MIN/MAX, u32)`,
-   `slices_equal_u32`);
-2. broadcast shape (`broadcast_shape_dims` / `broadcast_shape_into`) with per-merge shape
-   reservations (`alloc1` before merge 1, `alloc2` before merge 2 when reached on a third input,
-   deriving `m.shape` from the first reached failure) gated via `gate_word` / `gate_outcome`;
-3. layout alignment + compatible shape gate;
-4. stride tables (`checked_product`, `firstStrides_final`) gated via `gate_word` / `gate_outcome`;
-5. `plan_counts` gated via `gate_word` / `gate_outcome`;
-6. `reservePartials` (`reserve_agreed_vec`). -/
 private lemma broadcastShape_length_eq {a b s : List ℕ} (h : broadcastShape a b = some s) :
     a.length = b.length := by
   induction a generalizing b s with
@@ -229,6 +216,19 @@ private lemma broadcast_shape_dims_step (l r : Slice Std.Usize)
       simp only [vals, List.length_map] at h
       exact absurd h hlen
 
+/-- **`MapReduce.prepareFixed`** (`prepare_map_reduce_fixed`, `prepare_broadcast_plan`, and
+`reserve_agreed_vec` in `map_reduce2` (`common = false`) and `map_reduce3` (`common = true`)):
+staged composition under `MpiSemantics` of:
+1. `agree_descriptor` (`descriptor_header`, `expand_for_max`, `MPI_Allreduce(MAX, u64, 10)`,
+   `paired_max_agrees`, `descriptor_ready`, readiness gate, `MPI_Allreduce(MIN/MAX, u32)`,
+   `slices_equal_u32`);
+2. broadcast shape (`broadcast_shape_dims` / `broadcast_shape_into`) with per-merge shape
+   reservations (`alloc1` before merge 1, `alloc2` before merge 2 when reached on a third input,
+   deriving `m.shape` from the first reached failure) gated via `gate_word` / `gate_outcome`;
+3. layout alignment + compatible shape gate;
+4. stride tables (`checked_product`, `firstStrides_final`) gated via `gate_word` / `gate_outcome`;
+5. `plan_counts` gated via `gate_word` / `gate_outcome`;
+6. `reservePartials` (`reserve_agreed_vec`). -/
 theorem prepareFixed_final (sem : MpiSemantics k) (bits : β → List ℕ)
     (ranks : Fin k → MapReduce.Rank α β) (m : Resources k) (hmax : m.usizeMax = Usize.max)
     (common : Bool)

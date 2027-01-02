@@ -14,7 +14,7 @@ def subsets (n : ℕ) := (List.finRange n).sublists.map List.toFinset
 def uniform (a : Api) (root : Fin n) (nonempty : Finset (Fin n)) (batches : ℕ) : List (Inputs n) := do
   let fault ← "none" :: faultNames {} a
   let bad ← if fault == "none" then [∅] else subsets n
-  let p : Inputs n := ⟨fun _ => a, fault, bad, root, nonempty, batches, {}⟩
+  let p : Inputs n := ⟨fun _ => a, fault, bad, root, nonempty, batches, {}, none⟩
   guard (scenario p)
   return p
 
@@ -33,18 +33,18 @@ def crossCases : List (Inputs 3) := do
   let a ← apis
   let b ← apis
   let c ← apis
-  let p : Inputs 3 := ⟨fun r => if r = 0 then a else if r = 1 then b else c, "none", ∅, 0, ∅, 1, {}⟩
+  let p : Inputs 3 := ⟨fun r => if r = 0 then a else if r = 1 then b else c, "none", ∅, 0, ∅, 1, {}, none⟩
   guard (mixed p && scenario p)
   return p
 
-def gatherInput : Inputs 3 := ⟨fun _ => .gather, "none", ∅, 0, {1}, 1, {}⟩
+def gatherInput : Inputs 3 := ⟨fun _ => .gather, "none", ∅, 0, {1}, 1, {}, none⟩
 
 def crossInput : Inputs 3 :=
-  ⟨fun r => if r = 0 then .apply else .gather, "none", ∅, 0, ∅, 1, {}⟩
+  ⟨fun r => if r = 0 then .apply else .gather, "none", ∅, 0, ∅, 1, {}, none⟩
 
-def remapInput : Inputs 3 := ⟨fun _ => .apply, "none", ∅, 0, ∅, 2, {}⟩
+def remapInput : Inputs 3 := ⟨fun _ => .apply, "none", ∅, 0, ∅, 2, {}, none⟩
 
-def localInput : Inputs 1 := ⟨fun _ => .gather, "none", ∅, 0, {0}, 1, {}⟩
+def localInput : Inputs 1 := ⟨fun _ => .gather, "none", ∅, 0, {0}, 1, {}, none⟩
 
 theorem four_initial : (protocol gatherInput).init (.check 0) ∧
     (protocol localInput).init (.check 0) ∧ (protocol crossInput).init (.check 0) ∧
@@ -101,20 +101,20 @@ theorem retry_success : (protocol crossInput).Reachable .rejected ∧
 
 /-- A successful integer sum with `i64` partials. -/
 def sumIntInput : Inputs 2 :=
-  ⟨fun _ => .sum, "none", ∅, 0, ∅, 1, { scalar := .int "i64" }⟩
+  ⟨fun _ => .sum, "none", ∅, 0, ∅, 1, { scalar := .int "i64" }, none⟩
 
 /-- A successful `f64` sum: typed `SUM` then the six-word flag `MAX`. -/
 def sumFloatInput : Inputs 2 :=
-  ⟨fun _ => .sum, "none", ∅, 0, ∅, 1, { scalar := .float "f64" }⟩
+  ⟨fun _ => .sum, "none", ∅, 0, ∅, 1, { scalar := .float "f64" }, none⟩
 
 /-- A successful complex sum on the same typed path. -/
 def sumComplexInput : Inputs 2 :=
-  ⟨fun _ => .sum, "none", ∅, 0, ∅, 1, { scalar := .complex "Complex64" }⟩
+  ⟨fun _ => .sum, "none", ∅, 0, ∅, 1, { scalar := .complex "Complex64" }, none⟩
 
 /-- The integer failure path: the local-sum gate fails, then `agree_sum_result` runs its overflow
 `MAX` instead of gathering partials or issuing a typed sum. -/
 def sumOverflowInput : Inputs 2 :=
-  ⟨fun _ => .sum, "localSum", {0}, 0, ∅, 1, { scalar := .int "i32" }⟩
+  ⟨fun _ => .sum, "localSum", {0}, 0, ∅, 1, { scalar := .int "i32" }, none⟩
 
 theorem sum_scenarios :
     scenario sumIntInput = true ∧ scenario sumFloatInput = true ∧
