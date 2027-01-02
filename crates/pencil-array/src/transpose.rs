@@ -775,9 +775,22 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         let extra_count = array.extra_shape().element_count();
         let req = prepared.exchange.requirements;
         timed(timing.map(|t| &mut t.unpack), || {
+            #[cfg(test)]
+            use crate::{alltoallv_transpose::AllToAllvStage, preflight::record_protocol_stage};
+            #[cfg(test)]
+            if matches!(self.mode, CommunicationMode::AllToAllv) {
+                record_protocol_stage(AllToAllvStage::BeginWrite);
+            }
             let mut guard = array
                 .begin_in_place_write()
                 .expect("collective in-place preflight validated the active state");
+            #[cfg(test)]
+            if matches!(self.mode, CommunicationMode::AllToAllv) {
+                record_protocol_stage(AllToAllvStage::UnpackInPlace {
+                    send_len: req.send_len,
+                    receive_len: req.receive_len,
+                });
+            }
             self.unpack_in_place(
                 &mut guard.storage_mut()[..req.receive_len],
                 &workspace.send_buffer[..req.send_len],
@@ -785,18 +798,14 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
                 extra_count,
                 unpack,
             );
+            #[cfg(test)]
+            if matches!(self.mode, CommunicationMode::AllToAllv) {
+                record_protocol_stage(AllToAllvStage::Commit(prepared.destination_index));
+            }
             guard
                 .commit(prepared.destination_index)
                 .expect("collective in-place preflight validated the destination layout");
         });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn validated_key(&self) -> Option<transpose_kernel::ExchangeKey> {
-        self.counts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .validated
     }
 
     #[cfg(test)]
@@ -1675,6 +1684,20 @@ pub(crate) fn collective_valid<C: CommunicatorCollectives>(comm: &C, local_valid
         crate::preflight::gate(comm, local_valid),
         crate::preflight_kernel::GateOutcome::Proceed
     )
+}
+
+#[cfg(test)]
+impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
+    pub(crate) fn validated_key(&self) -> Option<ExchangeKey> {
+        self.counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .validated
+    }
+
+    pub(crate) fn self_peer_segment(&self) -> PeerSegment {
+        self.segments[self.self_peer_index]
+    }
 }
 
 #[cfg(test)]

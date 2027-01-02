@@ -162,6 +162,9 @@ import PencilSpec.Impl.Array.Transpose.PeerWalks
 import PencilSpec.Impl.Array.Transpose.TransferBounds
 import PencilSpec.Impl.Array.Transpose.ExchangeBuffers
 import PencilSpec.Impl.Array.Transpose.ExecutionSteps
+import PencilSpec.Impl.Array.Transpose.AlltoallvPreflight
+import PencilSpec.Impl.Array.Transpose.AlltoallvExchange
+import PencilSpec.Impl.Array.Transpose.AlltoallvExecution
 import PencilSpec.Impl.Array.Transpose.P2pPreflight
 import PencilSpec.Impl.Array.Transpose.P2pExchange
 import PencilSpec.Impl.Array.Transpose.P2pExecution
