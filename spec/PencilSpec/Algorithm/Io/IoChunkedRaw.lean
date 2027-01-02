@@ -314,14 +314,16 @@ def chunkedScan (f : ChunkedFileView N M ranks) (grid : Fin M → ℕ)
 
 /-- `read_inner`: scan with the reader's communicator, then `found.bytes == h.bytes` against the
 reader's own header, then the payload read. The destination changes only on success. -/
-def chunkedRead {α : Type} (f : ChunkedFileView N M ranks) (reader : ChunkedLayout N M ranks)
+def chunkedRead {α : Type} {NReader : ℕ} (f : ChunkedFileView N M ranks)
+    (reader : ChunkedLayout NReader M ranks)
     (storedScalar readerScalar : ℕ × ℕ)
     (before src : Fin ranks → List α) : Option Failure × (Fin ranks → List α) :=
   let error := match chunkedScan f reader.grid reader.rankCoord with
     | some e => some e
     | none =>
-      if storedScalar = readerScalar ∧ chunkedLayoutWords (withRankCoord f.writer reader.rankCoord) 1 =
-          chunkedLayoutWords reader 1 then none
+      if storedScalar = readerScalar ∧
+          N :: chunkedLayoutWords (withRankCoord f.writer reader.rankCoord) 1 =
+            NReader :: chunkedLayoutWords reader 1 then none
       else some .collectivePrecondition
   (error, if error = none then src else before)
 
@@ -331,6 +333,19 @@ def markerOf (word : ℕ) : Marker :=
 def resultOf : Option Failure → Except Failure Unit
   | some e => .error e
   | none => .ok ()
+
+/-- No read error publishes data, including when the scalar descriptors or spatial ranks differ. -/
+theorem chunkedRead_preserves {α : Type} {NReader : ℕ} (f : ChunkedFileView N M ranks)
+    (reader : ChunkedLayout NReader M ranks) (storedScalar readerScalar : ℕ × ℕ)
+    (before src : Fin ranks → List α) :
+    let out := chunkedRead f reader storedScalar readerScalar before src
+    ReadErrorPreservesDestination (resultOf out.1) before out.2 := by
+  intro out err herr
+  cases he : out.1 with
+  | none => simp [resultOf, he] at herr
+  | some e =>
+    change (if out.1 = none then src else before) = before
+    simp [he]
 
 private lemma eq_withRankCoord (L : ChunkedLayout N M ranks) (rc : Fin ranks → Fin M → ℕ) :
     L = withRankCoord L rc ↔ L.rankCoord = rc := by
@@ -370,7 +385,7 @@ theorem chunked_scan_and_read_refines_spec {α : Type} (f : ChunkedFileView N M 
   · have hna : ¬ f.available < PublicChunkedPrefixBytes := by omega
     unfold ChunkedReadContract chunkedRead
     rw [chunkedScan_eq]
-    simp only [hna, ite_false, chunkedLayoutWords_inj, and_true, true_and]
+    simp only [hna, ite_false, List.cons.injEq, chunkedLayoutWords_inj, and_true, true_and]
     by_cases hf : f.framingOk = true
     · by_cases hg : f.writer.grid = reader.grid
       · by_cases hc : f.writer.rankCoord = reader.rankCoord
@@ -386,13 +401,7 @@ theorem chunked_scan_and_read_refines_spec {α : Type} (f : ChunkedFileView N M 
       · simp [hf, hg]
     · simp [hf]
   · intro err herr
-    unfold resultOf at herr
-    split at herr
-    · rename_i e he
-      rw [show (chunkedRead f reader scalar scalar before src).2 =
-        if (chunkedRead f reader scalar scalar before src).1 = none then src else before from rfl, he]
-      simp
-    · exact absurd herr (by simp)
+    exact chunkedRead_preserves f reader scalar scalar before src err herr
 
 /-! ## Raw reads -/
 

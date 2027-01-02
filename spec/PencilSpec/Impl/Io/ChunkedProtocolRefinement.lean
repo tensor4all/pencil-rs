@@ -25,24 +25,16 @@ Finals for the three chunked MPI protocol rows:
 - `chunkedScan_final` (`chunked.rs::scan`, `IoChunkedRaw.chunkedScan`, `domain=all`)
 - `chunkedRead_final` (`chunked.rs::read_inner`, `IoChunkedRaw.chunkedRead`, `domain=all`)
 
-Every final stages its kernel checks, `agree_local` / `agree_phase` / `agree_prepared` /
-`root_read_broadcast` / `aggregate_cleanup_result` collectives, allocation gates, and byte
-comparisons strictly in Rust execution order:
-- `scan` runs with per-rank converted sizes `sizeOpt : Fin k → Option Std.Usize`, threads both
-  `agree_local` gates (`chunked_validate_prefix` and `parse`), handles both observed short-file
-  `< 96B` routes (prefix read failure → `CollectivePrecondition("chunked metadata read")`, and
-  OMPIO zero-padded count=96 → `chunked_validate_prefix` failure → `InvalidFile`), feeds the
-  actual `read_u64_le` + `usize::try_from` decoded words (including OOB and 32-bit overflow exits)
-  into `chunked_header_geometry` and `chunked_header_table`, models the canonical-buffer
-  `try_vec_zeroed` reservation inside `header`, and DERIVES `ChunkedFileView` (`framingOk`,
-  `writer`, `marker`) directly from the header bytes (retaining `UnsupportedScalar { code }`).
-- `read_inner` stages `view_header` (`checked_local_byte_count` + `header` + `agree_prepared`,
-  binding exact read length `n = rrk.count * width` and offset `h.offset = rrk.offset`), composes
-  `chunkedScan_final` directly, allows independent writer/reader spatial ranks `N_w` vs `N_r` and
-  independent writer/reader partitions `partsOf_w` vs `partsOf_r`, exposes layout, rank, and
-  cross-scalar mismatches (`CollectivePrecondition("chunked writer layout")`, `dst = before`), and
-  models `post_cleanup_gate` (`aggregate_cleanup_result`) via `sem.allreduceMax` of failure bits
-  after every `action` result (both `Ok` and `Err`).
+The scan finals cover the native count checks, both short-file routes, the extracted
+framing, scalar, and word checks, and the final MIN over every parse result.
+A conformant short prefix count disagrees with `ChunkedHeader.read`. A padded full
+count on a short file instead disagrees with `IoChunkedRaw.chunkedScan`.
+
+`chunkedRead_final` consumes the scan's returned headers or errors. It derives the
+file view from the bytes read and the reader layout from the prepared header.
+Canonical byte equality tests both spatial rank and scalar/layout identity, using
+partition ranges for each header's own shape. Payload counts and the cleanup MAX
+vote gate publication. On every error the destination stays unchanged.
 -/
 
 namespace PencilSpec.Impl.Io.ChunkedProtocolRefinement
@@ -913,6 +905,21 @@ def ChunkedScanOutcome.toModelFailure : ChunkedScanOutcome → Option Failure
   | .invalidFile | .unsupportedScalar _ => some .invalidFile
   | .precondition _ | .allocFailed _ => some .collectivePrecondition
 
+/-- The final parse MIN applies to every local result, including errors. -/
+def ParseAgreement (sem : MpiSemantics k) (localOut : Fin k → ChunkedScanOutcome) (r : Fin k) : Prop :=
+  ∃ words : Fin k → Std.I32,
+    (∀ s, phase_word (localOut s).isOk = ok (words s)) ∧
+    ∀ red : Std.I32,
+      [red.val] = sem.allreduceMin (fun s => [(words s).val]) r →
+      ∃ passed, phase_passed red = ok passed ∧
+        (passed = true ↔ ∀ s, (localOut s).isOk = true) ∧
+        agreeScanLocal localOut passed r =
+          if passed then localOut r else if (localOut r).isOk then .precondition .preparation else localOut r
+
+private lemma parseAgreement (sem : MpiSemantics k) (localOut : Fin k → ChunkedScanOutcome) (r : Fin k) :
+    ParseAgreement sem localOut r := phase_step sem (fun s => (localOut s).isOk) r |>.imp fun _ h =>
+  ⟨h.1, fun red hr => (h.2 red hr).imp fun _ hp => ⟨hp.1, hp.2, rfl⟩⟩
+
 /-- `ScalarStatus` of `parse`: maps `StoredScalarStatus` to `Check`. -/
 def chunkedScalarCheck (code : ℕ) : StoredScalarStatus → Check
   | .Supported => .ok ()
@@ -1093,7 +1100,7 @@ converted sizes `sizeOpt : Fin k → Option Std.Usize`:
    comm-grid match, canonical buffer reservation `try_vec_zeroed(geom.header_len)`,
    `chunked_header_table`, and `toBytes b' = toBytes (hdrOut r)` (split via
    `bytes_eq_iff_nonMarker_and_marker` to match `ChunkedHeader.read`!). -/
-theorem chunkedHeader_read_final (sem : MpiSemantics k)
+theorem chunkedHeader_kernel_stages (sem : MpiSemantics k)
     (ranks : Std.Usize) (_hranks : ranks.val = k)
     (sizeOpt : Fin k → Option Std.Usize) (r : Fin k) :
     -- Stage 1: prepared(c, file_get_size -> usize)
@@ -1133,8 +1140,10 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
                               -- Short-file route A / native prefix read failure
                               (prOk = false →
                                 (∃ s, pfxReadOk s = false) ∧
-                                (if prOk then ChunkedScanOutcome.invalidFile else .precondition .metadataRead) =
-                                  .precondition .metadataRead) ∧
+                                ((size r).val < 96 → ∀ pfx hdr ranksOk tableOk,
+                                  let model := (chunkedHeaderOf pfx hdr (size r).val ranksOk tableOk).read
+                                  model = .error (.failed .invalidFile) ∧
+                                  (ChunkedScanOutcome.precondition .metadataRead).toHeaderCheck ≠ some model)) ∧
                               -- Stage 3: bcast 0 prefix + prepared(c, chunked_validate_prefix(&prefix, size s))
                               (prOk = true →
                                 ∀ (pfxIn pfxOut : Fin k → Slice Std.U8),
@@ -1203,6 +1212,7 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
                                                                     (hdrIn 0).val.take 96 = (pfxIn 0).val →
                                                                     (∀ s, wireU8 (hdrOut s) = sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
                                                                     (∀ s, (hdrOut s).val = (hdrIn 0).val) ∧
+                                                                    (∀ parseLocal, ParseAgreement sem parseLocal r) ∧
                                                                     ∃ sh : Fin k → core.result.Result (Std.U64 × Std.U64) MpiProtocolKernelError,
                                                                       (∀ s, chunked_parse_scalar_header (hdrOut s) (size s) = ok (sh s) ∧
                                                                         resultVal (fun p => (p.1.val, p.2.val)) (sh s) =
@@ -1272,15 +1282,6 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
                                                                                           (commGrid = vals grid_s →
                                                                                             -- Canonical buffer reservation inside header()
                                                                                             ∀ allocCanon : Fin k → Bool,
-                                                                                              (allocCanon r = false →
-                                                                                                ∀ parseLocal : Fin k → ChunkedScanOutcome,
-                                                                                                  parseLocal r = .allocFailed geom.header_len.val →
-                                                                                                  ∃ wP : Fin k → Std.I32,
-                                                                                                    (∀ s, phase_word (parseLocal s).isOk = ok (wP s)) ∧
-                                                                                                    ∀ redP : Std.I32,
-                                                                                                      [redP.val] = sem.allreduceMin (fun s => [(wP s).val]) r →
-                                                                                                      ∃ pOk, phase_passed redP = ok pOk ∧ pOk = false ∧
-                                                                                                      agreeScanLocal parseLocal pOk r = .allocFailed geom.header_len.val) ∧
                                                                                               (allocCanon r = true →
                                                                                                 ∀ {R : Type} (inst : ChunkedRanks R) (source : R)
                                                                                                   (canonBuf : Slice Std.U8) (my_rank : Std.Usize)
@@ -1310,20 +1311,7 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
                                                                                                         then .ok code.val width.val (toBytes b') rk.count.val rk.offset.val geom.end.val
                                                                                                         else .invalidFile
                                                                                                       localOutcome.toHeaderCheck =
-                                                                                                        some (chunkedHeaderOf (pfxIn 0).val (hdrIn 0).val (size r).val true nonMarkerOk).read ∧
-                                                                                                      -- Final agree_local(c, parse(c, &b, size), "chunked preparation")
-                                                                                                      ∀ parseLocal : Fin k → ChunkedScanOutcome,
-                                                                                                        parseLocal r = localOutcome →
-                                                                                                        ∃ wP : Fin k → Std.I32,
-                                                                                                          (∀ s, phase_word (parseLocal s).isOk = ok (wP s)) ∧
-                                                                                                          ∀ redP : Std.I32,
-                                                                                                            [redP.val] = sem.allreduceMin (fun s => [(wP s).val]) r →
-                                                                                                            ∃ pOk, phase_passed redP = ok pOk ∧
-                                                                                                              (pOk = true ↔ ∀ s, (parseLocal s).isOk = true) ∧
-                                                                                                              agreeScanLocal parseLocal pOk r =
-                                                                                                                if pOk then localOutcome
-                                                                                                                else if localOutcome.isOk then .precondition .preparation
-                                                                                                                else localOutcome))))))))))))))) := by
+                                                                                                        some (chunkedHeaderOf (pfxIn 0).val (hdrIn 0).val (size r).val true nonMarkerOk).read))))))))))))))) := by
   obtain ⟨wSz, hwSz, hSz⟩ := phase_step sem (fun s => (sizeOpt s).isSome) r
   refine ⟨wSz, hwSz, fun redSz hredSz => ?_⟩
   obtain ⟨szOk, hszOk, hszIff⟩ := hSz redSz hredSz
@@ -1353,7 +1341,18 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
       obtain ⟨prOk, hprOk, hprIff⟩ := hPR redPR hredPR
       refine ⟨prOk, hprOk, hprIff, ?_, ?_⟩
       · intro hprF
-        refine ⟨?_, by simp [hprF]⟩
+        refine ⟨?_, ?_⟩
+        swap
+        · intro hshort pfx hdr ranksOk tableOk
+          have hlen : (chunkedHeaderOf pfx hdr (size r).val ranksOk tableOk).lengthsOk = false :=
+            decide_eq_false fun h => by have := h.1; have := h.2.2.1; omega
+          have hmodel : (chunkedHeaderOf pfx hdr (size r).val ranksOk tableOk).read =
+              .error (.failed .invalidFile) := by
+            unfold ChunkedHeader.read
+            rw [hlen]
+            cases (chunkedHeaderOf pfx hdr (size r).val ranksOk tableOk).magicOk <;>
+              cases ((chunkedHeaderOf pfx hdr (size r).val ranksOk tableOk).version == 4) <;> rfl
+          exact ⟨hmodel, by simp [ChunkedScanOutcome.toHeaderCheck]⟩
         by_contra hno
         have hall : ∀ s, pfxReadOk s = true := fun s =>
           Bool.eq_true_of_not_eq_false fun hf => hno ⟨s, hf⟩
@@ -1483,7 +1482,7 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
                 rw [wordAt_take96 _ _ (hpfxLen 0) hhdrTake 8 (by decide)]; exact hver
               have hlenH : wordAt (hdrIn 0).val 16 = (hdrIn 0).val.length := by
                 rw [wordAt_take96 _ _ (hpfxLen 0) hhdrTake 16 (by decide), ← hlenEq]; exact (hhdrLen 0).symm
-              refine ⟨hhdrEq, sh, fun s => ⟨hsh s, hshv0 s⟩, ?_, ?_⟩
+              refine ⟨hhdrEq, (fun parseLocal => parseAgreement sem parseLocal r), sh, fun s => ⟨hsh s, hshv0 s⟩, ?_, ?_⟩
               · intro e hse ranksOk tableOk
                 have hspec := hshv0 r
                 rw [hse] at hspec
@@ -1573,68 +1572,55 @@ theorem chunkedHeader_read_final (sem : MpiSemantics k)
                         obtain ⟨gr, hgr, _, htbl⟩ := chunked_header_table_final code width_u ranks g_s x_s grid_s d_s p_s
                         refine ⟨gr, hgr, fun _ _ _ => by rw [hheadOk, hchkOk]; rfl, ?_⟩
                         intro geom hgrok commGrid
-                        refine ⟨fun _ _ => by rw [hheadOk, hchkOk]; rfl, fun _ allocCanon => ⟨?_, ?_⟩⟩
-                        · intro _ parseLocal hloc
-                          obtain ⟨wP, hwP, hP⟩ := phase_step sem (fun s => (parseLocal s).isOk) r
-                          refine ⟨wP, hwP, fun redP hredP => ?_⟩
-                          obtain ⟨pOk, hpOk, hpIff⟩ := hP redP hredP
-                          have hpF : pOk = false := Bool.eq_false_iff.mpr fun ht => by
-                            have := hpIff.mp ht r; rw [hloc] at this; simp [ChunkedScanOutcome.isOk] at this
-                          refine ⟨pOk, hpOk, hpF, ?_⟩
-                          unfold agreeScanLocal; rw [hpF, hloc]; rfl
-                        · intro _ R inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hpart
-                          obtain ⟨res, b', s', hres, _, hokb, -, -⟩ :=
-                            htbl geom hgrok inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hpart
-                          refine ⟨res, b', s', hres, fun _ _ _ => by rw [hheadOk, hchkOk]; rfl, fun rk hrok => ?_⟩
-                          obtain ⟨hb'eq, -, -⟩ := hokb rk hrok
-                          set W := headerWords code.val width_u.val (vals g_s) (vals x_s) (vals grid_s)
-                            (vals d_s) (vals p_s) coordsOf partsOf ranks.val geom.header_len.val geom.end.val
-                            ((List.range ranks.val).map fun r =>
-                              chunkedRankCount (vals g_s) (vals x_s) (vals grid_s) (vals d_s) (coordsOf r))
-                          have hW12 : 12 ≤ W.length := by
-                            simp only [W, headerWords, List.length_append, List.length_cons, List.length_nil]; omega
-                          have hW10 : W[10]! = 1 := by simp [W, headerWords]
-                          have hb96 : 96 ≤ (toBytes b').length := by
-                            rw [hb'eq, flatten_le64_length]; omega
-                          have hbmk : ((toBytes b').drop 80).take 8 = le64 1 := by
-                            rw [hb'eq]; exact flatten_le64_commit_word W hW12 hW10
-                          have hsplit := bytes_eq_iff_nonMarker_and_marker (toBytes b') (toBytes (hdrOut r)) hb96 hbmk
-                          have hmkIff : ((toBytes (hdrOut r)).drop 80).take 8 = le64 1 ↔
-                              wordAt (hdrIn 0).val 80 = 1 := by
-                            have h88 : 88 ≤ (hdrOut r).val.length := by
-                              have h0 := hhdrLen 0; rw [hhdrEq r]; simp only [Slice.length] at h0; omega
-                            simpa [hhdrEq r] using chunked_marker_word_iff (hdrOut r) h88
-                          have heqIff : toBytes b' = toBytes (hdrOut r) ↔
-                              decide ((toBytes b').length = (toBytes (hdrOut r)).length ∧
-                                (toBytes b').take 80 = (toBytes (hdrOut r)).take 80 ∧
-                                (toBytes b').drop 88 = (toBytes (hdrOut r)).drop 88) = true ∧
-                              wordAt (hdrIn 0).val 80 = 1 := by
-                            rw [hsplit, decide_eq_true_eq, hmkIff]
-                          refine ⟨heqIff, ?_, ?_⟩
-                          · rw [hheadOk, hchkOk]
-                            set nonM := decide ((toBytes b').length = (toBytes (hdrOut r)).length ∧
+                        refine ⟨fun _ _ => by rw [hheadOk, hchkOk]; rfl, ?_⟩
+                        intro _ allocCanon _ R inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hpart
+                        obtain ⟨res, b', s', hres, _, hokb, -, -⟩ :=
+                          htbl geom hgrok inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hpart
+                        refine ⟨res, b', s', hres, fun _ _ _ => by rw [hheadOk, hchkOk]; rfl, fun rk hrok => ?_⟩
+                        obtain ⟨hb'eq, -, -⟩ := hokb rk hrok
+                        set W := headerWords code.val width_u.val (vals g_s) (vals x_s) (vals grid_s)
+                          (vals d_s) (vals p_s) coordsOf partsOf ranks.val geom.header_len.val geom.end.val
+                          ((List.range ranks.val).map fun r =>
+                            chunkedRankCount (vals g_s) (vals x_s) (vals grid_s) (vals d_s) (coordsOf r))
+                        have hW12 : 12 ≤ W.length := by
+                          simp only [W, headerWords, List.length_append, List.length_cons, List.length_nil]; omega
+                        have hW10 : W[10]! = 1 := by simp [W, headerWords]
+                        have hb96 : 96 ≤ (toBytes b').length := by
+                          rw [hb'eq, flatten_le64_length]; omega
+                        have hbmk : ((toBytes b').drop 80).take 8 = le64 1 := by
+                          rw [hb'eq]; exact flatten_le64_commit_word W hW12 hW10
+                        have hsplit := bytes_eq_iff_nonMarker_and_marker (toBytes b') (toBytes (hdrOut r)) hb96 hbmk
+                        have hmkIff : ((toBytes (hdrOut r)).drop 80).take 8 = le64 1 ↔
+                            wordAt (hdrIn 0).val 80 = 1 := by
+                          have h88 : 88 ≤ (hdrOut r).val.length := by
+                            have h0 := hhdrLen 0; rw [hhdrEq r]; simp only [Slice.length] at h0; omega
+                          simpa [hhdrEq r] using chunked_marker_word_iff (hdrOut r) h88
+                        have heqIff : toBytes b' = toBytes (hdrOut r) ↔
+                            decide ((toBytes b').length = (toBytes (hdrOut r)).length ∧
                               (toBytes b').take 80 = (toBytes (hdrOut r)).take 80 ∧
-                              (toBytes b').drop 88 = (toBytes (hdrOut r)).drop 88)
-                            by_cases hbm : toBytes b' = toBytes (hdrOut r)
-                            · have hpair := heqIff.mp hbm
-                              simp only [hbm, decide_true, ↓reduceIte, ChunkedScanOutcome.toHeaderCheck,
-                                hpair.1, hpair.2, beq_self_eq_true, Bool.and_self, require_true]
-                              rfl
-                            · have hnot : ¬ (nonM = true ∧ wordAt (hdrIn 0).val 80 = 1) :=
-                                fun h => hbm (heqIff.mpr h)
-                              have hcond : (nonM && (wordAt (hdrIn 0).val 80 == 1)) = false := by
-                                rw [Bool.and_eq_false_iff]; by_cases h1 : nonM = true
-                                · right; exact beq_false_of_ne fun h2 => hnot ⟨h1, h2⟩
-                                · left; exact Bool.eq_false_iff.mpr h1
-                              simp only [hbm, decide_false, Bool.false_eq_true, ↓reduceIte,
-                                ChunkedScanOutcome.toHeaderCheck, hcond, require_true]
-                              rfl
-                          · intro parseLocal hloc
-                            obtain ⟨wP, hwP, hP⟩ := phase_step sem (fun s => (parseLocal s).isOk) r
-                            refine ⟨wP, hwP, fun redP hredP => ?_⟩
-                            obtain ⟨pOk, hpOk, hpIff⟩ := hP redP hredP
-                            refine ⟨pOk, hpOk, hpIff, ?_⟩
-                            unfold agreeScanLocal; rw [hloc]
+                              (toBytes b').drop 88 = (toBytes (hdrOut r)).drop 88) = true ∧
+                            wordAt (hdrIn 0).val 80 = 1 := by
+                          rw [hsplit, decide_eq_true_eq, hmkIff]
+                        dsimp only
+                        refine ⟨heqIff, ?_⟩
+                        rw [hheadOk, hchkOk]
+                        set nonM := decide ((toBytes b').length = (toBytes (hdrOut r)).length ∧
+                          (toBytes b').take 80 = (toBytes (hdrOut r)).take 80 ∧
+                          (toBytes b').drop 88 = (toBytes (hdrOut r)).drop 88)
+                        by_cases hbm : toBytes b' = toBytes (hdrOut r)
+                        · have hpair := heqIff.mp hbm
+                          simp only [hbm, decide_true, ↓reduceIte, ChunkedScanOutcome.toHeaderCheck,
+                            hpair.1, hpair.2, beq_self_eq_true, Bool.and_self, require_true]
+                          rfl
+                        · have hnot : ¬ (nonM = true ∧ wordAt (hdrIn 0).val 80 = 1) :=
+                            fun h => hbm (heqIff.mpr h)
+                          have hcond : (nonM && (wordAt (hdrIn 0).val 80 == 1)) = false := by
+                            rw [Bool.and_eq_false_iff]; by_cases h1 : nonM = true
+                            · right; exact beq_false_of_ne fun h2 => hnot ⟨h1, h2⟩
+                            · left; exact Bool.eq_false_iff.mpr h1
+                          simp only [hbm, decide_false, Bool.false_eq_true, ↓reduceIte,
+                            ChunkedScanOutcome.toHeaderCheck, hcond, require_true]
+                          rfl
 
 /-! ## 6. `IoChunkedRaw.chunkedScan` at `chunked::scan` (Row 8) -/
 
@@ -1656,7 +1642,7 @@ equivalence or `f.framingOk = false`:
 - When `chunked_header_geometry` succeeds with `m = M_comm`, constructs `writerLayout` and
   `f := ⟨(size r).val, framingOk, writerLayout, wordAt hdr 80⟩` directly from `hdr` and PROVES
   `toBytes b' = toBytes hdr ↔ chunkedScan f commGrid commRankCoord = none`! -/
-theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
+theorem chunkedScan_kernel_stages (sem : MpiSemantics k) {M_comm : ℕ}
     (ranks : Std.Usize) (hranks : ranks.val = k)
     (commGrid : Fin M_comm → ℕ) (commRankCoord : Fin k → Fin M_comm → ℕ)
     (sizeOpt : Fin k → Option Std.Usize) (r : Fin k) :
@@ -1770,6 +1756,7 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
                                                                     (hdrIn 0).val.take 96 = (pfxIn 0).val →
                                                                     (∀ s, wireU8 (hdrOut s) = sem.bcast 0 (fun t => wireU8 (hdrIn t)) s) →
                                                                     (∀ s, (hdrOut s).val = (hdrIn 0).val) ∧
+                                                                    (∀ parseLocal, ParseAgreement sem parseLocal r) ∧
                                                                     ∃ sh : Fin k → core.result.Result (Std.U64 × Std.U64) MpiProtocolKernelError,
                                                                       (∀ s, chunked_parse_scalar_header (hdrOut s) (size s) = ok (sh s) ∧
                                                                         resultVal (fun p => (p.1.val, p.2.val)) (sh s) =
@@ -1852,15 +1839,6 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
                                                                                         (List.ofFn commGrid = vals grid_s →
                                                                                           ∃ hM : grid_s.length = M_comm,
                                                                                           ∀ allocCanon : Fin k → Bool,
-                                                                                            (allocCanon r = false →
-                                                                                              ∀ parseLocal : Fin k → ChunkedScanOutcome,
-                                                                                                parseLocal r = .allocFailed geom.header_len.val →
-                                                                                                ∃ wP : Fin k → Std.I32,
-                                                                                                  (∀ s, phase_word (parseLocal s).isOk = ok (wP s)) ∧
-                                                                                                  ∀ redP : Std.I32,
-                                                                                                    [redP.val] = sem.allreduceMin (fun s => [(wP s).val]) r →
-                                                                                                    ∃ pOk, phase_passed redP = ok pOk ∧ pOk = false ∧
-                                                                                                    agreeScanLocal parseLocal pOk r = .allocFailed geom.header_len.val) ∧
                                                                                             (allocCanon r = true →
                                                                                               ∀ {R : Type} (inst : ChunkedRanks R) (source : R)
                                                                                                 (canonBuf : Slice Std.U8) (my_rank : Std.Usize)
@@ -1901,19 +1879,7 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
                                                                                                       if decide (toBytes b' = toBytes (hdrOut r))
                                                                                                       then .ok code.val width.val (toBytes b') rk.count.val rk.offset.val geom.end.val
                                                                                                       else .invalidFile
-                                                                                                    localOut.toModelFailure = chunkedScan f commGrid commRankCoord ∧
-                                                                                                    ∀ parseLocal : Fin k → ChunkedScanOutcome,
-                                                                                                      parseLocal r = localOut →
-                                                                                                      ∃ wP : Fin k → Std.I32,
-                                                                                                        (∀ s, phase_word (parseLocal s).isOk = ok (wP s)) ∧
-                                                                                                        ∀ redP : Std.I32,
-                                                                                                          [redP.val] = sem.allreduceMin (fun s => [(wP s).val]) r →
-                                                                                                          ∃ pOk, phase_passed redP = ok pOk ∧
-                                                                                                            (pOk = true ↔ ∀ s, (parseLocal s).isOk = true) ∧
-                                                                                                            agreeScanLocal parseLocal pOk r =
-                                                                                                              if pOk then localOut
-                                                                                                              else if localOut.isOk then .precondition .preparation
-                                                                                                              else localOut))))))))))))))) := by
+                                                                                                    localOut.toModelFailure = chunkedScan f commGrid commRankCoord))))))))))))))) := by
   have hscanFalse : ∀ {N : ℕ} (sz : ℕ) (L : ChunkedLayout N M_comm k) (mk : ℕ), 96 ≤ sz →
       chunkedScan ⟨sz, false, L, mk⟩ commGrid commRankCoord = some .invalidFile := by
     intro N sz L mk h96
@@ -1925,7 +1891,7 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
   have vals_lt : ∀ s : Slice Std.Usize, ∀ x ∈ vals s, x < 2 ^ 64 := by
     intro s x hx; unfold vals at hx; rw [List.mem_map] at hx
     obtain ⟨u, _, rfl⟩ := hx; exact usize_lt u
-  obtain ⟨wSz, hwSz, hSz⟩ := chunkedHeader_read_final sem ranks hranks sizeOpt r
+  obtain ⟨wSz, hwSz, hSz⟩ := chunkedHeader_kernel_stages sem ranks hranks sizeOpt r
   refine ⟨wSz, hwSz, fun redSz hredSz => ?_⟩
   obtain ⟨szOk, hszOk, hszIff, hszF, hszT⟩ := hSz redSz hredSz
   refine ⟨szOk, hszOk, hszIff, hszF, fun hszOkT size hszSome allocPfx => ?_⟩
@@ -1967,8 +1933,8 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
       refine ⟨wHR, hwHR, fun redHR hredHR => ?_⟩
       obtain ⟨hrOk, hhrOk, hhrIff, hhrF, hhrT⟩ := hHR redHR hredHR
       refine ⟨hrOk, hhrOk, hhrIff, hhrF, fun hhrOkT hdrIn hdrOut hhdrLen hhdrTake hbhdr => ?_⟩
-      obtain ⟨hhdrEq, sh, hsh, _, hshOk⟩ := hhrT hhrOkT hdrIn hdrOut hhdrLen hhdrTake hbhdr
-      refine ⟨hhdrEq, sh, hsh, fun _ _ _ _ _ => (hscanFalse _ _ _ hsz96).symm, fun code width hshR => ?_⟩
+      obtain ⟨hhdrEq, hparse, sh, hsh, _, hshOk⟩ := hhrT hhrOkT hdrIn hdrOut hhdrLen hhdrTake hbhdr
+      refine ⟨hhdrEq, hparse, sh, hsh, fun _ _ _ _ _ => (hscanFalse _ _ _ hsz96).symm, fun code width hshR => ?_⟩
       obtain ⟨_, _, sw, rw_, st, hsw, hrw, hst, _, hsup⟩ := hshOk code width hshR
       obtain ⟨sw', rw', st', hsw', hrw', hst', hchk⟩ := scalar_status_chunked_eq code width
       rw [hsw, ok.injEq] at hsw'; subst hsw'
@@ -2018,12 +1984,11 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
             have hM : grid_s.length = M_comm := by
               have := congrArg List.length hcgMatch; simpa [vals] using this.symm
             refine ⟨hM, fun allocCanon => ?_⟩
-            obtain ⟨hallocF, hallocT⟩ := hcgEq hcgMatch allocCanon
-            refine ⟨hallocF, fun hacT R inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hcommC hpart => ?_⟩
-            obtain ⟨res, b', s', hres, _, hrok⟩ :=
+            have hallocT := hcgEq hcgMatch allocCanon
+            intro hacT R inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hcommC hpart
+            obtain ⟨res, b', s', hres, _, _⟩ :=
               hallocT hacT inst source canonBuf my_rank coordsOf partsOf hclen hmy hsrc hpart
             refine ⟨res, b', s', hres, fun _ _ _ _ _ => (hscanFalse _ _ _ hsz96).symm, fun rk hresOk => ?_⟩
-            obtain ⟨_, _, hagreeP⟩ := hrok rk hresOk
             obtain ⟨gr', hgr', _, htbl'⟩ := chunked_header_table_final code width_u ranks g_s x_s grid_s d_s p_s
             rw [hgr, ok.injEq] at hgr'; subst hgr'
             obtain ⟨res', b'', s'', hres', hfinIff, hokb', -, -⟩ :=
@@ -2120,7 +2085,7 @@ theorem chunkedScan_final (sem : MpiSemantics k) {M_comm : ℕ}
               commGrid commRankCoord coordsOf partsOf geom.header_len.val geom.end.val cnts
               hcgMatch hcommC (fun rk hrk => by rw [(hpart rk (by omega)).1, hM]) (by simp [cnts])
               W rfl hWlt hWlen hbe
-            refine ⟨hvalid, hbe, by simpa [cnts, hranks] using hcntR, by simpa [cnts, hranks] using hoffR, hiff, ?_, hagreeP⟩
+            refine ⟨hvalid, hbe, by simpa [cnts, hranks] using hcntR, by simpa [cnts, hranks] using hoffR, hiff, ?_⟩
             · by_cases hbm : toBytes b' = toBytes (hdrOut r)
               · rw [decide_eq_true hbm, hiff.mp hbm]; rfl
               · rw [decide_eq_false hbm]
@@ -2326,31 +2291,352 @@ private def ProducedHeader.scanOutcome (h : ProducedHeader) : ChunkedScanOutcome
 private def buildChunked {R : Type} (inst : ChunkedArrays → ChunkedRanks R) (source : ChunkedArrays → R)
     (commGrid : List ℕ) (ranks myRank : Std.Usize) (reserve : ℕ → Bool)
     (code : Std.U64) (width : Std.Usize) (a : ChunkedArrays) :
-    ExceptT ChunkedScanOutcome Result ProducedHeader := do
-  let geom ← kernelResult (chunked_header_geometry a.global a.extra a.grid a.decomp a.perm ranks width)
-  if commGrid ≠ vals a.grid then throw .invalidFile
-  if !reserve geom.header_len.val then throw (.allocFailed geom.header_len.val)
-  let buf ← liftM (boundedSlice (List.replicate geom.header_len.val 0#u8))
-  let (rank, bytes, _) ← liftM (chunked_header_table (inst a) buf code width a.global a.extra a.grid
-    a.decomp a.perm ranks myRank geom.end (source a))
-  match rank with
-  | .Err _ => throw .invalidFile
-  | .Ok rank => pure ⟨code, width, bytes, rank, geom.end⟩
+    ExceptT ChunkedScanOutcome Result ProducedHeader := ExceptT.mk (do
+  match ← chunked_header_geometry a.global a.extra a.grid a.decomp a.perm ranks width with
+  | .Err _ => ok (.error .invalidFile)
+  | .Ok geom =>
+    if commGrid ≠ vals a.grid then ok (.error .invalidFile)
+    else if !reserve geom.header_len.val then ok (.error (.allocFailed geom.header_len.val))
+    else
+      let buf ← boundedSlice (List.replicate geom.header_len.val 0#u8)
+      let (rank, bytes, _) ← chunked_header_table (inst a) buf code width a.global a.extra a.grid
+        a.decomp a.perm ranks myRank geom.end (source a)
+      match rank with
+      | .Err _ => ok (.error .invalidFile)
+      | .Ok rank => ok (.ok ⟨code, width, bytes, rank, geom.end⟩))
+
+
+/-- MPI supplies the communicator coordinates and the partition for the arrays passed to
+`header`. In particular the writer and reader use different partitions when their shapes differ. -/
+private def nativeCoords {M : ℕ} (coords : Fin k → Fin M → ℕ) (s : ℕ) : List ℕ :=
+  if hs : s < k then List.ofFn (coords ⟨s, hs⟩) else []
+
+private def nativeParts (a : ChunkedArrays) (coordsOf : ℕ → List ℕ) (s j : ℕ) : ℕ × ℕ :=
+  let n := (vals a.global)[(vals a.decomp)[j]!]!
+  let p := (vals a.grid)[j]!
+  let c := (coordsOf s)[j]!
+  (partStart n p c, partEnd n p c)
+
+/-- The callback boundary only constrains arrays whose grid matches the communicator. -/
+def ChunkedRankSourceSpec {R : Type} {M : ℕ} (inst : ChunkedArrays → ChunkedRanks R)
+    (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ) : Prop :=
+  (∀ s j, coords s j < grid j) ∧
+  ∀ a, List.ofFn grid = vals a.grid →
+    ValidRankSource (inst a) k a.grid.length (nativeCoords coords) (nativeParts a (nativeCoords coords))
+
+private def headerCounts (a : ChunkedArrays) (coordsOf : ℕ → List ℕ) (k : ℕ) : List ℕ :=
+  (List.range k).map fun s => chunkedRankCount (vals a.global) (vals a.extra) (vals a.grid)
+    (vals a.decomp) (coordsOf s)
+
+private def canonicalWords (a : ChunkedArrays) (code width : ℕ) (coordsOf : ℕ → List ℕ) (k : ℕ) : List ℕ :=
+  let len := chunkedHeaderBytes a.global.length a.extra.length a.grid.length k
+  headerWords code width (vals a.global) (vals a.extra) (vals a.grid) (vals a.decomp) (vals a.perm)
+    coordsOf (nativeParts a coordsOf) k len (len + (vals a.global).prod * (vals a.extra).prod * width)
+    (headerCounts a coordsOf k)
+
+omit [NeZero k] in
+private theorem nativeRankFacts {R : Type} {M : ℕ} (inst : ChunkedArrays → ChunkedRanks R)
+    (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ) (native : ChunkedRankSourceSpec inst grid coords)
+    (a : ChunkedArrays) (hg : List.ofFn grid = vals a.grid) :
+    ∀ s < k, (nativeCoords coords s).length = a.grid.length ∧
+      ∀ j < a.grid.length, (nativeCoords coords s)[j]! < (vals a.grid)[j]! ∧
+        nativeParts a (nativeCoords coords) s j =
+          (partStart (vals a.global)[(vals a.decomp)[j]!]! (vals a.grid)[j]! (nativeCoords coords s)[j]!,
+           partEnd (vals a.global)[(vals a.decomp)[j]!]! (vals a.grid)[j]! (nativeCoords coords s)[j]!) := by
+  have hm : M = a.grid.length := by simpa [vals_length] using congrArg List.length hg
+  intro s hs
+  refine ⟨by simp [nativeCoords, hs, hm], fun j hj => ⟨?_, rfl⟩⟩
+  have hj' : j < M := by omega
+  simpa [nativeCoords, hs, ← hg, List.getElem!_eq_getElem?_getD,
+    List.getElem?_eq_getElem (by simpa using hj' : j < (List.ofFn grid).length),
+    List.getElem?_eq_getElem (by simpa using hj' : j < (List.ofFn (coords ⟨s, hs⟩)).length)]
+    using native.1 ⟨s, hs⟩ ⟨j, hj'⟩
+
+private def CanonicalHeader {M : ℕ} (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (a : ChunkedArrays) (h : ProducedHeader) : Prop :=
+  List.ofFn grid = vals a.grid ∧ layoutValidSpec (vals a.global) (vals a.extra) (vals a.grid)
+    (vals a.decomp) (vals a.perm) k ∧
+  let W := canonicalWords a h.code.val h.width.val (nativeCoords coords) k
+  toBytes h.bytes = (W.map le64).flatten ∧ (∀ w ∈ W, w < 2 ^ 64) ∧
+    W.length = 12 + 2 * a.global.length + a.extra.length + 2 * M + k * (M + 2 * a.global.length + 2)
+
+omit [NeZero k] in
+set_option maxHeartbeats 1200000 in
+private theorem buildChunked_canonical {R : Type} {M : ℕ} (inst : ChunkedArrays → ChunkedRanks R)
+    (source : ChunkedArrays → R) (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (native : ChunkedRankSourceSpec inst grid coords) (ranks myRank : Std.Usize)
+    (hranks : ranks.val = k) (hmy : myRank.val < k) (reserve : ℕ → Bool)
+    (code : Std.U64) (width : Std.Usize) (hwidth : 0 < width.val) (a : ChunkedArrays) (h : ProducedHeader)
+    (hb : (buildChunked inst source (List.ofFn grid) ranks myRank reserve code width a).run = ok (.ok h)) :
+    h.code = code ∧ h.width = width ∧ CanonicalHeader grid coords a h := by
+  obtain ⟨gres, hg, _, htable⟩ := chunked_header_table_final code width ranks a.global a.extra a.grid a.decomp a.perm
+  simp only [buildChunked, ExceptT.mk, ExceptT.run] at hb
+  cases gres with
+  | Err e => simp only [hg, bind_tc_eq, bind_ok] at hb
+             cases ok_inj hb
+  | Ok geom =>
+    simp only [hg, bind_tc_eq, bind_ok] at hb
+    split at hb
+    · cases ok_inj hb
+    rename_i hg'
+    have hgrid : List.ofFn grid = vals a.grid := not_not.mp hg'
+    split at hb
+    · cases ok_inj hb
+    have hlim : (List.replicate geom.header_len.val (0#u8)).length ≤ Usize.max := by
+      simpa using usize_val_le_max geom.header_len
+    let buf := Slice.from (List.replicate geom.header_len.val (0#u8)) hlim
+    have hbl : buf.length = geom.header_len.val := by simp [buf, Slice.length]
+    let cs := nativeCoords coords
+    have hpart := nativeRankFacts inst grid coords native a hgrid
+    obtain ⟨res, bytes, st, ht, hfin, himage, _, _⟩ := htable geom rfl (inst a) (source a) buf myRank
+      cs (nativeParts a cs) hbl (hranks ▸ hmy) (by rw [hranks]; exact native.2 a hgrid)
+      (by rw [hranks]; exact hpart)
+    simp only [boundedSlice, dite_eq_left hlim, show Slice.from _ hlim = buf from rfl,
+      bind_ok, ht] at hb
+    cases res with
+    | Err e => cases ok_inj hb
+    | Ok rk =>
+      have hh : h = ⟨code, width, bytes, rk, geom.end⟩ := (Except.ok.inj (ok_inj hb)).symm
+      subst h
+      obtain ⟨hvalid, hlen, hend, _, _⟩ := geometry_facts a.global a.extra a.grid a.decomp a.perm ranks width geom hg
+      rw [hranks] at hvalid hlen
+      have hfinal : chunkedFinalOffset geom.header_len.val width.val (headerCounts a cs k) = geom.end.val := by
+        simpa [headerCounts, hranks] using (hfin.mp ⟨rk, rfl⟩)
+      have hbytes : toBytes bytes = (List.map le64 (canonicalWords a code.val width.val cs k)).flatten := by
+        have := (himage rk rfl).1
+        simpa [canonicalWords, headerCounts, ← hlen, ← hend, hranks] using this
+      refine ⟨rfl, rfl, hgrid, hvalid, hbytes, ?_, ?_⟩
+      · change ∀ w ∈ canonicalWords a code.val width.val cs k, w < 2^64
+        unfold canonicalWords
+        dsimp only
+        rw [← hlen, ← hend]
+        have ul (x : Std.Usize) : x.val < 2 ^ 64 := Nat.lt_of_le_of_lt (usize_val_le_max x) (Nat.lt_succ_of_le usize_max_le)
+        have sl (b : Slice Std.Usize) : (vals b).length < 2 ^ 64 := by
+          rw [vals_length]; exact ul (Slice.len b)
+        have vl (b : Slice Std.Usize) (x : ℕ) (hx : x ∈ vals b) : x < 2 ^ 64 := by
+          obtain ⟨y, _, rfl⟩ := List.mem_map.mp hx; exact ul y
+        apply headerWords_words_lt_u64 _ _ _ _ _ _ _ _ _ _ _ _ _ code.hBounds (ul width)
+          (ul geom.header_len) (ul geom.end) (sl _) (sl _) (sl _) (hranks ▸ ul ranks)
+          (vl _) (vl _) (vl _) (vl _) (vl _)
+        · intro s hs x hx
+          have hx' := List.mem_of_mem_take hx
+          rw [List.mem_iff_getElem] at hx'
+          obtain ⟨j, hj, rfl⟩ := hx'
+          change j < (nativeCoords coords s).length at hj
+          have hj' : j < a.grid.length := by rwa [(hpart s hs).1] at hj
+          have hcoord := ((hpart s hs).2 j hj').1
+          rw [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hj, Option.getD_some] at hcoord
+          have hgj : j < (vals a.grid).length := by rwa [vals_length]
+          rw [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hgj, Option.getD_some] at hcoord
+          exact hcoord.trans (vl _ _ (List.getElem_mem hgj))
+        · intro s hs j hj
+          have hj' : j < a.grid.length := by rwa [hvalid.2.2.2.2.1, vals_length] at hj
+          obtain ⟨hc, hp⟩ := (hpart s hs).2 j hj'
+          have hd : (vals a.decomp)[j]! < (vals a.global).length := by
+            rw [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hj, Option.getD_some]
+            exact hvalid.2.2.2.2.2.2.2.2.2.2.1 _ (List.getElem_mem hj)
+          have hn : (vals a.global)[(vals a.decomp)[j]!]! < 2 ^ 64 := by
+            rw [List.getElem!_eq_getElem?_getD, List.getElem?_eq_getElem hd, Option.getD_some]
+            exact vl _ _ (List.getElem_mem hd)
+          have hst := partStart_le_partEnd (vals a.global)[(vals a.decomp)[j]!]! (vals a.grid)[j]! (cs s)[j]!
+          have hen := partEnd_le_length (vals a.global)[(vals a.decomp)[j]!]! (vals a.grid)[j]! (cs s)[j]!
+            (by omega) hc
+          rw [hp]; exact ⟨lt_of_le_of_lt (hst.trans hen) hn, lt_of_le_of_lt hen hn⟩
+        · simp [headerCounts]
+        · intro c hc
+          have he := chunkedFinalOffset_eq geom.header_len.val width.val (headerCounts a cs k)
+          rw [hfinal] at he
+          have := List.le_sum_of_mem hc
+          have := ul geom.end
+          nlinarith
+        · exact hfinal
+      · change (canonicalWords a code.val width.val cs k).length = _
+        have geq : a.grid.length = M := by simpa [vals_length] using (congrArg List.length hgrid).symm
+        have hd : (vals a.decomp).length = a.grid.length := hvalid.2.2.2.2.1.trans (vals_length _)
+        have hp : (vals a.perm).length = a.global.length := hvalid.2.2.2.2.2.1.trans (vals_length _)
+        simp only [canonicalWords, headerWords, List.length_append, List.length_cons, List.length_nil]
+        rw [ChunkedHeaderWords.recordsWords_length _ _ _ _ _ _ _ (fun s hs => by
+          simp only [headerCounts, List.length_map, List.length_range] at hs
+          rw [hd]; exact (hpart s hs).1.ge)]
+        simp only [vals_length, hd, hp,
+          headerCounts, List.length_map, List.length_range, geq]
+        ring
+
+
+private lemma layout_grid_length {M : ℕ} (a : ChunkedArrays) (grid : Fin M → ℕ)
+    (h : List.ofFn grid = vals a.grid) : (vals a.grid).length = M := by rw [← h, List.length_ofFn]
+
+private noncomputable def headerLayout {M : ℕ} (grid : Fin M → ℕ) (a : ChunkedArrays) (b : Slice Std.U8)
+    (hg : List.ofFn grid = vals a.grid)
+    (hv : layoutValidSpec (vals a.global) (vals a.extra) (vals a.grid) (vals a.decomp) (vals a.perm) k) :
+    ChunkedLayout (vals a.global).length M k :=
+  layout_grid_length a grid hg ▸ writerLayoutOf b.val (vals a.global) (vals a.extra)
+    (vals a.grid) (vals a.decomp) (vals a.perm) k hv
+
+omit [NeZero k] in
+private lemma headerLayout_fields {M : ℕ} (grid : Fin M → ℕ) (a : ChunkedArrays) (b : Slice Std.U8)
+    (hg : List.ofFn grid = vals a.grid) (hv : layoutValidSpec (vals a.global) (vals a.extra)
+      (vals a.grid) (vals a.decomp) (vals a.perm) k) :
+    let L := headerLayout grid a b hg hv
+    List.ofFn L.globalShape = vals a.global ∧ L.extra = vals a.extra ∧ List.ofFn L.grid = vals a.grid ∧
+      List.ofFn (fun t => (L.decomp t : ℕ)) = vals a.decomp ∧ List.ofFn (fun i => (L.perm i : ℕ)) = vals a.perm := by
+  have inner {m : ℕ} (hm : (vals a.grid).length = m) :
+      let L : ChunkedLayout (vals a.global).length m k := hm ▸ writerLayoutOf b.val (vals a.global)
+        (vals a.extra) (vals a.grid) (vals a.decomp) (vals a.perm) k hv
+      List.ofFn L.globalShape = vals a.global ∧ L.extra = vals a.extra ∧ List.ofFn L.grid = vals a.grid ∧
+        List.ofFn (fun t => (L.decomp t : ℕ)) = vals a.decomp ∧ List.ofFn (fun i => (L.perm i : ℕ)) = vals a.perm := by
+    subst m
+    exact writerLayoutOf_fields ..
+  exact inner (layout_grid_length a grid hg)
+
+private noncomputable def headerView {M : ℕ} (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (a : ChunkedArrays) (h : ProducedHeader) (b : Slice Std.U8) (size : ℕ)
+    (hc : CanonicalHeader grid coords a h) : ChunkedFileView (vals a.global).length M k :=
+  ⟨size, nonLayoutBytesOk b.val (canonicalWords a h.code.val h.width.val (nativeCoords coords) k)
+      (vals a.global).length (vals a.extra).length M k,
+    headerLayout grid a b hc.1 hc.2.1, wordAt b.val 80⟩
+
+private theorem toBytes_inj {a b : Slice Std.U8} (h : toBytes a = toBytes b) : a.val = b.val := by
+  apply List.map_injective_iff.mpr _ h
+  intro a b he
+  apply UScalar.eq_of_val_eq
+  simpa [Nat.mod_eq_of_lt a.hBounds, Nat.mod_eq_of_lt b.hBounds] using congrArg UInt8.toNat he
+
+omit [NeZero k] in
+private theorem scanView_agrees {M : ℕ} (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (a : ChunkedArrays) (h : ProducedHeader) (b : Slice Std.U8) (size : ℕ)
+    (hsize : 96 ≤ size) (hc : CanonicalHeader grid coords a h) :
+    h.bytes.val = b.val ↔ chunkedScan (headerView grid coords a h b size hc) grid coords = none := by
+  let cs := nativeCoords coords
+  let W := canonicalWords a h.code.val h.width.val cs k
+  have hm := layout_grid_length a grid hc.1
+  have hc' : ∀ r : Fin k, List.ofFn (coords r) = cs r.val := by intro r; simp [cs, nativeCoords, r.isLt]
+  have hcl : ∀ r < k, (cs r).length = M := by intro r hr; simp [cs, nativeCoords, hr]
+  have heq : h.bytes.val = b.val ↔ toBytes h.bytes = toBytes b :=
+    ⟨fun e => by simp [toBytes, e], toBytes_inj⟩
+  rw [heq]
+  exact bytes_eq_iff_derived_chunkedScan b h.bytes size hsize h.code.val h.width.val
+    (vals a.global) (vals a.extra) (vals a.grid) (vals a.decomp) (vals a.perm) hc.2.1 rfl rfl hm
+    grid coords cs (nativeParts a cs) _ _ (headerCounts a cs k) hc.1 hc' hcl (by simp [headerCounts])
+    W rfl hc.2.2.2.1 (by simpa only [vals_length] using hc.2.2.2.2) hc.2.2.1
+
+omit [NeZero k] in
+private theorem canonicalScalar {M : ℕ} {grid : Fin M → ℕ} {coords : Fin k → Fin M → ℕ}
+    {a : ChunkedArrays} {h : ProducedHeader} (hc : CanonicalHeader grid coords a h) :
+    (wordAt h.bytes.val 32, wordAt h.bytes.val 40) = (h.code.val, h.width.val) := by
+  have hp := (bytes_eq_flatten_le64_iff _ _ hc.2.2.2.1).mp hc.2.2.1 |>.2
+  have hl := hc.2.2.2.2
+  exact Prod.ext (by simpa [canonicalWords, headerWords] using hp 4 (by omega))
+    (by simpa [canonicalWords, headerWords] using hp 5 (by omega))
+
+omit [NeZero k] in
+private lemma canonicalIdent {M : ℕ} {grid : Fin M → ℕ} {coords : Fin k → Fin M → ℕ}
+    {a : ChunkedArrays} {h : ProducedHeader} (hc : CanonicalHeader grid coords a h) :
+    let W := canonicalWords a h.code.val h.width.val (nativeCoords coords) k
+    identWords W (vals a.global).length (vals a.extra).length M k =
+      chunkedLayoutWords (withRankCoord (headerLayout grid a h.bytes hc.1 hc.2.1) coords) 1 := by
+  have hm := layout_grid_length a grid hc.1
+  have hcoord : ∀ s < k, (nativeCoords coords s).length = (vals a.grid).length := by
+    intro s hs; simp [nativeCoords, hs, hm]
+  have hlist : (List.range k).map (nativeCoords coords) = List.ofFn (fun s => List.ofFn (coords s)) := by
+    apply List.ext_getElem (by simp)
+    intro j hj _
+    simp [nativeCoords, show j < k by simpa using hj]
+  obtain ⟨hg, hx, hgr, hd, hp⟩ := headerLayout_fields grid a h.bytes hc.1 hc.2.1
+  unfold canonicalWords
+  let len := chunkedHeaderBytes a.global.length a.extra.length a.grid.length k
+  have hi := identWords_headerWords h.code.val h.width.val (vals a.global) (vals a.extra)
+    (vals a.grid) (vals a.decomp) (vals a.perm) (nativeCoords coords) (nativeParts a (nativeCoords coords)) k
+    len (len + (vals a.global).prod * (vals a.extra).prod * h.width.val) (headerCounts a (nativeCoords coords) k)
+    hc.2.1.2.2.2.2.1 hc.2.1.2.2.2.2.2.1 hcoord (by simp [headerCounts])
+  rw [hm] at hi
+  dsimp only
+  rw [hi]
+  -- Keep the communicator dimension in the layout while replacing the untyped fields.
+  simp only [chunkedLayoutWords, withRankCoord, hg, hx, hgr, hd, hp, hlist]
+
+omit [NeZero k] in
+private theorem canonicalCompare {M : ℕ} {grid : Fin M → ℕ} {coords : Fin k → Fin M → ℕ}
+    {a b : ChunkedArrays} {h p : ProducedHeader} (hc : CanonicalHeader grid coords a h)
+    (pc : CanonicalHeader grid coords b p) :
+    h.bytes.val = p.bytes.val ↔
+      (wordAt h.bytes.val 32, wordAt h.bytes.val 40) = (wordAt p.bytes.val 32, wordAt p.bytes.val 40) ∧
+      (vals a.global).length :: chunkedLayoutWords (withRankCoord (headerLayout grid a h.bytes hc.1 hc.2.1) coords) 1 =
+        (vals b.global).length :: chunkedLayoutWords (withRankCoord (headerLayout grid b p.bytes pc.1 pc.2.1) coords) 1 := by
+  let Wa := canonicalWords a h.code.val h.width.val (nativeCoords coords) k
+  let Wb := canonicalWords b p.code.val p.width.val (nativeCoords coords) k
+  have hb : h.bytes.val = p.bytes.val ↔ Wa = Wb := by
+    constructor
+    · intro eq
+      apply flatten_le64_inj hc.2.2.2.1 pc.2.2.2.1
+      rw [← hc.2.2.1, ← pc.2.2.1]; simp [toBytes, eq]
+    · intro eq
+      apply toBytes_inj
+      rw [hc.2.2.1, pc.2.2.1]
+      exact congrArg (fun W => (W.map le64).flatten) eq
+  rw [hb]
+  constructor
+  · intro he
+    have hn : (vals a.global).length = (vals b.global).length := by
+      simpa [Wa, Wb, canonicalWords, headerWords] using congrArg (·[6]!) he
+    have hx : (vals a.extra).length = (vals b.extra).length := by
+      simpa [Wa, Wb, canonicalWords, headerWords] using congrArg (·[7]!) he
+    rw [← canonicalIdent hc, ← canonicalIdent pc]
+    refine ⟨by rw [show h.bytes.val = p.bytes.val from hb.mpr he], ?_⟩
+    rw [hn, hx]
+    exact congrArg (fun W => (vals b.global).length :: identWords W (vals b.global).length
+      (vals b.extra).length M k) he
+  · rw [canonicalScalar hc, canonicalScalar pc, Prod.mk.injEq, List.cons.injEq]
+    rintro ⟨⟨hcode, hwidth⟩, hn, hw⟩
+    let La := withRankCoord (headerLayout grid a h.bytes hc.1 hc.2.1) coords
+    let Lb := withRankCoord (headerLayout grid b p.bytes pc.1 pc.2.1) coords
+    have fieldsA := headerLayout_fields grid a h.bytes hc.1 hc.2.1
+    have fieldsB := headerLayout_fields grid b p.bytes pc.1 pc.2.1
+    have agree {n₁ n₂ : ℕ} (e : n₁ = n₂) (A : ChunkedLayout n₁ M k) (B : ChunkedLayout n₂ M k)
+        (he : chunkedLayoutWords A 1 = chunkedLayoutWords B 1) :
+        List.ofFn A.globalShape = List.ofFn B.globalShape ∧ A.extra = B.extra ∧
+          List.ofFn A.grid = List.ofFn B.grid ∧ List.ofFn (fun t => (A.decomp t : ℕ)) = List.ofFn (fun t => (B.decomp t : ℕ)) ∧
+          List.ofFn (fun i => (A.perm i : ℕ)) = List.ofFn (fun i => (B.perm i : ℕ)) := by
+      subst n₂
+      obtain ⟨rfl, _⟩ := (chunkedLayoutWords_inj A B 1 1).mp he
+      exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    obtain ⟨hg, hx, hgr, hd, hp⟩ := agree hn La Lb hw
+    have hg' : vals a.global = vals b.global := fieldsA.1.symm.trans (hg.trans fieldsB.1)
+    have hx' : vals a.extra = vals b.extra := fieldsA.2.1.symm.trans (hx.trans fieldsB.2.1)
+    have hgr' : vals a.grid = vals b.grid := hc.1.symm.trans pc.1
+    have hd' : vals a.decomp = vals b.decomp := fieldsA.2.2.2.1.symm.trans (hd.trans fieldsB.2.2.2.1)
+    have hp' : vals a.perm = vals b.perm := fieldsA.2.2.2.2.symm.trans (hp.trans fieldsB.2.2.2.2)
+    have hlen (x y : Slice Std.Usize) (e : vals x = vals y) : x.length = y.length := by
+      simpa only [vals_length] using congrArg List.length e
+    have hparts : nativeParts a (nativeCoords coords) = nativeParts b (nativeCoords coords) := by
+      funext s j; simp [nativeParts, hg', hgr', hd']
+    simp only [Wa, Wb, canonicalWords, headerCounts, hparts, hcode, hwidth, hg', hx', hgr', hd', hp',
+      hlen _ _ hg', hlen _ _ hx', hlen _ _ hgr']
+
+private def decodeChunked (b : Slice Std.U8) (size : Std.Usize) :
+    ExceptT ChunkedScanOutcome Result (Std.U64 × Std.Usize × ChunkedArrays) := ExceptT.mk (do
+  match ← chunked_parse_scalar_header b size with
+  | .Err _ => ok (.error .invalidFile)
+  | .Ok (code, width) =>
+    let sw ← ScalarCodeKernel.scalar_width code
+    let rw ← FormatKernel.retired_scalar_width code
+    match ← scalar_status (widthU64 sw) (widthU64 rw) width false with
+    | .Retired => ok (.error (.unsupportedScalar code.val))
+    | .Unknown => ok (.error .invalidFile)
+    | .Supported =>
+      match ← (scanArrays b).run with
+      | .error e => ok (.error e)
+      | .ok a => ok ((boundedUsize width.val).elim (.error .invalidFile) (fun w => .ok (code, w, a))))
 
 private def parseChunked {R : Type} (inst : ChunkedArrays → ChunkedRanks R) (source : ChunkedArrays → R)
     (commGrid : List ℕ) (ranks myRank : Std.Usize) (reserve : ℕ → Bool)
-    (b : Slice Std.U8) (size : Std.Usize) : ExceptT ChunkedScanOutcome Result ProducedHeader := do
-  let (code, width) ← kernelResult (chunked_parse_scalar_header b size)
-  let sw ← liftM (ScalarCodeKernel.scalar_width code)
-  let rw ← liftM (FormatKernel.retired_scalar_width code)
-  match ← liftM (scalar_status (widthU64 sw) (widthU64 rw) width false) with
-  | .Retired => throw (.unsupportedScalar code.val)
-  | .Unknown => throw .invalidFile
-  | .Supported =>
-    let a ← scanArrays b
-    let width ← optionalScan (boundedUsize width.val)
-    let h ← buildChunked inst source commGrid ranks myRank reserve code width a
-    if h.bytes.val = b.val then pure h else throw .invalidFile
+    (b : Slice Std.U8) (size : Std.Usize) : ExceptT ChunkedScanOutcome Result ProducedHeader := ExceptT.mk (do
+  match ← (decodeChunked b size).run with
+  | .error e => ok (.error e)
+  | .ok (code, width, a) =>
+    match ← (buildChunked inst source commGrid ranks myRank reserve code width a).run with
+    | .error e => ok (.error e)
+    | .ok h => ok (if h.bytes.val = b.val then .ok h else .error .invalidFile))
 
 private def voteScan {α : Type} (sem : MpiSemantics k) (f : Fin k → Except ChunkedScanOutcome α) :
     Result (Fin k → Except ChunkedScanOutcome α) := do
@@ -2647,6 +2933,33 @@ theorem runChunkedScan_short {R : Type} (sem : MpiSemantics k) (inst : ChunkedAr
           prefixTooShort pfx (sizes s) (hshort s)]
   · simp only [bind_ok, stopRanks_errors]
 
+/-- `ChunkedHeader.read` agrees on canonical framing. Its short-file result does not model
+failure of the native prefix count vote, which exits before parsing or broadcasting. -/
+theorem chunkedHeader_read_final {R : Type} (sem : MpiSemantics k) (inst : ChunkedArrays → ChunkedRanks R)
+    (source : ChunkedArrays → R) (grid : List ℕ) (ranks : Std.Usize) (hranks : ranks.val = k)
+    (rank : Fin k → Std.Usize) (i : ChunkedScanInputs k) :
+    (∀ r, type_of% (chunkedHeader_kernel_stages sem ranks hranks i.size r)) ∧
+    (∀ sizes : Fin k → Std.Usize, i.size = (fun s => some (sizes s)) →
+      (∀ s, (sizes s).val < 96) → i.allocPrefix = (fun _ => true) →
+      Agreement.phase (metadataReadFlags 96 i.readPrefix) = false →
+      runChunkedScan sem inst source grid ranks rank i = ok (fun _ => .error (.precondition .metadataRead)) ∧
+      ∀ r pfx hdr ranksOk tableOk,
+        let model := (chunkedHeaderOf pfx hdr (sizes r).val ranksOk tableOk).read
+        model = .error (.failed .invalidFile) ∧
+        (ChunkedScanOutcome.precondition .metadataRead).toHeaderCheck ≠ some model) := by
+  refine ⟨fun r => chunkedHeader_kernel_stages sem ranks hranks i.size r, ?_⟩
+  intro sizes hs hshort ha hcount
+  refine ⟨by rw [runChunkedScan_short sem inst source grid ranks rank i sizes hs hshort ha, hcount]; rfl, ?_⟩
+  intro r pfx hdr ranksOk tableOk
+  let H := chunkedHeaderOf pfx hdr (sizes r).val ranksOk tableOk
+  have short := hshort r
+  have hlen : H.lengthsOk = false := decide_eq_false fun h => by have := h.1; have := h.2.2.1; omega
+  have hm : H.read = .error (.failed .invalidFile) := by
+    unfold ChunkedHeader.read
+    rw [hlen]
+    cases (H.magicOk && (H.version == 4)) <;> rfl
+  exact ⟨hm, nofun⟩
+
 private lemma finishChunkedRead_error {α : Type} (sem : MpiSemantics k) (inject : Bool)
     (action : Fin k → Except ChunkedReadError (List α)) (before : Fin k → List α) (r : Fin k)
     (err : ChunkedReadError) (h : action r = .error err) :
@@ -2705,6 +3018,198 @@ theorem runChunkedScan_stages {R : Type} (sem : MpiSemantics k) (inst : ChunkedA
     funext parsed
     exact voteScan_agreed sem parsed
 
+
+private theorem bind_ok_inv {X Y : Type} {x : Result X} {f : X → Result Y} {y : Y}
+    (h : Std.bind x f = ok y) : ∃ a, x = ok a ∧ f a = ok y := by
+  cases x with
+  | ret a => exact ⟨a, rfl, by simpa using h⟩
+  | vis e g => simp at h
+  | div => simp at h
+
+private theorem rankResults_inv {X : Type} {n : ℕ} {calls : Fin n → Result X} {out : Fin n → X}
+    (h : rankResults n calls = ok out) : ∀ s, calls s = ok (out s) := by
+  induction n with
+  | zero => intro s; exact s.elim0
+  | succ n ih =>
+    simp only [rankResults, bind_tc_eq] at h
+    obtain ⟨a, ha, h⟩ := bind_ok_inv h
+    obtain ⟨rest, hr, h⟩ := bind_ok_inv h
+    have eq := ok_inj h
+    subst out
+    exact Fin.cases ha (ih hr)
+
+private theorem resultRan_local {R : Type} {M : ℕ} (inst : ChunkedArrays → ChunkedRanks R)
+    (source : ChunkedArrays → R) (grid : Fin M → ℕ) (ranks myRank : Std.Usize) (reserve : ℕ → Bool)
+    (raw : Slice Std.U8) (size : Std.Usize) (h : ProducedHeader)
+    (hp : (parseChunked inst source (List.ofFn grid) ranks myRank reserve raw size).run = ok (.ok h)) :
+    ∃ (c : Std.U64) (w : Std.Usize) (a : ChunkedArrays),
+      (decodeChunked raw size).run = ok (.ok (c, w, a)) ∧
+      (buildChunked inst source (List.ofFn grid) ranks myRank reserve c w a).run = ok (.ok h) ∧
+      h.bytes.val = raw.val := by
+  simp only [parseChunked, ExceptT.mk, ExceptT.run, bind_tc_eq] at hp
+  obtain ⟨head, hh, hp⟩ := bind_ok_inv hp
+  cases head with
+  | error e => cases ok_inj hp
+  | ok triple =>
+    obtain ⟨c, w, a⟩ := triple
+    obtain ⟨built, hb, hp⟩ := bind_ok_inv hp
+    cases built with
+    | error e => cases ok_inj hp
+    | ok b =>
+      change ok (if b.bytes.val = raw.val then Except.ok b else Except.error ChunkedScanOutcome.invalidFile) =
+        ok (Except.ok h) at hp
+      by_cases e : b.bytes.val = raw.val
+      · rw [ite_eq_left e] at hp
+        obtain rfl := Except.ok.inj (ok_inj hp)
+        exact ⟨c, w, a, hh, hb, e⟩
+      · rw [ite_eq_right e] at hp; cases ok_inj hp
+
+private theorem decodeChunked_width (b : Slice Std.U8) (size : Std.Usize) (code : Std.U64)
+    (width : Std.Usize) (a : ChunkedArrays) (h : (decodeChunked b size).run = ok (.ok (code, width, a))) :
+    0 < width.val ∧ wordAt b.val 24 = size.val := by
+  obtain ⟨sc, hsc, hs⟩ := chunked_parse_scalar_header_refines_spec b size
+  simp only [decodeChunked, hsc, ExceptT.mk, ExceptT.run, bind_tc_eq, bind_ok] at h
+  cases sc with
+  | Err e => cases ok_inj h
+  | Ok cw =>
+    obtain ⟨c, w⟩ := cw
+    obtain ⟨sw, rw, status, hsw, hrw, hst, hcheck⟩ := scalar_status_chunked_eq c w
+    simp only [hsw, hrw, hst, bind_ok] at h
+    have hsize : wordAt b.val 24 = size.val := by
+      unfold parseScalarHeaderSpec at hs
+      by_cases hfields : PublicChunkedPrefixBytes ≤ b.val.length ∧ wordAt b.val 0 = leValue chunkedMagic ∧
+        wordAt b.val 8 = 4 ∧ wordAt b.val 16 = b.val.length ∧ wordAt b.val 24 = size.val ∧
+        wordAt b.val 32 ≤ Usize.max ∧ wordAt b.val 40 ≤ Usize.max
+      · exact hfields.2.2.2.2.1
+      · rw [ite_eq_right hfields] at hs; cases hs
+    cases status with
+    | Retired => cases ok_inj h
+    | Unknown => cases ok_inj h
+    | Supported =>
+      obtain ⟨arrays, _, h⟩ := bind_ok_inv h
+      cases arrays with
+      | error e => cases ok_inj h
+      | ok ar =>
+        dsimp only at h
+        unfold boundedUsize at h
+        split at h
+        · have ew := congrArg (fun p : Std.U64 × Std.Usize × ChunkedArrays => p.2.1.val) (Except.ok.inj (ok_inj h))
+          have hw : 0 < w.val := by
+            have hc : checkType c.val w.val = .ok () := hcheck.symm
+            unfold checkType at hc
+            split at hc
+            · exact supported_lookup_pos (by assumption)
+            · split at hc <;> cases hc
+          exact ⟨ew ▸ hw, hsize⟩
+        · cases ok_inj h
+
+omit [NeZero k] in
+/-- A successful per-rank result is tied to the native buffer and size in that rank's trace.
+The final agreement below can keep a local error or replace a local success, never manufacture
+another header. -/
+private theorem localScanView {R : Type} {M : ℕ} (inst : ChunkedArrays → ChunkedRanks R)
+    (source : ChunkedArrays → R) (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (native : ChunkedRankSourceSpec inst grid coords) (ranks myRank : Std.Usize)
+    (hranks : ranks.val = k) (hmy : myRank.val < k) (reserve : ℕ → Bool)
+    (raw : Slice Std.U8) (size : Std.Usize) (h : ProducedHeader)
+    (hp : (parseChunked inst source (List.ofFn grid) ranks myRank reserve raw size).run = ok (.ok h)) :
+    ∃ (a : ChunkedArrays) (hc : CanonicalHeader grid coords a h),
+      h.bytes.val = raw.val ∧ chunkedScan (headerView grid coords a h raw size.val hc) grid coords = none := by
+  obtain ⟨c, w, a, hd, hb, hbytes⟩ := resultRan_local inst source grid ranks myRank reserve raw size h hp
+  obtain ⟨hw, hsz⟩ := decodeChunked_width raw size c w a hd
+  obtain ⟨_, _, hc⟩ := buildChunked_canonical inst source grid coords native ranks myRank hranks hmy reserve c w hw a h hb
+  have hsize : 96 ≤ size.val := by
+    let W := canonicalWords a h.code.val h.width.val (nativeCoords coords) k
+    have hlen := hc.2.2.2.2
+    change W.length = _ at hlen
+    have hword := (bytes_eq_flatten_le64_iff _ W hc.2.2.2.1).mp hc.2.2.1 |>.2 3 (by omega)
+    rw [hbytes, show 8 * 3 = 24 by decide, hsz] at hword
+    have hv : size.val = chunkedHeaderBytes a.global.length a.extra.length a.grid.length k +
+        (vals a.global).prod * (vals a.extra).prod * h.width.val := by
+      simpa [W, canonicalWords, headerWords] using hword
+    unfold chunkedHeaderBytes chunkedHeaderWords at hv
+    omega
+  exact ⟨a, hc, hbytes, (scanView_agrees grid coords a h raw size.val hsize hc).mp hbytes⟩
+
+private lemma agreedParse_shape {X : Type} (localRes : Fin k → Except ChunkedScanOutcome X) :
+    (∃ errors : Fin k → ChunkedScanOutcome, agreedParse localRes = fun s => .error (errors s)) ∨
+    (∃ headers : Fin k → X, agreedParse localRes = fun s => .ok (headers s)) := by
+  by_cases h : Agreement.phase (fun s => (localRes s).isOk) = true
+  · have hs := (Agreement.phase_iff _).mp h
+    have hx (s) : ∃ x, localRes s = .ok x := by
+      specialize hs s
+      cases hlocal : localRes s with
+      | ok x => exact ⟨x, rfl⟩
+      | error e => rw [hlocal] at hs; cases hs
+    choose headers hh using hx
+    right; exact ⟨headers, funext fun s => by simp [agreedParse, hh s, h]⟩
+  · left
+    let e := fun s => match localRes s with | .error e => e | .ok _ => .precondition .preparation
+    exact ⟨e, funext fun s => by cases hs : localRes s <;> simp [agreedParse, e, hs, h]⟩
+
+omit [NeZero k] in
+private theorem stopRanks_only_errors {X Y : Type} (xs : Fin k → Except ChunkedScanOutcome X)
+    (out : Fin k → Except ChunkedScanOutcome Y) (h : stopRanks xs = ok out) (s : Fin k) :
+    ∃ e, out s = .error e := by
+  have hs := rankResults_inv h s
+  cases hx : xs s with
+  | error e => exact ⟨e, (ok_inj (by simpa only [hx] using hs)).symm⟩
+  | ok x => simp [hx, Result.fail_eq_vis] at hs
+
+/-- The result returned by the executable scan, with its final MIN agreement on the very local
+results that it consumes. Successful headers carry a view of the bytes actually read. -/
+private theorem scanReturned {R : Type} {M : ℕ} (sem : MpiSemantics k) (inst : ChunkedArrays → ChunkedRanks R)
+    (source : ChunkedArrays → R) (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (native : ChunkedRankSourceSpec inst grid coords) (ranks : Std.Usize) (hranks : ranks.val = k)
+    (rank : Fin k → Std.Usize) (hmy : ∀ s, (rank s).val < k) (i : ChunkedScanInputs k)
+    (out : Fin k → Except ChunkedScanOutcome ProducedHeader)
+    (h : runChunkedScan sem inst source (List.ofFn grid) ranks rank i = ok out) :
+    (∃ errors : Fin k → ChunkedScanOutcome, out = fun s => .error (errors s)) ∨
+    ∃ (found : Fin k → ProducedHeader) (header : Fin k → Except ChunkedScanOutcome (Slice Std.U8 × Std.Usize)),
+      out = (fun s => .ok (found s)) ∧ scanBeforeParse sem i = ok header ∧
+      ∀ s, ∃ (raw : Slice Std.U8) (size : Std.Usize) (a : ChunkedArrays) (hc : CanonicalHeader grid coords a (found s)),
+        header s = .ok (raw, size) ∧ (found s).bytes.val = raw.val ∧
+        chunkedScan (headerView grid coords a (found s) raw size.val hc) grid coords = none := by
+  rw [runChunkedScan_stages] at h
+  simp only [bind_tc_eq] at h
+  obtain ⟨header, hh, hp⟩ := bind_ok_inv h
+  cases hz : header 0 with
+  | error e =>
+    rw [hz] at hp
+    have hf := stopRanks_only_errors header out hp
+    choose errors he using hf
+    exact Or.inl ⟨errors, funext he⟩
+  | ok hdr =>
+    rw [hz] at hp
+    obtain ⟨parsed, hlocal, hout⟩ := bind_ok_inv hp
+    have eq : agreedParse parsed = out := ok_inj hout
+    rw [← eq]
+    rcases agreedParse_shape parsed with ⟨es, he⟩ | ⟨found, he⟩
+    · exact Or.inl ⟨es, he⟩
+    · refine Or.inr ⟨found, header, he, hh, ?_⟩
+      intro s
+      have hs := congrFun he s
+      have hps : parsed s = .ok (found s) := by
+        unfold agreedParse at hs
+        cases ht : parsed s with
+        | error e => simp [ht] at hs
+        | ok x =>
+          rw [ht] at hs
+          dsimp only at hs
+          by_cases hv : Agreement.phase (fun t => (parsed t).isOk) = true
+          · rw [ite_eq_left hv] at hs; exact hs
+          · rw [ite_eq_right hv] at hs; cases hs
+      have hl := rankResults_inv hlocal s
+      rw [hps] at hl
+      cases ht : header s with
+      | error e => simp only [ht] at hl; cases ok_inj hl
+      | ok pair =>
+        obtain ⟨raw, size⟩ := pair
+        simp only [ht] at hl
+        obtain ⟨a, hc, hbytes, hv⟩ := localScanView inst source grid coords native ranks (rank s)
+          hranks (hmy s) (i.allocCanonical s) raw size (found s) hl
+        exact ⟨raw, size, a, hc, rfl, hbytes, hv⟩
+
 private theorem readAction_scan_error {α : Type} (sem : MpiSemantics k) (i : ChunkedReadInputs k α)
     (prepared : Fin k → Except ChunkedReadError PreparedChunkedRead) (e : Fin k → ChunkedScanOutcome) :
     chunkedReadAction sem i prepared (fun s => .error (e s)) =
@@ -2726,6 +3231,112 @@ private theorem readAction_layout_error {α : Type} (sem : MpiSemantics k) (i : 
     intro h
     exact hs (of_decide_eq_true ((Agreement.phase_iff _).mp h s))
   simp [hne]
+
+
+private def payloadAt {α : Type} (i : ChunkedReadInputs k α) (prepared : Fin k → PreparedChunkedRead)
+    (s : Fin k) : Option (ℕ × List α) :=
+  i.readPayload s (prepared s).header.rank.offset.val (prepared s).len.val
+
+private def payloadCountOk {α : Type} (i : ChunkedReadInputs k α)
+    (prepared : Fin k → PreparedChunkedRead) (s : Fin k) : Prop :=
+  ∃ src, payloadAt i prepared s = some ((prepared s).len.val, src)
+
+/-- The data is observed at the native offset and count, but published only after cleanup. -/
+private noncomputable def expectedPayload {α : Type} (i : ChunkedReadInputs k α)
+    (prepared : Fin k → PreparedChunkedRead) (r : Fin k) : Except ChunkedReadError (List α) := by
+  classical
+  exact if ∀ s, i.allocPayload s (prepared s).len.val = true then
+    if ∀ s, payloadCountOk i prepared s then .ok ((payloadAt i prepared r).map Prod.snd |>.getD [])
+    else .error .payloadReadPrecondition
+  else .error (if i.allocPayload r (prepared r).len.val then .payloadAllocPrecondition
+    else .payloadAllocFailed (prepared r).len.val)
+
+private theorem readAction_payload {α : Type} (sem : MpiSemantics k) (i : ChunkedReadInputs k α)
+    (prepared : Fin k → PreparedChunkedRead) (found : Fin k → ProducedHeader)
+    (hsame : ∀ s, (found s).bytes.val = (prepared s).header.bytes.val) :
+    chunkedReadAction sem i (fun s => .ok (prepared s)) (fun s => .ok (found s)) =
+      ok (expectedPayload i prepared) := by
+  classical
+  have hall := (Agreement.phase_iff _).mpr (fun s => decide_eq_true (hsame s))
+  unfold chunkedReadAction
+  simp only [rankResults_ok _ prepared (fun _ => rfl), bind_tc_eq, bind_ok, stageMin_eq, hall,
+    Bool.not_true, Bool.false_eq_true, ite_false]
+  by_cases ha : ∀ s, i.allocPayload s (prepared s).len.val = true
+  · have ha' := (Agreement.phase_iff _).mpr ha
+    simp only [ha', Bool.not_true, Bool.false_eq_true, ite_false]
+    let flags := fun s => match payloadAt i prepared s with
+      | some (n, _) => decide (n = (prepared s).len.val)
+      | none => false
+    have hflag : ∀ s, flags s = true ↔ payloadCountOk i prepared s := by
+      intro s
+      unfold flags payloadCountOk
+      cases h : payloadAt i prepared s with
+      | none => simp
+      | some p => cases p; simp
+    change (if !Agreement.phase flags then _ else _) = _
+    by_cases hp : ∀ s, payloadCountOk i prepared s
+    · have hv := (Agreement.phase_iff flags).mpr fun s => (hflag s).mpr (hp s)
+      simp only [hv, Bool.not_true, Bool.false_eq_true, ite_false]
+      apply rankResults_ok
+      intro s
+      obtain ⟨x, hx⟩ := hp s
+      change (match payloadAt i prepared s with | some (_, src) => ok (Except.ok src) | none => fail .panic) = _
+      simp [expectedPayload, ha, hp, hx]
+    · have hv : Agreement.phase flags = false := Bool.eq_false_iff.mpr fun h =>
+        hp (fun s => (hflag s).mp ((Agreement.phase_iff flags).mp h s))
+      simp only [hv, Bool.not_false, ite_true]
+      congr 1; funext s; simp [expectedPayload, ha, hp]
+  · have ha' : Agreement.phase (fun s => i.allocPayload s (prepared s).len.val) = false :=
+      Bool.eq_false_iff.mpr fun h => ha ((Agreement.phase_iff _).mp h)
+    simp only [ha', Bool.not_false, ite_true]
+    congr 1; funext s; simp [expectedPayload, ha]
+
+/-- Exact native override of the Algorithm result. Allocation and native count failures do not
+invent a malformed header. Cleanup takes precedence over the action only on its failing rank. -/
+private noncomputable def concludeRead {α : Type} (inject : Bool)
+    (action : Fin k → Except ChunkedReadError (List α)) (before : Fin k → List α) (r : Fin k) :
+    ChunkedReadOutcome × List α := by
+  classical
+  exact if inject ∧ r.val = 0 then (.err .postCleanupNative, before r)
+    else match action r with
+      | .error e => (.err e, before r)
+      | .ok src => if inject ∨ ∃ s, (action s).isOk = false then (.err .postCleanupPrecondition, before r)
+        else (.ok, src)
+
+private theorem finishChunkedRead_agrees {α : Type} (sem : MpiSemantics k) (inject : Bool)
+    (action : Fin k → Except ChunkedReadError (List α)) (before : Fin k → List α) (r : Fin k) :
+    finishChunkedRead sem inject action before r = concludeRead inject action before r := by
+  classical
+  cases he : action r with
+  | error e =>
+    rw [finishChunkedRead_error _ _ _ _ _ _ he]
+    cases inject <;> by_cases hr : r.val = 0 <;> simp [concludeRead, hr, he]
+  | ok src =>
+    have hex : (∃ s, (postCleanupLocal inject (fun t => prepError (action t)) s).isSome = true) ↔
+        inject = true ∨ ∃ s, (action s).isOk = false := by
+      constructor
+      · rintro ⟨s, hs⟩
+        cases hi : inject
+        · right; refine ⟨s, ?_⟩; cases ha : action s <;> simp_all [postCleanupLocal, prepError, Except.isOk, Except.toBool]
+        · exact Or.inl rfl
+      · rintro (hi | ⟨s, hs⟩)
+        · exact ⟨0, by simp [postCleanupLocal, hi]⟩
+        · refine ⟨s, ?_⟩
+          cases ha : action s <;> simp_all [postCleanupLocal, prepError, Except.isOk, Except.toBool]
+          split <;> rfl
+    unfold finishChunkedRead concludeRead
+    dsimp only
+    rw [allreduceMax_failbit, he]
+    by_cases hf : inject = true ∨ ∃ s, (action s).isOk = false
+    · rw [ite_eq_left (hex.mpr hf)]
+      have hz : r.val = 0 ↔ r = 0 := ⟨fun h => Fin.ext h, fun h => by rw [h]; rfl⟩
+      by_cases hr : inject = true ∧ r = 0 <;>
+        simp [hz, hr, hf, postCleanupOutcome, postCleanupLocal, he, prepError, chunkedReadDst]
+    · rw [ite_eq_right (fun h => hf (hex.mp h))]
+      have hi : inject = false := Bool.eq_false_iff.mpr fun h => hf (Or.inl h)
+      have hall : ∀ s, (action s).isOk = true := fun s => Bool.eq_true_of_not_eq_false
+        (fun h => hf (Or.inr ⟨s, h⟩))
+      simp [hi, hall, postCleanupOutcome, chunkedReadDst, Except.toOption]
 
 /-- On a prepared read, the exact scan result is passed to the file action. The only
 cleanup input is the action's result, including scan and writer-layout failures. -/
@@ -2905,43 +3516,312 @@ theorem chunkedRead_rejects_scalar {R α : Type} {N M : ℕ}
   · simp [hinject]
   · simp [hinject, chunkedRead, hscan, hne, ChunkedReadOutcome.toModelFailure, ChunkedReadError.toModelFailure]
 
-/-- The executable read uses the staged scan, then passes its action result to cleanup.
-`type_of%` includes the scan's extracted-kernel equations without restating the scan contract.
-The scalar correspondence uses the words of the headers actually produced by those stages. -/
+
+private theorem prepChunked_projection {R : Type} (inst : ChunkedArrays → ChunkedRanks R) (source : ChunkedArrays → R)
+    (grid : List ℕ) (ranks rank : Std.Usize) (reserve : ℕ → Bool) (code : Std.U64) (width : Std.Usize)
+    (layout : ChunkedArrays) (elems limit : Std.Usize) {e : ChunkedReadError}
+    (h : prepChunked inst source grid ranks rank reserve code width layout elems limit = ok (.error e)) :
+    e.toModelFailure = some .collectivePrecondition := by
+  unfold prepChunked at h
+  simp only [bind_tc_eq] at h
+  obtain ⟨count, _, h⟩ := bind_ok_inv h
+  cases count with
+  | Err _ => cases ok_inj h; rfl
+  | Ok len =>
+    obtain ⟨sw, _, h⟩ := bind_ok_inv h
+    by_cases hn : sw ≠ some width
+    · rw [ite_eq_left hn] at h; cases ok_inj h; rfl
+    · rw [ite_eq_right hn] at h
+      obtain ⟨built, _, h⟩ := bind_ok_inv h
+      cases built with
+      | error err => cases err <;> cases ok_inj h <;> rfl
+      | ok header =>
+        by_cases he : elems = header.rank.count
+        · simp [viewHeaderPrepErr, he] at h
+        · have eq : e = .prepInvalid := by simpa [viewHeaderPrepErr, he] using (ok_inj h).symm
+          rw [eq]; rfl
+
+/-- The scan used by `read_inner`, with the actual native inputs and the returned headers.
+The local-kernel theorem supplies the framing and conversion decisions. The executable outcome
+uses the same parse results for the final MIN on every parse exit. -/
+theorem chunkedScan_final {R : Type} {M : ℕ} (sem : MpiSemantics k) (inst : ChunkedArrays → ChunkedRanks R)
+    (source : ChunkedArrays → R) (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
+    (native : ChunkedRankSourceSpec inst grid coords) (ranks : Std.Usize) (hranks : ranks.val = k)
+    (rank : Fin k → Std.Usize) (hmy : ∀ s, (rank s).val < k) (i : ChunkedScanInputs k) :
+    (type_of% (runChunkedScan_stages sem inst source (List.ofFn grid) ranks rank i)) ∧
+    (∀ header, scanBeforeParse sem i = ok header → (header 0).isOk = true →
+      ∀ localRes, scanParse inst source (List.ofFn grid) ranks rank i header = ok localRes →
+        runChunkedScan sem inst source (List.ofFn grid) ranks rank i = ok (agreedParse localRes) ∧
+        ∀ r, ParseAgreement sem (fun s => match localRes s with | .ok h => h.scanOutcome | .error e => e) r) ∧
+    (∀ out, runChunkedScan sem inst source (List.ofFn grid) ranks rank i = ok out →
+      (∃ errors : Fin k → ChunkedScanOutcome, out = fun s => .error (errors s)) ∨
+      ∃ (found : Fin k → ProducedHeader) (header : Fin k → Except ChunkedScanOutcome (Slice Std.U8 × Std.Usize)),
+        out = (fun s => .ok (found s)) ∧ scanBeforeParse sem i = ok header ∧
+        ∀ s, ∃ (raw : Slice Std.U8) (size : Std.Usize) (a : ChunkedArrays)
+          (hc : CanonicalHeader grid coords a (found s)),
+          header s = .ok (raw, size) ∧ (found s).bytes.val = raw.val ∧
+          chunkedScan (headerView grid coords a (found s) raw size.val hc) grid coords = none) ∧
+    (∀ r, type_of% (chunkedScan_kernel_stages sem ranks hranks grid coords i.size r)) := by
+  refine ⟨runChunkedScan_stages .., ?_, scanReturned sem inst source grid coords native ranks hranks rank hmy i,
+    fun r => chunkedScan_kernel_stages sem ranks hranks grid coords i.size r⟩
+  intro header hh hroot localRes hl
+  refine ⟨?_, fun r => parseAgreement sem _ r⟩
+  rw [runChunkedScan_stages, hh, bind_tc_ok]
+  cases he : header 0 with
+  | error e => rw [he] at hroot; cases hroot
+  | ok b => rw [hl, bind_tc_ok]
+
+private theorem prepareChunkedRead_all {X : Type} (sem : MpiSemantics k)
+    (localRes : Fin k → Except ChunkedReadError X) (h : prepareChunkedRead sem localRes = ok .Ok) :
+    ∃ prepared : Fin k → X, localRes = fun s => .ok (prepared s) := by
+  let errors := fun s => viewHeaderToLocalError (prepError (localRes s))
+  choose words hw hv using fun s => preparation_state_word_spec (errors s)
+  unfold prepareChunkedRead at h
+  rw [rankResults_ok _ words hw] at h
+  simp only [bind_tc_eq, bind_ok] at h
+  let red := sem.allreduceMax (fun s => [(words s).val]) 0
+  change preparation_outcome (if red = [0] then 0#i32 else if red = [2] then 2#i32 else 1#i32) = ok .Ok at h
+  have hz : red = [0] := by
+    by_contra hn
+    rw [ite_eq_right hn] at h
+    by_cases he : red = [2]
+    · rw [ite_eq_left he] at h; cases ok_inj h
+    · rw [ite_eq_right he] at h; cases ok_inj h
+  have hc : ∀ s, ∃ x, localRes s = .ok x := by
+    intro s
+    have hle : (words s).val ≤ 0 := by
+      have hmax := sem.allreduceMax_lanes 1 (fun s => [(words s).val]) (fun _ => rfl) 0
+      change red = _ at hmax
+      rw [hz] at hmax
+      simp only [List.ofFn_succ, List.ofFn_zero, Fin.val_zero, List.getD_cons_zero, List.cons.injEq, and_true] at hmax
+      rw [hmax]; exact Finset.le_sup' (fun r => (words r).val) (Finset.mem_univ s)
+    cases he : localRes s with
+    | ok x => exact ⟨x, rfl⟩
+    | error e =>
+      have hs := hv s
+      cases e <;> simp [errors, he, prepError, preparationStateNat, viewHeaderToLocalError] at hs <;> omega
+  choose prepared hp using hc
+  exact ⟨prepared, funext hp⟩
+
+private def preconditionDst (before : Fin k → List α) (r : Fin k) : Option Failure × List α :=
+  (some .collectivePrecondition, before r)
+
+private def projectRead (ret : ChunkedReadOutcome × List α) : Option Failure × List α :=
+  (ret.1.toModelFailure, ret.2)
+
+omit [NeZero k] in
+private theorem modelRead_after_scan {M NW NR : ℕ} (f : ChunkedFileView NW M k)
+    (reader : ChunkedLayout NR M k) (stored requested : ℕ × ℕ) (before src : Fin k → List α)
+    (hs : chunkedScan f reader.grid reader.rankCoord = none) :
+    chunkedRead f reader stored requested before src =
+      if stored = requested ∧ NW :: chunkedLayoutWords (withRankCoord f.writer reader.rankCoord) 1 =
+          NR :: chunkedLayoutWords reader 1 then (none, src) else (some .collectivePrecondition, before) := by
+  unfold chunkedRead
+  rw [hs]
+  dsimp only
+  split_ifs <;> simp_all
+
+omit [NeZero k] in
+private theorem scanRead_modelEq {M : ℕ} {grid : Fin M → ℕ} {coords : Fin k → Fin M → ℕ}
+    {a b : ChunkedArrays} {h p : ProducedHeader} (hc : CanonicalHeader grid coords a h)
+    (pc : CanonicalHeader grid coords b p) (raw : Slice Std.U8) (size : Std.Usize)
+    (hbytes : h.bytes.val = raw.val) (hscan : chunkedScan (headerView grid coords a h raw size.val hc) grid coords = none)
+    (before src : Fin k → List α) :
+    let f := headerView grid coords a h raw size.val hc
+    let reader := withRankCoord (headerLayout grid b p.bytes pc.1 pc.2.1) coords
+    chunkedRead f reader (wordAt raw.val 32, wordAt raw.val 40) p.scalarWords before src =
+      if h.bytes.val = p.bytes.val then (none, src) else (some .collectivePrecondition, before) := by
+  have hg : (headerLayout grid b p.bytes pc.1 pc.2.1).grid = grid := List.ofFn_inj.mp
+    ((headerLayout_fields grid b p.bytes pc.1 pc.2.1).2.2.1.trans pc.1.symm)
+  dsimp only
+  rw [modelRead_after_scan _ _ _ _ _ _ (by simpa only [withRankCoord, hg] using hscan)]
+  have he := canonicalCompare hc pc
+  have lay_eq : headerLayout grid a raw hc.1 hc.2.1 = headerLayout grid a h.bytes hc.1 hc.2.1 := by
+    unfold headerLayout; rw [← hbytes]
+  simp only [headerView, ProducedHeader.scalarWords, lay_eq, withRankCoord] at he ⊢
+  rw [← hbytes]
+  exact if_congr he.symm rfl rfl
+
+open scoped Classical in
+private theorem expectedRead_project {α : Type} (i : ChunkedReadInputs k α)
+    (prepared : Fin k → PreparedChunkedRead) (found : Fin k → ProducedHeader)
+    (before : Fin k → List α) (r : Fin k) :
+    let action := if ∀ s, (found s).bytes.val = (prepared s).header.bytes.val then expectedPayload i prepared
+      else fun _ => Except.error .writerLayoutMismatch
+    projectRead (concludeRead i.injectCleanup action before r) =
+      if i.injectCleanup = false ∧ (∀ s, (found s).bytes.val = (prepared s).header.bytes.val) ∧
+          (∀ s, i.allocPayload s (prepared s).len.val = true) ∧ (∀ s, payloadCountOk i prepared s) then
+        (none, (payloadAt i prepared r).map Prod.snd |>.getD [])
+      else preconditionDst before r := by
+  classical
+  dsimp only
+  by_cases he : ∀ s, (found s).bytes.val = (prepared s).header.bytes.val
+  · simp only [he]
+    by_cases ha : ∀ s, i.allocPayload s (prepared s).len.val = true
+    · by_cases hp : ∀ s, payloadCountOk i prepared s <;>
+        cases i.injectCleanup <;> by_cases hr : r.val = 0 <;>
+        simp [ha, hp, hr, concludeRead, expectedPayload, projectRead, preconditionDst,
+          ChunkedReadOutcome.toModelFailure, ChunkedReadError.toModelFailure, Except.isOk, Except.toBool]
+    · cases i.injectCleanup <;> by_cases hr : r.val = 0 <;>
+        cases halloc : i.allocPayload r (prepared r).len.val <;>
+        simp [ha, hr, halloc, concludeRead, expectedPayload, projectRead, preconditionDst,
+          ChunkedReadOutcome.toModelFailure, ChunkedReadError.toModelFailure]
+  · simp only [he, ite_false, false_and, and_false]
+    cases i.injectCleanup <;> by_cases hr : r.val = 0 <;>
+      simp [hr, concludeRead, projectRead, preconditionDst,
+        ChunkedReadOutcome.toModelFailure, ChunkedReadError.toModelFailure]
+
+set_option maxHeartbeats 1200000 in
+open scoped Classical in
+/-- Refines the returned read, not just the layout vote. The model reads only a view derived
+from the scan bytes and the layout built by preparation. MPI and allocation errors have no
+`chunkedRead` payload result: they return the indicated failure with the original destination. -/
 theorem chunkedRead_final {R α : Type} {M : ℕ} (sem : MpiSemantics k)
     (inst : ChunkedArrays → ChunkedRanks R) (source : ChunkedArrays → R)
-    (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ)
-    (ranks : Std.Usize) (hranks : ranks.val = k) (rank : Fin k → Std.Usize)
-    (i : ChunkedReadInputs k α) (code : Std.U64) (width : Std.Usize) (layout : ChunkedArrays)
-    (elems limit : Fin k → Std.Usize) (before : Fin k → List α) (r : Fin k) :
-    (type_of% (runChunkedRead_stages sem inst source (List.ofFn grid) ranks rank i code width layout
-      elems limit before)) ∧
+    (grid : Fin M → ℕ) (coords : Fin k → Fin M → ℕ) (native : ChunkedRankSourceSpec inst grid coords)
+    (ranks : Std.Usize) (hranks : ranks.val = k) (rank : Fin k → Std.Usize) (hmy : ∀ s, (rank s).val < k)
+    (i : ChunkedReadInputs k α) (code : Std.U64) (width : Std.Usize) (hwidth : 0 < width.val)
+    (layout : ChunkedArrays) (elems limit : Fin k → Std.Usize) (before : Fin k → List α)
+    (returned : Fin k → ChunkedReadOutcome × List α)
+    (hrun : runChunkedRead sem inst source (List.ofFn grid) ranks rank i code width layout elems limit before = ok returned) :
+    (∀ r, ReadErrorPreservesDestination (resultOf (projectRead (returned r)).1) (before r) (returned r).2) ∧
     (∀ s, type_of% (checked_local_byte_count_spec (elems s) width (limit s))) ∧
-    (∀ prepared : Fin k → Except ChunkedReadError PreparedChunkedRead,
-      prepareChunkedRead sem prepared = (do
-        let words ← rankResults k fun s =>
-          preparation_state_word (preparationLocalOf (viewHeaderToLocalError (prepError (prepared s))))
-        let reduced := sem.allreduceMax (fun s => [(words s).val]) 0
-        preparation_outcome (if reduced = [0] then 0#i32 else if reduced = [2] then 2#i32 else 1#i32))) ∧
-    (type_of% (chunkedScan_final sem ranks hranks grid coords i.scan.size r)) ∧
-    (∀ (prepared : Fin k → PreparedChunkedRead),
+    (type_of% (chunkedScan_final sem inst source grid coords native ranks hranks rank hmy i.scan)) ∧
+    ∃ (localPrep : Fin k → Except ChunkedReadError PreparedChunkedRead) (gate : PreparationOutcome),
       (∀ s, prepChunked inst source (List.ofFn grid) ranks (rank s) (i.allocReader s) code width layout
-        (elems s) (limit s) = ok (.ok (prepared s))) →
-      ∀ (found : Fin k → ProducedHeader),
-      runChunkedScan sem inst source (List.ofFn grid) ranks rank i.scan = ok (fun s => .ok (found s)) →
-      (found r).scalarWords ≠ (prepared r).header.scalarWords →
-      ∀ {N : ℕ} (f : ChunkedFileView N M k) (reader : ChunkedLayout N M k) (src : Fin k → List α),
-      chunkedScan f reader.grid reader.rankCoord = none → i.injectCleanup = false →
-      ∃ returned, runChunkedRead sem inst source (List.ofFn grid) ranks rank i code width layout
-        elems limit before = ok returned ∧
-        returned r = (.err .writerLayoutMismatch, before r) ∧
-        let model := PencilSpec.Algorithm.Io.IoChunkedRaw.chunkedRead f reader
-          (found r).scalarWords (prepared r).header.scalarWords before src
-        ((returned r).1.toModelFailure, (returned r).2) = (model.1, model.2 r)) := by
-  refine ⟨runChunkedRead_stages .., fun s => checked_local_byte_count_spec ..,
-    fun _ => rfl, chunkedScan_final sem ranks hranks grid coords i.scan.size r, ?_⟩
-  intro prepared hp found hs hne N f reader src hscan hinject
-  exact chunkedRead_rejects_scalar sem inst source (List.ofFn grid) ranks rank i code width layout
-    elems limit before src prepared hp found hs r hne f reader hscan hinject
+        (elems s) (limit s) = ok (localPrep s)) ∧ prepareChunkedRead sem localPrep = ok gate ∧
+      prepareChunkedRead sem localPrep = (do
+        let words ← rankResults k fun s =>
+          preparation_state_word (preparationLocalOf (viewHeaderToLocalError (prepError (localPrep s))))
+        let reduced := sem.allreduceMax (fun s => [(words s).val]) 0
+        preparation_outcome (if reduced = [0] then 0#i32 else if reduced = [2] then 2#i32 else 1#i32)) ∧
+      match gate with
+      | .PriorityLimit | .Precondition => ∀ r,
+        returned r = (agreeViewHeaderOutcome (fun s => prepError (localPrep s)) gate r, before r) ∧
+        projectRead (returned r) = preconditionDst before r
+      | .Ok => ∃ (prepared : Fin k → PreparedChunkedRead) (scan : Fin k → Except ChunkedScanOutcome ProducedHeader),
+        localPrep = (fun s => .ok (prepared s)) ∧ runChunkedScan sem inst source (List.ofFn grid) ranks rank i.scan = ok scan ∧
+        (∀ s, (prepared s).len.val = (prepared s).header.rank.count.val * width.val) ∧
+        ((∃ errors : Fin k → ChunkedScanOutcome, scan = (fun s => .error (errors s)) ∧ ∀ r,
+          returned r = (.err (if i.injectCleanup && r.val == 0 then .postCleanupNative else .scanErr (errors r)), before r) ∧
+          projectRead (returned r) = (if i.injectCleanup && r.val == 0 then preconditionDst before r
+            else ((errors r).toModelFailure, before r))) ∨
+        ∃ (found : Fin k → ProducedHeader) (header : Fin k → Except ChunkedScanOutcome (Slice Std.U8 × Std.Usize)),
+          scan = (fun s => .ok (found s)) ∧ scanBeforeParse sem i.scan = ok header ∧
+          ∃ (pc : ∀ s, CanonicalHeader grid coords layout (prepared s).header),
+          ∃ raw : Fin k → Slice Std.U8, ∃ size : Fin k → Std.Usize, ∃ arrays : Fin k → ChunkedArrays,
+          ∃ (hc : ∀ s, CanonicalHeader grid coords (arrays s) (found s)),
+            (∀ s, header s = .ok (raw s, size s) ∧ (found s).bytes.val = (raw s).val) ∧
+            let model := fun s (src : Fin k → List α) =>
+              chunkedRead (headerView grid coords (arrays s) (found s) (raw s) (size s).val (hc s))
+                (withRankCoord (headerLayout grid layout (prepared s).header.bytes (pc s).1 (pc s).2.1) coords)
+                (wordAt (raw s).val 32, wordAt (raw s).val 40) (prepared s).header.scalarWords before src
+            let layoutOk := ∀ s, (model s before).1 = none
+            let action := if layoutOk then expectedPayload i prepared else fun _ => Except.error .writerLayoutMismatch
+            (∀ s src, model s src = if (found s).bytes.val = (prepared s).header.bytes.val then (none, src)
+              else (some .collectivePrecondition, before)) ∧
+            ∀ r, returned r = concludeRead i.injectCleanup action before r ∧
+              projectRead (returned r) =
+                if i.injectCleanup = false ∧ layoutOk ∧ (∀ s, i.allocPayload s (prepared s).len.val = true) ∧
+                    (∀ s, payloadCountOk i prepared s) then
+                  let src := fun s => (payloadAt i prepared s).map Prod.snd |>.getD []
+                  ((model r src).1, (model r src).2 r)
+                else preconditionDst before r) := by
+  classical
+  simp only [runChunkedRead, bind_tc_eq] at hrun
+  obtain ⟨localPrep, hprep, hrun⟩ := bind_ok_inv hrun
+  obtain ⟨gate, hgate, hrun⟩ := bind_ok_inv hrun
+  have hl := rankResults_inv hprep
+  refine ⟨?_, fun s => checked_local_byte_count_spec ..,
+    chunkedScan_final sem inst source grid coords native ranks hranks rank hmy i.scan, ?_⟩
+  · cases gate with
+    | PriorityLimit | Precondition =>
+      rw [← ok_inj hrun]
+      intro r err he
+      rfl
+    | Ok =>
+      obtain ⟨_, _, hrun⟩ := bind_ok_inv hrun
+      obtain ⟨act, _, hrun⟩ := bind_ok_inv hrun
+      rw [← ok_inj hrun]
+      intro r err he
+      cases ho : (finishChunkedRead sem i.injectCleanup act before r).1 with
+      | ok => simp [projectRead, ho, ChunkedReadOutcome.toModelFailure, resultOf] at he
+      | err e => exact finishChunkedRead_keeps _ _ _ _ _ _ ho
+  cases gate with
+  | PriorityLimit =>
+    have eq := (ok_inj hrun).symm
+    subst returned
+    exact ⟨localPrep, .PriorityLimit, hl, hgate, rfl, fun _ => ⟨rfl, rfl⟩⟩
+  | Precondition =>
+    have eq := (ok_inj hrun).symm
+    subst returned
+    refine ⟨localPrep, .Precondition, hl, hgate, rfl, fun r => ⟨rfl, ?_⟩⟩
+    cases hlocal : localPrep r with
+    | ok x => simp only [hlocal]; rfl
+    | error e =>
+      simp only [hlocal]
+      change (e.toModelFailure, before r) = _
+      have he := hl r
+      rw [hlocal] at he
+      rw [prepChunked_projection _ _ _ _ _ _ _ _ _ _ _ he]
+      rfl
+  | Ok =>
+    obtain ⟨prepared, eprep⟩ := prepareChunkedRead_all sem localPrep hgate
+    subst localPrep
+    obtain ⟨scan, hscan, hrun⟩ := bind_ok_inv hrun
+    obtain ⟨act, hact, hrun⟩ := bind_ok_inv hrun
+    have eret := (ok_inj hrun).symm
+    subst returned
+    refine ⟨(fun s => .ok (prepared s)), .Ok, hl, hgate, rfl, prepared, scan, rfl, hscan, ?_, ?_⟩
+    · intro s; exact (prepChunked_success _ _ _ _ _ _ _ _ _ _ _ _ (hl s)).2.2.1
+    · rcases (chunkedScan_final sem inst source grid coords native ranks hranks rank hmy i.scan).2.2.1 scan hscan with
+        ⟨errors, es⟩ | ⟨found, header, es, hhead, hview⟩
+      · subst scan
+        rw [readAction_scan_error] at hact
+        have eq := ok_inj hact
+        subst act
+        refine Or.inl ⟨errors, rfl, fun r => ?_⟩
+        rw [finishChunkedRead_error _ _ _ _ _ _ rfl]
+        exact ⟨rfl, by cases i.injectCleanup <;> by_cases hr : r.val = 0 <;>
+          simp [hr, projectRead, preconditionDst, ChunkedReadOutcome.toModelFailure, ChunkedReadError.toModelFailure]⟩
+      · subst scan
+        have pc (s : Fin k) : CanonicalHeader grid coords layout (prepared s).header :=
+          (buildChunked_canonical inst source grid coords native ranks (rank s) hranks (hmy s)
+            (i.allocReader s) code width hwidth layout (prepared s).header
+            (prepChunked_success _ _ _ _ _ _ _ _ _ _ _ _ (hl s)).2.1).2.2
+        choose raw size a hc hheadAt hbytes hmodelScan using hview
+        refine Or.inr ⟨found, header, rfl, hhead, pc, raw, size, a, hc, fun s => ⟨hheadAt s, hbytes s⟩, ?_⟩
+        intro model layoutOk action
+        have hm s src := scanRead_modelEq (hc s) (pc s) (raw s) (size s) (hbytes s) (hmodelScan s) before src
+        refine ⟨hm, fun r => ?_⟩
+        have hlayout : layoutOk ↔ ∀ s, (found s).bytes.val = (prepared s).header.bytes.val := by
+          change (∀ s, (model s before).1 = none) ↔ _
+          exact forall_congr' fun s => by
+            change (chunkedRead _ _ _ _ before before).1 = none ↔ _
+            rw [hm s before]
+            by_cases hsame : (found s).bytes.val = (prepared s).header.bytes.val
+            · simp [hsame]
+            · simp [hsame]
+        have hhact : act = action := by
+          unfold action
+          rw [if_congr hlayout rfl rfl]
+          by_cases hsame : ∀ s, (found s).bytes.val = (prepared s).header.bytes.val
+          · rw [readAction_payload _ _ _ _ hsame] at hact
+            exact (ite_eq_left hsame).symm ▸ (ok_inj hact).symm
+          · push Not at hsame
+            rw [readAction_layout_error _ _ _ _ hsame] at hact
+            rw [ite_eq_right (by simpa using hsame)]
+            exact (ok_inj hact).symm
+        rw [hhact, finishChunkedRead_agrees]
+        refine ⟨rfl, ?_⟩
+        have hproj := expectedRead_project i prepared found before r
+        unfold action
+        rw [if_congr hlayout rfl rfl, hproj]
+        simp only [hlayout]
+        split_ifs with h
+        · rw [show model r (fun s => ((payloadAt i prepared s).map Prod.snd).getD []) = _ from
+              hm r _]
+          rw [ite_eq_left (h.2.1 r)]
+        · rfl
 
 end PencilSpec.Impl.Io.ChunkedProtocolRefinement
