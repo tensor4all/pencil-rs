@@ -147,6 +147,11 @@ import PencilSpec.Impl.Fft.PlanBuildLocal
 import PencilSpec.Impl.Fft.PlanBuildCore
 import PencilSpec.Impl.RunEntryBegin
 import PencilSpec.Impl.RunEntryStages
+import PencilSpec.Impl.RunRouteWalk
+import PencilSpec.Impl.RunOptionsProtocol
+import PencilSpec.Impl.RunSingleProtocol
+import PencilSpec.Impl.RunCollectionProtocol
+import PencilSpec.Impl.RunValuesProtocol
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.Io.SchemaKernelRefinement
 import PencilSpec.Impl.TransposeKernel
