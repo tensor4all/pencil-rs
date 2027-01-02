@@ -39,7 +39,10 @@ def allocation (i : Fin n) := i == p.root && (p.fault == "allocation" || p.fault
 
 def delivered (k : ℕ) := Finset.univ.filter (fun i : Fin n => i ≠ p.root ∧ i.val < k)
 
-def count (i : Fin n) := if i ∈ p.nonempty then i.val + 1 else 0
+def count (i : Fin n) :=
+  match p.counts with
+  | some c => c i
+  | none => if i ∈ p.nonempty then i.val + 1 else 0
 
 def first : Fin n := if h : p.nonempty.Nonempty then p.nonempty.min' h else p.root
 
