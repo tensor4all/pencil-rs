@@ -2461,4 +2461,16 @@ def run_action
         then ok (core.result.Result.Ok (RunAction.Stage pair))
         else ok (core.result.Result.Ok (RunAction.Move pair false))
 
+/-- [fft_route_kernel::plan_gate_word]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1178:0-1180:1
+    Visibility: public -/
+def plan_gate_word (valid : Bool) : Result Std.I32 := do
+  ok (core.convert.num.FromI32Bool.from valid)
+
+/-- [fft_route_kernel::plan_gate_passed]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1184:0-1186:1
+    Visibility: public -/
+def plan_gate_passed (minimum : Std.I32) : Result Bool := do
+  ok (minimum != 0#i32)
+
 end PencilSpec.Impl.FftRouteKernel
