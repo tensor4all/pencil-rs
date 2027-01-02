@@ -43,6 +43,8 @@ structure Setup (n m : ℕ) (α : Type) [NeZero n] where
   faults : Fin m → Faults n α
   expected : Fin n → Fin m → α
   directFinal : Bool := false
+  initial : Option Bool := none
+  localMoves : List ℕ := []
 
 namespace Setup
 variable [NeZero n] (s : Setup n m α)
@@ -71,7 +73,9 @@ def job (k : Fin m) : Job n α :=
     descriptorAgreed := decide (specDescriptor s.calls = .agreed)
     directFinal := s.directFinal
     backends := fun r => (s.calls r).planProvider
-    engines := fun r => (s.calls r).engine }
+    engines := fun r => (s.calls r).engine
+    initial := s.initial
+    localMoves := s.localMoves }
 
 def pre (b : CBatch n m α) (r : Fin n) (i : Fin m) : Option Error :=
   (s.job i).pre (b.column i) b.work r

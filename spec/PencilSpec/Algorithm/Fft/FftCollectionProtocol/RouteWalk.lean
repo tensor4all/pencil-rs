@@ -59,34 +59,80 @@ structure Faults (n : ℕ) (α : Type) where
   /-- A panic inside the in-place poison transaction
   (`crates/pencil-fft/src/distributed/unified/same_type.rs::MpiFftPlan::execute_in_place`). -/
   ipPanic : Option (Fin n)
-  /-- The arbitrary contents a failed run leaves in a written destination. -/
+  /-- The arbitrary contents a failed run leaves in a destination it may have written. -/
   leftover : Fin n → α
 
-/-- A local stage, which may go through `write_stage_and_commit_layout` and may write the caller's
-destination; a collective transition (with `output = true` when a succeeding
-`run_transition_into` writes directly into `dst`); or the C2R boundary agreement. -/
+/-- A stage can commit an intermediate layout or touch `dst`. A move may be local (including
+identity), or collective with a callback into the named buffer. `copyOut` is a local copy, not
+another FFT stage. -/
 inductive Gate where
   | stage (commit output : Bool)
-  | transition (output : Bool := false)
+  | transition (output : Bool := false) (callback : Option Site := none) (collective : Bool := true)
   | check
+  | copyOut
   deriving DecidableEq
 
-/-- The first stage writes the intermediate and commits its layout; each transition is followed by
-an in-place stage; C2R agrees the run before its boundary stage (and any staged real tail)
-writes `dst`. -/
-def route (kind : Execution) (transitions : ℕ) (directFinal : Bool := false) : List Gate :=
-  match kind with
-  | .complexToReal =>
-      .stage true false ::
-        ((List.replicate transitions [Gate.transition false, .stage false false]).flatten ++
-          [Gate.check, .stage false true])
-  | _ =>
+/-- Execution after `begin_run` and before the implicit closing agreement. `transitions` counts
+only inter-stage moves; `initial` is `none` for identity and `some collective` otherwise.
+`localMoves` lists noncollective inter-stage moves in Rust's plan numbering (starting at 1,
+even in reverse). `directFinal` selects the direct-to-`dst` inter-stage move, not the final
+reverse initial move. Copy-in establishes the source layout on all ranks and cannot fail on an
+agreed, prepared route. See `same_type.rs::{execute_into,run_in_place}`,
+`unified.rs::{run_forward_tail,run_reverse_out_of_place}`, and `real.rs::{run_r2c,run_c2r}`. -/
+def route (kind : Execution) (transitions : ℕ) (directFinal : Bool := false)
+    (dir : ApiDir := .forward) (inPlace : Bool := false) (initial : Option Bool := none)
+    (localMoves : List ℕ := []) (overlap : Bool := false) : List Gate :=
+  let move (i : ℕ) (out : Bool) (site : Option Site) :=
+    Gate.transition out (if overlap && !(localMoves.contains i) then site else none)
+      (!(localMoves.contains i))
+  let init (out : Bool) (site : Option Site) := initial.toList.map fun collective =>
+    Gate.transition out (if overlap && collective then site else none) collective
+  let stage := Gate.stage false false
+  let pairs (indices : List ℕ) (site : Option Site) :=
+    indices.flatMap fun i => [move i false site, stage]
+  let forward (t : ℕ) := (List.range t).map (· + 1)
+  let backward (t : ℕ) := (List.range t).map (transitions - ·)
+  let mid := some Site.intermediate
+  let finishForward (last : ℕ) :=
+    pairs (forward (last - 1)) mid ++
+      [move last directFinal (if directFinal then none else mid), Gate.stage false true]
+  let finishReverse := if initial.isSome then init true none else [Gate.copyOut]
+  if inPlace then
+    match dir with
+    | .forward => init false none ++ [stage] ++ pairs (forward transitions) none
+    | .inverse => stage :: (pairs (backward transitions) none ++ init false none)
+  else
+    match kind, dir with
+    | .complexToReal, .forward =>
+      -- `irfftn` forward calls even the identity initial move, without a stage at the boundary.
+      let cl := initial.getD false
+      let before := match transitions with
+        | 0 => [Gate.transition false none cl]
+        | t + 1 => Gate.transition false (if overlap && cl then mid else none) cl :: stage ::
+            (pairs (forward t) mid ++ [move (t + 1) false none])
+      before ++ [Gate.check, Gate.stage false true]
+    | .complexToReal, .inverse =>
+      let boundary := Gate.check :: (if initial.isSome then Gate.stage true false :: init true none
+        else [Gate.stage false true])
       match transitions with
-      | 0 => [.stage true false, .stage false true]
-      | t + 1 =>
-          .stage true false ::
-            ((List.replicate t [Gate.transition false, .stage false false]).flatten ++
-              [Gate.transition directFinal, .stage false false, .stage false true])
+      | 0 => boundary
+      | t + 1 => Gate.stage true false :: ((pairs (backward t) mid ++ [move 1 false none]) ++ boundary)
+    | .realToComplex, .forward =>
+      init false (some .staging) ++ match transitions with
+      | 0 => [Gate.stage false true]
+      | t + 1 => Gate.stage true false :: finishForward (t + 1)
+    | .sameType, .forward =>
+      match transitions with
+      | 0 => if initial.isNone then [Gate.stage false true]
+        else init false mid ++ [stage, Gate.copyOut]
+      | t + 1 => init false mid ++ (stage :: finishForward (t + 1))
+    | _, .inverse =>
+      match transitions with
+      | 0 => if initial.isNone then [Gate.stage false true] else Gate.stage true false :: init true none
+      | t + 1 => Gate.stage true false ::
+          (pairs (backward t) mid ++
+            if directFinal && initial.isNone then [move 1 true none, Gate.stage false true]
+            else pairs [1] mid ++ finishReverse)
 
 /-- The per-rank state the walk accumulates. -/
 structure Acc (n : ℕ) where
@@ -134,17 +180,23 @@ def Faults.panicAt (f : Faults n α) (overlapped : Bool) (p : ℕ) : Option (Fin
 def walk (f : Faults n α) (overlapped : Bool) : ℕ → List Gate → Acc n → Halt n
   | _, [], a => if a.failed then .failed a.codes a.written else .success
   | p, .stage c o :: gs, a => walk f overlapped (p + 1) gs (a.stage f p c o)
-  | p, .transition out :: gs, a =>
-    match f.panicAt overlapped p with
-    | some (o, site) => .overlapPanic o site a.written
-    | none =>
-      if a.synced then
-        match f.transition p with
-        | some codes => .failed codes a.written
+  | p, .transition out callback collective :: gs, a =>
+    if a.synced then
+      match (if collective then f.transition p else none) with
+      | some codes => .failed codes a.written
+      | none =>
+        match f.panicAt (overlapped && collective && callback.isSome) p with
+        | some (o, _) =>
+          -- The peer panic agreement follows the callbacks, including a last split stage.
+          let output := match gs with | .stage _ out :: _ => out | _ => false
+          .overlapPanic o (callback.getD .intermediate)
+            (fun r => a.written r || (output && (a.firstError r).isNone))
         | none =>
           walk f overlapped (p + 1) gs
             { a with layout := fun _ => some p, written := fun r => a.written r || out }
-      else .desync a.written
+    else .desync a.written
+  | p, .copyOut :: gs, a => walk f overlapped (p + 1) gs
+      { a with written := fun r => a.written r || (a.firstError r).isNone }
   | p, .check :: gs, a =>
     if a.failed then .failed a.codes a.written
     else walk f overlapped (p + 1) gs a
@@ -161,6 +213,8 @@ structure Job (n : ℕ) (α : Type) where
   directFinal : Bool := false
   backends : Fin n → Provider
   engines : Fin n → Engine
+  initial : Option Bool := none
+  localMoves : List ℕ := []
 
 inductive Reply (n : ℕ) (α : Type) where
   | rejected (errors : Fin n → Error)
@@ -218,7 +272,8 @@ def publish (j : Job n α) (x : Fin n → Member α) (ws : Fin n → Ws) : Halt 
 def ipPanic (j : Job n α) : Option (Fin n) := if j.run.inPlace then j.faults.ipPanic else none
 
 def route (j : Job n α) : List Gate :=
-  RouteWalk.route j.kind j.transitions j.directFinal
+  RouteWalk.route j.kind j.transitions j.directFinal j.run.dir j.run.inPlace j.initial j.localMoves
+    j.run.overlap
 
 def halt (j : Job n α) : Halt n :=
   walk j.faults j.run.overlap 0 j.route .start
@@ -256,51 +311,77 @@ private theorem Acc.stage_failed {a : Acc n} (h : a.failed = true) (f : Faults n
   simp only [Acc.failed, decide_eq_true_eq] at h ⊢
   obtain ⟨r, hr⟩ := h; refine ⟨r, ?_⟩; simp only [Acc.stage]; split <;> simp_all
 
-private theorem Acc.start_stage_synced (f : Faults n α) :
-    (Acc.start.stage f 0 true false).synced = true := by
-  simp [Acc.synced, Acc.stage, Acc.start]
-
-private theorem route_tail_stage_commit_false {t : ℕ} {tail : List Gate}
-    (htail : ∀ c o, Gate.stage c o ∈ tail → c = false) {c o : Bool}
-    (mem : Gate.stage c o ∈
-      (List.replicate t [Gate.transition false, .stage false false]).flatten ++ tail) :
-    c = false := by
-  rcases List.mem_append.mp mem with h | h
-  · obtain ⟨l, hrep, hl⟩ := List.mem_flatten.mp h
-    obtain ⟨-, rfl⟩ := List.mem_replicate.mp hrep
-    simp at hl; exact hl.1
-  · exact htail c o h
-
-private theorem check_not_mem_replicate_stages (t : ℕ) (tail : List Gate)
-    (htail : Gate.check ∉ tail) :
-    Gate.check ∉ (List.replicate t [Gate.transition false, .stage false false]).flatten ++ tail := by
-  rw [List.mem_append, not_or]; refine ⟨fun h => ?_, htail⟩
-  obtain ⟨l, hrep, hl⟩ := List.mem_flatten.mp h
-  obtain ⟨-, rfl⟩ := List.mem_replicate.mp hrep; simp at hl
-
 theorem walk_panic {p : ℕ} {gs : List Gate} {a : Acc n} {o : Fin n} {site : Site}
     {w : Fin n → Bool} (h : walk f ov p gs a = .overlapPanic o site w) : ov = true := by
-  have overlapped {o site p} (h : f.panicAt ov p = some (o, site)) : ov = true := by
-    unfold Faults.panicAt at h
-    split at h <;> simp_all
-  fun_induction walk f ov p gs a <;> first | exact overlapped ‹_› | simp_all
+  cases ov
+  · cases hp : f.overlapPanic with
+    | none => fun_induction walk f false p gs a <;> simp_all [Faults.panicAt]
+    | some fault =>
+      obtain ⟨_, _, _⟩ := fault
+      fun_induction walk f false p gs a <;> simp_all [Faults.panicAt]
+  · rfl
 
-/-- Layouts stay equal on every rank when only the first stage commits, so a deferred stage error
-never makes a later transition's agreed preflight fail. -/
+private theorem Acc.clean_of_not_failed {a : Acc n} (h : a.failed = false) :
+    ∀ r, a.firstError r = none := by
+  simpa [Acc.failed, Option.isSome_iff_ne_none] using h
+
+private theorem Acc.stage_synced {a : Acc n} (clean : ∀ r, a.firstError r = none)
+    (p : ℕ) (o : Bool) : (a.stage f p true o).synced = true := by
+  simp [Acc.synced, Acc.stage, clean]
+
+-- A layout-committing stage needs a clean outcome, supplied by entry or a C2R check.
+private theorem walk_commitSafe {p : ℕ} {gs : List Gate} {a : Acc n} {clean : Bool}
+    (safe : gs.foldr (fun g (rest : Bool → Prop) b => match g with
+      | .stage commit _ => (commit = true → b = true) ∧ rest false
+      | .check => rest true
+      | _ => rest b) (fun _ => True) clean)
+    (sync : a.synced = true)
+    (fresh : clean = true → ∀ r, a.firstError r = none) (w : Fin n → Bool) :
+    walk f ov p gs a ≠ .desync w := by
+  induction gs generalizing p a clean with
+  | nil => simp only [walk]; split <;> simp
+  | cons g gs ih =>
+    cases g with
+    | stage c o =>
+      have same : (a.stage f p c o).synced = true := by
+        cases c
+        · simpa [Acc.stage, Acc.synced] using sync
+        · exact Acc.stage_synced (fresh (safe.1 rfl)) p o
+      exact ih (clean := false) safe.2 same (by simp)
+    | transition =>
+      simp only [walk, sync, ite_true]
+      split
+      · simp
+      · split
+        · simp
+        · exact ih safe (by simp [Acc.synced]) fresh
+    | check =>
+      simp only [walk]
+      split
+      · simp
+      · rename_i h
+        exact ih safe sync (fun _ => Acc.clean_of_not_failed (Bool.eq_false_iff.mpr h))
+    | copyOut => exact ih safe sync fresh
+
+/-- Layouts stay equal on every rank when later stages do not commit, even after a deferred
+stage error. -/
 theorem walk_synced {p : ℕ} {gs : List Gate} {a : Acc n} (sync : a.synced = true)
     (later : ∀ c o, Gate.stage c o ∈ gs → c = false) (w : Fin n → Bool) :
     walk f ov p gs a ≠ .desync w := by
-  induction gs generalizing p a with
-  | nil => simp only [walk]; split <;> simp
+  refine walk_commitSafe (clean := false) ?_ sync (by simp) w
+  suffices good : ∀ b, gs.foldr (fun g (rest : Bool → Prop) b => match g with
+      | .stage commit _ => (commit = true → b = true) ∧ rest false
+      | .check => rest true
+      | _ => rest b) (fun _ => True) b by exact good false
+  induction gs with
+  | nil => exact fun _ => trivial
   | cons g gs ih =>
-    have tail : ∀ c o, Gate.stage c o ∈ gs → c = false := fun c o m => later c o (List.mem_cons_of_mem _ m)
+    have tail := ih (fun c o h => later c o (List.mem_cons_of_mem _ h))
+    intro b
     cases g with
-    | stage c o =>
-      obtain rfl := later c o List.mem_cons_self
-      exact ih (by simpa [Acc.synced, Acc.stage] using sync) tail
-    | transition =>
-      simp only [walk, sync, ite_true]; split <;> [simp; (split <;> [simp; exact ih (by simp [Acc.synced]) tail])]
-    | check => simp only [walk]; split <;> [simp; exact ih sync tail]
+    | stage c o => exact ⟨fun h => absurd h (by simp [later c o List.mem_cons_self]), tail false⟩
+    | transition | copyOut => exact tail b
+    | check => exact tail true
 
 /-- `unified.rs::write_stage_and_commit_layout`: from any earlier layouts, a committing stage
 leaves every rank on that stage's layout, including a rank whose stage fails there, and every
@@ -314,22 +395,36 @@ theorem stage_error_activates_layout {p : ℕ} {o : Bool} (a : Acc n)
   exact ⟨by simp [Acc.stage, clean, fault], layout,
     fun gs later w => walk_synced (by simp [Acc.synced, layout]) later w⟩
 
-/-- The start layout is none of the route's, so this fails unless the first stage commits on every
-rank, failing ones included. -/
+/-- A committing stage runs on every rank, including a failing one: it is the first FFT
+stage or immediately follows the C2R agreement. Routes without a commit start synchronized. -/
 theorem halt_synced (j : Job n α) (w : Fin n → Bool) : j.halt ≠ .desync w := by
-  unfold Job.halt Job.route RouteWalk.route
-  cases j.kind with
-  | complexToReal =>
-    simp only [walk]
-    exact walk_synced (Acc.start_stage_synced j.faults)
-      (fun _ _ => route_tail_stage_commit_false (by simp)) w
-  | sameType | realToComplex =>
-    cases j.transitions with
-    | zero => simp only [walk]; split <;> simp
-    | succ t =>
-      simp only [walk]
-      exact walk_synced (Acc.start_stage_synced j.faults)
-        (fun _ _ => route_tail_stage_commit_false (by simp)) w
+  let safe (gs : List Gate) := gs.foldr (fun g (rest : Bool → Prop) b => match g with
+    | .stage commit _ => (commit = true → b = true) ∧ rest false
+    | .check => rest true
+    | _ => rest b) (fun _ => True)
+  have nil (b : Bool) : safe [] b := trivial
+  have stage (b c o : Bool) (gs : List Gate) :
+      safe (.stage c o :: gs) b ↔ (c = true → b = true) ∧ safe gs false := Iff.rfl
+  have move (b o : Bool) (site : Option Site) (cl : Bool) (gs : List Gate) :
+      safe (.transition o site cl :: gs) b ↔ safe gs b := Iff.rfl
+  have check (b : Bool) (gs : List Gate) : safe (.check :: gs) b ↔ safe gs true := Iff.rfl
+  have copy (b : Bool) (gs : List Gate) : safe (.copyOut :: gs) b ↔ safe gs b := Iff.rfl
+  have pairs (b : Bool) (xs : List ℕ) (site : ℕ → Option Site) (cl : ℕ → Bool)
+      (gs : List Gate) (good : ∀ b, safe gs b) :
+      safe (xs.flatMap (fun i => [.transition false (site i) (cl i), .stage false false]) ++ gs) b := by
+    induction xs generalizing b with
+    | nil => exact good b
+    | cons _ _ ih => simpa [stage, move] using ih false
+  have pairsNil (b : Bool) (xs : List ℕ) (site : ℕ → Option Site) (cl : ℕ → Bool) :
+      safe (xs.flatMap (fun i => [.transition false (site i) (cl i), .stage false false])) b := by
+    simpa using pairs b xs site cl [] nil
+  unfold Job.halt
+  refine walk_commitSafe (clean := true) ?_ (by simp [Acc.synced, Acc.start]) (fun _ _ => rfl) w
+  change safe j.route true
+  unfold Job.route route
+  cases j.run.inPlace <;> cases j.run.dir <;> cases j.kind <;> cases j.transitions <;>
+    cases j.initial <;> cases j.directFinal <;> simp [List.append_assoc, nil, stage, move, check, copy,
+      pairs, pairsNil]
 
 /-- A recorded local error is reported: the call does not succeed. -/
 theorem walk_failed {p : ℕ} {gs : List Gate} {a : Acc n} (failed : a.failed = true) :
@@ -341,8 +436,15 @@ theorem walk_failed {p : ℕ} {gs : List Gate} {a : Acc n} (failed : a.failed = 
     | stage c o => exact ih (a.stage_failed failed f p c o)
     | transition =>
       simp only [walk]
-      split <;> [simp; (split <;> [(split <;> [simp; exact ih (by simpa [Acc.failed] using failed)]); simp])]
+      split
+      · split
+        · simp
+        · split
+          · simp
+          · exact ih failed
+      · simp
     | check => simp [walk, failed]
+    | copyOut => exact ih failed
 
 /-- A stage fault on a reached stage makes the call fail. -/
 theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {r : Fin n} {e : ℕ}
@@ -365,10 +467,16 @@ theorem walk_stage_fault {p i : ℕ} {gs : List Gate} {a : Acc n} {c o : Bool} {
         exact ih (a := a.stage f p c' o') hi fault
       | transition out =>
         simp only [walk]
-        split <;> [simp; (split <;> [(split <;> [simp; (
-          exact ih (a := { a with layout := fun _ => some p, written := fun r => a.written r || out }) hi fault)]); simp])]
+        split
+        · split
+          · simp
+          · split
+            · simp
+            · exact ih hi fault
+        · simp
       | check =>
         simp only [walk]; split <;> [simp; exact ih hi fault]
+      | copyOut => exact ih hi fault
 
 /-- An agreed transition error returns at once with its own per-rank variants, ahead of any
 deferred local stage error (`crates/pencil-fft/src/distributed/unified.rs::{StageOutcome,
@@ -378,9 +486,9 @@ because transport preflight and reservation failures agree before mutating the d
 `crates/pencil-array/src/point_to_point_transpose.rs::agree_preflight_and_reservation`). -/
 theorem walk_transition_priority {p : ℕ} {out : Bool} {gs : List Gate} {a : Acc n}
     {codes : Fin n → ℕ}
-    (sync : a.synced = true) (calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
+    (sync : a.synced = true) (_calm : f.panicAt ov p = none) (bad : f.transition p = some codes) :
     walk f ov p (.transition out :: gs) a = .failed codes a.written := by
-  simp [walk, calm, sync, bad]
+  simp [walk, sync, bad]
 
 /-- A stage fault on any stage the route reaches makes the call fail. -/
 theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
@@ -388,94 +496,134 @@ theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : 
     j.halt ≠ .success :=
   walk_stage_fault hi (by simpa using fault)
 
-/-- The first transition's error wins over every deferred stage error of the first stage, whatever
-the ranks' stage faults. -/
-theorem halt_transition_priority (j : Job n α) (more : 0 < j.transitions) {codes : Fin n → ℕ}
-    (calm : j.faults.panicAt j.run.overlap 1 = none) (bad : j.faults.transition 1 = some codes) :
-    ∃ w, j.halt = .failed codes w := by
-  obtain ⟨t, ht⟩ := Nat.exists_eq_add_of_lt more
-  unfold Job.halt Job.route RouteWalk.route; rw [ht, Nat.zero_add]
-  have step (out : Bool) (gs : List Gate) := walk_transition_priority (f := j.faults)
-    (ov := j.run.overlap) (p := 1) (out := out) (gs := gs)
-    (Acc.start_stage_synced j.faults) calm bad
-  cases j.kind with
-  | complexToReal => rw [List.replicate_succ, List.flatten_cons]; simp only [walk]; exact ⟨_, step _ _⟩
-  | sameType | realToComplex =>
-    cases t <;> [skip; rw [List.replicate_succ, List.flatten_cons]] <;>
-      (simp only [walk]; exact ⟨_, step _ _⟩)
+/-- If the route starts with a stage and an agreed move, the transport error at that move
+wins over the recorded stage error, even for a stage/transition pair with a callback. -/
+theorem halt_transition_priority (j : Job n α) {c o out : Bool} {cb : Option Site} {gs : List Gate}
+    (first : j.route = .stage c o :: .transition out cb true :: gs) {codes : Fin n → ℕ}
+    (bad : j.faults.transition 1 = some codes) :
+    j.halt = .failed codes (fun _ => o) := by
+  rw [Job.halt, first]
+  cases c <;> simp [walk, Acc.synced, Acc.stage, Acc.start, bad]
 
-private theorem walk_failed_written_of {p : ℕ} {gs : List Gate} {a : Acc n}
-    (sync : a.synced = true) (failed : a.failed = true)
-    (later : ∀ c o, Gate.stage c o ∈ gs → c = false) (noCheck : Gate.check ∉ gs)
-    (hw : (∀ r, a.written r = true) ∨ Gate.transition true ∈ gs)
+private theorem walk_writes_or_succeeds {p : ℕ} {gs : List Gate} {a : Acc n}
+    (sync : ∀ w, walk f ov p gs a ≠ .desync w) (noCheck : Gate.check ∉ gs)
+    (hw : (∀ r, a.written r = true) ∨ ∃ cl, Gate.transition true none cl ∈ gs)
     (noPanic : ∀ q, f.panicAt ov q = none) (noTrans : ∀ q, f.transition q = none) :
-    ∃ codes w, walk f ov p gs a = .failed codes w ∧ ∀ r, w r = true := by
+    walk f ov p gs a = .success ∨
+      ∃ codes w, walk f ov p gs a = .failed codes w ∧ ∀ r, w r = true := by
+  have calm (q : ℕ) (cl : Bool) (cb : Option Site) : f.panicAt (ov && cl && cb.isSome) q = none := by
+    cases cl <;> cases cb <;> simp only [Option.isSome, Bool.and_true, Bool.and_false]
+    all_goals first | exact noPanic q | unfold Faults.panicAt; split <;> simp
   induction gs generalizing p a with
   | nil =>
-    rcases hw with allW | hmem
-    · exact ⟨a.codes, a.written, by simp [walk, failed], allW⟩
+    rcases hw with allW | ⟨_, hmem⟩
+    · by_cases h : a.failed = true <;> simp [walk, h, allW]
     · cases hmem
   | cons g gs ih =>
-    have tailLater : ∀ c o, Gate.stage c o ∈ gs → c = false := fun c o m => later c o (List.mem_cons_of_mem _ m)
     have tailNoCheck : Gate.check ∉ gs := fun m => noCheck (List.mem_cons_of_mem _ m)
     cases g with
     | stage c o =>
-      obtain rfl := later c o List.mem_cons_self
-      refine ih (by simpa [Acc.synced, Acc.stage] using sync) (a.stage_failed failed f p false o)
-        tailLater tailNoCheck ?_
-      rcases hw with allW | hmem
-      · exact .inl fun r => by simp [Acc.stage, allW r]
-      · exact .inr (by simpa using hmem)
-    | transition out =>
-      simp only [walk, noPanic p, sync, ite_true, noTrans p]
-      refine ih (by simp [Acc.synced]) (by simpa [Acc.failed] using failed) tailLater tailNoCheck ?_
-      cases out
-      · exact hw.imp (fun allW r => by simp [allW r]) (by simp)
-      · exact .inl fun _ => by simp
+      simp only [walk] at sync ⊢
+      exact ih sync tailNoCheck (hw.imp (fun allW r => by simp [Acc.stage, allW r]) (by simp))
+    | copyOut =>
+      simp only [walk] at sync ⊢
+      exact ih sync tailNoCheck (hw.imp (fun allW r => by simp [allW r]) (by simp))
+    | transition out cb cl =>
+      by_cases synced : a.synced = true
+      · have transport : (if cl then f.transition p else none) = none := by simp [noTrans]
+        simp only [walk, synced, ite_true, transport, calm] at sync ⊢
+        apply ih sync tailNoCheck
+        cases out
+        · exact hw.imp (fun allW r => by simp [allW r]) (by simp)
+        · exact .inl fun _ => by simp
+      · exact (sync a.written (by simp [walk, synced])).elim
     | check => exact absurd List.mem_cons_self noCheck
 
-/-- Direct-to-destination final transition (`run_transition_into` in
-`crates/pencil-fft/src/distributed/unified.rs::UnifiedCore::{run_forward_tail,
-run_reverse_out_of_place}`, called by `same_type.rs` and `real.rs::UnifiedCore::run_r2c`): when
-the concrete non-C2R route executes its final transition directly into `dst`
-(`j.directFinal = true`, `transitions > 0`) and that transition succeeds, `dst` is written on
-every rank even when stage 0 recorded a deferred local error, while still reporting `.failed`. -/
+/-- A successful direct destination move writes on every rank even after a deferred FFT
+error. This includes the reverse initial move. A C2R boundary check can prevent the move
+from running; the no-check hypothesis excludes that early return. -/
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
-    (hdirect : j.directFinal = true)
-    (notC2r : j.kind ≠ .complexToReal)
-    (more : 0 < j.transitions)
+    (noCheck : Gate.check ∉ j.route) (dstMove : ∃ cl, Gate.transition true none cl ∈ j.route)
     (noPanic : ∀ q, j.faults.panicAt j.run.overlap q = none)
     (noTrans : ∀ q, j.faults.transition q = none)
-    {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
-    ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true := by
-  obtain ⟨t, ht⟩ := Nat.exists_eq_add_of_lt more
-  have hfail : (Acc.start.stage j.faults 0 true false).failed = true :=
-    decide_eq_true ⟨r0, by simp [Acc.stage, Acc.start, fault]⟩
-  unfold Job.halt Job.route RouteWalk.route; rw [ht, Nat.zero_add, hdirect]
-  cases hk : j.kind with
-  | complexToReal => exact absurd hk notC2r
-  | sameType | realToComplex =>
-    simp only [walk]
-    exact walk_failed_written_of (Acc.start_stage_synced j.faults) hfail
-      (fun _ _ => route_tail_stage_commit_false (by simp))
-      (check_not_mem_replicate_stages _ _ (by simp)) (.inr (by simp)) noPanic noTrans
+    {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
+    ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true :=
+  (walk_writes_or_succeeds (halt_synced j) noCheck (.inr dstMove) noPanic noTrans).resolve_left
+    (halt_stage_fault j hi fault)
 
-/-- When a direct-to-destination final transition (`j.directFinal = true`) fails before writing
-`dst` (e.g. descriptor, preflight, or P2P request-reservation failure), `written` remains
-`false` on every rank. -/
-theorem directFinalTransition_failure_preserves_written (j : Job n α)
-    (hdirect : j.directFinal = true)
-    (notC2r : j.kind ≠ .complexToReal)
-    (one : j.transitions = 1) {codes : Fin n → ℕ}
-    (calm : j.faults.panicAt j.run.overlap 1 = none)
+/-- A direct-to-destination collective failure before the first destination write preserves
+`dst`. In the one-transition case with a first stage into scratch, this is gate 1. -/
+theorem directFinalTransition_failure_preserves_written (j : Job n α) {c : Bool} {gs : List Gate}
+    (first : j.route = .stage c false :: .transition true :: gs) {codes : Fin n → ℕ}
     (bad : j.faults.transition 1 = some codes) :
+    j.halt = .failed codes (fun _ => false) := halt_transition_priority j first bad
+
+/-- Both real orientations reach the C2R check before any gate that can write `dst`. -/
+theorem c2r_route_boundary (j : Job n α) (kind : j.kind = .complexToReal) (oop : j.run.inPlace = false) :
+    ∃ pre post, j.route = pre ++ Gate.check :: post ∧ ∀ g ∈ pre, match g with
+      | .stage _ out | .transition out _ _ => out = false
+      | _ => False := by
+  unfold Job.route route
+  simp only [kind, oop, Bool.false_eq_true, ite_false]
+  cases j.run.dir <;> cases j.transitions
+  · exact ⟨[_], [_], rfl, by simp⟩
+  · refine ⟨_ :: _ :: (_ ++ [_]), [_], rfl, ?_⟩
+    intro g hg
+    simp only [List.mem_cons, List.mem_append, List.mem_flatMap, List.not_mem_nil, or_false] at hg
+    rcases hg with rfl | rfl | ⟨_, _, rfl | rfl⟩ | rfl <;> rfl
+  · exact ⟨[], _, rfl, by simp⟩
+  · refine ⟨_ :: (_ ++ [_]), _, rfl, ?_⟩
+    intro g hg
+    simp only [List.mem_cons, List.mem_append, List.mem_flatMap, List.not_mem_nil, or_false] at hg
+    rcases hg with rfl | ⟨_, _, rfl | rfl⟩ | rfl <;> rfl
+
+/-- A failure at or before the C2R check leaves the write mask unchanged and never enters the
+boundary stage (or its staged reverse move), even if a local error was saved in a callback. -/
+theorem walk_boundary_failure {p : ℕ} {pre post : List Gate} {a : Acc n}
+    (readOnly : ∀ g ∈ pre, match g with
+      | .stage _ out | .transition out _ _ => out = false
+      | _ => False) {codes : Fin n → ℕ} {w : Fin n → Bool}
+    (failed : walk f ov p (pre ++ [.check]) a = .failed codes w) :
+    walk f ov p (pre ++ .check :: post) a = .failed codes w ∧ w = a.written := by
+  induction pre generalizing p a with
+  | nil =>
+    cases h : a.failed <;> simp_all [walk]
+  | cons g pre ih =>
+    have tail := fun g hg => readOnly g (List.mem_cons_of_mem _ hg)
+    have gate := readOnly g List.mem_cons_self
+    cases g with
+    | stage c out =>
+      cases out
+      · simpa [walk, Acc.stage] using ih (a := a.stage f p c false) tail failed
+      · cases gate
+    | transition out cb cl =>
+      cases out
+      · simp only [List.cons_append, walk] at failed ⊢
+        by_cases sync : a.synced = true <;> simp only [sync, ite_true] at failed ⊢
+        · generalize (if cl then f.transition p else none) = tr at failed ⊢
+          cases tr with
+          | some => simp_all
+          | none =>
+            generalize f.panicAt (ov && cl && cb.isSome) p = panic at failed ⊢
+            rcases panic with _ | ⟨o, site⟩
+            · simpa using ih tail failed
+            · cases failed
+        · cases failed
+      · cases gate
+    | check | copyOut => cases gate
+
+/-- The reported failure and the untouched destination extend from the checked prefix to the
+whole C2R invocation, including the staged real tail. -/
+theorem c2r_boundary_failure_preserves_written (j : Job n α) {pre post : List Gate}
+    (routeEq : j.route = pre ++ .check :: post) (readOnly : ∀ g ∈ pre, match g with
+      | .stage _ out | .transition out _ _ => out = false
+      | _ => False)
+    {codes : Fin n → ℕ} {w : Fin n → Bool}
+    (failed : walk j.faults j.run.overlap 0 (pre ++ [.check]) .start = .failed codes w) :
     j.halt = .failed codes (fun _ => false) := by
-  unfold Job.halt Job.route RouteWalk.route
-  rw [one, hdirect]
-  cases hk : j.kind with
-  | complexToReal => exact absurd hk notC2r
-  | sameType | realToComplex =>
-    simp [walk, Acc.synced, Acc.stage, Acc.start, calm, bad]
+  obtain ⟨halt, rfl⟩ := walk_boundary_failure (post := post) readOnly failed
+  simpa only [Job.halt, routeEq, Acc.start] using halt
 
 end Walk
 

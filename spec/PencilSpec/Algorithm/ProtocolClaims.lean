@@ -1834,25 +1834,21 @@ theorem halt_stage_fault (j : Job n α) {i : ℕ} {c o : Bool} {r : Fin n} {e : 
   PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.halt_stage_fault j hi fault
 
 theorem directFinalTransition_writes_dst_after_stage_fault (j : Job n α)
-    (hdirect : j.directFinal = true)
-    (notC2r : j.kind ≠ .complexToReal)
-    (more : 0 < j.transitions)
+    (noCheck : Gate.check ∉ j.route) (dstMove : ∃ cl, Gate.transition true none cl ∈ j.route)
     (noPanic : ∀ q, j.faults.panicAt j.run.overlap q = none)
     (noTrans : ∀ q, j.faults.transition q = none)
-    {r0 : Fin n} {e : ℕ} (fault : j.faults.stage r0 0 = some e) :
+    {i : ℕ} {c o : Bool} {r : Fin n} {e : ℕ}
+    (hi : j.route[i]? = some (.stage c o)) (fault : j.faults.stage r i = some e) :
     ∃ codes w, j.halt = .failed codes w ∧ ∀ r, w r = true :=
   PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.directFinalTransition_writes_dst_after_stage_fault
-    j hdirect notC2r more noPanic noTrans fault
+    j noCheck dstMove noPanic noTrans hi fault
 
-theorem directFinalTransition_failure_preserves_written (j : Job n α)
-    (hdirect : j.directFinal = true)
-    (notC2r : j.kind ≠ .complexToReal)
-    (one : j.transitions = 1) {codes : Fin n → ℕ}
-    (calm : j.faults.panicAt j.run.overlap 1 = none)
+theorem directFinalTransition_failure_preserves_written (j : Job n α) {c : Bool} {gs : List Gate}
+    (first : j.route = .stage c false :: .transition true :: gs) {codes : Fin n → ℕ}
     (bad : j.faults.transition 1 = some codes) :
     j.halt = .failed codes (fun _ => false) :=
   PencilSpec.Algorithm.Fft.FftCollectionProtocol.RouteWalk.directFinalTransition_failure_preserves_written
-    j hdirect notC2r one calm bad
+    j first bad
 
 section Walk
 variable {f : Faults n α} {ov : Bool}
