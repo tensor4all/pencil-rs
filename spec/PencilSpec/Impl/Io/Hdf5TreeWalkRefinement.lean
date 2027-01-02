@@ -705,41 +705,66 @@ theorem originalNameTerminatorStage_holds (sem : MpiSemantics k) (r : Fin k)
     originalNameTerminatorStage sem r raw onMismatch onName :=
   closeGroupStage_holds sem r _ hMismatch hName
 
+private def hexNibble (byte : UInt8) : Option ℕ :=
+  if 48 ≤ byte.toNat ∧ byte.toNat ≤ 57 then some (byte.toNat - 48)
+  else if 97 ≤ byte.toNat ∧ byte.toNat ≤ 102 then some (byte.toNat - 97 + 10)
+  else none
+
+private def decodeHexLink : List UInt8 → List UInt8
+  | hi :: lo :: rest =>
+      UInt8.ofNat ((hexNibble hi).getD 0 * 16 + (hexNibble lo).getD 0) :: decodeHexLink rest
+  | _ => []
+
 /-- Staged `read_original_name` + 8d2 `valid_named_key_structure`/`valid_utf8` subprotocol used
 when `LeafNameMode = .hexLink` (`hdf5_io.rs:1625-1692,2269-2299`). -/
 def readHexLinkNameStage (sem : MpiSemantics k) (r : Fin k)
     (onFail : LeafReadOutcome → Prop) (onOk : Prop) : Prop :=
-  ∀ (linkOk : Fin k → Bool),
+  ∀ links : Fin k → Slice Std.U8,
+    let linkOk (s : Fin k) : Bool :=
+      let bytes := toBytes (links s)
+      decide (0 < bytes.length ∧ bytes.length % 2 = 0 ∧ bytes.length ≤ 2048) &&
+        bytes.all (fun byte => (hexNibble byte).isSome)
     agreePhaseStage sem r linkOk (fun _ => onFail .err)
       (fun _ =>
         ∀ (decodedAllocOk : Fin k → Bool),
           agreePhaseStage sem r decodedAllocOk (fun _ => onFail .err)
             (fun _ =>
-              -- `read_original_name`: acquire attr, datatype, space (closing only acquired handles in reverse)
-              ∀ (hAttr hType hSpace : Fin k → Handle) (cAttr cType cSpace : Fin k → Bool),
-                handleAcquireStage sem r hAttr (onFail .aborted) (onFail .err)
-                  (handleAcquireStage sem r hType (onFail .aborted)
-                    (closeHandlesStage sem r (onFail .aborted) (onFail .err) [cAttr])
-                    (handleAcquireStage sem r hSpace (onFail .aborted)
-                      (closeHandlesStage sem r (onFail .aborted) (onFail .err) [cType, cAttr])
-                      (∀ (origValid : Fin k → Bool),
-                        agreePhaseStage sem r origValid
-                          (fun _ => closeHandlesStage sem r (onFail .aborted) (onFail .err) [cSpace, cType, cAttr])
+              ∀ attrOpen cAttr : Fin k → Bool,
+                agreePhaseStage sem r attrOpen
+                  (fun _ => closeAttrSlotsStage sem r (onFail .aborted) (onFail .err)
+                    [localSlotCloseOk attrOpen cAttr])
+                  (fun _ => ∀ typeOpen cType : Fin k → Bool,
+                    agreePhaseStage sem r typeOpen
+                      (fun _ => closeAttrSlotsStage sem r (onFail .aborted) (onFail .err)
+                        [localSlotCloseOk typeOpen cType, cAttr])
+                      (fun _ => ∀ spaceOpen cSpace : Fin k → Bool,
+                        agreePhaseStage sem r spaceOpen
+                          (fun _ => closeAttrSlotsStage sem r (onFail .aborted) (onFail .err)
+                            [localSlotCloseOk spaceOpen cSpace, cType, cAttr])
                           (fun _ =>
-                            ∀ (origAllocOk : Fin k → Bool),
-                              agreePhaseStage sem r origAllocOk
-                                (fun _ => closeHandlesStage sem r (onFail .aborted) (onFail .err) [cSpace, cType, cAttr])
-                                (fun _ =>
-                                  ∀ (origReadOk : Fin k → Bool),
-                                    agreePhaseStage sem r origReadOk
-                                      (fun _ => closeHandlesStage sem r (onFail .aborted) (onFail .err) [cSpace, cType, cAttr])
-                                      (fun _ =>
-                                        ∀ raw : Fin k → Slice Std.U8,
-                                          originalNameTerminatorStage sem r raw
-                                            (fun _ => closeHandlesStage sem r (onFail .aborted) (onFail .err) [cSpace, cType, cAttr])
-                                            (fun nameBytes _ =>
-                                              closeHandlesStage sem r (onFail .aborted)
-                                                (∀ (original : Fin k → Slice Std.U8) (decodedEq : Fin k → Bool),
+                            let close (next : Prop) := closeAttrSlotsStage sem r (onFail .aborted) next [cSpace, cType, cAttr]
+                            ∀ (shape : Fin k → Except Std.I32 (List Std.U64))
+                              (size : Fin k → Except Std.I32 Std.Usize) (typeMatchesString : Fin k → Bool),
+                              let origValid (s : Fin k) : Bool :=
+                                (match shape s with | .ok [] => true | _ => false) &&
+                                (match size s with | .ok n => decide (1 ≤ n.val ∧ n.val ≤ 1025) | _ => false) &&
+                                typeMatchesString s
+                              agreePhaseStage sem r origValid
+                                (fun _ => close (onFail (match size r with
+                                  | .error _ => .native "HDF5 name type"
+                                  | .ok _ => .err)))
+                                (fun _ => ∀ origAllocOk : Fin k → Bool,
+                                  agreePhaseStage sem r origAllocOk (fun _ => close (onFail .err))
+                                    (fun _ => ∀ read : Fin k → Except Std.I32 (Slice Std.U8),
+                                      agreePhaseStage sem r (fun s => (read s).isOk)
+                                        (fun _ => close (onFail (if (read r).isOk then .err else .native "H5Aread")))
+                                        (fun _ =>
+                                          ∀ raw : Fin k → Slice Std.U8,
+                                            (∀ s, read s = .ok (raw s) ∧ size s = .ok (raw s).len) →
+                                            originalNameTerminatorStage sem r raw
+                                              (fun _ => close (onFail .err))
+                                              (fun nameBytes _ => close
+                                                (∀ original : Fin k → Slice Std.U8,
                                                   (∀ s, toBytes (original s) = nameBytes s) →
                                                   agreeBytesStage sem r original (onFail .err)
                                                     (fun _ =>
@@ -747,10 +772,10 @@ def readHexLinkNameStage (sem : MpiSemantics k) (r : Fin k)
                                                         (∀ s, valid_named_key_structure (original s) = ok (validStruct s) ∧
                                                           (validStruct s = true → valid_utf8 (original s) = ok (validUtf8 s))) ∧
                                                         agreePhaseStage sem r
-                                                          (fun s => validStruct s && validUtf8 s && decodedEq s)
+                                                          (fun s => validStruct s && validUtf8 s &&
+                                                            decide (toBytes (original s) = decodeHexLink (toBytes (links s))))
                                                           (fun _ => onFail .err)
-                                                          (fun _ => onOk)))
-                                                [cSpace, cType, cAttr])))))))))
+                                                          (fun _ => onOk))))))))))))
 
 private theorem readHexLinkNameStage_holds (sem : MpiSemantics k) (r : Fin k)
     {onFail : LeafReadOutcome → Prop} {onOk : Prop}
@@ -758,31 +783,44 @@ private theorem readHexLinkNameStage_holds (sem : MpiSemantics k) (r : Fin k)
     readHexLinkNameStage sem r onFail onOk := by
   have hFErr : onFail .err := hF .err (fun _ _ h => by cases h)
   have hFAbort : onFail .aborted := hF .aborted (fun _ _ h => by cases h)
-  intro linkOk
-  apply agreePhaseStage_holds sem r linkOk (fun _ => hFErr)
+  intro links
+  apply agreePhaseStage_holds sem r _ (fun _ => hFErr)
   intro _ decodedAllocOk
   apply agreePhaseStage_holds sem r decodedAllocOk (fun _ => hFErr)
-  intro _ hAttr hType hSpace cAttr cType cSpace
-  apply handleAcquireStage_holds sem r hAttr hFAbort hFErr
-  apply handleAcquireStage_holds sem r hType hFAbort
-    (closeHandlesStage_holds sem r hFAbort hFErr [cAttr])
-  apply handleAcquireStage_holds sem r hSpace hFAbort
-    (closeHandlesStage_holds sem r hFAbort hFErr [cType, cAttr])
-  intro origValid
-  apply agreePhaseStage_holds sem r origValid
-    (fun _ => closeHandlesStage_holds sem r hFAbort hFErr [cSpace, cType, cAttr])
+  intro _ attrOpen cAttr
+  apply agreePhaseStage_holds sem r attrOpen
+    (fun _ => closeAttrSlotsStage_holds sem r hFAbort hFErr _)
+  intro _ typeOpen cType
+  apply agreePhaseStage_holds sem r typeOpen
+    (fun _ => closeAttrSlotsStage_holds sem r hFAbort hFErr _)
+  intro _ spaceOpen cSpace
+  apply agreePhaseStage_holds sem r spaceOpen
+    (fun _ => closeAttrSlotsStage_holds sem r hFAbort hFErr _)
+  intro _
+  dsimp only
+  intro shape size typeMatchesString
+  apply agreePhaseStage_holds sem r _
+  · intro _
+    apply closeAttrSlotsStage_holds sem r hFAbort
+    cases size r with
+    | ok _ => exact hFErr
+    | error _ => exact hF (.native "HDF5 name type") (fun _ _ h => by cases h)
   intro _ origAllocOk
   apply agreePhaseStage_holds sem r origAllocOk
-    (fun _ => closeHandlesStage_holds sem r hFAbort hFErr [cSpace, cType, cAttr])
-  intro _ origReadOk
-  apply agreePhaseStage_holds sem r origReadOk
-    (fun _ => closeHandlesStage_holds sem r hFAbort hFErr [cSpace, cType, cAttr])
-  intro _ raw
+    (fun _ => closeAttrSlotsStage_holds sem r hFAbort hFErr _)
+  intro _ read
+  apply agreePhaseStage_holds sem r _
+  · intro _
+    apply closeAttrSlotsStage_holds sem r hFAbort
+    cases read r with
+    | ok _ => exact hFErr
+    | error _ => exact hF (.native "H5Aread") (fun _ _ h => by cases h)
+  intro _ raw _
   apply originalNameTerminatorStage_holds sem r raw
-    (fun _ => closeHandlesStage_holds sem r hFAbort hFErr [cSpace, cType, cAttr])
+    (fun _ => closeAttrSlotsStage_holds sem r hFAbort hFErr _)
   intro _
-  apply closeHandlesStage_holds sem r hFAbort _ [cSpace, cType, cAttr]
-  intro original decodedEq _
+  apply closeAttrSlotsStage_holds sem r hFAbort _ _
+  intro original _
   apply agreeBytesStage_holds sem r original hFErr
   intro _
   have hex : ∀ s, ∃ vs vu,
@@ -1091,9 +1129,8 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
 
 /-- Full staged specification of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:1825-2020,2207-2329`),
 parameterized by `kind : LeafCatalogKind` (`parallel` vs `session`) and `nameMode : LeafNameMode`.
-Attributes are NEVER pre-bound before they are read; native shape is checked BEFORE datatype;
-each attribute read closes only the handles it acquired; and provenance reservation is an explicit
-exit rather than silently assumed. -/
+Attributes are bound after the native reads. Attribute cleanup agrees all slots and closes the
+live handles; the native shape check precedes datatype acquisition and provenance reservation. -/
 def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ)
     (onResult : LeafReadOutcome → Prop) : Prop :=
@@ -2423,30 +2460,50 @@ private theorem unwindFramesStage_spec (sem : MpiSemantics k) (r : Fin k)
           simpa [List.any_cons] using hMatch
         exact ih hMatch'
 
-/-- **`Hdf5TreeWalk.unwind`** (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`):
-closes every open frame in `s.stack` sequentially in LIFO order via `close_group` (`collective_state`),
-stopping immediately at the first `failed = true` frame with `.aborted` (zero fabricated aggregate
-reduction), and yielding `Hdf5TreeWalk.unwind s = res`. -/
-theorem unwind_final (sem : MpiSemantics k) (s : Cursor k) (r : Fin k) :
-    match s.stack with
-    | [] => Hdf5TreeWalk.unwind s = .err
-    | (_, failed) :: rest =>
+/-- A frame's model fault bit is a projection of its local native close results, not a wire
+reduction over the stack. The native close can succeed on only a subset of ranks. -/
+def nativeUnwindCursor (s : Cursor k) (frames : List (Path × (Fin k → Bool))) : Cursor k :=
+  { s with stack := frames.map fun (path, closeOk) => (path, decide (∃ q, closeOk q = false)) }
+
+/-- **`Hdf5TreeWalk.unwind`**: the frame list is in pop order. Each reached `close_group` agrees
+only that frame's local close outcomes; a failure returns no continuation for later frames. -/
+theorem unwind_final (sem : MpiSemantics k) (s : Cursor k) (r : Fin k)
+    (frames : List (Path × (Fin k → Bool))) :
+    let cursor := nativeUnwindCursor s frames
+    match frames with
+    | [] => Hdf5TreeWalk.unwind cursor = .err
+    | (_, closeOk) :: rest =>
         ∃ w : Fin k → Std.I32,
-          (∀ q : Fin k, phase_word (!failed) = ok (w q)) ∧
+          (∀ q, phase_word (closeOk q) = ok (w q)) ∧
           ∀ minW maxW : Std.I32,
             [minW.val] = sem.allreduceMin (fun q => [(w q).val]) r →
             [maxW.val] = sem.allreduceMax (fun q => [(w q).val]) r →
             ∃ allOk mixed,
               collective_state_flags minW maxW = ok (allOk, mixed) ∧
-              (allOk = false → ∃ _ : ∃ _ : Fin k, (!failed) = false, Hdf5TreeWalk.unwind s = .aborted) ∧
-              (allOk = true → ∃ _ : ∀ _ : Fin k, (!failed) = true,
-                unwindFramesStage sem r (fun res => Hdf5TreeWalk.unwind s = res) rest) := by
-  have h := unwindFramesStage_spec sem r s.stack (onDone := fun res => Hdf5TreeWalk.unwind s = res) rfl
-  cases hst : s.stack with
-  | nil => rw [hst] at h; exact h
-  | cons top rest =>
-    rcases top with ⟨p, failed⟩
-    rw [hst] at h; exact h
+              (allOk = false → ∃ _ : ∃ q, closeOk q = false, Hdf5TreeWalk.unwind cursor = .aborted) ∧
+              (allOk = true → ∃ _ : ∀ q, closeOk q = true,
+                closeResourcesStage sem r (Hdf5TreeWalk.unwind cursor = .aborted)
+                  (Hdf5TreeWalk.unwind cursor = .err) (rest.map Prod.snd)) := by
+  have hFault : (nativeUnwindCursor s frames).stack.any Prod.snd = true ↔
+      ∃ f ∈ frames.map Prod.snd, ∃ q, f q = false := by
+    simp [nativeUnwindCursor, List.any_eq_true, List.mem_map]
+    constructor
+    · rintro ⟨p, f, hmem, hf⟩; exact ⟨f, ⟨p, hmem⟩, hf⟩
+    · rintro ⟨f, ⟨p, hmem⟩, hf⟩; exact ⟨p, f, hmem, hf⟩
+  have h := closeResourcesStage_holds sem r (frames.map Prod.snd)
+    (onAbort := Hdf5TreeWalk.unwind (nativeUnwindCursor s frames) = .aborted)
+    (onOk := Hdf5TreeWalk.unwind (nativeUnwindCursor s frames) = .err)
+    (fun hf => by simp [Hdf5TreeWalk.unwind, Hdf5TreeWalk.Result.close, hFault.mpr hf])
+    (fun hall => by
+      have hn : (nativeUnwindCursor s frames).stack.any Prod.snd = false := by
+        apply Bool.eq_false_iff.mpr
+        intro ht
+        obtain ⟨f, hmem, q, hf⟩ := hFault.mp ht
+        rw [hall f hmem q] at hf; cases hf
+      simp [Hdf5TreeWalk.unwind, Hdf5TreeWalk.Result.close, hn])
+  cases frames with
+  | nil => exact h
+  | cons top rest => cases top; exact h
 
 /-! ## 6. `Hdf5TreeWalk.walkDfs` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`) -/
 

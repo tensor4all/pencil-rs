@@ -32,8 +32,7 @@ not been bound to the Rust producer:
 - `readParallel_final` (`hdf5_io.rs::read_schema_metadata`: `HeaderDecisions.Attributes.readParallel`),
   composing every per-attribute gate (`agreed_attr_exists`, `metadata_gate`, handle acquisition,
   `attribute_length` with 32-bit `InvalidFile` before length mismatch, `checked_mul(8)` `SizeLimit`
-  with real-bound proofs for `maxLen ≤ 1024`, reservation, `H5Aread`, reverse acquired-handle
-  cleanup, and `agree_bytes`) and `attribute_absent_phase` in exact Rust order.
+  with real-bound proofs for `maxLen ≤ 1024`, reservation, `H5Aread`, slot cleanup, and `agree_bytes`) and `attribute_absent_phase` in exact Rust order.
 - `bytesOk_final` (`collections.rs::prepare_metadata`: `IoFormat.Checks.bytesOk`), refining
   `Collections.prepareMembers true calls r` directly.
 - `checksRun_anonMpi_final`, `checksRun_namedMpi_final`, `checksRun_anonHdf5_final`,
@@ -42,6 +41,8 @@ not been bound to the Rust producer:
   `agreeControls_final`, `validate_hdf5_controls_refines_spec`, `prepareMembers_final` (including
   dimension reservation, layout/global-size checks, descriptor/path agreement, and decomposition
   agreement with zero staging calls on pre-staging rejection), and `stage_collection`.
+  The HDF5 rank and reservation errors are computed before the descriptor; MPI layout errors
+  and backend terminal flags still need entry producers.
 -/
 
 namespace PencilSpec.Impl.Io.FormatGatesRefinement
@@ -303,9 +304,8 @@ lemma attr_byte_len_fits_of_le_1024 {len maxLen : Std.Usize}
   have hU := usize_max_ge
   omega
 
-/-- Sequential reverse cleanup of ONLY the currently acquired handles (`finish_attr_handles` /
-`close_hdf5_resources` / `close_group`): closes each handle via `close_agreed` (`collective_state`),
-stopping immediately at the first `!allOk` (`.aborted`) without closing remaining handles. -/
+/-- Sequential `close_agreed` calls, stopping on the first `!allOk`. An empty resource slot
+contributes a successful status to its agreement without a native close. -/
 def closeHandlesStage (sem : MpiSemantics k) (r : Fin k) (onAbort onAllOk : Prop) :
     List (Fin k → Bool) → Prop
   | [] => onAllOk
@@ -332,35 +332,34 @@ theorem closeHandlesStage_holds (sem : MpiSemantics k) (r : Fin k)
     obtain ⟨allOk, mixed, hfl, _, _, _⟩ := hst minW maxW hmin hmax
     exact ⟨allOk, mixed, hfl, fun _ => hAb, fun _ => ih⟩
 
-/-- Collective handle acquisition (`collective_handle_phase` / `acquire!`):
-aborts immediately on `.wrapperAbort` or mixed open, returns `onAllFailed` on all-failed open,
-and continues with `onAllOpened` only when every rank opened the handle. -/
-def handleAcquireStage (sem : MpiSemantics k) (r : Fin k)
-    (handles : Fin k → Hdf5TreeWalk.Handle)
-    (onAbort onAllFailed onAllOpened : Prop) : Prop :=
-  ((∃ s, handles s = .wrapperAbort) → onAbort) ∧
-  ((∀ s, handles s ≠ .wrapperAbort) →
-    ∃ w : Fin k → Std.I32,
-      (∀ s, phase_word (handles s == .opened) = ok (w s)) ∧
-      ∀ minW maxW : Std.I32,
-        [minW.val] = sem.allreduceMin (fun s => [(w s).val]) r →
-        [maxW.val] = sem.allreduceMax (fun s => [(w s).val]) r →
-        ∃ allOk mixed,
-          collective_state_flags minW maxW = ok (allOk, mixed) ∧
-          (mixed = true → onAbort) ∧
-          (mixed = false → allOk = false → onAllFailed) ∧
-          (mixed = false → allOk = true → onAllOpened))
+/-- `finish_attr_handles` agrees all four slots (memory, space, type, attribute), even when
+some acquisition has not happened. Only the acquired suffix calls native closes. -/
+def closeAttrSlotsStage (sem : MpiSemantics k) (r : Fin k) (onAbort onAllOk : Prop)
+    (acquired : List (Fin k → Bool)) : Prop :=
+  closeHandlesStage sem r onAbort onAllOk (List.replicate (4 - acquired.length) (fun _ => true) ++ acquired)
 
-theorem handleAcquireStage_holds (sem : MpiSemantics k) (r : Fin k)
-    (handles : Fin k → Hdf5TreeWalk.Handle)
-    {onAbort onAllFailed onAllOpened : Prop}
-    (hAb : onAbort) (hFail : onAllFailed) (hOpen : onAllOpened) :
-    handleAcquireStage sem r handles onAbort onAllFailed onAllOpened := by
-  refine ⟨fun _ => hAb, fun _ => ?_⟩
-  obtain ⟨w, hw, hst⟩ := anyOk_final sem (fun s => handles s == .opened) r
-  refine ⟨w, hw, fun minW maxW hmin hmax => ?_⟩
-  obtain ⟨allOk, mixed, hfl, _, _, _⟩ := hst minW maxW hmin hmax
-  exact ⟨allOk, mixed, hfl, fun _ => hAb, fun _ _ => hFail, fun _ _ => hOpen⟩
+theorem closeAttrSlotsStage_holds (sem : MpiSemantics k) (r : Fin k)
+    {onAbort onAllOk : Prop} (hAb : onAbort) (hOk : onAllOk) (acquired : List (Fin k → Bool)) :
+    closeAttrSlotsStage sem r onAbort onAllOk acquired :=
+  closeHandlesStage_holds sem r hAb hOk _
+
+/-- `read_attr_phase` fills the reserved vector by decoding every eight-byte chunk. -/
+def decodedAttrValues (chunks : List (Array Std.U8 8#usize)) (h : chunks.length ≤ Usize.max) :
+    Slice Std.U64 :=
+  Slice.from (chunks.map core.num.U64.from_le_bytes) (by simpa using h)
+
+@[simp] theorem decodedAttrValues_length (chunks : List (Array Std.U8 8#usize)) (h) :
+    (decodedAttrValues chunks h).length = chunks.length := by
+  simp [decodedAttrValues, Slice.length]
+
+theorem attrWord_roundTrip (w : Std.U64) :
+    core.num.U64.from_le_bytes (core.num.U64.to_le_bytes w) = w := by
+  apply UScalar.eq_of_val_eq
+  rw [IoCommon.from_le_bytes_val, IoCommon.to_le_bytes_leValue]
+
+/-- `close_optional` calls the native close only on ranks where the acquisition succeeded. -/
+def localSlotCloseOk (opened closed : Fin k → Bool) : Fin k → Bool :=
+  fun s => !opened s || closed s
 
 /-- One `agreed_query` / `agree_phase` collective gate (`phase_word`, `allreduceMin`, `phase_passed`). -/
 def agreedQueryStage (sem : MpiSemantics k) (r : Fin k) (queryOk : Fin k → Bool)
@@ -383,8 +382,8 @@ theorem agreedQueryStage_holds (sem : MpiSemantics k) (r : Fin k) (queryOk : Fin
 `agree_bytes`, `hdf5_io.rs:2050-2136,2334-2350`):
 1. `agreed_attr_exists` (`H5Aexists` query gate; 0 open handles on failure);
 2. `metadata_gate(exists)` (missing attribute -> `.metadataMismatch`; 0 open handles);
-3. `acquire(attr)` (`H5Aopen`; 0 open handles on failure);
-4. `acquire(datatype)` (`H5Aget_type`; closes `[attr]` on all-failed);
+3. `acquire(attr)` (`H5Aopen`; a peer may retain a handle even on collective rejection);
+4. `acquire(datatype)` (`H5Aget_type`; closes local datatype/attribute handles on rejection);
 5. `metadata_gate(typeOk)` (closes `[datatype, attr]` on mismatch);
 6. `acquire(space)` (`H5Aget_space`; closes `[datatype, attr]` on all-failed);
 7. `agreed_query(space_shape)` (`H5Sget_simple_extent_dims`; closes `[space, datatype, attr]`);
@@ -393,10 +392,10 @@ theorem agreedQueryStage_holds (sem : MpiSemantics k) (r : Fin k) (queryOk : Fin
 9. `checked_mul(8)` (`SizeLimit`) + `try_reserve_exact` (`AllocationFailed`) + `agree_phase`
    (closes `[space, datatype, attr]` on failure);
 10. `acquire(memory)` (`H5Tcopy`; closes `[space, datatype, attr]` on all-failed);
-11. `H5Aread` (`attr_code_phase`; closes `[memory, space, datatype, attr]` on failure);
-12. `finish_attr_handles` (closes `[memory, space, datatype, attr]` in order, aborting on first error);
+11. `H5Aread` (`attr_code_phase`; closes on failure, decodes the read bytes on success);
+12. `finish_attr_handles` (agrees every slot in order, aborting on first error);
 13. `agree_bytes` (`values_equal_u64` + chunked `bytes_equal_u8` via `agreeBytes_final`): only on
-    full agreement does `onValues` receive the agreed `Slice Std.U64` with its length bounds! -/
+    full agreement does `onValues` receive the decoded `Slice Std.U64`. -/
 def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
     (expectedLen : Option Std.Usize) (maxLen : Std.Usize)
     (onErr : ParallelReadOutcome → Prop)
@@ -404,11 +403,11 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
       vals.length ≤ maxLen.val →
       (∀ e, expectedLen = some e → vals.length = e.val) → Prop) : Prop :=
   -- Step 1: `agreed_attr_exists`
-  ∀ existsQueryOk : Fin k → Bool,
-    agreedQueryStage sem r existsQueryOk
-      (onErr (if existsQueryOk r then .collectivePrecondition else .native "H5Aexists"))
+  ∀ existsResult : Fin k → Except Std.I32 Bool,
+    agreedQueryStage sem r (fun s => (existsResult s).isOk)
+      (onErr (if (existsResult r).isOk then .collectivePrecondition else .native "H5Aexists"))
       -- Step 2: `metadata_gate(exists)`
-      (∀ existsFlag : Fin k → Bool,
+      (∀ existsFlag : Fin k → Bool, (∀ s, existsResult s = .ok (existsFlag s)) →
         ∃ wEx : Fin k → Std.I32,
           (∀ s, phase_word (existsFlag s) = ok (wEx s)) ∧
           ∀ minEx maxEx : Std.I32,
@@ -419,18 +418,17 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
               (allEx = false → onErr (.check (.error (.failed .metadataMismatch)))) ∧
               (allEx = true →
                 -- Step 3: `acquire(attr)`
-                ∀ attrH : Fin k → Hdf5TreeWalk.Handle,
-                  handleAcquireStage sem r attrH
-                    (onErr .aborted)
-                    (onErr (.native "H5Aopen"))
+                ∀ attrOpen closeAttr : Fin k → Bool,
+                  agreedQueryStage sem r attrOpen
+                    (closeAttrSlotsStage sem r (onErr .aborted) (onErr .collectivePrecondition)
+                      [localSlotCloseOk attrOpen closeAttr])
                     -- Step 4: `acquire(datatype)` (`attr` is live)
-                    (∀ typeH : Fin k → Hdf5TreeWalk.Handle,
-                      ∀ closeAttr : Fin k → Bool,
-                        handleAcquireStage sem r typeH
-                          (onErr .aborted)
-                          (closeHandlesStage sem r (onErr .aborted) (onErr (.native "H5Aget_type")) [closeAttr])
+                    (∀ typeOpen closeType : Fin k → Bool,
+                        agreedQueryStage sem r typeOpen
+                          (closeAttrSlotsStage sem r (onErr .aborted) (onErr .collectivePrecondition)
+                            [localSlotCloseOk typeOpen closeType, closeAttr])
                           -- Step 5: `metadata_gate(typeOk)` (`[datatype, attr]` live)
-                          (∀ typeOk closeType : Fin k → Bool,
+                          (∀ typeOk : Fin k → Bool,
                             ∃ wTy : Fin k → Std.I32,
                               (∀ s, phase_word (typeOk s) = ok (wTy s)) ∧
                               ∀ minTy maxTy : Std.I32,
@@ -439,25 +437,25 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
                                 ∃ allTy mixTy,
                                   collective_state_flags minTy maxTy = ok (allTy, mixTy) ∧
                                   (allTy = false →
-                                    closeHandlesStage sem r (onErr .aborted)
+                                    closeAttrSlotsStage sem r (onErr .aborted)
                                       (onErr (.check (.error (.failed .metadataMismatch))))
                                       [closeType, closeAttr]) ∧
                                   (allTy = true →
                                     -- Step 6: `acquire(space)` (`[datatype, attr]` live)
-                                    ∀ spaceH : Fin k → Hdf5TreeWalk.Handle,
-                                      handleAcquireStage sem r spaceH
-                                        (onErr .aborted)
-                                        (closeHandlesStage sem r (onErr .aborted)
-                                          (onErr (.native "H5Aget_space")) [closeType, closeAttr])
+                                    ∀ spaceOpen closeSpace : Fin k → Bool,
+                                      agreedQueryStage sem r spaceOpen
+                                        (closeAttrSlotsStage sem r (onErr .aborted) (onErr .collectivePrecondition)
+                                          [localSlotCloseOk spaceOpen closeSpace, closeType, closeAttr])
                                         -- Step 7: `agreed_query(space_shape)` (`[space, datatype, attr]` live)
-                                        (∀ shapeQueryOk closeSpace : Fin k → Bool,
-                                          agreedQueryStage sem r shapeQueryOk
-                                            (closeHandlesStage sem r (onErr .aborted)
-                                              (onErr (if shapeQueryOk r then .collectivePrecondition
+                                        (∀ shapeResult : Fin k → Except Std.I32 (List Std.U64),
+                                          agreedQueryStage sem r (fun s => (shapeResult s).isOk)
+                                            (closeAttrSlotsStage sem r (onErr .aborted)
+                                              (onErr (if (shapeResult r).isOk then .collectivePrecondition
                                                 else .native "H5Sget_simple_extent_dims"))
                                               [closeSpace, closeType, closeAttr])
                                             -- Step 8: `parallelAttrLength` + `metadata_gate`
-                                            (∀ (shape : Fin k → List Std.U64) (isScalar : Fin k → Bool),
+                                            (∀ (shape : Fin k → List Std.U64), (∀ s, shapeResult s = .ok (shape s)) →
+                                              ∀ isScalar : Fin k → Bool,
                                               let lenRes (s : Fin k) : Except Failure Std.Usize :=
                                                 parallelAttrLength (shape s) (isScalar s) expectedLen maxLen
                                               ∃ wLen : Fin k → Std.I32,
@@ -473,7 +471,7 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
                                                         else match lenRes r with
                                                           | .error e => e
                                                           | .ok _ => .metadataMismatch
-                                                      closeHandlesStage sem r (onErr .aborted)
+                                                      closeAttrSlotsStage sem r (onErr .aborted)
                                                         (onErr (.check (.error (.failed errF))))
                                                         [closeSpace, closeType, closeAttr]) ∧
                                                     (allL = true →
@@ -487,28 +485,29 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
                                                                if !byteOk r then .check (.error (.failed .sizeLimit))
                                                                else if !allocOk r then .allocationFailed
                                                                else .collectivePrecondition
-                                                             closeHandlesStage sem r (onErr .aborted) (onErr errOut)
+                                                             closeAttrSlotsStage sem r (onErr .aborted) (onErr errOut)
                                                                [closeSpace, closeType, closeAttr])
                                                             -- Step 10: `acquire(memory)`
-                                                            (∀ memH : Fin k → Hdf5TreeWalk.Handle,
-                                                              handleAcquireStage sem r memH
-                                                                (onErr .aborted)
-                                                                (closeHandlesStage sem r (onErr .aborted)
-                                                                  (onErr (.native "H5Tcopy"))
-                                                                  [closeSpace, closeType, closeAttr])
+                                                            (∀ memOpen closeMem : Fin k → Bool,
+                                                              agreedQueryStage sem r memOpen
+                                                                (closeAttrSlotsStage sem r (onErr .aborted) (onErr .collectivePrecondition)
+                                                                  [localSlotCloseOk memOpen closeMem, closeSpace, closeType, closeAttr])
                                                                 -- Step 11: `H5Aread` (`[memory, space, datatype, attr]` live)
-                                                                (∀ readOk closeMem : Fin k → Bool,
-                                                                  agreedQueryStage sem r readOk
-                                                                    (closeHandlesStage sem r (onErr .aborted)
-                                                                      (onErr (if readOk r then .collectivePrecondition
+                                                                (∀ readResult : Fin k → Except Std.I32 (List (Array Std.U8 8#usize)),
+                                                                  agreedQueryStage sem r (fun s => (readResult s).isOk)
+                                                                    (closeAttrSlotsStage sem r (onErr .aborted)
+                                                                      (onErr (if (readResult r).isOk then .collectivePrecondition
                                                                         else .native "H5Aread"))
                                                                       [closeMem, closeSpace, closeType, closeAttr])
-                                                                    -- Step 12: `finish_attr_handles`
-                                                                    (closeHandlesStage sem r (onErr .aborted)
-                                                                      -- Step 13: `agree_bytes` on read u64 values
-                                                                      (∀ (localVals : Fin k → Slice Std.U64)
-                                                                        (valBytes : Fin k → Slice Std.U8)
-                                                                        (hlv : ∀ s, (localVals s).length = (len s).val),
+                                                                    (∀ (raw : Fin k → List (Array Std.U8 8#usize)),
+                                                                      (∀ s, readResult s = .ok (raw s)) →
+                                                                      ∀ hraw : ∀ s, (raw s).length = (len s).val,
+                                                                      let localVals (s : Fin k) := decodedAttrValues (raw s)
+                                                                        (by rw [hraw s]; exact usize_val_le_max (len s))
+                                                                      -- Step 12: `finish_attr_handles`
+                                                                      closeAttrSlotsStage sem r (onErr .aborted)
+                                                                      -- Step 13: `agree_bytes` on the decoded u64 values
+                                                                      (∀ valBytes : Fin k → Slice Std.U8,
                                                                         (∀ s, toBytes (valBytes s) =
                                                                           (localVals s).val.flatMap (fun w => Agreement.le64 w.val)) →
                                                                         ∀ lenSlice : Fin k → Slice Std.U64,
@@ -534,14 +533,12 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
                                                                                   ((∀ ch < nCh.val, chunkAgrees (fun s => toBytes (valBytes s)) (valBytes r).length ch) →
                                                                                     onValues (localVals r)
                                                                                       (by
-                                                                                        have hb := parallelAttrLength_ok_bounds (hlen r)
-                                                                                        have hl := hlv r
-                                                                                        omega)
+                                                                                        simp only [localVals, decodedAttrValues_length, hraw]
+                                                                                        exact (parallelAttrLength_ok_bounds (hlen r)).1)
                                                                                       (by
                                                                                         intro e he
-                                                                                        have hb := parallelAttrLength_ok_bounds (hlen r)
-                                                                                        have hl := hlv r
-                                                                                        rw [hl]; exact hb.2 e he))))
+                                                                                        simp only [localVals, decodedAttrValues_length, hraw]
+                                                                                        exact (parallelAttrLength_ok_bounds (hlen r)).2 e he))))
                                                                       [closeMem, closeSpace, closeType, closeAttr])))))))))))
 
 theorem readAgreedAttrPhaseStage_holds (sem : MpiSemantics k) (r : Fin k)
@@ -553,57 +550,61 @@ theorem readAgreedAttrPhaseStage_holds (sem : MpiSemantics k) (r : Fin k)
     (hErr : ∀ o, onErr o)
     (hVal : ∀ vals hle hexp, onValues vals hle hexp) :
     readAgreedAttrPhaseStage sem r expectedLen maxLen onErr onValues := by
-  intro existsQueryOk
-  apply agreedQueryStage_holds sem r existsQueryOk (hErr _)
-  intro existsFlag
+  intro existsResult
+  apply agreedQueryStage_holds sem r (fun s => (existsResult s).isOk) (hErr _)
+  intro existsFlag _
   obtain ⟨wEx, hwEx, hstEx⟩ := anyOk_final sem existsFlag r
   refine ⟨wEx, hwEx, fun minEx maxEx hminEx hmaxEx => ?_⟩
   obtain ⟨allEx, mixEx, hflEx, _, _, _⟩ := hstEx minEx maxEx hminEx hmaxEx
   refine ⟨allEx, mixEx, hflEx, fun _ => hErr _, fun _ => ?_⟩
-  intro attrH
-  apply handleAcquireStage_holds sem r attrH (hErr _) (hErr _)
-  intro typeH closeAttr
-  apply handleAcquireStage_holds sem r typeH (hErr _)
-    (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeAttr])
-  intro typeOk closeType
+  intro attrOpen closeAttr
+  apply agreedQueryStage_holds sem r attrOpen
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [localSlotCloseOk attrOpen closeAttr])
+  intro typeOpen closeType
+  apply agreedQueryStage_holds sem r typeOpen
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [localSlotCloseOk typeOpen closeType, closeAttr])
+  intro typeOk
   obtain ⟨wTy, hwTy, hstTy⟩ := anyOk_final sem typeOk r
   refine ⟨wTy, hwTy, fun minTy maxTy hminTy hmaxTy => ?_⟩
   obtain ⟨allTy, mixTy, hflTy, _, _, _⟩ := hstTy minTy maxTy hminTy hmaxTy
   refine ⟨allTy, mixTy, hflTy,
-    fun _ => closeHandlesStage_holds sem r (hErr _) (hErr _) [closeType, closeAttr],
+    fun _ => closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [closeType, closeAttr],
     fun _ => ?_⟩
-  intro spaceH
-  apply handleAcquireStage_holds sem r spaceH (hErr _)
-    (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeType, closeAttr])
-  intro shapeQueryOk closeSpace
-  apply agreedQueryStage_holds sem r shapeQueryOk
-    (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr])
-  intro shape isScalar
+  intro spaceOpen closeSpace
+  apply agreedQueryStage_holds sem r spaceOpen
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _)
+      [localSlotCloseOk spaceOpen closeSpace, closeType, closeAttr])
+  intro shapeResult
+  apply agreedQueryStage_holds sem r (fun s => (shapeResult s).isOk)
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr])
+  intro shape _ isScalar
   let lenRes (s : Fin k) : Except Failure Std.Usize :=
     parallelAttrLength (shape s) (isScalar s) expectedLen maxLen
   obtain ⟨wLen, hwLen, hstLen⟩ := anyOk_final sem (fun s => (lenRes s).isOk) r
   refine ⟨wLen, hwLen, fun minL maxL hminL hmaxL => ?_⟩
   obtain ⟨allL, mixL, hflL, _, _, _⟩ := hstLen minL maxL hminL hmaxL
   refine ⟨allL, mixL, hflL,
-    fun _ => closeHandlesStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr],
+    fun _ => closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr],
     fun _ => ?_⟩
   intro len hlen allocOk
   apply agreedQueryStage_holds sem r (fun s => decide ((len s).val * 8 ≤ Usize.max) && allocOk s)
-    (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr])
-  intro memH
-  apply handleAcquireStage_holds sem r memH (hErr _)
-    (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr])
-  intro readOk closeMem
-  apply agreedQueryStage_holds sem r readOk
-    (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeMem, closeSpace, closeType, closeAttr])
-  apply closeHandlesStage_holds sem r (hErr _)
-  intro localVals valBytes hlvLen _ lenSlice hlenSlice minBL maxBL hminBL hmaxBL
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [closeSpace, closeType, closeAttr])
+  intro memOpen closeMem
+  apply agreedQueryStage_holds sem r memOpen
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _)
+      [localSlotCloseOk memOpen closeMem, closeSpace, closeType, closeAttr])
+  intro readResult
+  apply agreedQueryStage_holds sem r (fun s => (readResult s).isOk)
+    (closeAttrSlotsStage_holds sem r (hErr _) (hErr _) [closeMem, closeSpace, closeType, closeAttr])
+  intro raw _ hraw
+  apply closeAttrSlotsStage_holds sem r (hErr _)
+  intro valBytes _ lenSlice hlenSlice minBL maxBL hminBL hmaxBL
   obtain ⟨blEq, hblEq, hblSpec⟩ :=
     agreeBytes_final sem valBytes r lenSlice hlenSlice minBL maxBL hminBL hmaxBL
   refine ⟨blEq, hblEq, fun _ => hErr _, fun hblT => ?_⟩
   simp only [hblT, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hblSpec
   obtain ⟨_, nCh, hnCh, _, hchLoop, _⟩ := hblSpec
-  refine ⟨nCh, hnCh, fun ch hch hprev => ?_, fun _ => hVal (localVals r) _ _⟩
+  refine ⟨nCh, hnCh, fun ch hch hprev => ?_, fun _ => hVal (decodedAttrValues (raw r) _) _ _⟩
   obtain ⟨st, sp, hbd, _, _, _, hstep⟩ := hchLoop ch hch hprev
   refine ⟨st, sp, hbd, fun chunk hchunk minB maxB hminB hmaxB => ?_⟩
   obtain ⟨bEq, hbEq, _, _⟩ := hstep chunk hchunk minB maxB hminB hmaxB
@@ -614,10 +615,10 @@ theorem readAgreedAttrPhaseStage_holds (sem : MpiSemantics k) (r : Fin k)
 2. `metadata_gate(!extraExists)` (`collective_state`). -/
 def attributeAbsentPhaseStage (sem : MpiSemantics k) (r : Fin k)
     (onErr : ParallelReadOutcome → Prop) (onAbsent : Prop) : Prop :=
-  ∀ existsQueryOk : Fin k → Bool,
-    agreedQueryStage sem r existsQueryOk
-      (onErr (if existsQueryOk r then .collectivePrecondition else .native "H5Aexists"))
-      (∀ extraExists : Fin k → Bool,
+  ∀ existsResult : Fin k → Except Std.I32 Bool,
+    agreedQueryStage sem r (fun s => (existsResult s).isOk)
+      (onErr (if (existsResult r).isOk then .collectivePrecondition else .native "H5Aexists"))
+      (∀ extraExists : Fin k → Bool, (∀ s, existsResult s = .ok (extraExists s)) →
         ∃ wAbs : Fin k → Std.I32,
           (∀ s, phase_word (!extraExists s) = ok (wAbs s)) ∧
           ∀ minAbs maxAbs : Std.I32,
@@ -632,9 +633,9 @@ theorem attributeAbsentPhaseStage_holds (sem : MpiSemantics k) (r : Fin k)
     {onErr : ParallelReadOutcome → Prop} {onAbsent : Prop}
     (hErr : ∀ o, onErr o) (hAbs : onAbsent) :
     attributeAbsentPhaseStage sem r onErr onAbsent := by
-  intro existsQueryOk
-  apply agreedQueryStage_holds sem r existsQueryOk (hErr _)
-  intro extraExists
+  intro existsResult
+  apply agreedQueryStage_holds sem r (fun s => (existsResult s).isOk) (hErr _)
+  intro extraExists _
   obtain ⟨wAbs, hwAbs, hstAbs⟩ := anyOk_final sem (fun s => !extraExists s) r
   refine ⟨wAbs, hwAbs, fun minAbs maxAbs hminAbs hmaxAbs => ?_⟩
   obtain ⟨allAbs, mixAbs, hflAbs, _, _, _⟩ := hstAbs minAbs maxAbs hminAbs hmaxAbs
@@ -1322,6 +1323,29 @@ theorem bytesOk_final (sem : MpiSemantics k) {N M : ℕ} {count : Std.Usize} [Ne
 
 /-! ## 6. `IoFormat.Checks.run` (`collections.rs::{mpi_read, named_read_collection, hdf5_read, hdf5_named_read}`) -/
 
+/-- HDF5's local `prepare_metadata` branch: reserve the trailing count axis only after
+checking the combined rank. `count = 0` never reaches this branch (`header` rejects it). -/
+def collectionPreparedDims {N M count : ℕ} (call : Collections.Call N M count) (reserve : ℕ → Bool) :
+    Except PreAgreementError (List ℕ) :=
+  if h : count = 0 then .error .collectivePrecondition
+  else
+    haveI : NeZero count := ⟨h⟩
+    let dims := call.dims
+    if 1024 < dims.length + N then .error .sizeLimit
+    else if reserve dims.length then .ok dims
+    else .error .allocationFailed
+
+/-- `stage_collection` checks element count, then byte count, before asking `prepare_read` to
+reserve the byte buffer. The reservation oracle is not consulted on either overflow. -/
+def collectionReadStaging (memberLen count width : ℕ) (reserve : ℕ → Bool) :
+    Except PreAgreementError (ℕ × ℕ) :=
+  let len := memberLen * count
+  let bytes := len * width
+  if len > Usize.max then .error .sizeLimit
+  else if bytes > Usize.max then .error .sizeLimit
+  else if reserve bytes then .ok (len, bytes)
+  else .error .allocationFailed
+
 /-- Terminal outcome of a collection read entry (`collections.rs`):
 either an `IoFormat.Checks.run` `(step, staged)` pair, or an explicit pre-staging rejection
 (`.preStagingError err` with **zero staging calls**, covering rank overflow, dimension reservation,
@@ -1780,8 +1804,11 @@ theorem checksRun_anonMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks
     (otherErr : Fin k → Option AgreementEntry.LocalError)
     (hotherNoPriority : ∀ s, otherErr s ≠ some .byteLimit)
     (calls : Fin k → Collections.Call N M count.val)
-    (stageFlags : Fin k → Bool)
-    (hstage : c.stagingOk = PencilSpec.Algorithm.Array.Preflight.collectiveValid univ_nonempty stageFlags) :
+    (reserve : Fin k → ℕ → Bool)
+    (hstage : c.stagingOk = Agreement.phase (fun s =>
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    let stageFlags (s : Fin k) :=
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
     ∃ fixed : Fin k → Array Std.U64 5#usize,
       (∀ s, collection_fixed_header (operation s) (counts s) = ok (fixed s)) ∧
       ∀ minH maxH : Slice Std.U64,
@@ -1831,6 +1858,7 @@ theorem checksRun_anonMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks
                                             else if !c.validationOk then (.validation, true)
                                             else if !c.cleanupOk then (.cleanup, true)
                                             else (.publish, true))))) := by
+  intro stageFlags
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
   obtain ⟨headerEq, heq, heqIff⟩ := valuesEqual_fixed_iff sem operation counts r fixed hwire minH maxH hminH hmaxH
@@ -1905,8 +1933,11 @@ theorem checksRun_namedMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hrank
     (otherErr : Fin k → Option AgreementEntry.LocalError)
     (hotherNoPriority : ∀ s, otherErr s ≠ some .byteLimit)
     (calls : Fin k → Collections.Call N M count.val)
-    (stageFlags : Fin k → Bool)
-    (hstage : c.stagingOk = PencilSpec.Algorithm.Array.Preflight.collectiveValid univ_nonempty stageFlags) :
+    (reserve : Fin k → ℕ → Bool)
+    (hstage : c.stagingOk = Agreement.phase (fun s =>
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    let stageFlags (s : Fin k) :=
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
     ∃ fixed : Fin k → Array Std.U64 5#usize,
       (∀ s, collection_fixed_header (operation s) (counts s) = ok (fixed s)) ∧
       ∀ minH maxH : Slice Std.U64,
@@ -1972,6 +2003,7 @@ theorem checksRun_namedMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hrank
                                                         else if !c.validationOk then (.validation, true)
                                                         else if !c.cleanupOk then (.cleanup, true)
                                                         else (.publish, true)))))))) := by
+  intro stageFlags
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
   obtain ⟨headerEq, heq, heqIff⟩ := valuesEqual_fixed_iff sem operation counts r fixed hwire minH maxH hminH hmaxH
@@ -2058,10 +2090,17 @@ theorem checksRun_anonHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hrank
     {C : Type} (inst : MpiProtocolKernel.MemberCompatibility C) (members : Fin k → C)
     (hcompat : ∀ s (i : Std.Usize) (hi : i.val < count.val),
       inst.compatible (members s) i = ok (c.compatible s ⟨i.val, hi⟩))
-    (localShapeErr : Fin k → Option PreAgreementError)
+    (reserveDims : Fin k → ℕ → Bool)
     (calls : Fin k → Collections.Call N M count.val)
-    (stageFlags : Fin k → Bool)
-    (hstage : c.stagingOk = PencilSpec.Algorithm.Array.Preflight.collectiveValid univ_nonempty stageFlags) :
+    (reserve : Fin k → ℕ → Bool)
+    (hstage : c.stagingOk = Agreement.phase (fun s =>
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    let stageFlags (s : Fin k) :=
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
+    let localShapeErr (s : Fin k) : Option PreAgreementError :=
+      match collectionPreparedDims (calls s) (reserveDims s) with
+      | .ok _ => none
+      | .error err => some err
     ∃ fixed : Fin k → Array Std.U64 5#usize,
       (∀ s, collection_fixed_header (operation s) (counts s) = ok (fixed s)) ∧
       ∀ minH maxH : Slice Std.U64,
@@ -2103,6 +2142,7 @@ theorem checksRun_anonHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hrank
                                             else if !c.validationOk then (.validation, true)
                                             else if !c.cleanupOk then (.cleanup, true)
                                             else (.publish, true))))) := by
+  intro stageFlags localShapeErr
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
   obtain ⟨headerEq, heq, heqIff⟩ := valuesEqual_fixed_iff sem operation counts r fixed hwire minH maxH hminH hmaxH
@@ -2169,10 +2209,17 @@ theorem checksRun_namedHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hran
     {C : Type} (inst : MpiProtocolKernel.MemberCompatibility C) (members : Fin k → C)
     (hcompat : ∀ s (i : Std.Usize) (hi : i.val < count.val),
       inst.compatible (members s) i = ok (c.compatible s ⟨i.val, hi⟩))
-    (localShapeErr : Fin k → Option PreAgreementError)
+    (reserveDims : Fin k → ℕ → Bool)
     (calls : Fin k → Collections.Call N M count.val)
-    (stageFlags : Fin k → Bool)
-    (hstage : c.stagingOk = PencilSpec.Algorithm.Array.Preflight.collectiveValid univ_nonempty stageFlags) :
+    (reserve : Fin k → ℕ → Bool)
+    (hstage : c.stagingOk = Agreement.phase (fun s =>
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    let stageFlags (s : Fin k) :=
+      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
+    let localShapeErr (s : Fin k) : Option PreAgreementError :=
+      match collectionPreparedDims (calls s) (reserveDims s) with
+      | .ok _ => none
+      | .error err => some err
     ∃ fixed : Fin k → Array Std.U64 5#usize,
       (∀ s, collection_fixed_header (operation s) (counts s) = ok (fixed s)) ∧
       ∀ minH maxH : Slice Std.U64,
@@ -2237,6 +2284,7 @@ theorem checksRun_namedHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hran
                                                                 else if !c.validationOk then (.validation, true)
                                                                 else if !c.cleanupOk then (.cleanup, true)
                                                                 else (.publish, true))))))))) := by
+  intro stageFlags localShapeErr
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
   obtain ⟨headerEq, heq, heqIff⟩ := valuesEqual_fixed_iff sem operation counts r fixed hwire minH maxH hminH hmaxH

@@ -19,14 +19,12 @@ import PencilSpec.Impl.Io.SerialHdf5Refinement
 
 Finals and support theorems for named-scan and `ScanContracts` declarations:
 - `scanLimitError_final` (`named_mpi.rs::failure_status`: `ScanContracts.scanLimitError`)
-- `reported_failure_status_catalog_limit` and `reported_check_append_target` (honest producer split
-  for `ScanContracts.reported`, which remains `pending` at `failure_status` because append errors
-  come from `check_append_target`)
+- `reportedCatalog_final` and `reportedAppend_final` separate the scan and append producers of
+  `ScanContracts.reported`.
 - `scanFileBounded_final` (`named_mpi.rs::scan_file_bounded`: `NamedScan.scanFileBounded`),
   composing `NamedScanRootRefinement.scanRoot_final` with `COMMIT_MARKER` (`0x434f4d4d49545445`),
   `containerForUsize`, host allocation exits, and transport, reservation, and decode gates.
-  The ledger keeps the end-to-end row pending until chunk delivery and the codec kernel chains
-  have entry-local evidence.
+  The report and chunk agreements bind received bytes to the root's broadcasts before decoding.
 -/
 
 namespace PencilSpec.Impl.Io.NamedScanProtocolRefinement
@@ -276,7 +274,7 @@ theorem scanLimitError_final (status : Std.U64) :
 `ScanContracts.reported .catalogDatasetCount` iff `status = STATUS_RECORD_LIMIT`, and NEVER
 produces `.invalidTail`, `.duplicateName`, or `.sizeLimit "session records"` (those come from
 `named_mpi::check_append_target`). -/
-theorem reported_failure_status_catalog_limit (status : Std.U64) :
+theorem reportedCatalog_final (status : Std.U64) :
     ∃ r, decode_named_failure_status status = ok r ∧
       (r.bind failureKindAppendError = some (ScanContracts.reported .catalogDatasetCount) ↔
         status = STATUS_RECORD_LIMIT) ∧
@@ -305,36 +303,42 @@ theorem reported_failure_status_catalog_limit (status : Std.U64) :
 
 /-- Mapping from `MpiProtocolKernel.AppendTargetError` (`named_mpi::check_append_target`) to
 `ScanContracts.AppendError`. -/
-def appendTargetErrorToReported : AppendTargetError → ScanContracts.AppendError
-  | .InvalidTail => ScanContracts.reported .invalidTail
-  | .DuplicateName => ScanContracts.reported .duplicateName
-  | .RecordLimit => ScanContracts.reported .sessionRecords
+def appendTargetErrorOf : AppendTargetError → ScanContracts.AppendError
+  | .InvalidTail => .invalidTail
+  | .DuplicateName => .duplicateName
+  | .RecordLimit => .sizeLimit "session records"
 
 /-- Honest `check_append_target` half of `ScanContracts.reported`: composes
 `IoDecisionsRefinement.checkAppendTarget_final` to show `check_append_target` produces the exact
 three append-error values of `ScanContracts.reported` (`.invalidTail`, `.duplicateName`,
 `.sessionRecords`). -/
-theorem reported_check_append_target {N : Type} (inst : RecordNames N)
+theorem reportedAppend_final {N : Type} (inst : RecordNames N)
     (records : List NamedScan.Record) (targetName : IoFormat.Bytes) (names : N)
     (tail size count : Std.Usize) (maxRecords : Option Std.Usize)
     (hcount : count.val = records.length)
     (hmatch : ∀ (i : Std.Usize) (hi : i.val < records.length),
       inst.matches names i = ok (records[i.val].fields.name == targetName)) :
     ∃ r, check_append_target inst tail size names count maxRecords = ok r ∧
-      match r with
-      | .Ok () =>
-          ScanContracts.checkAppendTarget records tail.val size.val targetName
-            (maxRecords.map (·.val)) = none
-      | .Err err =>
-          ScanContracts.checkAppendTarget records tail.val size.val targetName
-            (maxRecords.map (·.val)) = some (appendTargetErrorToReported err) := by
+      (match r with
+        | .Ok () => (Except.ok size.val : Except ScanContracts.AppendError ℕ)
+        | .Err err => .error (appendTargetErrorOf err)) =
+        (match ScanContracts.checkAppendTarget records tail.val size.val targetName
+          (maxRecords.map (·.val)) with
+        | none => .ok size.val
+        | some err => .error err) ∧
+      (∀ err, r = .Err err → appendTargetErrorOf err = ScanContracts.reported
+        (match err with
+        | .InvalidTail => .invalidTail
+        | .DuplicateName => .duplicateName
+        | .RecordLimit => .sessionRecords)) := by
   obtain ⟨r, hr, hspec⟩ := IoDecisionsRefinement.checkAppendTarget_final inst names records targetName
     tail size count maxRecords hcount hmatch
-  refine ⟨r, hr, ?_⟩
-  cases r with
-  | Ok u => cases u; exact hspec.symm
-  | Err err =>
-    cases err <;> exact hspec.symm
+  refine ⟨r, hr, ?_, fun err _ => ?_⟩
+  · rw [← hspec]
+    cases r with
+    | Ok u => cases u; rfl
+    | Err err => cases err <;> rfl
+  · cases err <;> rfl
 
 /-! ## 2. `NamedScan.scanFileBounded` (`named_mpi.rs::scan_file_bounded`) -/
 
@@ -530,26 +534,32 @@ private lemma catalog_chunks_cover (len chunk : ℕ) (hchunk : 0 < chunk) :
     rw [Nat.mul_comm chunk] at hd
     omega
 
-/-- Stage 4 (`scan_bcast` on the 40-byte report): runs `scan_agree` (`phase_word`, `allreduceMin`,
-`phase_passed`). On failure, stops immediately with `reportBroadcastFailed` without decoding the
-report, running preparation, or broadcasting catalog chunks. -/
+/-- The report broadcast and its following agreement. The native broadcast delivers the
+root's report on each successful rank; a failed agreement stops before any report is decoded. -/
 def stageReportBcast (sem : MpiSemantics k) (r : Fin k)
-    (reportBcastOk : Fin k → Bool) (onFail : Prop) (onDone : Prop) : Prop :=
+    (reportBcastOk : Fin k → Bool) (root : Array Std.U8 40#usize)
+    (onFail : Prop) (onDone : (Fin k → Array Std.U8 40#usize) → Prop) : Prop :=
   ∃ wRep : Fin k → Std.I32,
     (∀ s, phase_word (reportBcastOk s) = ok (wRep s)) ∧
     ∀ redRep : Std.I32,
       [redRep.val] = sem.allreduceMin (fun s => [(wRep s).val]) r →
       ∃ repPassed, phase_passed redRep = ok repPassed ∧
         (repPassed = false → onFail) ∧
-        (repPassed = true → onDone)
+        (repPassed = true →
+          ∀ delivered : Fin k → Array Std.U8 40#usize,
+            (∀ s, reportBcastOk s = true → delivered s = root) → onDone delivered)
 
 private theorem stageReportBcast_holds (sem : MpiSemantics k) (r : Fin k)
-    (reportBcastOk : Fin k → Bool) {onFail onDone : Prop}
-    (hFail : onFail) (hDone : onDone) :
-    stageReportBcast sem r reportBcastOk onFail onDone := by
+    (reportBcastOk : Fin k → Bool) (root : Array Std.U8 40#usize)
+    {onFail : Prop} {onDone : (Fin k → Array Std.U8 40#usize) → Prop}
+    (hFail : onFail) (hDone : onDone (fun _ => root)) :
+    stageReportBcast sem r reportBcastOk root onFail onDone := by
   obtain ⟨wRep, hwRep, hstRep⟩ := phase_final sem reportBcastOk r
-  exact ⟨wRep, hwRep, fun redRep hredRep =>
-    ⟨Agreement.phase reportBcastOk, hstRep redRep hredRep, fun _ => hFail, fun _ => hDone⟩⟩
+  refine ⟨wRep, hwRep, fun redRep hredRep =>
+    ⟨Agreement.phase reportBcastOk, hstRep redRep hredRep, fun _ => hFail, ?_⟩⟩
+  intro hp delivered hdelivered
+  have h := funext fun s => hdelivered s ((Agreement.phase_iff reportBcastOk).mp hp s)
+  exact h.symm ▸ hDone
 
 /-- **`NamedScan.scanFileBounded`** (`named_mpi.rs::scan_file_bounded`):
 stages every gate of `scan_file_bounded` in exact Rust order (`named_mpi.rs:681-775`):
@@ -605,9 +615,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                       Array.make 5#usize [STATUS_CONTAINER_SIZE, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
                     ∃ rep, encode_named_report errFields = ok rep ∧
                       ∀ reportBcastOk : Fin k → Bool,
-                        stageReportBcast sem r reportBcastOk
+                        stageReportBcast sem r reportBcastOk rep
                           (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
-                          (decode_named_report rep = ok errFields ∧
+                          (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                             decode_named_failure_status STATUS_CONTAINER_SIZE = ok (some .ContainerSize) ∧
                             ∃ out : ScanBoundedOutcome k, out = .containerSizeLimit)) ∧
                   -- Stage 3b: `c.size ≤ Usize.max` -> rank 0 runs `named_scan_root` with `COMMIT_MARKER_U64`
@@ -623,9 +633,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                             Array.make 5#usize [st, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
                           ∃ rep, encode_named_report errFields = ok rep ∧
                             ∀ reportBcastOk : Fin k → Bool,
-                              stageReportBcast sem r reportBcastOk
+                              stageReportBcast sem r reportBcastOk rep
                                 (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
-                                (decode_named_report rep = ok errFields ∧
+                                (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                                   ((∃ e, NamedScan.scanRoot c limitU.val = .error e ∧
                                       NamedScan.scanFileBounded c limitU.val chunkU.val (fun s => (sizesU s).val) =
                                         .error e ∧
@@ -657,9 +667,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                     Array.make 5#usize [STATUS_CATALOG_BYTES, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
                                   ∃ rep, encode_named_report errFields = ok rep ∧
                                     ∀ reportBcastOk : Fin k → Bool,
-                                      stageReportBcast sem r reportBcastOk
+                                      stageReportBcast sem r reportBcastOk rep
                                         (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
-                                        (decode_named_report rep = ok errFields ∧
+                                        (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                                           decode_named_failure_status STATUS_CATALOG_BYTES = ok (some .CatalogBytes) ∧
                                           (NamedScan.encodeCatalog rs = .error .catalogBytes →
                                             NamedScan.scanFileBounded (containerForUsize c) limitU.val chunkU.val
@@ -677,9 +687,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                           Array.make 5#usize [STATUS_CATALOG_ENCODING, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
                                         ∃ rep, encode_named_report errFields = ok rep ∧
                                           ∀ reportBcastOk : Fin k → Bool,
-                                            stageReportBcast sem r reportBcastOk
+                                            stageReportBcast sem r reportBcastOk rep
                                               (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
-                                              (decode_named_report rep = ok errFields ∧
+                                              (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                                                 decode_named_failure_status STATUS_CATALOG_ENCODING =
                                                   ok (some .CatalogEncoding) ∧
                                                 ∃ out : ScanBoundedOutcome k, out = .rootAllocError .CatalogEncoding)
@@ -693,9 +703,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                           ∃ rep, encode_named_report okFields = ok rep ∧
                                             -- Stage 4: report broadcast (`scan_bcast`)
                                             ∀ reportBcastOk : Fin k → Bool,
-                                              stageReportBcast sem r reportBcastOk
+                                              stageReportBcast sem r reportBcastOk rep
                                                 (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
-                                                (decode_named_report rep = ok okFields ∧
+                                                (fun delivered => (∀ s, decode_named_report (delivered s) = ok okFields) ∧
                                                   valid_named_catalog_report okFields sizeU limitU = ok true ∧
                                                   -- The agreed report validates as above; only the test fault can override it.
                                                   ∀ (reportFaultOk receiveAllocOk : Fin k → Bool),
@@ -793,8 +803,8 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
         Array.make 5#usize [STATUS_CONTAINER_SIZE, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
       obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
       exact ⟨rep, hrep, fun reportBcastOk =>
-        stageReportBcast_holds sem r reportBcastOk ⟨.reportBroadcastFailed, rfl⟩
-          ⟨hdec, decode_container_size, ⟨.containerSizeLimit, rfl⟩⟩⟩
+        stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
+          ⟨fun _ => hdec, decode_container_size, ⟨.containerSizeLimit, rfl⟩⟩⟩
     · -- Stage 3b: invoke `NamedScanRootRefinement.scanRoot_final` with `COMMIT_MARKER_U64`
       intro sizeU hsizeU H hInst model host hempty
       obtain ⟨scanRes, host', hscanK, hscanSpec⟩ :=
@@ -806,7 +816,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
           Array.make 5#usize [st, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
         obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
         refine ⟨rep, hrep, fun reportBcastOk =>
-          stageReportBcast_holds sem r reportBcastOk ⟨.reportBroadcastFailed, rfl⟩ ⟨hdec, ?_⟩⟩
+          stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩ ⟨fun _ => hdec, ?_⟩⟩
         rcases hscanSpec with ⟨e, he, hstv⟩ | ⟨hstEq, hba⟩ | ⟨hstEq, hda⟩ | ⟨hstEq, hia⟩
         · left
           refine ⟨e, he, ?_, hstv, scanStatusWord_decode hstv (scanRoot_error_cases he)⟩
@@ -853,8 +863,8 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
             Array.make 5#usize [STATUS_CATALOG_BYTES, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
           obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
           refine ⟨rep, hrep, fun reportBcastOk =>
-            stageReportBcast_holds sem r reportBcastOk ⟨.reportBroadcastFailed, rfl⟩
-              ⟨hdec, decode_catalog_bytes, fun hencErr => ?_⟩⟩
+            stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
+              ⟨fun _ => hdec, decode_catalog_bytes, fun hencErr => ?_⟩⟩
           unfold NamedScan.scanFileBounded
           have hcSz : (containerForUsize c).size = c.size := rfl
           rw [hcSz, ite_eq_right (not_not.mpr hallSz)]
@@ -868,8 +878,8 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
               Array.make 5#usize [STATUS_CATALOG_ENCODING, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
             obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
             exact ⟨rep, hrep, fun reportBcastOk =>
-              stageReportBcast_holds sem r reportBcastOk ⟨.reportBroadcastFailed, rfl⟩
-                ⟨hdec, decode_catalog_encoding, ⟨.rootAllocError .CatalogEncoding, rfl⟩⟩⟩
+              stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
+                ⟨fun _ => hdec, decode_catalog_encoding, ⟨.rootAllocError .CatalogEncoding, rfl⟩⟩⟩
           | some pack =>
             rcases pack with ⟨W, wInst, wModel, ⟨out, hout⟩⟩
             obtain ⟨_, out', hw, _, _, hencW⟩ := hwriteSpec (some ⟨W, wInst, wModel, ⟨out, hout⟩⟩)
@@ -905,8 +915,8 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
               · exact hzeroTail hz
               · rw [hcatLen]; exact hminBytes
             refine ⟨out', hw, hbytesEq, rep, hrep, fun reportBcastOk =>
-              stageReportBcast_holds sem r reportBcastOk ⟨.reportBroadcastFailed, rfl⟩
-                ⟨hdec, hvrep, fun reportFaultOk receiveAllocOk => ?_⟩⟩
+              stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
+                ⟨fun _ => hdec, hvrep, fun reportFaultOk receiveAllocOk => ?_⟩⟩
             let prepFlag (s : Fin k) : Bool :=
               reportFaultOk s && (decide (s.val = 0) || receiveAllocOk s)
             obtain ⟨wPrep, hwPrep, hstPrep⟩ := phase_final sem prepFlag r

@@ -4846,6 +4846,38 @@ fn collective_state_protocol_and_wire_calls() {
 }
 
 #[test]
+fn named_check_append_target_reports_errors_in_order() {
+    use crate::named_mpi::{Rec, RecordError, check_append_target};
+
+    let records = vec![Rec {
+        name: b"alpha".to_vec(),
+        typ: 10,
+        width: 8,
+        global: vec![4],
+        extra: vec![],
+        payload_offset: 128,
+    }];
+    assert!(matches!(
+        check_append_target((records.clone(), 160, 161), "alpha", Some(1)),
+        Err(RecordError::Named(NamedIoError::InvalidTail))
+    ));
+    assert!(matches!(
+        check_append_target((records.clone(), 160, 160), "alpha", Some(1)),
+        Err(RecordError::Named(NamedIoError::DuplicateName))
+    ));
+    assert!(matches!(
+        check_append_target((records.clone(), 160, 160), "beta", Some(1)),
+        Err(RecordError::Io(IoError::SizeLimit {
+            what: "session records"
+        }))
+    ));
+    assert!(matches!(
+        check_append_target((records, 160, 160), "beta", None),
+        Ok(160)
+    ));
+}
+
+#[test]
 #[ignore = "requires a fresh MPI process; run this case under mpiexec"]
 fn named_scan_file_bounded_direct() {
     use crate::ffi;
