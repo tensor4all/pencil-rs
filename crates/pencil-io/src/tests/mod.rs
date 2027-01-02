@@ -4610,9 +4610,6 @@ fn every_rank_step<C: CommunicatorCollectives>(world: &C, label: &str, holds: bo
     assert_eq!(all_ok, 1, "per-rank expectation failed at step: {label}");
 }
 
-// #445 11g: V1File.lengthOk, V1File.catalog (`reads-and-alloc-ok`, `alloc-failure`,
-// `native-read-failure`) at `catalog::read_mpi_catalog`, using raw fixture bytes so every
-// mutation kill is strictly scoped inside `read_mpi_catalog`.
 #[test]
 #[ignore = "requires a fresh MPI process; run this case under mpiexec"]
 fn v1_catalog_protocol_alloc_and_native_failures() {
