@@ -471,14 +471,14 @@ inductive ScanBoundedOutcome (k : ℕ) where
   | chunkBroadcastFailed (chunkIdx : ℕ)
   | peerDecodeFailed
 
-/-- Clean sequential chunk broadcast stage: runs `scan_agree` on each chunk `0 .. remaining - 1`,
-aborting early with `onFail idx` on the first failing chunk and invoking `onDone` only when every
-chunk broadcast succeeds. -/
-def stageChunkBcasts (sem : MpiSemantics k) (r : Fin k)
-    (onFail : ℕ → Prop) (onDone : Prop) :
-    (idx remaining : ℕ) → (Fin remaining → Fin k → Bool) → Prop
-  | _, 0, _ => onDone
-  | idx, remaining + 1, chunkOk =>
+/-- Each successful native broadcast supplies exactly the next root slice to that rank. Only the
+successful `scan_agree` branch consumes those slices into the receive prefixes. The first failed
+agreement returns at its 1-based chunk index, without binding any subsequent chunks. -/
+def stageChunkBcasts (sem : MpiSemantics k) (r : Fin k) (chunk : ℕ)
+    (onFail : ℕ → Prop) (onDone : (Fin k → List UInt8) → Prop) :
+    (idx remaining : ℕ) → List UInt8 → (Fin k → List UInt8) → (Fin remaining → Fin k → Bool) → Prop
+  | _, 0, _, received, _ => onDone received
+  | idx, remaining + 1, root, received, chunkOk =>
       ∃ wCh : Fin k → Std.I32,
         (∀ s, phase_word (chunkOk 0 s) = ok (wCh s)) ∧
         ∀ redCh : Std.I32,
@@ -486,23 +486,49 @@ def stageChunkBcasts (sem : MpiSemantics k) (r : Fin k)
           ∃ chPassed, phase_passed redCh = ok chPassed ∧
             (chPassed = false → onFail idx) ∧
             (chPassed = true →
-              stageChunkBcasts sem r onFail onDone (idx + 1) remaining (fun i => chunkOk i.succ))
+              ∀ delivered : Fin k → List UInt8,
+                (∀ s, chunkOk 0 s = true → delivered s = root.take chunk) →
+                stageChunkBcasts sem r chunk onFail onDone (idx + 1) remaining (root.drop chunk)
+                  (fun s => received s ++ delivered s) (fun i => chunkOk i.succ))
 
-private theorem stageChunkBcasts_holds (sem : MpiSemantics k) (r : Fin k)
-    {onFail : ℕ → Prop} {onDone : Prop}
-    (hFail : ∀ i, onFail i) (hDone : onDone) :
-    ∀ idx remaining (chunkOk : Fin remaining → Fin k → Bool),
-      stageChunkBcasts sem r onFail onDone idx remaining chunkOk := by
+theorem stageChunkBcasts_holds (sem : MpiSemantics k) (r : Fin k) (chunk : ℕ)
+    {onFail : ℕ → Prop} {onDone : (Fin k → List UInt8) → Prop} (hFail : ∀ i, onFail i) :
+    ∀ idx remaining root received (chunkOk : Fin remaining → Fin k → Bool),
+      root.length ≤ remaining * chunk →
+      (∀ buf, (∀ s, buf s = received s ++ root) → onDone buf) →
+      stageChunkBcasts sem r chunk onFail onDone idx remaining root received chunkOk := by
   intro idx remaining
   induction remaining generalizing idx with
   | zero =>
-    intro _; exact hDone
+    intro root received _ hcover hDone
+    have hn : root = [] := by simpa using hcover
+    exact hDone received (by simp [hn])
   | succ rem ih =>
-    intro chunkOk
+    intro root received chunkOk hcover hDone
     obtain ⟨wCh, hwCh, hstCh⟩ := phase_final sem (chunkOk 0) r
     refine ⟨wCh, hwCh, fun redCh hredCh => ?_⟩
-    refine ⟨Agreement.phase (chunkOk 0), hstCh redCh hredCh, fun _ => hFail idx, fun _ => ?_⟩
-    exact ih (idx + 1) (fun i => chunkOk i.succ)
+    refine ⟨Agreement.phase (chunkOk 0), hstCh redCh hredCh, fun _ => hFail idx, ?_⟩
+    intro hpass delivered hdelivered
+    have heq : ∀ s, delivered s = root.take chunk := fun s =>
+      hdelivered s ((Agreement.phase_iff (chunkOk 0)).mp hpass s)
+    apply ih (idx + 1) (root.drop chunk) (fun s => received s ++ delivered s) (fun i => chunkOk i.succ)
+    · rw [List.length_drop, Nat.succ_mul] at *
+      omega
+    · intro buf hbuf
+      apply hDone buf
+      intro s
+      rw [hbuf s, heq s, List.append_assoc, List.take_append_drop]
+
+private lemma catalog_chunks_cover (len chunk : ℕ) (hchunk : 0 < chunk) :
+    len ≤ NamedScan.chunks len chunk * chunk := by
+  unfold NamedScan.chunks
+  split_ifs with hz
+  · simp [hz]
+  · rw [Nat.add_mul, Nat.one_mul]
+    have hd := Nat.div_add_mod (len - 1) chunk
+    have hm := Nat.mod_lt (len - 1) hchunk
+    rw [Nat.mul_comm chunk] at hd
+    omega
 
 /-- Stage 4 (`scan_bcast` on the 40-byte report): runs `scan_agree` (`phase_word`, `allreduceMin`,
 `phase_passed`). On failure, stops immediately with `reportBroadcastFailed` without decoding the
@@ -687,11 +713,11 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                             ∃ nChunks, catalog_chunk_count catLenU chunkU = ok nChunks ∧
                                                               nChunks.val = NamedScan.chunks (rs.flatMap NamedScan.wire).length chunkU.val ∧
                                                               ∀ (chunkBcastOk : Fin nChunks.val → Fin k → Bool),
-                                                                stageChunkBcasts sem r
+                                                                stageChunkBcasts sem r chunkU.val
                                                                   (fun i => ∃ out : ScanBoundedOutcome k, out = .chunkBroadcastFailed i)
-                                                                  -- Stage 7: peer reservation + `decode_named_catalog` + `scan_agree`
-                                                                  (∀ (catSlice : Slice Std.U8),
-                                                                    toBytes catSlice = rs.flatMap NamedScan.wire →
+                                                                  -- Stage 7: decode each peer's accumulated receive buffer.
+                                                                  (fun receive => ∀ (catSlice : Fin k → Slice Std.U8),
+                                                                    (∀ s, toBytes (catSlice s) = receive s) →
                                                                     ∀ {S : Type} (sInst : CatalogDecodeSink S)
                                                                       (dModel : DecodeSinkModel sInst)
                                                                       (dSink : Fin k → S),
@@ -702,7 +728,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                                             if s.val = 0 then
                                                                               decOk s = true ∧ dSink' s = dSink s
                                                                             else if peerAllocOk s then
-                                                                              decode_named_catalog sInst catSlice nRecsU tailU sizeU (dSink s) =
+                                                                              decode_named_catalog sInst (catSlice s) nRecsU tailU sizeU (dSink s) =
                                                                                 ok (decOk s, dSink' s) ∧
                                                                               (decOk s = true → dModel.records (dSink' s) = rs) ∧
                                                                               ((∀ sk nm tp wd gl ex off b sk',
@@ -730,7 +756,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                                                       (fun s => (sizesU s).val) =
                                                                                       .ok (fun _ => ⟨rs, tailU.val, c.size,
                                                                                         NamedScan.trace (rs.flatMap NamedScan.wire).length chunkU.val⟩))))
-                                                                  0 nChunks.val chunkBcastOk)))) := by
+                                                                  1 nChunks.val (wModel.bytesOf out') (fun _ => []) chunkBcastOk)))) := by
   -- Stage 1
   obtain ⟨wSz, hwSz, hstSz⟩ := phase_final sem sizeQueryOk r
   refine ⟨wSz, hwSz, fun redSz hredSz => ?_⟩
@@ -889,14 +915,18 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
               fun _ => ⟨.reportPreparationFailed, rfl⟩, fun _ => ?_⟩
             obtain ⟨nChunks, hnc, hncVal⟩ := IoDecisionsRefinement.chunks_final catLenU chunkU hchunk
             refine ⟨nChunks, hnc, by rw [hncVal, hcatLen], fun chunkBcastOk => ?_⟩
-            apply stageChunkBcasts_holds sem r (fun i => ⟨.chunkBroadcastFailed i, rfl⟩)
-            intro catSlice hcatSlice S sInst dModel dSink hdEmpty peerAllocOk decodeFaultOk
+            apply stageChunkBcasts_holds sem r chunkU.val (fun i => ⟨.chunkBroadcastFailed i, rfl⟩)
+            · rw [hbytesEq, hncVal, hcatLen]
+              exact catalog_chunks_cover _ _ hchunk
+            intro receive hreceive catSlice hcatSlice S sInst dModel dSink hdEmpty peerAllocOk decodeFaultOk
+            have hslice (s : Fin k) : toBytes (catSlice s) = rs.flatMap NamedScan.wire :=
+              (hcatSlice s).trans ((hreceive s).trans hbytesEq)
             have hdecAlg : NamedScan.decodeCatalog (rs.flatMap NamedScan.wire) rs.length tailU.val c.size = some rs :=
               NamedScan.decodeCatalog_encodeCatalog_of_scanRoot (c := containerForUsize c) hscanU hencOk
             have hperRank : ∀ s : Fin k, ∃ (dOk : Bool) (ds' : S),
                 if s.val = 0 then dOk = true ∧ ds' = dSink s
                 else if peerAllocOk s then
-                  decode_named_catalog sInst catSlice nRecsU tailU sizeU (dSink s) = ok (dOk, ds') ∧
+                  decode_named_catalog sInst (catSlice s) nRecsU tailU sizeU (dSink s) = ok (dOk, ds') ∧
                   (dOk = true → dModel.records ds' = rs) ∧
                   ((∀ sk nm tp wd gl ex off b sk',
                     sInst.push_record sk nm tp wd gl ex off = ok (b, sk') → b = true) →
@@ -911,12 +941,12 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
               by_cases hpa : peerAllocOk s
               · simp only [hpa, ↓reduceIte]
                 obtain ⟨wrapperRes, dOk, ds', hdecK, hwrap, hsnd, hcmp⟩ :=
-                  NamedCatalogCodecRefinement.decodeCatalog_final catSlice nRecsU tailU sizeU
+                  NamedCatalogCodecRefinement.decodeCatalog_final (catSlice s) nRecsU tailU sizeU
                     (some ⟨S, sInst, dModel, ⟨dSink s, hdEmpty s⟩⟩)
                 have hrecEq (hdT : dOk = true) : dModel.records ds' = rs := by
                   have hsome : wrapperRes = some (dModel.records ds') := by rw [hwrap, hdT]; rfl
                   obtain ⟨hdecRes, _⟩ := hsnd _ hsome
-                  rw [hcatSlice, hnRecs, hsizeU, hdecAlg] at hdecRes
+                  rw [hslice s, hnRecs, hsizeU, hdecAlg] at hdecRes
                   exact (Option.some.inj hdecRes).symm
                 refine ⟨dOk, ds', hdecK, hrecEq, fun hpush => ?_⟩
                 have hdT : dOk = true := by
@@ -925,7 +955,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                   | false =>
                     have hnone : wrapperRes = none := by rw [hwrap]; rfl
                     have hcontra := hcmp hpush hnone
-                    rw [hcatSlice, hnRecs, hsizeU, hdecAlg] at hcontra
+                    rw [hslice s, hnRecs, hsizeU, hdecAlg] at hcontra
                     exact absurd hfitU hcontra
                 exact ⟨hdT, hrecEq hdT⟩
               · simp only [hpa, Bool.false_eq_true, ↓reduceIte]

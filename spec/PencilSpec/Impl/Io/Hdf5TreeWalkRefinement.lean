@@ -689,6 +689,22 @@ private lemma validLeafMetadata_of_catalog_checks
   · simpa [Slice.length] using hgrid.2.1
   · simpa [Slice.length] using hperm
 
+/-- After `H5Aread`, `metadata_gate` checks the actual last byte with MIN then MAX.
+On failure the caller closes the attribute handles without popping a byte. On success it removes
+exactly the final NUL before closing the handles and returning the name. -/
+def originalNameTerminatorStage (sem : MpiSemantics k) (r : Fin k)
+    (raw : Fin k → Slice Std.U8)
+    (onMismatch : (∃ s, ((toBytes (raw s)).getLast? == some 0) = false) → Prop)
+    (onName : (Fin k → List UInt8) → (∀ s, ((toBytes (raw s)).getLast? == some 0) = true) → Prop) : Prop :=
+  closeGroupStage sem r (fun s => (toBytes (raw s)).getLast? == some 0)
+    onMismatch (onName (fun s => (toBytes (raw s)).dropLast))
+
+theorem originalNameTerminatorStage_holds (sem : MpiSemantics k) (r : Fin k)
+    (raw : Fin k → Slice Std.U8) {onMismatch onName}
+    (hMismatch : ∀ h, onMismatch h) (hName : ∀ h, onName (fun s => (toBytes (raw s)).dropLast) h) :
+    originalNameTerminatorStage sem r raw onMismatch onName :=
+  closeGroupStage_holds sem r _ hMismatch hName
+
 /-- Staged `read_original_name` + 8d2 `valid_named_key_structure`/`valid_utf8` subprotocol used
 when `LeafNameMode = .hexLink` (`hdf5_io.rs:1625-1692,2269-2299`). -/
 def readHexLinkNameStage (sem : MpiSemantics k) (r : Fin k)
@@ -718,18 +734,23 @@ def readHexLinkNameStage (sem : MpiSemantics k) (r : Fin k)
                                     agreePhaseStage sem r origReadOk
                                       (fun _ => closeHandlesStage sem r (onFail .aborted) (onFail .err) [cSpace, cType, cAttr])
                                       (fun _ =>
-                                        closeHandlesStage sem r (onFail .aborted)
-                                          (∀ (original : Fin k → Slice Std.U8) (decodedEq : Fin k → Bool),
-                                            agreeBytesStage sem r original (onFail .err)
-                                              (fun _ =>
-                                                ∃ (validStruct validUtf8 : Fin k → Bool),
-                                                  (∀ s, valid_named_key_structure (original s) = ok (validStruct s) ∧
-                                                    (validStruct s = true → valid_utf8 (original s) = ok (validUtf8 s))) ∧
-                                                  agreePhaseStage sem r
-                                                    (fun s => validStruct s && validUtf8 s && decodedEq s)
-                                                    (fun _ => onFail .err)
-                                                    (fun _ => onOk)))
-                                          [cSpace, cType, cAttr]))))))))
+                                        ∀ raw : Fin k → Slice Std.U8,
+                                          originalNameTerminatorStage sem r raw
+                                            (fun _ => closeHandlesStage sem r (onFail .aborted) (onFail .err) [cSpace, cType, cAttr])
+                                            (fun nameBytes _ =>
+                                              closeHandlesStage sem r (onFail .aborted)
+                                                (∀ (original : Fin k → Slice Std.U8) (decodedEq : Fin k → Bool),
+                                                  (∀ s, toBytes (original s) = nameBytes s) →
+                                                  agreeBytesStage sem r original (onFail .err)
+                                                    (fun _ =>
+                                                      ∃ (validStruct validUtf8 : Fin k → Bool),
+                                                        (∀ s, valid_named_key_structure (original s) = ok (validStruct s) ∧
+                                                          (validStruct s = true → valid_utf8 (original s) = ok (validUtf8 s))) ∧
+                                                        agreePhaseStage sem r
+                                                          (fun s => validStruct s && validUtf8 s && decodedEq s)
+                                                          (fun _ => onFail .err)
+                                                          (fun _ => onOk)))
+                                                [cSpace, cType, cAttr])))))))))
 
 private theorem readHexLinkNameStage_holds (sem : MpiSemantics k) (r : Fin k)
     {onFail : LeafReadOutcome → Prop} {onOk : Prop}
@@ -756,9 +777,12 @@ private theorem readHexLinkNameStage_holds (sem : MpiSemantics k) (r : Fin k)
   intro _ origReadOk
   apply agreePhaseStage_holds sem r origReadOk
     (fun _ => closeHandlesStage_holds sem r hFAbort hFErr [cSpace, cType, cAttr])
+  intro _ raw
+  apply originalNameTerminatorStage_holds sem r raw
+    (fun _ => closeHandlesStage_holds sem r hFAbort hFErr [cSpace, cType, cAttr])
   intro _
   apply closeHandlesStage_holds sem r hFAbort _ [cSpace, cType, cAttr]
-  intro original decodedEq
+  intro original decodedEq _
   apply agreeBytesStage_holds sem r original hFErr
   intro _
   have hex : ∀ s, ∃ vs vu,
@@ -770,6 +794,12 @@ private theorem readHexLinkNameStage_holds (sem : MpiSemantics k) (r : Fin k)
   choose vs vu hvs hvu using hex
   refine ⟨vs, vu, fun s => ⟨hvs s, hvu s⟩, ?_⟩
   exact agreePhaseStage_holds sem r _ (fun _ => hFErr) (fun _ => hO)
+
+private def nativeShapeWire (shape : List Std.U64) : List UInt8 :=
+  shape.flatMap fun axis => (core.num.U64.to_le_bytes axis).val.map (fun b => UInt8.ofNat b.val)
+
+private def datatypeMatchWire (matched : Option Bool) : List UInt8 :=
+  [if matched == some true then 1 else 0]
 
 /-- Stages 4-7 of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:2218-2329`):
 native dataspace shape BEFORE acquiring/checking datatype (with `agree_bytes` in parallel),
@@ -826,6 +856,7 @@ def readLeafPostShapeStage (sem : MpiSemantics k) (r : Fin k)
                                     (fun _ => onResult .err)
                                     (fun _ =>
                                       ∀ matchByte : Fin k → Slice Std.U8,
+                                        (∀ s, toBytes (matchByte s) = datatypeMatchWire (typeMatchRes s)) →
                                         agreeBytesStage sem r matchByte (onResult .err)
                                           (fun _ =>
                                             agreePhaseStage sem r (fun s => typeMatchRes s == some true)
@@ -838,6 +869,7 @@ def readLeafPostShapeStage (sem : MpiSemantics k) (r : Fin k)
                 match kind with
                 | .parallel =>
                     ∀ actBytes : Fin k → Slice Std.U8,
+                      (∀ s, toBytes (actBytes s) = nativeShapeWire (act s)) →
                       agreeBytesStage sem r actBytes (onResult .err) (fun _ => compareShape)
                 | .session => compareShape))
   match kind with
@@ -914,6 +946,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
                                       (fun _ => onResult .err)
                                       (fun _ =>
                                         ∀ matchByte : Fin k → Slice Std.U8,
+                                          (∀ s, toBytes (matchByte s) = datatypeMatchWire (typeMatchRes s)) →
                                           agreeBytesStage sem r matchByte (onResult .err)
                                             (fun _ =>
                                               agreePhaseStage sem r (fun s => typeMatchRes s == some true)
@@ -926,6 +959,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
                   match kind with
                   | .parallel =>
                       ∀ actBytes : Fin k → Slice Std.U8,
+                        (∀ s, toBytes (actBytes s) = nativeShapeWire (act s)) →
                         agreeBytesStage sem r actBytes (onResult .err) (fun _ => compareShape)
                   | .session => compareShape)) := by
     intro spaceHandleOk
@@ -972,6 +1006,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
                           (fun _ => onResult .err)
                           (fun _ =>
                             ∀ matchByte : Fin k → Slice Std.U8,
+                              (∀ s, toBytes (matchByte s) = datatypeMatchWire (typeMatchRes s)) →
                               agreeBytesStage sem r matchByte (onResult .err)
                                 (fun _ =>
                                   agreePhaseStage sem r (fun s => typeMatchRes s == some true)
@@ -1035,7 +1070,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
       cases kind with
       | parallel =>
         apply agreePhaseStage_holds sem r _ (fun _ => hResErr)
-        intro _ matchByte
+        intro _ matchByte _
         apply agreeBytesStage_holds sem r matchByte hResErr
         intro _
         exact agreePhaseStage_holds sem r _ (fun _ => hResErr) (fun _ => hAfterTM)
@@ -1044,7 +1079,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
     cases kind with
     | parallel =>
       dsimp only
-      intro actBytes
+      intro actBytes _
       exact agreeBytesStage_holds sem r actBytes hResErr (fun _ => hComp)
     | session => exact hComp
   cases kind with
@@ -1658,7 +1693,9 @@ private lemma enter_dataset_ok {lim : TreeLimits} {s : Cursor k} {v : Visit k} {
 /-- Pre-path stages of `Hdf5FileSession::walk` (`tree.rs:47-63`):
 1. `H5Lget_name_by_idx` + `0 < len ≤ 255` (`agree_phase`);
 2. `agree_session_descriptor` on component bytes (`agreeSessionKey_final`);
-3. `str::from_utf8` (`agree_phase`) — binds `pathBytes` only after UTF-8 passes. -/
+3. `str::from_utf8` on the agreed component (`agree_phase`);
+4. build the child path from the current group's path and that component, separated by `/`
+   except at the root. -/
 def enterPrePathStage (sem : MpiSemantics k) (r : Fin k) (s : Cursor k)
     (onErr : Prop)
     (onPath : (pathBytes : Slice Std.U8) →
@@ -1672,17 +1709,21 @@ def enterPrePathStage (sem : MpiSemantics k) (r : Fin k) (s : Cursor k)
       (fun _ => onErr)
       (fun _ =>
         ∀ (compBytes : Fin k → Slice Std.U8),
+          (∀ q, (nameLenRes q).map (·.val) = some (compBytes q).length) →
           agreeSessionDescStage sem r compBytes onErr
             (fun _ =>
-              ∀ (utf8Ok : Fin k → Bool),
-                agreePhaseStage sem r utf8Ok (fun _ => onErr)
-                  (fun _ =>
-                    ∀ (pathBytes : Slice Std.U8)
-                      (hUtf8 : ByteArray.IsValidUTF8 ⟨(toBytes pathBytes).toArray⟩),
-                      let path : Path := (String.fromUTF8 ⟨(toBytes pathBytes).toArray⟩ hUtf8).splitOn "/"
-                      (hParent : path.dropLast = parentPath s) →
-                      (hLen : (String.intercalate "/" path).utf8ByteSize = pathBytes.length) →
-                      onPath pathBytes hUtf8 hParent hLen)))
+              agreePhaseStage sem r (fun q => decide (ByteArray.IsValidUTF8 ⟨(toBytes (compBytes q)).toArray⟩))
+                (fun _ => onErr)
+                (fun _ =>
+                  ∀ (pathBytes : Slice Std.U8)
+                    (hUtf8 : ByteArray.IsValidUTF8 ⟨(toBytes pathBytes).toArray⟩),
+                    let groupPath := String.intercalate "/" (parentPath s)
+                    toBytes pathBytes = (if groupPath.isEmpty then [] else (groupPath ++ "/").toByteArray.data.toList) ++
+                      toBytes (compBytes r) →
+                    let path : Path := (String.fromUTF8 ⟨(toBytes pathBytes).toArray⟩ hUtf8).splitOn "/"
+                    (hParent : path.dropLast = parentPath s) →
+                    (hLen : (String.intercalate "/" path).utf8ByteSize = pathBytes.length) →
+                    onPath pathBytes hUtf8 hParent hLen)))
 
 private theorem enterPrePathStage_holds (sem : MpiSemantics k) (r : Fin k) (s : Cursor k)
     {onErr : Prop}
@@ -1695,13 +1736,13 @@ private theorem enterPrePathStage_holds (sem : MpiSemantics k) (r : Fin k) (s : 
     enterPrePathStage sem r s onErr onPath := by
   intro nameLenRes
   apply agreePhaseStage_holds sem r _ (fun _ => hErr)
-  intro _ compBytes
+  intro _ compBytes _
   apply agreeSessionDescStage_holds sem r compBytes hErr
-  intro _ utf8Ok
-  apply agreePhaseStage_holds sem r utf8Ok (fun _ => hErr)
+  intro _
+  apply agreePhaseStage_holds sem r _ (fun _ => hErr)
   intro _ pb hU
   dsimp only
-  intro hP hL
+  intro _ hP hL
   exact hPath pb hU hP hL
 
 /-- Kind + identity stages of `Hdf5FileSession::walk` (`tree.rs:73-86`):
@@ -1714,6 +1755,7 @@ def enterKindIdStage (sem : MpiSemantics k) (r : Fin k) (onErr : Prop)
       (fun hGrpSome =>
         let isGrp : Fin k → Bool := fun q => (isGroupRes q).get (hGrpSome q)
         ∀ (grpByte : Fin k → Slice Std.U8),
+          (∀ q, toBytes (grpByte q) = [if isGrp q then 1 else 0]) →
           agreeSessionDescStage sem r grpByte onErr
             (fun _ =>
               let afterKind : Prop :=
@@ -1734,7 +1776,7 @@ private theorem enterKindIdStage_holds (sem : MpiSemantics k) (r : Fin k)
   apply agreePhaseStage_holds sem r _ (fun _ => hErr)
   intro hGrpSome
   dsimp only
-  intro grpByte
+  intro grpByte _
   apply agreeSessionDescStage_holds sem r grpByte hErr
   intro _
   have hAfter :

@@ -535,6 +535,37 @@ mod tests {
         let res_nul = run_leaf(&bad_nul_p, &bad_nul_link, LeafCatalogKind::Parallel, true);
         every_rank_11b1(&world, || res_nul.is_err());
 
+        let (unterminated_p, unterminated_link) =
+            make_named("cat_unterminated.h5", b"leaf", &|ds| {
+                let attr = ds
+                    .attr("pencil_io_original_name")
+                    .map_err(|e| e.to_string())?;
+                let datatype = attr.dtype().map_err(|e| e.to_string())?;
+                let raw = b"leafX";
+                assert!(attr.shape().is_empty());
+                assert_eq!(datatype.size(), raw.len());
+                // SAFETY: Both handles are live and the scalar attribute consumes exactly five bytes.
+                let code = unsafe {
+                    hdf5_metno_sys::h5a::H5Awrite(attr.id(), datatype.id(), raw.as_ptr().cast())
+                };
+                assert!(code >= 0);
+                Ok(())
+            });
+        let unterminated = run_leaf(
+            &unterminated_p,
+            &unterminated_link,
+            LeafCatalogKind::Parallel,
+            true,
+        );
+        every_rank_11b1(&world, || {
+            matches!(
+                unterminated,
+                Err(IoError::MetadataMismatch {
+                    field: "original name"
+                })
+            )
+        });
+
         for (tag, mutate) in [
             (
                 "ver",
