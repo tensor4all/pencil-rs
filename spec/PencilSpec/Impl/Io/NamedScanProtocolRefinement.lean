@@ -463,6 +463,53 @@ private lemma scanRoot_error_cases {c : NamedScan.Container} {limit : ℕ} {e : 
           subst hs
           exact ih q (r.fields.name :: seen) hrest
 
+/-- `u64::try_from(MPI_Offset).unwrap_or(u64::MAX)` at the size agreement. -/
+def nativeSizeWord (size : Std.I64) : Std.U64 :=
+  if 0 ≤ size.val then IScalar.hcast .U64 size else 0xffff_ffff_ffff_ffff#u64
+
+private theorem nativeSizeWord_of_nonneg (size : Std.I64) (h : 0 ≤ size.val) :
+    (nativeSizeWord size).val = size.val.toNat := by
+  simp only [nativeSizeWord, h, ↓reduceIte, IScalar.hcast_val_eq]
+  congr 1
+  have hlt : size.val < 2 ^ 63 := by have := size.hBounds; scalar_tac
+  exact Int.emod_eq_of_lt h (by simp; omega)
+
+/-- `usize::try_from(MPI_Offset).ok()`; the checked conversion is separate from the wire word. -/
+def nativeSizeUsize (size : Std.I64) : Option Std.Usize :=
+  if 0 ≤ size.val ∧ size.val.toNat ≤ Usize.max then
+    some (UScalar.cast .Usize (nativeSizeWord size))
+  else none
+
+private theorem nativeSizeUsize_of_agreed (size : Std.I64) {n : ℕ}
+    (heq : (nativeSizeWord size).val = n) (hn : n < 2 ^ 64 - 1) :
+    if n ≤ Usize.max then ∃ u, nativeSizeUsize size = some u ∧ u.val = n
+    else nativeSizeUsize size = none := by
+  have hnonneg : 0 ≤ size.val := by
+    by_contra h
+    simp only [nativeSizeWord, h, ↓reduceIte] at heq
+    change 2 ^ 64 - 1 = n at heq
+    omega
+  have hnat : size.val.toNat = n := (nativeSizeWord_of_nonneg size hnonneg).symm.trans heq
+  by_cases hfit : n ≤ Usize.max
+  · have hu : (nativeSizeWord size).val ≤ Usize.max := by rw [heq]; exact hfit
+    rw [ite_eq_left hfit]
+    exact ⟨_, by simp [nativeSizeUsize, hnonneg, hnat, hfit],
+      (cast_to_usize_val (nativeSizeWord size) hu).trans heq⟩
+  · simp [nativeSizeUsize, hnonneg, hnat, hfit]
+
+private theorem reportWord_roundtrip (u : Std.Usize) :
+    UScalar.cast .Usize (UScalar.cast .U64 u) = u := by
+  apply UScalar.eq_of_val_eq
+  rw [cast_to_usize_val, cast_u64_val]
+  rw [cast_u64_val]
+  exact usize_val_le_max u
+
+/-- Returned triple: records from the root scan or the peer decoder, tail from the
+received report, and size from the checked local native offset (not the report). -/
+def scanReturn (records : List NamedScan.Record) (fields : Array Std.U64 5#usize)
+    (nativeSize : Option Std.Usize) : List NamedScan.Record × ℕ × ℕ :=
+  (records, (UScalar.cast .Usize fields.val[3]!).val, (nativeSize.getD 0#usize).val)
+
 /-- Every observable outcome of `named_mpi::scan_file_bounded` (`named_mpi.rs:681-775`). -/
 inductive ScanBoundedOutcome (k : ℕ) where
   | ok (reports : Fin k → NamedScan.Report)
@@ -588,19 +635,22 @@ stages every gate of `scan_file_bounded` in exact Rust order (`named_mpi.rs:681-
    whenever no 32-bit dimension conversion stopped the scan). -/
 theorem scanFileBounded_final (sem : MpiSemantics k)
     (c : NamedScan.Container) (limitU chunkU : Std.Usize) (hchunk : 0 < chunkU.val)
-    (sizeQueryOk : Fin k → Bool)
+    (nativeSize : Fin k → Except Std.I32 Std.I64)
     (r : Fin k) :
-    -- Stage 1: `MPI_File_get_size` agreement (`scan_agree`) BEFORE binding any file sizes
+    -- Only the result tag is consumed before agreement, not a size or an error code.
     ∃ wSz : Fin k → Std.I32,
-      (∀ s, phase_word (sizeQueryOk s) = ok (wSz s)) ∧
+      (∀ s, phase_word ((nativeSize s).isOk) = ok (wSz s)) ∧
       ∀ redSz : Std.I32,
         [redSz.val] = sem.allreduceMin (fun s => [(wSz s).val]) r →
         ∃ szQueryPassed, phase_passed redSz = ok szQueryPassed ∧
           (szQueryPassed = false →
             ∃ out : ScanBoundedOutcome k, out = .nativeSizeQuery) ∧
           (szQueryPassed = true →
-            -- Stage 2: ONLY after query succeeds, bind per-rank sizes and run `agree_file_size_value`
-            ∀ (sizesU : Fin k → Std.U64), (sizesU 0).val = c.size →
+            -- Rank zero's successful offset describes the container read by its scan host.
+            (∀ offset, nativeSize 0 = .ok offset → offset.val = (c.size : ℤ)) →
+            ∃ localSize : Fin k → Std.I64,
+              (∀ s, nativeSize s = .ok (localSize s)) ∧
+            let sizesU := fun s => nativeSizeWord (localSize s)
             ∀ minSz maxSz : Slice Std.U64,
               wireU64 minSz = sem.allreduceMin (fun s => wireU64 (one (sizesU s))) r →
               wireU64 maxSz = sem.allreduceMax (fun s => wireU64 (one (sizesU s))) r →
@@ -611,6 +661,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                 (sizesEq = true →
                   -- Stage 3a: 32-bit `usize::try_from(local_size)` overflow -> `STATUS_CONTAINER_SIZE`
                   (Usize.max < c.size →
+                    (∀ s, nativeSizeUsize (localSize s) = none) ∧
                     let errFields : Array Std.U64 5#usize :=
                       Array.make 5#usize [STATUS_CONTAINER_SIZE, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
                     ∃ rep, encode_named_report errFields = ok rep ∧
@@ -621,7 +672,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                             decode_named_failure_status STATUS_CONTAINER_SIZE = ok (some .ContainerSize) ∧
                             ∃ out : ScanBoundedOutcome k, out = .containerSizeLimit)) ∧
                   -- Stage 3b: `c.size ≤ Usize.max` -> rank 0 runs `named_scan_root` with `COMMIT_MARKER_U64`
-                  ∀ (sizeU : Std.Usize), sizeU.val = c.size →
+                  (c.size ≤ Usize.max →
+                  ∃ sizeU : Std.Usize,
+                    (∀ s, nativeSizeUsize (localSize s) = some sizeU) ∧ sizeU.val = c.size ∧
                   ∀ {H : Type} (hInst : NamedScanHost H)
                     (model : ScanHostModel hInst c COMMIT_MARKER_U64)
                     (host : H), model.accepted host = [] →
@@ -706,6 +759,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                               stageReportBcast sem r reportBcastOk rep
                                                 (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
                                                 (fun delivered => (∀ s, decode_named_report (delivered s) = ok okFields) ∧
+                                                  UScalar.cast .Usize okFields.val[1]! = catLenU ∧
+                                                  UScalar.cast .Usize okFields.val[2]! = nRecsU ∧
+                                                  UScalar.cast .Usize okFields.val[3]! = tailU ∧
                                                   valid_named_catalog_report okFields sizeU limitU = ok true ∧
                                                   -- The agreed report validates as above; only the test fault can override it.
                                                   ∀ (reportFaultOk receiveAllocOk : Fin k → Bool),
@@ -756,7 +812,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                                                 (decPassed = false →
                                                                                   ∃ out : ScanBoundedOutcome k, out = .peerDecodeFailed) ∧
                                                                                 (decPassed = true →
-                                                                                  (∀ s, s.val ≠ 0 → dModel.records (dSink' s) = rs) ∧
+                                                                                  (∀ s, scanReturn
+                                                                                    (if s.val = 0 then rs else dModel.records (dSink' s))
+                                                                                    okFields (nativeSizeUsize (localSize s)) = (rs, tailU.val, c.size)) ∧
                                                                                   NamedScan.scanFileBounded (containerForUsize c) limitU.val chunkU.val
                                                                                     (fun s => (sizesU s).val) =
                                                                                     .ok (fun _ => ⟨rs, tailU.val, c.size,
@@ -766,13 +824,29 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                                                       (fun s => (sizesU s).val) =
                                                                                       .ok (fun _ => ⟨rs, tailU.val, c.size,
                                                                                         NamedScan.trace (rs.flatMap NamedScan.wire).length chunkU.val⟩))))
-                                                                  1 nChunks.val (wModel.bytesOf out') (fun _ => []) chunkBcastOk)))) := by
+                                                                  1 nChunks.val (wModel.bytesOf out') (fun _ => []) chunkBcastOk))))) := by
   -- Stage 1
+  let sizeQueryOk := fun s => (nativeSize s).isOk
   obtain ⟨wSz, hwSz, hstSz⟩ := phase_final sem sizeQueryOk r
   refine ⟨wSz, hwSz, fun redSz hredSz => ?_⟩
   refine ⟨Agreement.phase sizeQueryOk, hstSz redSz hredSz, fun _ => ⟨.nativeSizeQuery, rfl⟩, ?_⟩
   -- Stage 2
-  intro _ sizesU hsize0 minSz maxSz hminSz hmaxSz
+  intro hpass hroot
+  have hex (s : Fin k) : ∃ size, nativeSize s = .ok size := by
+    have hs := (Agreement.phase_iff sizeQueryOk).mp hpass s
+    cases h : nativeSize s with
+    | ok size => exact ⟨size, rfl⟩
+    | error _ => simp [sizeQueryOk, h, Except.isOk, Except.toBool] at hs
+  choose localSize hlocal using hex
+  refine ⟨localSize, hlocal, ?_⟩
+  let sizesU := fun s => nativeSizeWord (localSize s)
+  have hrootVal := hroot (localSize 0) (hlocal 0)
+  have hsize0 : (sizesU 0).val = c.size := by
+    rw [nativeSizeWord_of_nonneg _ (by omega), hrootVal, Int.toNat_natCast]
+  have hsizeLt : c.size < 2 ^ 64 - 1 := by
+    have hlt : (localSize 0).val < 2 ^ 63 := by have := (localSize 0).hBounds; scalar_tac
+    omega
+  intro _ minSz maxSz hminSz hmaxSz
   have hlen1 : ∀ s : Fin k, (one (sizesU s)).length = 1 := fun _ => by
     simp [Slice.length, one_val]
   have hveq := valuesEqual_final sem (fun s => one (sizesU s)) hlen1 r minSz maxSz hminSz hmaxSz
@@ -798,7 +872,10 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
       exact hs0.trans hsize0
     refine ⟨?_, ?_⟩
     · -- Stage 3a: 32-bit `c.size > Usize.max`
-      intro _
+      intro hoverflow
+      refine ⟨fun s => ?_, ?_⟩
+      · simpa [Nat.not_le.mpr hoverflow] using
+          nativeSizeUsize_of_agreed (localSize s) (hallSz s) hsizeLt
       let errFields : Array Std.U64 5#usize :=
         Array.make 5#usize [STATUS_CONTAINER_SIZE, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
       obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
@@ -806,7 +883,15 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
         stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
           ⟨fun _ => hdec, decode_container_size, ⟨.containerSizeLimit, rfl⟩⟩⟩
     · -- Stage 3b: invoke `NamedScanRootRefinement.scanRoot_final` with `COMMIT_MARKER_U64`
-      intro sizeU hsizeU H hInst model host hempty
+      intro hfit
+      have hc (s : Fin k) : ∃ u, nativeSizeUsize (localSize s) = some u ∧ u.val = c.size := by
+        simpa [hfit] using nativeSizeUsize_of_agreed (localSize s) (hallSz s) hsizeLt
+      obtain ⟨sizeU, _, hsizeU⟩ := hc 0
+      have hsizeAll (s : Fin k) : nativeSizeUsize (localSize s) = some sizeU := by
+        obtain ⟨u, hsome, hu⟩ := hc s
+        rw [hsome, UScalar.eq_of_val_eq (hu.trans hsizeU.symm)]
+      refine ⟨sizeU, hsizeAll, hsizeU, ?_⟩
+      intro H hInst model host hempty
       obtain ⟨scanRes, host', hscanK, hscanSpec⟩ :=
         NamedScanRootRefinement.scanRoot_final hInst model host sizeU limitU hsizeU hempty
       refine ⟨scanRes, host', hscanK, ?_⟩
@@ -914,9 +999,12 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
               split_ifs with hz
               · exact hzeroTail hz
               · rw [hcatLen]; exact hminBytes
+            have hcastLen : UScalar.cast .Usize okFields.val[1]! = catLenU := reportWord_roundtrip catLenU
+            have hcastCount : UScalar.cast .Usize okFields.val[2]! = nRecsU := reportWord_roundtrip nRecsU
+            have hcastTail : UScalar.cast .Usize okFields.val[3]! = tailU := reportWord_roundtrip tailU
             refine ⟨out', hw, hbytesEq, rep, hrep, fun reportBcastOk =>
               stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
-                ⟨fun _ => hdec, hvrep, fun reportFaultOk receiveAllocOk => ?_⟩⟩
+                ⟨fun _ => hdec, hcastLen, hcastCount, hcastTail, hvrep, fun reportFaultOk receiveAllocOk => ?_⟩⟩
             let prepFlag (s : Fin k) : Bool :=
               reportFaultOk s && (decide (s.val = 0) || receiveAllocOk s)
             obtain ⟨wPrep, hwPrep, hstPrep⟩ := phase_final sem prepFlag r
@@ -978,14 +1066,18 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
             refine ⟨Agreement.phase finalDecFlag, hstDec redDec hredDec,
               fun _ => ⟨.peerDecodeFailed, rfl⟩, fun hpass => ?_⟩
             refine ⟨?_, ?_⟩
-            · intro s hroot
-              have hs := (Agreement.phase_iff finalDecFlag).mp hpass s
-              have hroot' : s ≠ 0 := fun h => hroot (congrArg Fin.val h)
-              have hflags : peerAllocOk s = true ∧ decOk s = true ∧ decodeFaultOk s = true := by
-                simpa [finalDecFlag, hroot', Bool.and_eq_true, and_assoc] using hs
-              have hd := hdecSpec s
-              simp only [hroot, hflags.1, ↓reduceIte] at hd
-              exact hd.2.1 hflags.2.1
+            · intro s
+              unfold scanReturn
+              rw [hcastTail, hsizeAll s, Option.getD_some, hsizeU]
+              split_ifs with hroot
+              · rfl
+              · have hs := (Agreement.phase_iff finalDecFlag).mp hpass s
+                have hroot' : s ≠ 0 := fun h => hroot (congrArg Fin.val h)
+                have hflags : peerAllocOk s = true ∧ decOk s = true ∧ decodeFaultOk s = true := by
+                  simpa [finalDecFlag, hroot', Bool.and_eq_true, and_assoc] using hs
+                have hd := hdecSpec s
+                simp only [hroot, hflags.1, ↓reduceIte] at hd
+                rw [hd.2.1 hflags.2.1]
             have hcSz : (containerForUsize c).size = c.size := rfl
             have htailHi' : tailU.val ≤ c.size := by simpa [hcSz] using htailHi
             have hlenLe' : rs.length ≤ limitU.val := hlenLe

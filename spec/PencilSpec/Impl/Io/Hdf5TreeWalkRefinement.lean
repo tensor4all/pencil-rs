@@ -839,6 +839,39 @@ private def nativeShapeWire (shape : List Std.U64) : List UInt8 :=
 private def datatypeMatchWire (matched : Option Bool) : List UInt8 :=
   [if matched == some true then 1 else 0]
 
+/-- Slots assigned by `store_local_handle`. A mixed open retains every successful
+local handle, even when the leaf reader returns an error. -/
+structure LeafOuterSlots (k : ℕ) where
+  fileSpace : Fin k → Bool
+  datatype : Fin k → Bool
+
+private def LeafOuterSlots.empty : LeafOuterSlots k := ⟨fun _ => false, fun _ => false⟩
+
+/-- `close_optional` does not call native code on absent slots, but it still agrees
+success for those ranks. Each later slot is reached only after this one closes. -/
+def closeLeafSlotsStage (sem : MpiSemantics k) (r : Fin k) (onAbort onDone : Prop) :
+    List (Fin k → Bool) → Prop
+  | [] => onDone
+  | live :: rest =>
+      ∀ closeOk : (s : Fin k) → live s = true → Bool,
+        closeGroupStage sem r (fun s => if h : live s = true then closeOk s h else true)
+          (fun _ => onAbort) (fun _ => closeLeafSlotsStage sem r onAbort onDone rest)
+
+private theorem closeLeafSlotsStage_holds (sem : MpiSemantics k) (r : Fin k)
+    {onAbort onDone : Prop} (hAbort : onAbort) (hDone : onDone)
+    (slots : List (Fin k → Bool)) : closeLeafSlotsStage sem r onAbort onDone slots := by
+  induction slots with
+  | nil => exact hDone
+  | cons live rest ih =>
+    intro closeOk
+    exact closeGroupStage_holds sem r _ (fun _ => hAbort) (fun _ => ih)
+
+/-- At the session walk's dataset branch, only dataset, file space and datatype
+can be live. The eight agreements follow `close_hdf5_resources`' order. -/
+def walkLeafSlots (slots : LeafOuterSlots k) : List (Fin k → Bool) :=
+  let absent : Fin k → Bool := fun _ => false
+  [absent, absent, absent, slots.fileSpace, slots.datatype, absent, fun _ => true, absent]
+
 /-- Stages 4-7 of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:2218-2329`):
 native dataspace shape BEFORE acquiring/checking datatype (with `agree_bytes` in parallel),
 optional `LeafNameMode.hexLink` (`read_original_name` + 8d2 `valid_named_key_structure`/`valid_utf8`),
@@ -846,29 +879,31 @@ and provenance byte bound + explicit `reserve_agreed_with` reservation exit. -/
 def readLeafPostShapeStage (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ)
     (ver commit code width : Std.U64) (global extra grid perm : Slice Std.U64)
-    (extraAttr : Bool) (onResult : LeafReadOutcome → Prop) : Prop :=
+    (extraAttr : Bool) (onResult : LeafOuterSlots k → LeafReadOutcome → Prop) : Prop :=
   let expectedNat : List ℕ := ((global.val.map (·.val)) ++ (extra.val.map (·.val))).reverse
   let afterNativeConv : Prop :=
     ∀ (spaceHandleOk : Fin k → Bool),
-      agreePhaseStage sem r spaceHandleOk (fun _ => onResult .err)
+      let spaceSlots : LeafOuterSlots k := ⟨spaceHandleOk, fun _ => false⟩
+      agreePhaseStage sem r spaceHandleOk (fun _ => onResult spaceSlots .err)
         (fun _ =>
           ∀ (actualRes : Fin k → Option (List Std.U64)),
-            agreePhaseStage sem r (fun s => (actualRes s).isSome) (fun _ => onResult .err)
+            agreePhaseStage sem r (fun s => (actualRes s).isSome) (fun _ => onResult spaceSlots .err)
               (fun hAct =>
                 let act : Fin k → List Std.U64 := fun s => (actualRes s).get (hAct s)
                 let compareShape : Prop :=
                   agreePhaseStage sem r (fun s => decide ((act s).map (·.val) = expectedNat))
-                    (fun _ => onResult .err)
+                    (fun _ => onResult spaceSlots .err)
                     (fun _ =>
                       ∀ (typeHandleOk : Fin k → Bool),
-                        agreePhaseStage sem r typeHandleOk (fun _ => onResult .err)
+                        let typeSlots : LeafOuterSlots k := ⟨spaceHandleOk, typeHandleOk⟩
+                        agreePhaseStage sem r typeHandleOk (fun _ => onResult typeSlots .err)
                           (fun _ =>
                             ∀ (typeMatchRes : Fin k → Option Bool),
                               let afterName : Prop :=
                                 (grid.length + perm.length) * 8 ≤ Usize.max ∧
                                 ∀ (provAllocOk : Fin k → Bool),
                                   agreePhaseStage sem r provAllocOk
-                                    (fun _ => onResult (match kind with
+                                    (fun _ => onResult typeSlots (match kind with
                                       | .parallel => if !provAllocOk r then
                                           .allocationFailed ((grid.length + perm.length) * 8)
                                         else .err
@@ -883,45 +918,45 @@ def readLeafPostShapeStage (sem : MpiSemantics k) (r : Fin k)
                                       ValidLeafMetadata md ∧
                                       Hdf5TreeWalk.readLeafMetadata ⟨md, true, false, false, false, false, false⟩ =
                                         .ok md.record ∧
-                                      onResult (.ok md md.record))
+                                      onResult typeSlots (.ok md md.record))
                               let afterTypeMatch : Prop :=
                                 match nameMode with
                                 | .none | .path => afterName
-                                | .hexLink => readHexLinkNameStage sem r onResult afterName
+                                | .hexLink => readHexLinkNameStage sem r (onResult typeSlots) afterName
                               match kind with
                               | .parallel =>
                                   agreePhaseStage sem r (fun s => (typeMatchRes s).isSome)
-                                    (fun _ => onResult .err)
+                                    (fun _ => onResult typeSlots .err)
                                     (fun _ =>
                                       ∀ matchByte : Fin k → Slice Std.U8,
                                         (∀ s, toBytes (matchByte s) = datatypeMatchWire (typeMatchRes s)) →
-                                        agreeBytesStage sem r matchByte (onResult .err)
+                                        agreeBytesStage sem r matchByte (onResult typeSlots .err)
                                           (fun _ =>
                                             agreePhaseStage sem r (fun s => typeMatchRes s == some true)
-                                              (fun _ => onResult .err)
+                                              (fun _ => onResult typeSlots .err)
                                               (fun _ => afterTypeMatch)))
                               | .session =>
                                   agreePhaseStage sem r (fun s => typeMatchRes s == some true)
-                                    (fun _ => onResult .err)
+                                    (fun _ => onResult typeSlots .err)
                                     (fun _ => afterTypeMatch)))
                 match kind with
                 | .parallel =>
                     ∀ actBytes : Fin k → Slice Std.U8,
                       (∀ s, toBytes (actBytes s) = nativeShapeWire (act s)) →
-                      agreeBytesStage sem r actBytes (onResult .err) (fun _ => compareShape)
+                      agreeBytesStage sem r actBytes (onResult spaceSlots .err) (fun _ => compareShape)
                 | .session => compareShape))
   match kind with
   | .parallel =>
       ∀ (nativeConvOk : Fin k → Bool),
-        agreePhaseStage sem r nativeConvOk (fun _ => onResult .err) (fun _ => afterNativeConv)
+        agreePhaseStage sem r nativeConvOk (fun _ => onResult .empty .err) (fun _ => afterNativeConv)
   | .session => afterNativeConv
 
 private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ)
     {ver commit code width : Std.U64} {global extra grid perm : Slice Std.U64}
-    {extraAttr : Bool} {onResult : LeafReadOutcome → Prop}
-    (hNonOk : ∀ o, (∀ m rec, o ≠ .ok m rec) → onResult o)
-    (hOk : ∀ m, ValidLeafMetadata m → onResult (.ok m m.record))
+    {extraAttr : Bool} {onResult : LeafOuterSlots k → LeafReadOutcome → Prop}
+    (hNonOk : ∀ slots o, (∀ m rec, o ≠ .ok m rec) → onResult slots o)
+    (hOk : ∀ slots m, ValidLeafMetadata m → onResult slots (.ok m m.record))
     (hGridLe : grid.length ≤ (1024#usize).val) (hPermLe : perm.length ≤ 1024)
     (hver4 : ver.val = 4) (hcommEq : commit.val = 0x434f_4d4d_4954_5445)
     (hscalarSup : IoFormat.scalarStatusImpl .parallelHdf5 code.val width.val = .supported)
@@ -935,30 +970,32 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
       ZeroFirstCheckedProductSpec U64.max (grid.val.map (·.val)) (some (grid.val.map (·.val)).prod))
     (hpermProp : IoFormat.isPermutationImpl global.length (perm.val.map (·.val)) = true) :
     readLeafPostShapeStage sem r kind nameMode val ver commit code width global extra grid perm extraAttr onResult := by
-  have hResErr : onResult .err := hNonOk .err (fun _ _ h => by cases h)
+  have hResErr slots : onResult slots .err := hNonOk slots .err (fun _ _ h => by cases h)
   unfold readLeafPostShapeStage
   have hAfterNat :
       ∀ (spaceHandleOk : Fin k → Bool),
-        agreePhaseStage sem r spaceHandleOk (fun _ => onResult .err)
+        let spaceSlots : LeafOuterSlots k := ⟨spaceHandleOk, fun _ => false⟩
+        agreePhaseStage sem r spaceHandleOk (fun _ => onResult spaceSlots .err)
           (fun _ =>
             ∀ (actualRes : Fin k → Option (List Std.U64)),
-              agreePhaseStage sem r (fun s => (actualRes s).isSome) (fun _ => onResult .err)
+              agreePhaseStage sem r (fun s => (actualRes s).isSome) (fun _ => onResult spaceSlots .err)
                 (fun hAct =>
                   let act : Fin k → List Std.U64 := fun s => (actualRes s).get (hAct s)
                   let compareShape : Prop :=
                     agreePhaseStage sem r
                       (fun s => decide ((act s).map (·.val) = ((global.val.map (·.val)) ++ (extra.val.map (·.val))).reverse))
-                      (fun _ => onResult .err)
+                      (fun _ => onResult spaceSlots .err)
                       (fun _ =>
                         ∀ (typeHandleOk : Fin k → Bool),
-                          agreePhaseStage sem r typeHandleOk (fun _ => onResult .err)
+                          let typeSlots : LeafOuterSlots k := ⟨spaceHandleOk, typeHandleOk⟩
+                          agreePhaseStage sem r typeHandleOk (fun _ => onResult typeSlots .err)
                             (fun _ =>
                               ∀ (typeMatchRes : Fin k → Option Bool),
                                 let afterName : Prop :=
                                   (grid.length + perm.length) * 8 ≤ Usize.max ∧
                                   ∀ (provAllocOk : Fin k → Bool),
                                     agreePhaseStage sem r provAllocOk
-                                      (fun _ => onResult (match kind with
+                                      (fun _ => onResult typeSlots (match kind with
                                         | .parallel => if !provAllocOk r then
                                             .allocationFailed ((grid.length + perm.length) * 8)
                                           else .err
@@ -973,52 +1010,54 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
                                         ValidLeafMetadata md ∧
                                         Hdf5TreeWalk.readLeafMetadata ⟨md, true, false, false, false, false, false⟩ =
                                           .ok md.record ∧
-                                        onResult (.ok md md.record))
+                                        onResult typeSlots (.ok md md.record))
                                 let afterTypeMatch : Prop :=
                                   match nameMode with
                                   | .none | .path => afterName
-                                  | .hexLink => readHexLinkNameStage sem r onResult afterName
+                                  | .hexLink => readHexLinkNameStage sem r (onResult typeSlots) afterName
                                 match kind with
                                 | .parallel =>
                                     agreePhaseStage sem r (fun s => (typeMatchRes s).isSome)
-                                      (fun _ => onResult .err)
+                                      (fun _ => onResult typeSlots .err)
                                       (fun _ =>
                                         ∀ matchByte : Fin k → Slice Std.U8,
                                           (∀ s, toBytes (matchByte s) = datatypeMatchWire (typeMatchRes s)) →
-                                          agreeBytesStage sem r matchByte (onResult .err)
+                                          agreeBytesStage sem r matchByte (onResult typeSlots .err)
                                             (fun _ =>
                                               agreePhaseStage sem r (fun s => typeMatchRes s == some true)
-                                                (fun _ => onResult .err)
+                                                (fun _ => onResult typeSlots .err)
                                                 (fun _ => afterTypeMatch)))
                                 | .session =>
                                     agreePhaseStage sem r (fun s => typeMatchRes s == some true)
-                                      (fun _ => onResult .err)
+                                      (fun _ => onResult typeSlots .err)
                                       (fun _ => afterTypeMatch)))
                   match kind with
                   | .parallel =>
                       ∀ actBytes : Fin k → Slice Std.U8,
                         (∀ s, toBytes (actBytes s) = nativeShapeWire (act s)) →
-                        agreeBytesStage sem r actBytes (onResult .err) (fun _ => compareShape)
+                        agreeBytesStage sem r actBytes (onResult spaceSlots .err) (fun _ => compareShape)
                   | .session => compareShape)) := by
     intro spaceHandleOk
-    apply agreePhaseStage_holds sem r spaceHandleOk (fun _ => hResErr)
+    let spaceSlots : LeafOuterSlots k := ⟨spaceHandleOk, fun _ => false⟩
+    apply agreePhaseStage_holds sem r spaceHandleOk (fun _ => hResErr spaceSlots)
     intro _ actualRes
-    apply agreePhaseStage_holds sem r (fun s => (actualRes s).isSome) (fun _ => hResErr)
+    apply agreePhaseStage_holds sem r (fun s => (actualRes s).isSome) (fun _ => hResErr spaceSlots)
     intro hAct
     have hComp :
         agreePhaseStage sem r
           (fun s => decide (((actualRes s).get (hAct s)).map (·.val) = ((global.val.map (·.val)) ++ (extra.val.map (·.val))).reverse))
-          (fun _ => onResult .err)
+          (fun _ => onResult spaceSlots .err)
           (fun _ =>
             ∀ (typeHandleOk : Fin k → Bool),
-              agreePhaseStage sem r typeHandleOk (fun _ => onResult .err)
+              let typeSlots : LeafOuterSlots k := ⟨spaceHandleOk, typeHandleOk⟩
+              agreePhaseStage sem r typeHandleOk (fun _ => onResult typeSlots .err)
                 (fun _ =>
                   ∀ (typeMatchRes : Fin k → Option Bool),
                     let afterName : Prop :=
                       (grid.length + perm.length) * 8 ≤ Usize.max ∧
                       ∀ (provAllocOk : Fin k → Bool),
                         agreePhaseStage sem r provAllocOk
-                          (fun _ => onResult (match kind with
+                          (fun _ => onResult typeSlots (match kind with
                             | .parallel => if !provAllocOk r then
                                 .allocationFailed ((grid.length + perm.length) * 8)
                               else .err
@@ -1033,37 +1072,38 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
                             ValidLeafMetadata md ∧
                             Hdf5TreeWalk.readLeafMetadata ⟨md, true, false, false, false, false, false⟩ =
                               .ok md.record ∧
-                            onResult (.ok md md.record))
+                            onResult typeSlots (.ok md md.record))
                     let afterTypeMatch : Prop :=
                       match nameMode with
                       | .none | .path => afterName
-                      | .hexLink => readHexLinkNameStage sem r onResult afterName
+                      | .hexLink => readHexLinkNameStage sem r (onResult typeSlots) afterName
                     match kind with
                     | .parallel =>
                         agreePhaseStage sem r (fun s => (typeMatchRes s).isSome)
-                          (fun _ => onResult .err)
+                          (fun _ => onResult typeSlots .err)
                           (fun _ =>
                             ∀ matchByte : Fin k → Slice Std.U8,
                               (∀ s, toBytes (matchByte s) = datatypeMatchWire (typeMatchRes s)) →
-                              agreeBytesStage sem r matchByte (onResult .err)
+                              agreeBytesStage sem r matchByte (onResult typeSlots .err)
                                 (fun _ =>
                                   agreePhaseStage sem r (fun s => typeMatchRes s == some true)
-                                    (fun _ => onResult .err)
+                                    (fun _ => onResult typeSlots .err)
                                     (fun _ => afterTypeMatch)))
                     | .session =>
                         agreePhaseStage sem r (fun s => typeMatchRes s == some true)
-                          (fun _ => onResult .err)
+                          (fun _ => onResult typeSlots .err)
                           (fun _ => afterTypeMatch))) := by
-      apply agreePhaseStage_holds sem r _ (fun _ => hResErr)
+      apply agreePhaseStage_holds sem r _ (fun _ => hResErr spaceSlots)
       intro hNatAll typeHandleOk
       have hNatEq := of_decide_eq_true (hNatAll r)
-      apply agreePhaseStage_holds sem r typeHandleOk (fun _ => hResErr)
+      let typeSlots : LeafOuterSlots k := ⟨spaceHandleOk, typeHandleOk⟩
+      apply agreePhaseStage_holds sem r typeHandleOk (fun _ => hResErr typeSlots)
       intro _ typeMatchRes
       let afterNameProp : Prop :=
           (grid.length + perm.length) * 8 ≤ Usize.max ∧
           ∀ (provAllocOk : Fin k → Bool),
             agreePhaseStage sem r provAllocOk
-              (fun _ => onResult (match kind with
+              (fun _ => onResult typeSlots (match kind with
                 | .parallel => if !provAllocOk r then
                     .allocationFailed ((grid.length + perm.length) * 8)
                   else .err
@@ -1078,7 +1118,7 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
                 ValidLeafMetadata md ∧
                 Hdf5TreeWalk.readLeafMetadata ⟨md, true, false, false, false, false, false⟩ =
                   .ok md.record ∧
-                onResult (.ok md md.record))
+                onResult typeSlots (.ok md md.record))
       have hAfterName : afterNameProp := by
         have hU := usize_max_ge
         have h1024 : (1024#usize).val = 1024 := rfl
@@ -1088,43 +1128,43 @@ private theorem readLeafPostShapeStage_holds (sem : MpiSemantics k) (r : Fin k)
             cases kind with
             | parallel =>
               split_ifs
-              · exact hNonOk _ (fun _ _ h => by cases h)
-              · exact hResErr
-            | session => exact hResErr)
+              · exact hNonOk typeSlots _ (fun _ _ h => by cases h)
+              · exact hResErr typeSlots
+            | session => exact hResErr typeSlots)
         intro _
         have hValid := validLeafMetadata_of_catalog_checks (val := val)
           hver4 hcommEq hscalarSup hcombLe hexAttr hbfProp hvsProp hgridProp' hpermProp hNatEq rfl
-        refine ⟨hValid, ?_, hOk _ hValid⟩
+        refine ⟨hValid, ?_, hOk typeSlots _ hValid⟩
         unfold Hdf5TreeWalk.readLeafMetadata
         simp [hValid]
       have hAfterTM :
           match nameMode with
           | .none | .path => afterNameProp
-          | .hexLink => readHexLinkNameStage sem r onResult afterNameProp := by
+          | .hexLink => readHexLinkNameStage sem r (onResult typeSlots) afterNameProp := by
         cases nameMode with
         | none => exact hAfterName
         | path => exact hAfterName
-        | hexLink => exact readHexLinkNameStage_holds sem r hNonOk hAfterName
+        | hexLink => exact readHexLinkNameStage_holds sem r (hNonOk typeSlots) hAfterName
       cases kind with
       | parallel =>
-        apply agreePhaseStage_holds sem r _ (fun _ => hResErr)
+        apply agreePhaseStage_holds sem r _ (fun _ => hResErr typeSlots)
         intro _ matchByte _
-        apply agreeBytesStage_holds sem r matchByte hResErr
+        apply agreeBytesStage_holds sem r matchByte (hResErr typeSlots)
         intro _
-        exact agreePhaseStage_holds sem r _ (fun _ => hResErr) (fun _ => hAfterTM)
+        exact agreePhaseStage_holds sem r _ (fun _ => hResErr typeSlots) (fun _ => hAfterTM)
       | session =>
-        exact agreePhaseStage_holds sem r _ (fun _ => hResErr) (fun _ => hAfterTM)
+        exact agreePhaseStage_holds sem r _ (fun _ => hResErr typeSlots) (fun _ => hAfterTM)
     cases kind with
     | parallel =>
       dsimp only
       intro actBytes _
-      exact agreeBytesStage_holds sem r actBytes hResErr (fun _ => hComp)
+      exact agreeBytesStage_holds sem r actBytes (hResErr spaceSlots) (fun _ => hComp)
     | session => exact hComp
   cases kind with
   | parallel =>
     dsimp only
     intro nativeConvOk
-    exact agreePhaseStage_holds sem r nativeConvOk (fun _ => hResErr) (fun _ => hAfterNat)
+    exact agreePhaseStage_holds sem r nativeConvOk (fun _ => hResErr .empty) (fun _ => hAfterNat)
   | session => exact hAfterNat
 
 /-- Full staged specification of `hdf5_io::read_leaf_metadata` (`hdf5_io.rs:1825-2020,2207-2329`),
@@ -1133,29 +1173,29 @@ Attributes are bound after the native reads. Attribute cleanup agrees all slots 
 live handles; the native shape check precedes datatype acquisition and provenance reservation. -/
 def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ)
-    (onResult : LeafReadOutcome → Prop) : Prop :=
+    (onResult : LeafOuterSlots k → LeafReadOutcome → Prop) : Prop :=
   readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-    (fun o => onResult (leafOutcomeOfAttr o))
+    (fun o => onResult .empty (leafOutcomeOfAttr o))
     (fun version _ hVerLen =>
       let ver := sliceHeadU64 version (hVerLen 1#usize rfl)
       readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-        (fun o => onResult (leafOutcomeOfAttr o))
+        (fun o => onResult .empty (leafOutcomeOfAttr o))
         (fun commitS _ hComLen =>
           let commit := sliceHeadU64 commitS (hComLen 1#usize rfl)
           readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-            (fun o => onResult (leafOutcomeOfAttr o))
+            (fun o => onResult .empty (leafOutcomeOfAttr o))
             (fun rankS _ hRkLen =>
               let nvals := sliceHeadU64 rankS (hRkLen 1#usize rfl)
               readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-                (fun o => onResult (leafOutcomeOfAttr o))
+                (fun o => onResult .empty (leafOutcomeOfAttr o))
                 (fun codeS _ hCdLen =>
                   let code := sliceHeadU64 codeS (hCdLen 1#usize rfl)
                   readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-                    (fun o => onResult (leafOutcomeOfAttr o))
+                    (fun o => onResult .empty (leafOutcomeOfAttr o))
                     (fun widthS _ hWdLen =>
                       let width := sliceHeadU64 widthS (hWdLen 1#usize rfl)
                       readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-                        (fun o => onResult (leafOutcomeOfAttr o))
+                        (fun o => onResult .empty (leafOutcomeOfAttr o))
                         (fun erankS _ hErLen =>
                           let erank := sliceHeadU64 erankS (hErLen 1#usize rfl)
                           ∃ verOk sw rw st,
@@ -1164,7 +1204,7 @@ def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
                             FormatKernel.retired_scalar_width code = ok rw ∧
                             scalar_status (ScalarStatusRefinement.widthU64 sw) (ScalarStatusRefinement.widthU64 rw) width false = ok st ∧
                             if isRetiredStatus st && verOk then
-                              onResult (.unsupportedScalar code.val)
+                              onResult .empty (.unsupportedScalar code.val)
                             else
                               let scalarOk := isSupportedStatus st
                               let afterParallelGates : Prop :=
@@ -1180,7 +1220,7 @@ def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
                                     ∀ redM : Std.I32,
                                       [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
                                       ∃ passedM, phase_passed redM = ok passedM ∧
-                                        (passedM = false → ∃ _ : ∃ _ : Fin k, metaOk = false, onResult .err) ∧
+                                        (passedM = false → ∃ _ : ∃ _ : Fin k, metaOk = false, onResult .empty .err) ∧
                                         (passedM = true → ∃ _ : ∀ _ : Fin k, metaOk = true,
                                           ∃ hn1024 : nvals.val ≤ 1024,
                                           ∃ he1024 : erank.val ≤ 1024,
@@ -1188,13 +1228,13 @@ def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
                                             let erU := castUsizeOfLe1024 erank he1024
                                             let afterExtra (extra : Slice Std.U64) (extraAttr : Bool) : Prop :=
                                               readAgreedAttrPhaseStage sem r (some nU) nU
-                                                (fun o => onResult (leafOutcomeOfAttr o))
+                                                (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                 (fun global _ _ =>
                                                   readAgreedAttrPhaseStage sem r none 1024#usize
-                                                    (fun o => onResult (leafOutcomeOfAttr o))
+                                                    (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                     (fun grid _ _ =>
                                                       readAgreedAttrPhaseStage sem r (some nU) nU
-                                                        (fun o => onResult (leafOutcomeOfAttr o))
+                                                        (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                         (fun perm _ _ =>
                                                           ∃ ec bf comb2 vs g p,
                                                             FormatKernel.element_count_u64_two global extra = ok ec ∧
@@ -1208,17 +1248,17 @@ def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
                                                             let shapeOk := bf && comb2 && vs &&
                                                               (match (generalizing := false) g with | .Ok () => true | _ => false) && p
                                                             agreePhaseStage sem r (fun _ => shapeOk)
-                                                              (fun _ => onResult .err)
+                                                              (fun _ => onResult .empty .err)
                                                               (fun _ =>
                                                                 readLeafPostShapeStage sem r kind nameMode val
                                                                   ver commit code width global extra grid perm extraAttr onResult))))
                                             (if 0 < erank.val then
                                               readAgreedAttrPhaseStage sem r (some erU) erU
-                                                (fun o => onResult (leafOutcomeOfAttr o))
+                                                (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                 (fun extra _ _ => afterExtra extra true)
                                             else
                                               ∀ (existsQueryOk existsFlags : Fin k → Bool),
-                                                agreedQueryStage sem r existsQueryOk (onResult .err)
+                                                agreedQueryStage sem r existsQueryOk (onResult .empty .err)
                                                   (∃ wEx : Fin k → Std.I32,
                                                     (∀ s, phase_word (existsFlags s) = ok (wEx s)) ∧
                                                     ∀ minEx maxEx : Std.I32,
@@ -1226,31 +1266,31 @@ def readLeafMetadataStage (sem : MpiSemantics k) (r : Fin k)
                                                       [maxEx.val] = sem.allreduceMax (fun s => [(wEx s).val]) r →
                                                       ∃ allEx mixEx,
                                                         collective_state_flags minEx maxEx = ok (allEx, mixEx) ∧
-                                                        if mixEx then onResult .err
+                                                        if mixEx then onResult .empty .err
                                                         else
                                                           agreePhaseStage sem r (fun _ => !allEx)
-                                                            (fun _ => onResult .err)
+                                                            (fun _ => onResult .empty .err)
                                                             (fun _ =>
                                                               ∀ noExtra : Slice Std.U64, noExtra.val = [] →
                                                                 afterExtra noExtra false))))
                               match kind with
                               | .parallel =>
-                                  agreePhaseStage sem r (fun _ => scalarOk) (fun _ => onResult .err)
+                                  agreePhaseStage sem r (fun _ => scalarOk) (fun _ => onResult .empty .err)
                                     (fun _ =>
                                       let ranksFit := decide (nvals.val ≤ Usize.max ∧ erank.val ≤ Usize.max)
-                                      agreePhaseStage sem r (fun _ => ranksFit) (fun _ => onResult .err)
+                                      agreePhaseStage sem r (fun _ => ranksFit) (fun _ => onResult .empty .err)
                                         (fun _ => afterParallelGates))
                               | .session => afterParallelGates))))))
 
 private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ)
-    {onResult : LeafReadOutcome → Prop}
-    (hNonOk : ∀ o, (∀ m rec, o ≠ .ok m rec) → onResult o)
-    (hOk : ∀ m, ValidLeafMetadata m → onResult (.ok m m.record)) :
+    {onResult : LeafOuterSlots k → LeafReadOutcome → Prop}
+    (hNonOk : ∀ slots o, (∀ m rec, o ≠ .ok m rec) → onResult slots o)
+    (hOk : ∀ slots m, ValidLeafMetadata m → onResult slots (.ok m m.record)) :
     readLeafMetadataStage sem r kind nameMode val onResult := by
-  have hResErr : onResult .err := hNonOk .err (fun _ _ h => by cases h)
-  have hResAttr : ∀ o : ParallelReadOutcome, onResult (leafOutcomeOfAttr o) := fun o => by
-    cases o <;> exact hNonOk _ (fun _ _ h => by cases h)
+  have hResErr : onResult .empty .err := hNonOk .empty .err (fun _ _ h => by cases h)
+  have hResAttr : ∀ o : ParallelReadOutcome, onResult .empty (leafOutcomeOfAttr o) := fun o => by
+    cases o <;> exact hNonOk .empty _ (fun _ _ h => by cases h)
   unfold readLeafMetadataStage
   apply readAgreedAttrPhaseStage_holds sem r (some 1#usize) 1#usize hResAttr
   intro version _ hVerLen
@@ -1280,7 +1320,7 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
   refine ⟨ver.val == 4, sw, rw_, st, hmv, hsw, hrw, hst, ?_⟩
   by_cases hret : (isRetiredStatus st && (ver.val == 4)) = true
   · rw [ite_eq_left hret]
-    exact hNonOk (.unsupportedScalar code.val) (fun _ _ h => by cases h)
+    exact hNonOk .empty (.unsupportedScalar code.val) (fun _ _ h => by cases h)
   · rw [ite_eq_right hret]
     have hAfterPar :
         ∃ cs rOk erOk combOk,
@@ -1295,7 +1335,7 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
             ∀ redM : Std.I32,
               [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
               ∃ passedM, phase_passed redM = ok passedM ∧
-                (passedM = false → ∃ _ : ∃ _ : Fin k, metaOk = false, onResult .err) ∧
+                (passedM = false → ∃ _ : ∃ _ : Fin k, metaOk = false, onResult .empty .err) ∧
                 (passedM = true → ∃ _ : ∀ _ : Fin k, metaOk = true,
                   ∃ hn1024 : nvals.val ≤ 1024,
                   ∃ he1024 : erank.val ≤ 1024,
@@ -1303,13 +1343,13 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
                     let erU := castUsizeOfLe1024 erank he1024
                     let afterExtra (extra : Slice Std.U64) (extraAttr : Bool) : Prop :=
                       readAgreedAttrPhaseStage sem r (some nU) nU
-                        (fun o => onResult (leafOutcomeOfAttr o))
+                        (fun o => onResult .empty (leafOutcomeOfAttr o))
                         (fun global _ _ =>
                           readAgreedAttrPhaseStage sem r none 1024#usize
-                            (fun o => onResult (leafOutcomeOfAttr o))
+                            (fun o => onResult .empty (leafOutcomeOfAttr o))
                             (fun grid _ _ =>
                               readAgreedAttrPhaseStage sem r (some nU) nU
-                                (fun o => onResult (leafOutcomeOfAttr o))
+                                (fun o => onResult .empty (leafOutcomeOfAttr o))
                                 (fun perm _ _ =>
                                   ∃ ec bf comb2 vs g p,
                                     FormatKernel.element_count_u64_two global extra = ok ec ∧
@@ -1323,17 +1363,17 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
                                     let shapeOk := bf && comb2 && vs &&
                                       (match (generalizing := false) g with | .Ok () => true | _ => false) && p
                                     agreePhaseStage sem r (fun _ => shapeOk)
-                                      (fun _ => onResult .err)
+                                      (fun _ => onResult .empty .err)
                                       (fun _ =>
                                         readLeafPostShapeStage sem r kind nameMode val
                                           ver commit code width global extra grid perm extraAttr onResult))))
                     (if 0 < erank.val then
                       readAgreedAttrPhaseStage sem r (some erU) erU
-                        (fun o => onResult (leafOutcomeOfAttr o))
+                        (fun o => onResult .empty (leafOutcomeOfAttr o))
                         (fun extra _ _ => afterExtra extra true)
                     else
                       ∀ (existsQueryOk existsFlags : Fin k → Bool),
-                        agreedQueryStage sem r existsQueryOk (onResult .err)
+                        agreedQueryStage sem r existsQueryOk (onResult .empty .err)
                           (∃ wEx : Fin k → Std.I32,
                             (∀ s, phase_word (existsFlags s) = ok (wEx s)) ∧
                             ∀ minEx maxEx : Std.I32,
@@ -1341,10 +1381,10 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
                               [maxEx.val] = sem.allreduceMax (fun s => [(wEx s).val]) r →
                               ∃ allEx mixEx,
                                 collective_state_flags minEx maxEx = ok (allEx, mixEx) ∧
-                                if mixEx then onResult .err
+                                if mixEx then onResult .empty .err
                                 else
                                   agreePhaseStage sem r (fun _ => !allEx)
-                                    (fun _ => onResult .err)
+                                    (fun _ => onResult .empty .err)
                                     (fun _ =>
                                       ∀ noExtra : Slice Std.U64, noExtra.val = [] →
                                         afterExtra noExtra false)))) := by
@@ -1376,13 +1416,13 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
       have hAfterExtra : ∀ (extra : Slice Std.U64) (extraAttr : Bool),
           extraAttr = !(extra.val.map (·.val)).isEmpty →
           readAgreedAttrPhaseStage sem r (some nU) nU
-            (fun o => onResult (leafOutcomeOfAttr o))
+            (fun o => onResult .empty (leafOutcomeOfAttr o))
             (fun global _ _ =>
               readAgreedAttrPhaseStage sem r none 1024#usize
-                (fun o => onResult (leafOutcomeOfAttr o))
+                (fun o => onResult .empty (leafOutcomeOfAttr o))
                 (fun grid _ _ =>
                   readAgreedAttrPhaseStage sem r (some nU) nU
-                    (fun o => onResult (leafOutcomeOfAttr o))
+                    (fun o => onResult .empty (leafOutcomeOfAttr o))
                     (fun perm _ _ =>
                       ∃ ec bf comb2 vs g p,
                         FormatKernel.element_count_u64_two global extra = ok ec ∧
@@ -1396,7 +1436,7 @@ private theorem readLeafMetadataStage_holds (sem : MpiSemantics k) (r : Fin k)
                         let shapeOk := bf && comb2 && vs &&
                           (match (generalizing := false) g with | .Ok () => true | _ => false) && p
                         agreePhaseStage sem r (fun _ => shapeOk)
-                          (fun _ => onResult .err)
+                          (fun _ => onResult .empty .err)
                           (fun _ =>
                             readLeafPostShapeStage sem r kind nameMode val
                               ver commit code width global extra grid perm extraAttr onResult)))) := by
@@ -1500,7 +1540,7 @@ fully staged refinement for both `LeafCatalogKind.parallel` and `.session` and a
 `LeafNameMode` variants, matching Rust's exact gate order (`hdf5_io.rs:1825-2020,2207-2329`). -/
 theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
     (kind : LeafCatalogKind) (nameMode : LeafNameMode) (val : ℕ) :
-    let onResult : LeafReadOutcome → Prop := fun o =>
+    let onResult : LeafOuterSlots k → LeafReadOutcome → Prop := fun _ o =>
       match o with
       | .ok md rec =>
           ValidLeafMetadata md ∧ rec = md.record ∧
@@ -1510,27 +1550,27 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
       | .err | .unsupportedScalar _ | .allocationFailed _ | .native _ =>
           ∀ m, Hdf5TreeWalk.readLeafMetadata ⟨m, false, false, false, false, false, false⟩ = .err
     readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-      (fun o => onResult (leafOutcomeOfAttr o))
+      (fun o => onResult .empty (leafOutcomeOfAttr o))
       (fun version _ hVerLen =>
         let ver := sliceHeadU64 version (hVerLen 1#usize rfl)
         readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-          (fun o => onResult (leafOutcomeOfAttr o))
+          (fun o => onResult .empty (leafOutcomeOfAttr o))
           (fun commitS _ hComLen =>
             let commit := sliceHeadU64 commitS (hComLen 1#usize rfl)
             readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-              (fun o => onResult (leafOutcomeOfAttr o))
+              (fun o => onResult .empty (leafOutcomeOfAttr o))
               (fun rankS _ hRkLen =>
                 let nvals := sliceHeadU64 rankS (hRkLen 1#usize rfl)
                 readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-                  (fun o => onResult (leafOutcomeOfAttr o))
+                  (fun o => onResult .empty (leafOutcomeOfAttr o))
                   (fun codeS _ hCdLen =>
                     let code := sliceHeadU64 codeS (hCdLen 1#usize rfl)
                     readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-                      (fun o => onResult (leafOutcomeOfAttr o))
+                      (fun o => onResult .empty (leafOutcomeOfAttr o))
                       (fun widthS _ hWdLen =>
                         let width := sliceHeadU64 widthS (hWdLen 1#usize rfl)
                         readAgreedAttrPhaseStage sem r (some 1#usize) 1#usize
-                          (fun o => onResult (leafOutcomeOfAttr o))
+                          (fun o => onResult .empty (leafOutcomeOfAttr o))
                           (fun erankS _ hErLen =>
                             let erank := sliceHeadU64 erankS (hErLen 1#usize rfl)
                             ∃ verOk sw rw st,
@@ -1539,7 +1579,7 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
                               FormatKernel.retired_scalar_width code = ok rw ∧
                               scalar_status (ScalarStatusRefinement.widthU64 sw) (ScalarStatusRefinement.widthU64 rw) width false = ok st ∧
                               if isRetiredStatus st && verOk then
-                                onResult (.unsupportedScalar code.val)
+                                onResult .empty (.unsupportedScalar code.val)
                               else
                                 let scalarOk := isSupportedStatus st
                                 let afterParallelGates : Prop :=
@@ -1555,7 +1595,7 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
                                       ∀ redM : Std.I32,
                                         [redM.val] = sem.allreduceMin (fun s => [(wM s).val]) r →
                                         ∃ passedM, phase_passed redM = ok passedM ∧
-                                          (passedM = false → ∃ _ : ∃ _ : Fin k, metaOk = false, onResult .err) ∧
+                                          (passedM = false → ∃ _ : ∃ _ : Fin k, metaOk = false, onResult .empty .err) ∧
                                           (passedM = true → ∃ _ : ∀ _ : Fin k, metaOk = true,
                                             ∃ hn1024 : nvals.val ≤ 1024,
                                             ∃ he1024 : erank.val ≤ 1024,
@@ -1563,13 +1603,13 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
                                               let erU := castUsizeOfLe1024 erank he1024
                                               let afterExtra (extra : Slice Std.U64) (extraAttr : Bool) : Prop :=
                                                 readAgreedAttrPhaseStage sem r (some nU) nU
-                                                  (fun o => onResult (leafOutcomeOfAttr o))
+                                                  (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                   (fun global _ _ =>
                                                     readAgreedAttrPhaseStage sem r none 1024#usize
-                                                      (fun o => onResult (leafOutcomeOfAttr o))
+                                                      (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                       (fun grid _ _ =>
                                                         readAgreedAttrPhaseStage sem r (some nU) nU
-                                                          (fun o => onResult (leafOutcomeOfAttr o))
+                                                          (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                           (fun perm _ _ =>
                                                             ∃ ec bf comb2 vs g p,
                                                               FormatKernel.element_count_u64_two global extra = ok ec ∧
@@ -1583,17 +1623,17 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
                                                               let shapeOk := bf && comb2 && vs &&
                                                                 (match (generalizing := false) g with | .Ok () => true | _ => false) && p
                                                               agreePhaseStage sem r (fun _ => shapeOk)
-                                                                (fun _ => onResult .err)
+                                                                (fun _ => onResult .empty .err)
                                                                 (fun _ =>
                                                                   readLeafPostShapeStage sem r kind nameMode val
                                                                     ver commit code width global extra grid perm extraAttr onResult))))
                                               (if 0 < erank.val then
                                                 readAgreedAttrPhaseStage sem r (some erU) erU
-                                                  (fun o => onResult (leafOutcomeOfAttr o))
+                                                  (fun o => onResult .empty (leafOutcomeOfAttr o))
                                                   (fun extra _ _ => afterExtra extra true)
                                               else
                                                 ∀ (existsQueryOk existsFlags : Fin k → Bool),
-                                                  agreedQueryStage sem r existsQueryOk (onResult .err)
+                                                  agreedQueryStage sem r existsQueryOk (onResult .empty .err)
                                                     (∃ wEx : Fin k → Std.I32,
                                                       (∀ s, phase_word (existsFlags s) = ok (wEx s)) ∧
                                                       ∀ minEx maxEx : Std.I32,
@@ -1601,23 +1641,23 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
                                                         [maxEx.val] = sem.allreduceMax (fun s => [(wEx s).val]) r →
                                                         ∃ allEx mixEx,
                                                           collective_state_flags minEx maxEx = ok (allEx, mixEx) ∧
-                                                          if mixEx then onResult .err
+                                                          if mixEx then onResult .empty .err
                                                           else
                                                             agreePhaseStage sem r (fun _ => !allEx)
-                                                              (fun _ => onResult .err)
+                                                              (fun _ => onResult .empty .err)
                                                               (fun _ =>
                                                                 ∀ noExtra : Slice Std.U64, noExtra.val = [] →
                                                                   afterExtra noExtra false))))
                                 match kind with
                                 | .parallel =>
-                                    agreePhaseStage sem r (fun _ => scalarOk) (fun _ => onResult .err)
+                                    agreePhaseStage sem r (fun _ => scalarOk) (fun _ => onResult .empty .err)
                                       (fun _ =>
                                         let ranksFit := decide (nvals.val ≤ Usize.max ∧ erank.val ≤ Usize.max)
-                                        agreePhaseStage sem r (fun _ => ranksFit) (fun _ => onResult .err)
+                                        agreePhaseStage sem r (fun _ => ranksFit) (fun _ => onResult .empty .err)
                                           (fun _ => afterParallelGates))
                                 | .session => afterParallelGates)))))) := by
   exact readLeafMetadataStage_holds sem r kind nameMode val
-    (onResult := fun o =>
+    (onResult := fun _ o =>
       match o with
       | .ok md rec =>
           ValidLeafMetadata md ∧ rec = md.record ∧
@@ -1626,7 +1666,7 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
           ∀ m, Hdf5TreeWalk.readLeafMetadata ⟨m, true, true, false, false, false, false⟩ = .aborted
       | .err | .unsupportedScalar _ | .allocationFailed _ | .native _ =>
           ∀ m, Hdf5TreeWalk.readLeafMetadata ⟨m, false, false, false, false, false, false⟩ = .err)
-    (fun o hno => by
+    (fun _ o hno => by
       cases o with
       | ok m rec => exact absurd rfl (hno m rec)
       | aborted => intro m; rfl
@@ -1634,7 +1674,7 @@ theorem readLeafMetadata_final (sem : MpiSemantics k) (r : Fin k)
       | unsupportedScalar _ => intro m; rfl
       | allocationFailed _ => intro m; rfl
       | native _ => intro m; rfl)
-    (fun m hValid => ⟨hValid, rfl, by unfold Hdf5TreeWalk.readLeafMetadata; simp [hValid]⟩)
+    (fun _ m hValid => ⟨hValid, rfl, by unfold Hdf5TreeWalk.readLeafMetadata; simp [hValid]⟩)
 
 /-! ## 3. `Hdf5TreeWalk.enter` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`) -/
 
@@ -1847,15 +1887,13 @@ def enterDatasetBranchStage (sem : MpiSemantics k) (maxBytes : Std.Usize)
             else if !allO then onResult .err
             else
               readLeafMetadataStage sem r .session .path val
-                (fun leafOut =>
+                (fun slots leafOut =>
                   match leafOut with
                   | .aborted => onResult .aborted
                   | .err | .unsupportedScalar _ | .allocationFailed _ | .native _ =>
-                      ∀ closeSlots : List (Fin k → Bool),
-                        closeResourcesStage sem r (onResult .aborted) (onResult .err) closeSlots
+                      closeLeafSlotsStage sem r (onResult .aborted) (onResult .err) (walkLeafSlots slots)
                   | .ok md rec =>
-                      ∀ closeSlots : List (Fin k → Bool),
-                        closeResourcesStage sem r (onResult .aborted)
+                      closeLeafSlotsStage sem r (onResult .aborted)
                           (∃ leafBytesU : Std.Usize,
                             leafBytesU.val = (md.global.length + md.extra.length) * 8 +
                               (md.grid.length + md.permutation.length) * 8 ∧
@@ -1874,7 +1912,7 @@ def enterDatasetBranchStage (sem : MpiSemantics k) (maxBytes : Std.Usize)
                                             used := costU.val
                                             entries := s.entries ++ [(path, rec.metadata)]
                                             stack := (path, false) :: s.stack }))))
-                          closeSlots))
+                          (walkLeafSlots slots)))
 
 private theorem enterDatasetBranchStage_holds (sem : MpiSemantics k) (lim : TreeLimits)
     (maxBytes : Std.Usize) (hmaxBytes : maxBytes.val = lim.bytes)
@@ -1903,16 +1941,14 @@ private theorem enterDatasetBranchStage_holds (sem : MpiSemantics k) (lim : Tree
   · exact hAbort
   · exact hErr
   · apply readLeafMetadataStage_holds sem r .session .path val
-    · intro o hnoOk
+    · intro slots o hnoOk
       cases o with
       | ok m rec => exact absurd rfl (hnoOk m rec)
       | aborted => exact hAbort
       | err | unsupportedScalar _ | allocationFailed _ | native _ =>
-        intro closeSlots
-        exact closeResourcesStage_holds sem r closeSlots (fun _ => hAbort) (fun _ => hErr)
-    · intro m hValid closeSlots
-      apply closeResourcesStage_holds sem r closeSlots (fun _ => hAbort)
-      intro _
+        exact closeLeafSlotsStage_holds sem r hAbort hErr (walkLeafSlots slots)
+    · intro slots m hValid
+      apply closeLeafSlotsStage_holds sem r hAbort _ (walkLeafSlots slots)
       have hlbLe : (m.global.length + m.extra.length) * 8 + (m.grid.length + m.permutation.length) * 8 ≤ Usize.max :=
         leafBytes_le_usize_max m hValid
       let leafBytesU := usizeOfBound _ hlbLe
