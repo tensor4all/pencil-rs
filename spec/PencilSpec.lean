@@ -106,6 +106,8 @@ import PencilSpec.Impl.Array.TopologyProtocolRefinement
 import PencilSpec.Impl.Array.LayoutPreflightRefinement
 import PencilSpec.Impl.Array.MapReduceProtocolRefinement
 import PencilSpec.Impl.Array.NormProtocolRefinement
+import PencilSpec.Impl.Array.CollectivesProtocolRefinement
+import PencilSpec.Impl.Array.GatherProtocolRefinement
 import PencilSpec.Impl.Array.CollectiveProtocol.Lockstep
 import PencilSpec.Impl.Array.SpatialRemapProtocolRefinement
 import PencilSpec.Impl.ScalarCodeKernel
