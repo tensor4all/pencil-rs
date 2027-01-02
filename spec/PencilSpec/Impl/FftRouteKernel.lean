@@ -2473,4 +2473,24 @@ def plan_gate_word (valid : Bool) : Result Std.I32 := do
 def plan_gate_passed (minimum : Std.I32) : Result Bool := do
   ok (minimum != 0#i32)
 
+/-- [fft_route_kernel::paired_word_agrees]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1189:0-1191:1
+    Visibility: public -/
+def paired_word_agrees
+  (maximum : Std.U64) (complemented_minimum : Std.U64) : Result Bool := do
+  let i ← lift (~~~ complemented_minimum)
+  ok (maximum = i)
+
+/-- [fft_route_kernel::start_stage_error]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1194:0-1196:1
+    Visibility: public -/
+def start_stage_error (E : Type _) : Result (Option E) := do
+  ok none
+
+/-- [fft_route_kernel::stage_pending]:
+    Source: 'crates/pencil-fft/src/route_kernel.rs', lines 1199:0-1201:1
+    Visibility: public -/
+def stage_pending {E : Type _} (first_error : Option E) : Result Bool := do
+  ok (core.option.Option.is_none first_error)
+
 end PencilSpec.Impl.FftRouteKernel

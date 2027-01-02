@@ -1184,3 +1184,18 @@ pub fn plan_gate_word(valid: bool) -> i32 {
 pub fn plan_gate_passed(minimum: i32) -> bool {
     minimum != 0
 }
+
+#[inline(always)]
+pub fn paired_word_agrees(maximum: u64, complemented_minimum: u64) -> bool {
+    maximum == !complemented_minimum
+}
+
+#[inline(always)]
+pub fn start_stage_error<E>() -> Option<E> {
+    None
+}
+
+#[inline(always)]
+pub fn stage_pending<E>(first_error: &Option<E>) -> bool {
+    first_error.is_none()
+}
