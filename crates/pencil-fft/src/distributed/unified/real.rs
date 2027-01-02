@@ -19,17 +19,36 @@ use super::{
     Fold, LocalExec, MpiFftError, MpiFftPlan, MpiFftRunOptions, MpiFftRunReport, MpiFftWorkspace,
     Orientation, RealBoundary, RealStaging, RequestedBoundary, RouteParts, RunDirection,
     StageOutcome, UnifiedCore, UnifiedStage, build_fft_core, check_stage, collections, copy_into,
-    execute_out_of_place, map_array, map_backend, preflight_out_of_place, run_transition,
-    run_transition_and_stage, run_transition_into, stage_options, validate_transpose_lengths,
-    warm_complex_stages, write_stage_and_commit_layout,
+    execute_out_of_place, map_array, map_backend, map_fold_err, preflight_out_of_place,
+    run_transition, run_transition_and_stage, run_transition_into, stage_options,
+    validate_transpose_lengths, warm_complex_stages, write_stage_and_commit_layout,
 };
 use crate::distributed::{
     CollectionError, DistributedLayout, FftError, Transition, initialized_vec, registered_pencils,
     zero_complex,
 };
+use crate::route_kernel::{self, FftStageOp, RunAction};
 use crate::{Complex, FftReal};
 
 type RealWorkspace<R, const N: usize, const M: usize> = MpiFftWorkspace<Complex<R>, N, M, R>;
+
+enum RealEndpoint<'a, R, const N: usize, const M: usize> {
+    R2c(
+        &'a PencilArray<R, N, M>,
+        &'a mut PencilArray<Complex<R>, N, M>,
+    ),
+    C2r(
+        &'a PencilArray<Complex<R>, N, M>,
+        &'a mut PencilArray<R, N, M>,
+    ),
+}
+
+#[derive(Clone, Copy)]
+struct RealRunSpec {
+    boundary: usize,
+    boundary_op: FftStageOp,
+    transverse_dir: RunDirection,
+}
 
 impl Orientation {
     fn boundary(self, stage_count: usize) -> usize {
@@ -197,10 +216,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         dst: &mut PencilArray<Complex<R>, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
         engine: &mut CpuEngine,
+        spec: RealRunSpec,
     ) -> Result<(), MpiFftError>
     where
         Complex<R>: Equivalence + TensorScalar,
     {
+        if spec.boundary_op != FftStageOp::RealToComplex {
+            return Err(FftError::PreparationFailed.into());
+        }
         let real = self.real();
         let MpiFftWorkspace {
             intermediate,
@@ -211,8 +234,9 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let last = self.stages.len() - 1;
-        let boundary = &self.stages[real.orientation.boundary(self.stages.len())];
+        let stage_count = self.stages.len();
+        let last = stage_count - 1;
+        let boundary = &self.stages[spec.boundary];
         let norm = self.fft_norm();
         if real.orientation == Orientation::C2r {
             return self.run_reverse_out_of_place(
@@ -230,13 +254,25 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     same_type::c2c(
                         self,
                         i,
-                        RunDirection::Forward,
+                        spec.transverse_dir,
                         StageBuffers::InPlace(data),
                         engine,
                     )
                 },
             );
         }
+        let RunAction::Move {
+            transition: 0,
+            backward: false,
+        } = map_fold_err(route_kernel::run_action(stage_count, false, 0))?
+        else {
+            return Err(FftError::PreparationFailed.into());
+        };
+        let RunAction::Stage { stage: first } =
+            map_fold_err(route_kernel::run_action(stage_count, false, 1))?
+        else {
+            return Err(FftError::PreparationFailed.into());
+        };
         let mut run_boundary = |source: &[R], engine: &mut CpuEngine| {
             if last == 0 {
                 self.with_local(engine, |exec| {
@@ -262,7 +298,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 outcome.local(|| {
                     copy_into(
                         &mut staging.intermediate,
-                        &self.stages[0].input,
+                        &self.stages[first].input,
                         src.as_slice(),
                     )
                 });
@@ -272,12 +308,12 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     &mut staging.intermediate,
                     &mut staging.transpose,
                     None,
-                    0,
+                    first,
                     engine,
                     |source: &mut [R], engine| run_boundary(source, engine),
                 )?;
             }
-            None => outcome.stage(0, || run_boundary(src.as_slice(), engine)),
+            None => outcome.stage(first, || run_boundary(src.as_slice(), engine)),
         }
         self.run_forward_tail(
             outcome,
@@ -285,7 +321,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
             dst,
             transpose,
             engine,
-            |i, b, engine| same_type::c2c(self, i, RunDirection::Forward, b, engine),
+            |i, b, engine| same_type::c2c(self, i, spec.transverse_dir, b, engine),
         )
     }
 
@@ -302,10 +338,14 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         dst: &mut PencilArray<R, N, M>,
         ws: &mut RealWorkspace<R, N, M>,
         engine: &mut CpuEngine,
+        spec: RealRunSpec,
     ) -> Result<(), MpiFftError>
     where
         Complex<R>: Equivalence + TensorScalar,
     {
+        if spec.boundary_op != FftStageOp::ComplexToReal {
+            return Err(FftError::PreparationFailed.into());
+        }
         let real = self.real();
         let MpiFftWorkspace {
             intermediate,
@@ -316,7 +356,8 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         let intermediate = intermediate
             .as_mut()
             .expect("the agreed out-of-place preflight requires an intermediate");
-        let last = self.stages.len() - 1;
+        let stage_count = self.stages.len();
+        let last = stage_count - 1;
         let run_transverse_inverse = |outcome: &mut StageOutcome<N>,
                                       transition: &Transition<N, M>,
                                       intermediate: &mut ManyPencilArray<Complex<R>, N, M>,
@@ -336,7 +377,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                     same_type::c2c(
                         self,
                         idx,
-                        RunDirection::Inverse,
+                        spec.transverse_dir,
                         StageBuffers::InPlace(data),
                         engine,
                     )
@@ -346,85 +387,108 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
 
         match real.orientation {
             Orientation::R2c if last > 0 => {
-                outcome.stage(last, || {
+                let RunAction::Stage { stage: first } =
+                    map_fold_err(route_kernel::run_action(stage_count, true, 0))?
+                else {
+                    return Err(FftError::PreparationFailed.into());
+                };
+                outcome.stage(first, || {
                     write_stage_and_commit_layout(
                         intermediate,
-                        &self.stages[last].output,
+                        &self.stages[first].output,
                         |target| {
                             same_type::c2c(
                                 self,
-                                last,
-                                RunDirection::Inverse,
+                                first,
+                                spec.transverse_dir,
                                 StageBuffers::Split(src.as_slice(), target),
                                 engine,
                             )
                         },
                     )
                 });
-                for index in (1..self.transitions.len()).rev() {
-                    run_transverse_inverse(
-                        outcome,
-                        &self.transitions[index].backward,
-                        intermediate,
-                        transpose,
-                        Some(index),
-                        index,
-                        engine,
-                    )?;
+                for pair in 0..last {
+                    let RunAction::Move {
+                        transition,
+                        backward: true,
+                    } = map_fold_err(route_kernel::run_action(stage_count, true, 2 * pair + 1))?
+                    else {
+                        return Err(FftError::PreparationFailed.into());
+                    };
+                    let RunAction::Stage { stage: next } =
+                        map_fold_err(route_kernel::run_action(stage_count, true, 2 * pair + 2))?
+                    else {
+                        return Err(FftError::PreparationFailed.into());
+                    };
+                    let index = transition - 1;
+                    if next != spec.boundary {
+                        run_transverse_inverse(
+                            outcome,
+                            &self.transitions[index].backward,
+                            intermediate,
+                            transpose,
+                            Some(index),
+                            next,
+                            engine,
+                        )?;
+                    } else {
+                        run_transition(
+                            outcome,
+                            &self.transitions[index].backward,
+                            intermediate,
+                            transpose,
+                            Some(index),
+                            engine,
+                        )?;
+                    }
                 }
-                run_transition(
-                    outcome,
-                    &self.transitions[0].backward,
-                    intermediate,
-                    transpose,
-                    Some(0),
-                    engine,
-                )?;
             }
-            Orientation::R2c => {}
+            Orientation::R2c => {
+                let RunAction::Stage { stage } =
+                    map_fold_err(route_kernel::run_action(stage_count, true, 0))?
+                else {
+                    return Err(FftError::PreparationFailed.into());
+                };
+                if stage != spec.boundary {
+                    return Err(FftError::PreparationFailed.into());
+                }
+            }
             Orientation::C2r => {
                 outcome.local(|| copy_into(intermediate, &self.stages[0].input, src.as_slice()));
-                if last > 0 {
-                    run_transverse_inverse(
-                        outcome,
-                        &self.initial_transition.forward,
-                        intermediate,
-                        transpose,
-                        None,
-                        0,
-                        engine,
-                    )?;
-                    for (index, step) in self.transitions.iter().enumerate() {
-                        if index + 1 < last {
-                            run_transverse_inverse(
-                                outcome,
-                                &step.forward,
-                                intermediate,
-                                transpose,
-                                Some(index),
-                                index + 1,
-                                engine,
-                            )?;
-                        } else {
-                            run_transition(
-                                outcome,
-                                &step.forward,
-                                intermediate,
-                                transpose,
-                                Some(index),
-                                engine,
-                            )?;
-                        }
+                for pair in 0..stage_count {
+                    let RunAction::Move {
+                        transition,
+                        backward: false,
+                    } = map_fold_err(route_kernel::run_action(stage_count, false, 2 * pair))?
+                    else {
+                        return Err(FftError::PreparationFailed.into());
+                    };
+                    let RunAction::Stage { stage } =
+                        map_fold_err(route_kernel::run_action(stage_count, false, 2 * pair + 1))?
+                    else {
+                        return Err(FftError::PreparationFailed.into());
+                    };
+                    let (step, slot) = if transition == 0 {
+                        (&self.initial_transition.forward, None)
+                    } else {
+                        (
+                            &self.transitions[transition - 1].forward,
+                            Some(transition - 1),
+                        )
+                    };
+                    if stage != spec.boundary {
+                        run_transverse_inverse(
+                            outcome,
+                            step,
+                            intermediate,
+                            transpose,
+                            slot,
+                            stage,
+                            engine,
+                        )?;
+                    } else {
+                        run_transition(outcome, step, intermediate, transpose, slot, engine)?;
                     }
-                } else {
-                    run_transition(
-                        outcome,
-                        &self.initial_transition.forward,
-                        intermediate,
-                        transpose,
-                        None,
-                        engine,
-                    )?;
                 }
             }
         }
@@ -448,7 +512,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
         };
         outcome.agree(self.input_pencil().topology().communicator())?;
         let source = data.expect("the agreed run left a valid boundary view on every rank");
-        let b_idx = real.orientation.boundary(self.stages.len());
+        let b_idx = spec.boundary;
         let b_fold = self.stages[b_idx].fold;
         let norm = self.fft_norm();
         match staging.as_mut() {
@@ -458,7 +522,7 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                 })
             }),
             Some(staging) => {
-                outcome.stage(0, || {
+                outcome.stage(b_idx, || {
                     write_stage_and_commit_layout(
                         &mut staging.intermediate,
                         &real.pencil,
@@ -469,6 +533,17 @@ impl<const N: usize, const M: usize> UnifiedCore<N, M> {
                         },
                     )
                 });
+                let RunAction::Move {
+                    transition: 0,
+                    backward: true,
+                } = map_fold_err(route_kernel::run_action(
+                    stage_count,
+                    true,
+                    2 * stage_count - 1,
+                ))?
+                else {
+                    return Err(FftError::PreparationFailed.into());
+                };
                 run_transition_into(
                     outcome,
                     &self.initial_transition.backward,
@@ -514,36 +589,65 @@ fn preflight_real_extra<R, const N: usize, const M: usize>(
     }
 }
 
-type RealBody<A, B, R, const N: usize, const M: usize> = fn(
-    &UnifiedCore<N, M>,
-    &mut StageOutcome<N>,
-    &PencilArray<A, N, M>,
-    &mut PencilArray<B, N, M>,
-    &mut RealWorkspace<R, N, M>,
-    &mut CpuEngine,
-) -> Result<(), MpiFftError>;
-
-fn execute_real<A, B, R, const N: usize, const M: usize>(
+fn execute_real<R: FftReal + TensorScalar, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     direction: RunDirection,
-    src: &PencilArray<A, N, M>,
-    dst: &mut PencilArray<B, N, M>,
+    endpoints: RealEndpoint<'_, R, N, M>,
     ws: &mut RealWorkspace<R, N, M>,
     run: MpiFftRunOptions,
     engine: &mut CpuEngine,
-    body: RealBody<A, B, R, N, M>,
-) -> Result<MpiFftRunReport<N>, MpiFftError> {
-    execute_out_of_place(
-        core,
-        direction,
-        src,
-        dst,
-        ws,
-        run,
-        engine,
-        |ws| preflight_real_extra(core, ws),
-        |outcome, src, dst, ws, engine| body(core, outcome, src, dst, ws, engine),
-    )
+) -> Result<MpiFftRunReport<N>, MpiFftError>
+where
+    Complex<R>: Equivalence + TensorScalar,
+{
+    let build_spec = || -> Result<RealRunSpec, MpiFftError> {
+        let orientation = core.real().orientation;
+        let inverse = direction == RunDirection::Inverse;
+        let boundary = map_fold_err(route_kernel::boundary_stage(orientation, core.stages.len()))?;
+        let boundary_op = route_kernel::fft_stage_op(Some(orientation), inverse, true);
+        let transverse_dir = match route_kernel::fft_stage_op(Some(orientation), inverse, false) {
+            FftStageOp::ComplexForward => RunDirection::Forward,
+            FftStageOp::ComplexBackward => RunDirection::Inverse,
+            FftStageOp::RealToComplex | FftStageOp::ComplexToReal => {
+                return Err(FftError::PreparationFailed.into());
+            }
+        };
+        Ok(RealRunSpec {
+            boundary,
+            boundary_op,
+            transverse_dir,
+        })
+    };
+    match endpoints {
+        RealEndpoint::R2c(src, dst) => execute_out_of_place(
+            core,
+            direction,
+            src,
+            dst,
+            ws,
+            run,
+            engine,
+            |ws| preflight_real_extra(core, ws),
+            |outcome, src, dst, ws, engine| {
+                let spec = build_spec()?;
+                core.run_r2c(outcome, src, dst, ws, engine, spec)
+            },
+        ),
+        RealEndpoint::C2r(src, dst) => execute_out_of_place(
+            core,
+            direction,
+            src,
+            dst,
+            ws,
+            run,
+            engine,
+            |ws| preflight_real_extra(core, ws),
+            |outcome, src, dst, ws, engine| {
+                let spec = build_spec()?;
+                core.run_c2r(outcome, src, dst, ws, engine, spec)
+            },
+        ),
+    }
 }
 
 fn real_workspace<R: FftReal, const N: usize, const M: usize>(
@@ -575,7 +679,7 @@ fn real_workspace<R: FftReal, const N: usize, const M: usize>(
     })
 }
 
-fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
+fn execute_real_many<A, B, R: FftReal + TensorScalar, const N: usize, const M: usize>(
     core: &Arc<UnifiedCore<N, M>>,
     family: u64,
     direction: RunDirection,
@@ -584,8 +688,14 @@ fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
     workspace: &mut RealWorkspace<R, N, M>,
     run: &MpiFftRunOptions,
     engine: &mut CpuEngine,
-    body: RealBody<A, B, R, N, M>,
-) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
+    endpoint: impl for<'a> Fn(
+        &'a PencilArray<A, N, M>,
+        &'a mut PencilArray<B, N, M>,
+    ) -> RealEndpoint<'a, R, N, M>,
+) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>>
+where
+    Complex<R>: Equivalence + TensorScalar,
+{
     let mut state = (destinations, workspace);
     collections::run_members(
         core,
@@ -605,12 +715,10 @@ fn execute_real_many<A, B, R: FftReal, const N: usize, const M: usize>(
             execute_real(
                 core,
                 direction,
-                &sources[i],
-                &mut d[i],
+                endpoint(&sources[i], &mut d[i]),
                 ws,
                 *run,
                 engine,
-                body,
             )
         },
     )
@@ -622,8 +730,8 @@ macro_rules! impl_real_plan {
         $out_ty:ty,
         $orientation:expr,
         $family:expr,
-        $fwd_body:ident,
-        $inv_body:ident,
+        $fwd_endpoint:ident,
+        $inv_endpoint:ident,
         $(#[$ctor_doc:meta])* $ctor:ident,
         $(#[$ws_doc:meta])* allocate_workspace,
         $(#[$fwd_doc:meta])* forward_into,
@@ -672,7 +780,7 @@ macro_rules! impl_real_plan {
                 run: &MpiFftRunOptions,
                 engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-                execute_real(&self.core, RunDirection::Forward, src, dst, ws, *run, engine, UnifiedCore::$fwd_body::<R>)
+                execute_real(&self.core, RunDirection::Forward, RealEndpoint::$fwd_endpoint(src, dst), ws, *run, engine)
             }
 
             $(#[$inv_doc])*
@@ -684,7 +792,7 @@ macro_rules! impl_real_plan {
                 run: &MpiFftRunOptions,
                 engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, MpiFftError> {
-                execute_real(&self.core, RunDirection::Inverse, src, dst, ws, *run, engine, UnifiedCore::$inv_body::<R>)
+                execute_real(&self.core, RunDirection::Inverse, RealEndpoint::$inv_endpoint(src, dst), ws, *run, engine)
             }
 
             $(#[$f_many_doc])*
@@ -696,7 +804,7 @@ macro_rules! impl_real_plan {
                 run: &MpiFftRunOptions,
                 engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-                execute_real_many(&self.core, $family, RunDirection::Forward, sources, destinations, workspace, run, engine, UnifiedCore::$fwd_body::<R>)
+                execute_real_many(&self.core, $family, RunDirection::Forward, sources, destinations, workspace, run, engine, |s, d| RealEndpoint::$fwd_endpoint(s, d))
             }
 
             $(#[$i_many_doc])*
@@ -708,7 +816,7 @@ macro_rules! impl_real_plan {
                 run: &MpiFftRunOptions,
                 engine: &mut CpuEngine,
             ) -> Result<MpiFftRunReport<N>, CollectionError<MpiFftError>> {
-                execute_real_many(&self.core, $family, RunDirection::Inverse, sources, destinations, workspace, run, engine, UnifiedCore::$inv_body::<R>)
+                execute_real_many(&self.core, $family, RunDirection::Inverse, sources, destinations, workspace, run, engine, |s, d| RealEndpoint::$inv_endpoint(s, d))
             }
         }
     };
@@ -719,8 +827,8 @@ impl_real_plan! {
     Complex<R>,
     Orientation::R2c,
     collections::FAMILY_R2C,
-    run_r2c,
-    run_c2r,
+    R2c,
+    C2r,
     /// Collectively builds a distributed real-to-complex plan using the
     /// caller-owned `engine` (borrowed only during construction and warm-up).
     ///
@@ -823,8 +931,8 @@ impl_real_plan! {
     R,
     Orientation::C2r,
     collections::FAMILY_C2R,
-    run_c2r,
-    run_r2c,
+    C2r,
+    R2c,
     /// Collectively builds a standalone distributed complex-to-real plan using
     /// the caller-owned `engine` (borrowed only during construction and warm-up).
     ///
