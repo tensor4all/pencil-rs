@@ -904,4 +904,77 @@ def validate_dimension_count
       then ok DimensionCountOutcome.CountOverflow
       else ok DimensionCountOutcome.Ok
 
+/-- [array_control_kernel::truth_word]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 425:0-427:1
+    Visibility: public -/
+def truth_word («local» : Bool) : Result Std.I32 := do
+  if «local»
+  then ok 1#i32
+  else ok 0#i32
+
+/-- [array_control_kernel::truth_from_word]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 431:0-433:1
+    Visibility: public -/
+def truth_from_word (reduced : Std.I32) : Result Bool := do
+  ok (reduced != 0#i32)
+
+/-- [array_control_kernel::gather_first_rank]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 438:0-444:1
+    Visibility: public -/
+def gather_first_rank
+  (first_nonempty : Std.Usize) (size : Std.Usize) (root : Std.Usize) :
+  Result Std.Usize
+  := do
+  if first_nonempty < size
+  then ok first_nonempty
+  else ok root
+
+/-- [array_control_kernel::gather_need_seed]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 449:0-451:1
+    Visibility: public -/
+def gather_need_seed
+  (first_rank : Std.Usize) (root : Std.Usize) : Result Bool := do
+  ok (first_rank != root)
+
+/-- [array_control_kernel::GatherMessage]
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 454:0-464:1
+    Visibility: public -/
+@[discriminant isize]
+inductive GatherMessage where
+| Seed : Std.Usize → Std.Usize → GatherMessage
+| Payload : Std.Usize → Std.Usize → Std.Usize → GatherMessage
+
+/-- [array_control_kernel::gather_send_message]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 469:0-486:1
+    Visibility: public -/
+def gather_send_message
+  (rank : Std.Usize) (first_rank : Std.Usize) (root : Std.Usize)
+  (need_seed : Bool) (seed_sent : Bool) (count : Std.Usize) :
+  Result GatherMessage
+  := do
+  if rank = first_rank
+  then
+    if need_seed
+    then
+      if seed_sent
+      then ok (GatherMessage.Payload rank root count)
+      else ok (GatherMessage.Seed rank root)
+    else ok (GatherMessage.Payload rank root count)
+  else ok (GatherMessage.Payload rank root count)
+
+/-- [array_control_kernel::gather_receive_message]:
+    Source: 'crates/pencil-array/src/array_control_kernel.rs', lines 492:0-512:1
+    Visibility: public -/
+def gather_receive_message
+  (source_rank : Std.Usize) (first_rank : Std.Usize) (root : Std.Usize)
+  (need_seed : Bool) (seed_sent : Bool) (count : Std.Usize) :
+  Result GatherMessage
+  := do
+  if need_seed
+  then
+    if seed_sent
+    then ok (GatherMessage.Payload source_rank root count)
+    else ok (GatherMessage.Seed first_rank root)
+  else ok (GatherMessage.Payload source_rank root count)
+
 end PencilSpec.Impl.ArrayControlKernel

@@ -419,3 +419,94 @@ pub fn validate_dimension_count(
         DimensionCountOutcome::Ok
     }
 }
+
+/// Converts a local truth value to the `i32` lane reduced by `any` and `all`.
+#[inline]
+pub fn truth_word(local: bool) -> i32 {
+    if local { 1 } else { 0 }
+}
+
+/// Decodes the reduced `i32` lane of `any` and `all` to a Boolean.
+#[inline]
+pub fn truth_from_word(reduced: i32) -> bool {
+    reduced != 0
+}
+
+/// First nonempty rank for gather seed selection, defaulting to `root` when every block is empty
+/// (`first_nonempty >= size`).
+#[inline]
+pub fn gather_first_rank(first_nonempty: usize, size: usize, root: usize) -> usize {
+    if first_nonempty < size {
+        first_nonempty
+    } else {
+        root
+    }
+}
+
+/// Whether gather must transfer a seed element before payload exchange: some block is nonempty
+/// and the first nonempty rank differs from `root`.
+#[inline]
+pub fn gather_need_seed(first_rank: usize, root: usize) -> bool {
+    first_rank != root
+}
+
+/// One blocking point-to-point message in `gather_layout`'s duplicated-communicator exchange.
+pub enum GatherMessage {
+    Seed {
+        sender: usize,
+        root: usize,
+    },
+    Payload {
+        sender: usize,
+        root: usize,
+        count: usize,
+    },
+}
+
+/// Next message sent by `rank` in `gather_layout`: the seed when `rank` is the first nonempty
+/// rank, a seed is needed and it has not yet been sent; otherwise `rank`'s payload.
+#[inline]
+pub fn gather_send_message(
+    rank: usize,
+    first_rank: usize,
+    root: usize,
+    need_seed: bool,
+    seed_sent: bool,
+    count: usize,
+) -> GatherMessage {
+    if rank == first_rank && need_seed && !seed_sent {
+        GatherMessage::Seed { sender: rank, root }
+    } else {
+        GatherMessage::Payload {
+            sender: rank,
+            root,
+            count,
+        }
+    }
+}
+
+/// Next message received by `root` in `gather_layout` for cursor `source_rank`: the seed from
+/// `first_rank` when a seed is needed and has not yet been received; otherwise `source_rank`'s
+/// payload.
+#[inline]
+pub fn gather_receive_message(
+    source_rank: usize,
+    first_rank: usize,
+    root: usize,
+    need_seed: bool,
+    seed_sent: bool,
+    count: usize,
+) -> GatherMessage {
+    if need_seed && !seed_sent {
+        GatherMessage::Seed {
+            sender: first_rank,
+            root,
+        }
+    } else {
+        GatherMessage::Payload {
+            sender: source_rank,
+            root,
+            count,
+        }
+    }
+}

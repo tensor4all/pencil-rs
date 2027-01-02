@@ -1,6 +1,9 @@
 use super::*;
 use crate::preflight::{WORD_CHUNK, agree_descriptor_and_preflight};
 
+#[path = "p2p_overlap.rs"]
+mod overlap;
+
 #[test]
 #[ignore = "run in an isolated MPI test process with at least two ranks"]
 fn fused_descriptor_and_failure_precedence() {
