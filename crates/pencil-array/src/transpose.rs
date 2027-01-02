@@ -41,7 +41,20 @@ const OPERATION_ALLTOALLV_NEW: u64 = 1;
 const OPERATION_ALLTOALLV_VIEWS: u64 = execute_operations(true, false).0;
 const OPERATION_ALLTOALLV_IN_PLACE: u64 = execute_operations(true, true).0;
 const OPERATION_POINT_TO_POINT_NEW: u64 = 4;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_VIEWS: u64 = execute_operations(false, false).0;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_IN_PLACE: u64 = execute_operations(false, true).0;
+// Keep additive array operations outside the FFT protocol's operation range.
 const OPERATION_POINT_TO_POINT_CALLBACK: u64 = 0x10001;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_TIMED_VIEWS: u64 = execute_operations(false, false).1;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_TIMED_IN_PLACE: u64 = execute_operations(false, true).1;
+#[cfg(test)]
+const OPERATION_ALLTOALLV_TIMED_VIEWS: u64 = execute_operations(true, false).1;
+#[cfg(test)]
+const OPERATION_ALLTOALLV_TIMED_IN_PLACE: u64 = execute_operations(true, true).1;
 const OPERATION_POINT_TO_POINT_CALLBACK_IN_PLACE: u64 = 0x10006;
 const INVALID_AXIS: u64 = u64::MAX;
 pub(crate) const POINT_TO_POINT_RESERVED_TAG: mpi::Tag = 0x5054;
@@ -53,7 +66,13 @@ crate::protocol_tests::pin_protocol! {
     OPERATION_ALLTOALLV_VIEWS = 2,
     OPERATION_ALLTOALLV_IN_PLACE = 3,
     OPERATION_POINT_TO_POINT_NEW = 4,
+    OPERATION_POINT_TO_POINT_VIEWS = 5,
+    OPERATION_POINT_TO_POINT_IN_PLACE = 6,
     OPERATION_POINT_TO_POINT_CALLBACK = 0x10001,
+    OPERATION_POINT_TO_POINT_TIMED_VIEWS = 0x10002,
+    OPERATION_POINT_TO_POINT_TIMED_IN_PLACE = 0x10003,
+    OPERATION_ALLTOALLV_TIMED_VIEWS = 0x10004,
+    OPERATION_ALLTOALLV_TIMED_IN_PLACE = 0x10005,
     OPERATION_POINT_TO_POINT_CALLBACK_IN_PLACE = 0x10006,
 }
 
