@@ -194,3 +194,35 @@ pub fn classify_named_link_absence(all_exist: bool, mixed: bool) -> NamedLinkAbs
 pub fn named_bytes_equal(actual: &[u8], expected: &[u8]) -> bool {
     actual == expected
 }
+
+// ---------------------------------------------------------------------------
+// Collective HDF5 session tree-walk budget kernels (#445, PR 11b1).
+// ---------------------------------------------------------------------------
+
+/// Maximum objects admitted during an HDF5 session tree walk (`PublicHdf5TreeLimits.objects`).
+pub const MAX_TREE_OBJECTS: usize = 65_536;
+
+/// Maximum aggregate path and metadata bytes admitted during an HDF5 session tree walk
+/// (`PublicHdf5TreeLimits.bytes`).
+pub const MAX_TREE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Whether a group's child count fits within the remaining `max_objects` tree budget.
+#[inline(always)]
+pub fn tree_child_count_within_bound(count: u64, seen_len: usize, max_objects: usize) -> bool {
+    seen_len <= max_objects && count <= (max_objects - seen_len) as u64
+}
+
+/// Whether one visited object can be admitted into the seen-identity set under `max_objects`.
+#[inline(always)]
+pub fn tree_admit_object(seen_len: usize, fresh: bool, max_objects: usize) -> bool {
+    seen_len < max_objects && fresh
+}
+
+/// Adds `add` bytes to the running tree byte budget `used` and checks `<= max_bytes`.
+#[inline(always)]
+pub fn tree_add_bytes(used: usize, add: usize, max_bytes: usize) -> Option<usize> {
+    match used.checked_add(add) {
+        Some(next) if next <= max_bytes => Some(next),
+        _ => None,
+    }
+}

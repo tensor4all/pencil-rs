@@ -2626,3 +2626,75 @@ pub fn batch_block_bounds(
 pub fn local_reservation_failed(preflight_ok: bool, reserved: bool) -> bool {
     preflight_ok && !reserved
 }
+
+/// Wire operation words for the ordinary execute entries, untimed then timed.
+#[inline(always)]
+pub const fn execute_operations(alltoallv: bool, in_place: bool) -> (u64, u64) {
+    match (alltoallv, in_place) {
+        (true, false) => (2, 0x10004),
+        (true, true) => (3, 0x10005),
+        (false, false) => (5, 0x10002),
+        (false, true) => (6, 0x10003),
+    }
+}
+
+#[inline(always)]
+pub const fn execute_operation(alltoallv: bool, in_place: bool, timed: bool) -> u64 {
+    let (plain, profiled) = execute_operations(alltoallv, in_place);
+    if timed { profiled } else { plain }
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+pub enum TimingStep {
+    Pack,
+    PostReceive,
+    ReceiveWait,
+    CollectiveWait,
+    Unpack,
+    SendWait,
+    Total,
+}
+
+#[inline(always)]
+pub const fn alltoallv_timing_steps() -> [TimingStep; 3] {
+    [
+        TimingStep::Pack,
+        TimingStep::CollectiveWait,
+        TimingStep::Unpack,
+    ]
+}
+
+#[inline(always)]
+pub const fn p2p_timing_steps() -> [TimingStep; 5] {
+    [
+        TimingStep::Pack,
+        TimingStep::PostReceive,
+        TimingStep::ReceiveWait,
+        TimingStep::SendWait,
+        TimingStep::Unpack,
+    ]
+}
+
+pub struct TimingFields<T> {
+    pub pack: T,
+    pub post_receive: T,
+    pub receive_wait: T,
+    pub collective_wait: T,
+    pub unpack: T,
+    pub send_wait: T,
+    pub total: T,
+}
+
+#[inline(always)]
+pub fn timing_field<T>(fields: &mut TimingFields<T>, step: TimingStep) -> &mut T {
+    match step {
+        TimingStep::Pack => &mut fields.pack,
+        TimingStep::PostReceive => &mut fields.post_receive,
+        TimingStep::ReceiveWait => &mut fields.receive_wait,
+        TimingStep::CollectiveWait => &mut fields.collective_wait,
+        TimingStep::Unpack => &mut fields.unpack,
+        TimingStep::SendWait => &mut fields.send_wait,
+        TimingStep::Total => &mut fields.total,
+    }
+}

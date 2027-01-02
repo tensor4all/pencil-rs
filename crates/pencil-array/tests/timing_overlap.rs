@@ -11,7 +11,7 @@ fn profiled_alltoallv_and_callback_regression() {
     let universe = mpi::initialize().expect("MPI initialization failed");
     let world = universe.world();
     let size = usize::try_from(world.size()).unwrap();
-    assert!(matches!(size, 1 | 4 | 6));
+    assert!(matches!(size, 1 | 2 | 4 | 6));
     let topology = MpiTopology::<1>::new(&world, [size]).unwrap();
     let source_pencil = Pencil::<2, 1>::new(Arc::clone(&topology), [7, 9], [0]).unwrap();
     let destination_pencil = Pencil::<2, 1>::new_permuted(

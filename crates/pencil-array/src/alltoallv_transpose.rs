@@ -9,10 +9,11 @@ use crate::{
     ExtraShape, ManyPencilArray, Pencil, PencilArrayView, PencilArrayViewMut, TransposeTiming,
     checked_partition::{CheckedPartition, CheckedPartitionMut},
     transpose::{
-        CommunicationMode, PreparedExchange, TransposeError, TransposePlanCore, TransposeWorkspace,
-        TransposeWorkspaceRequirements, active_source_slice, impl_transpose_plan_api, timed,
-        timed_total,
+        CommunicationMode, PreparedExchange, Timing, TransposeError, TransposePlanCore,
+        TransposeWorkspace, TransposeWorkspaceRequirements, active_source_slice,
+        impl_transpose_plan_api, timed, timed_total,
     },
+    transpose_kernel::alltoallv_timing_steps,
 };
 
 #[cfg(test)]
@@ -44,7 +45,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         mut destination: PencilArrayViewMut<'_, T, N, M>,
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
-        mut timing: Option<&mut TransposeTiming>,
+        mut timing: Option<&mut Timing>,
         unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
@@ -63,7 +64,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         let send_len = prepared.requirements.send_len;
         #[cfg(test)]
         record_stage(AllToAllvStage::PreflightOk);
-        timed(timing.as_mut().map(|t| &mut t.pack), || {
+        let [pack, collective_wait, _] = alltoallv_timing_steps();
+        timed(timing.as_deref_mut(), pack, || {
             #[cfg(test)]
             record_stage(AllToAllvStage::Pack {
                 skip_self: true,
@@ -77,7 +79,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
                 extra_count,
             );
         });
-        timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
+        timed(timing.as_deref_mut(), collective_wait, || {
             execute_exchange(&self.core, &prepared, workspace);
         });
         #[cfg(test)]
@@ -101,7 +103,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         array: &mut ManyPencilArray<T, N, M>,
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
-        mut timing: Option<&mut TransposeTiming>,
+        mut timing: Option<&mut Timing>,
         unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
@@ -117,7 +119,8 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
         let send_len = prepared.exchange.requirements.send_len;
         #[cfg(test)]
         record_stage(AllToAllvStage::PreflightOk);
-        timed(timing.as_mut().map(|t| &mut t.pack), || {
+        let [pack, collective_wait, _] = alltoallv_timing_steps();
+        timed(timing.as_deref_mut(), pack, || {
             #[cfg(test)]
             record_stage(AllToAllvStage::Pack {
                 skip_self: false,
@@ -131,7 +134,7 @@ impl<const N: usize, const M: usize> AllToAllvTransposePlan<N, M> {
                 extra_count,
             );
         });
-        timed(timing.as_mut().map(|t| &mut t.collective_wait), || {
+        timed(timing.as_deref_mut(), collective_wait, || {
             execute_exchange(&self.core, &prepared.exchange, workspace);
         });
         self.core

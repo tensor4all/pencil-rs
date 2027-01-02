@@ -327,18 +327,16 @@ error labels).
 Protocol model limits:
 - Lock-step collectives with pre-fixed call faults prove model non-blocking, not
   MPI delivery.
-- Routes model a committing stage, transition/stage pairs, C2R check, and final
-  write (folding staged R2C `copy_into`/second commit and post-check C2R real
-  tails; layouts are gate indices). For same-type/R2C runs with
-  `transitions > 0`, route-level `Job.directFinal` selects `Gate.transition true`
-  (`run_transition_into` for any non-overlapped-P2P final transition or non-`Identity`
-  `initial_transition.backward`), which sets `dst` written on success even after
-  earlier deferred stage errors (`directFinalTransition_writes_dst_after_stage_fault`)
-  while pre-write transition failures preserve `a.written`
-  (`directFinalTransition_failure_preserves_written`; mid-transfer partial
-  writes are unmodeled); C2R transitions before `Gate.check` use
-  `Gate.transition false` so a deferred stage error is reported before `dst` is
-  written.
+- `RouteWalk.route` distinguishes API direction, in-place runs, initial moves,
+  and local versus collective inter-stage moves. Layouts are gate indices;
+  a prepared copy-in establishes the first move's source layout. A direct
+  destination move writes on every rank even after a deferred stage error.
+  A split stage or `copyOut` writes only on ranks that have not failed.
+  A move's pre-write failure preserves `written`; mid-transfer partial writes
+  are unmodeled. C2R checks before any destination write. A staged C2R
+  boundary commits the real layout even on a stage error, then runs the
+  reverse initial move into `dst`. Only a P2P move with an FFT callback can
+  poison the corresponding workspace buffer.
 - Failed descriptor agreement (`Job.descriptorAgreed = false`) precedes local
   preflight checks as in `begin_run` (#371), bridging word-list `DescriptorAgrees`
   to 64-word `agree_words` chunks (`descriptorAgrees_iff_pairedChunks`) and
@@ -355,7 +353,7 @@ Protocol model limits:
   and `Job.withEntry` proves rank-wise agreement only when
   `standaloneEntryAt calls = none`).
 - Out-of-place non-overlapped local panics, poisoned in-place workspace reuse
-  (caller obligation `Obliged`), timing reports, and post-`abort(86)` peer
+  (caller obligation `Obliged`), per-slot timing, and post-`abort(86)` peer
   behavior are unmodeled.
 
 `ProtocolClaims.Fft` restates word, single-run, ordering, collection-refinement,
@@ -365,9 +363,8 @@ safety/progress, and rejection theorems (`invoke_descriptor_mismatch`,
 execution, skipped inner agreement in single/collection runs, unagreed member
 callback, post-panic recovery, wrong descriptor-mismatch variant, early carrier
 commit, unusable workspace reuse, failure mutating later members, and
-`m_fused_without_descriptor_check`), and 2 witnesses
-(`w_collection_member_descriptor_infallible` and
-`w_standalone_descriptor_preempts_resource`).
+`m_fused_without_descriptor_check`). `Mutations` also checks the single-stage
+staged C2R tail, direct output, reverse copy-out, and staging panic poisoning.
 
 ### Contracts proved for algorithm models
 

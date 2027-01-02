@@ -7,7 +7,7 @@ namespace PencilSpec.Algorithm.Fft.FftCollectionProtocol.Values
 open PencilSpec.Algorithm.Array.TransposeDistributed (Pencil)
 open PencilSpec.Spec.Fft.Dft PencilSpec.Spec.Fft.DistributedFft
   PencilSpec.Spec.Fft.DistributedFftExecution
-open DistributedFftRoute.StageRoute (Canonical)
+open DistributedFftRoute.StageRoute (Canonical StageLayout RouteStage)
 open DistributedFftRoute.UnifiedBuildRoute (RouteParts unifiedBuildRoute)
 open DistributedFftRoute.RouteExecution DistributedFftRoute.StorageRun
   DistributedFftRoute.StorageRoute
@@ -373,11 +373,28 @@ theorem witness_built : ∃ v : Built 2 1 2, v.plan = witnessPlan ∧ v.input = 
       left_inv := fun _ => rfl
       right_inv := fun c => Subtype.ext (funext fun t => congrArg c.val (Subsingleton.elim 0 t)) }
 
-/-- An out-of-place forward job; `stage` lists the ranks' local errors. -/
+/-- A default `[1,4]` pencil has axis 1 distributed and axis 0 local. The same-type direct
+and reverse `has_init` witnesses use axes `[0]` and `[1]`, respectively. With axis `[1]`, an R2C
+plan selects real staging in both directions, as in `uneven_staged_c2r_empty_boundary_checks`. -/
+theorem witness_initial_routes :
+    let p : StageLayout 2 1 := ⟨![1, 4], fun _ => 1, Equiv.refl _⟩
+    let classify := fun (v : RouteParts 2 1) =>
+      (v.stages.map RouteStage.distributed,
+        decide (List.ofFn v.initialTarget.decomp = List.ofFn p.decomp ∧
+          List.ofFn v.initialTarget.perm = List.ofFn p.perm))
+    (unifiedBuildRoute p [0] (by decide) none 1 true).map classify = some ([false], true) ∧
+    (unifiedBuildRoute p [1] (by decide) none 4 true).map classify = some ([true], false) ∧
+    (unifiedBuildRoute p [1] (by decide) (some .r2c) 4 true).map classify = some ([true], false) := by
+  decide
+
+/-- The staged R2C witness has a distributed initial move and one direct inter-stage move;
+`stage` lists the ranks' local stage errors. -/
 def witnessJob (stage : Fin 2 → ℕ → Option ℕ) : Job 2 (ℕ → ℂ) where
   run := ⟨0, .forward, false, .allToAllv, false⟩
   kind := .sameType
   transitions := 1
+  initial := some true
+  directFinal := true
   structural _ := none
   faults := ⟨stage, fun _ => none, none, none, fun _ _ => 0⟩
   expected _ _ := 0
@@ -391,7 +408,7 @@ theorem singleRun_witness (x : Fin 2 → Member (ℕ → ℂ)) (own : ∀ r, (x 
     ∃ (v : Built 2 1 2) (Xs Xd : Fin v.plan.extra.prod → Field 2),
       v.Stored .forward (fun r => (x r).src) Xs ∧
       ∀ c ∈ [((fun _ _ => none), RunOutcome.success),
-          ((fun r p => if r = 0 ∧ p = 0 then some 7 else none), .oopStageErr)],
+          ((fun r p => if r = 0 ∧ p = 1 then some 7 else none), .oopStageErr)],
         ∃ failure y next Yd,
           (withValues v (witnessJob c.1) x).invoke x witnessWs = .done c.2 failure y next ∧
           v.Stored .inverse (fun r => (y r).dst) Yd ∧
@@ -411,8 +428,9 @@ theorem singleRun_witness (x : Fin 2 → Member (ℕ → ℂ)) (own : ∀ r, (x 
         OwnershipContract, own, Ws.abs, Ws.poisoned, overlapUnsupported, executionEngineError,
         EngineAdmissible, serialEngine]
     have halt (stage) : (withValues v (witnessJob stage) x).halt =
-        walk (witnessJob stage).faults false 0 (route .realToComplex 1) .start := by
-      show walk _ _ 0 (route (kindOf (v.stages .forward)) 1 false) .start = _
+        walk (witnessJob stage).faults false 0
+          (route .realToComplex 1 true (initial := some true)) .start := by
+      show walk _ _ 0 (route (kindOf (v.stages .forward)) 1 true (initial := some true)) .start = _
       rw [kind]; rfl
     have passes (stage) : (withValues v (witnessJob stage) x).invoke x witnessWs =
         (withValues v (witnessJob stage) x).publish x witnessWs

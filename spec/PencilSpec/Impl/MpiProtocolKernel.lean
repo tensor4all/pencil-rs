@@ -4961,4 +4961,13 @@ def named_record_metadata_matches
     else ok false
   else ok false
 
+/-- [mpi_protocol_kernel::collective_state_flags]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2975:0-2977:1
+    Visibility: public -/
+def collective_state_flags
+  (minimum : Std.I32) (maximum : Std.I32) : Result (Bool × Bool) := do
+  if maximum = 1#i32
+  then ok (minimum = 1#i32, minimum = 0#i32)
+  else ok (minimum = 1#i32, false)
+
 end PencilSpec.Impl.MpiProtocolKernel

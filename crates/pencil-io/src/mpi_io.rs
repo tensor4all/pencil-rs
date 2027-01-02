@@ -229,6 +229,19 @@ pub(crate) fn duplicate_comm(
     Ok(duplicate)
 }
 
+#[cfg(test)]
+thread_local! {
+    static COLLECTIVE_STATE_WIRE_TRACE: std::cell::RefCell<
+        Vec<(&'static str, &'static str, usize, ffi::MPI_Comm)>,
+    > = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+pub(crate) fn take_collective_state_wire_trace()
+-> Vec<(&'static str, &'static str, usize, ffi::MPI_Comm)> {
+    COLLECTIVE_STATE_WIRE_TRACE.with(|trace| std::mem::take(&mut *trace.borrow_mut()))
+}
+
 /// Returns `(all_succeeded, mixed)`: `(true, false)` for all-success,
 /// `(false, false)` for all-failure, and `(false, true)` for mixed results.
 /// Uses a minimum reduction followed by a maximum reduction.
@@ -236,12 +249,27 @@ pub(crate) fn collective_state<C: CommunicatorCollectives>(
     comm: &C,
     local_ok: bool,
 ) -> (bool, bool) {
-    let local = i32::from(local_ok);
+    let local = crate::mpi_protocol_kernel::phase_word(local_ok);
     let mut minimum = 0;
     let mut maximum = 0;
-    comm.all_reduce_into(&local, &mut minimum, SystemOperation::min());
-    comm.all_reduce_into(&local, &mut maximum, SystemOperation::max());
-    (minimum == 1, maximum == 1 && minimum == 0)
+    let reduce = |out: &mut i32, op: SystemOperation| {
+        #[cfg(test)]
+        {
+            let name = if op.as_raw() == SystemOperation::min().as_raw() {
+                "MIN"
+            } else if op.as_raw() == SystemOperation::max().as_raw() {
+                "MAX"
+            } else {
+                "other"
+            };
+            COLLECTIVE_STATE_WIRE_TRACE
+                .with(|trace| trace.borrow_mut().push((name, "i32", 1, comm.as_raw())));
+        }
+        comm.all_reduce_into(&local, out, op);
+    };
+    reduce(&mut minimum, SystemOperation::min());
+    reduce(&mut maximum, SystemOperation::max());
+    crate::mpi_protocol_kernel::collective_state_flags(minimum, maximum)
 }
 
 pub(crate) fn abort_unrecoverable(comm: ffi::MPI_Comm, _operation: &'static str) -> ! {
@@ -1034,7 +1062,17 @@ pub(crate) fn aggregate_cleanup_result<C: CommunicatorCollectives>(
 ) -> Option<IoError> {
     let failed = i32::from(local.is_some());
     let mut any_failed = 0;
-    comm.all_reduce_into(&failed, &mut any_failed, SystemOperation::max());
+    let op = SystemOperation::max();
+    comm.all_reduce_into(&failed, &mut any_failed, op);
+    #[cfg(test)]
+    crate::mpi_preflight_tests::record_native_wire(
+        crate::mpi_preflight_tests::NativeWireCall::Cleanup {
+            comm: comm.as_raw(),
+            op: op.as_raw(),
+            local: failed,
+            reduced: any_failed,
+        },
+    );
     if any_failed == 0 {
         None
     } else {
