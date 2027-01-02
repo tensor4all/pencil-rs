@@ -11,6 +11,7 @@ import PencilSpec.Impl.SerialLayoutKernel
 import PencilSpec.Impl.RefinementCommon
 import PencilSpec.Impl.Io.IoCommon
 import PencilSpec.Impl.Io.MpiProtocolKernelRefinement
+import PencilSpec.Impl.Io.MpiSubarrayRefinement
 import PencilSpec.Impl.Io.AgreementLocalRefinement
 import PencilSpec.Impl.Io.AgreementProtocolRefinement
 import PencilSpec.Impl.Io.AgreementEntryRefinement
@@ -22,14 +23,36 @@ import PencilSpec.Impl.Io.IoDecisionsRefinement
 import PencilSpec.Impl.Io.NamedRecordRefinement
 
 /-!
-# Collective format gates and supporting lemmas (#445, PR 11b1a)
+# Collective format gates and collection read refinement (#445, PR 11b1a + 11b1c)
 
-`anyOk_final` refines the decision in `mpi_io::collective_state`.
-`metadataGateImpl_final` refines the result of `hdf5_io::metadata_gate`.
+- `anyOk_final` refines the decision in `mpi_io::collective_state`.
+- `metadataGateImpl_final` refines the result of `hdf5_io::metadata_gate`.
+- `bytesOk_final` refines `IoFormat.Checks.bytesOk` (`collections::prepare_metadata`), explicitly
+  modeling `Incompatible` early exit, HDF5 `preflight = None` (byte gate not reached), and MPI
+  `preflight = Some kind` (`checked_local_byte_count`, collection rank, `try_vec_cap`,
+  `build_layout`, `check_mpi_global_payload`, `agree_prepared`, `descriptor_agreement`,
+  `agree_decomposition`).
+- `checksRun_anonMpi_final`, `checksRun_namedMpi_final`, `checksRun_anonHdf5_final`, and
+  `checksRun_namedHdf5_final` refine `IoFormat.Checks.run` across all four collection read entries
+  (`collections::{mpi_read, named_read_collection, hdf5_read, hdf5_named_read}`) under the approved
+  `IoStep.preparation` / `Checks.preparedOk` phase binding:
+  - `preparedOk = false` → `(.preparation, false)`: all pre-staging failures inside
+    `prepare_metadata` (rank, `try_vec_cap`, `build_layout`, `check_mpi_global_payload`,
+    `descriptor_agreement` / divergent paths, `agree_decomposition`) with 0 staging calls;
+  - `stagingOk = false` → `(.staging, true)`: `stage_collection` plus any post-`stage_collection` /
+    pre-options backend staging/layout preparation (`read_mpi_inner`'s `agree_prepared("path preparation")`
+    with its second `build_layout`, `read_named_inner`'s `preflight_path` + `prepare_read_target`,
+    and `preflight_hdf5`'s `descriptor_path` + `prepare_read_staging` including rank-33
+    `SizeLimit("HDF5 rank")`) with 1 staging call;
+  - `optionsOk = false` → `(.options, false)` on named / `(.options, true)` on anonymous:
+    pure-Rust option/hint/control validation (`agree_options`, `validate_controls`, `validate_options`);
+  - `validationOk = false` → `(.validation, true)`: all post-staging backend open/read/schema
+    validation phases (including native `MPI_Info` creation inside `prepare_mpi_options` and
+    `open_named_ready` such as `FAIL_INFO_SET`);
+  - `cleanupOk = false` → `(.cleanup, true)`: backend cleanup agreement;
+  - `(.publish, true)`: decode and publish.
 
-The parallel attribute and collection lemmas are staged support, not ledger finals.
-The attribute read still needs the entry result projection. The collection lemmas
-still need the MPI local preparation errors and the four backend terminal results.
+`readParallel_support` remains staged support pending its own follow-up slice.
 -/
 
 namespace PencilSpec.Impl.Io.FormatGatesRefinement
@@ -48,6 +71,7 @@ open PencilSpec.Impl.Hdf5ControlKernel
 open PencilSpec.Impl.SerialLayoutKernel
 open PencilSpec.Impl.RefinementCommon PencilSpec.Impl.Io.IoCommon
 open PencilSpec.Impl.Io.MpiProtocolKernelRefinement
+open PencilSpec.Impl.Io.MpiSubarrayRefinement
 open PencilSpec.Impl.Io.MpiOptionsAndCatalogRefinement
 open PencilSpec.Impl.Io.AgreementLocalRefinement
 open PencilSpec.Impl.Io.AgreementProtocolRefinement
@@ -1083,13 +1107,13 @@ theorem readParallel_support (sem : MpiSemantics k) (vglobal vextra : Slice Std.
           (fun stored _ _ => hAfter stored)
       · exact attributeAbsentPhaseStage_holds sem r hShapeErr (hAfter noExtra)
 
-/-! ## 5. `IoFormat.Checks.bytesOk` (`collections.rs::prepare_metadata`) -/
+/-! ## 5. Shared collection preparation / staging models (`collections.rs`, `mpi_io.rs`, `named_mpi.rs`, `hdf5_io.rs`) -/
 
 /-- Exact local error produced by `collections::prepare_metadata` (`preflight = Some _`) before
 `agree_prepared`: `checked_mul(count)` + `checked_local_byte_count(combined, width, 2147483647)`
 produce `.byteLimit` whenever `localElements * count > Usize.max` or
-`localElements * count * width > PublicMpiByteLimit`; otherwise `otherErr` carries any later
-preflight error (rank overflow, dimension reservation, `build_layout`, `check_mpi_global_payload`). -/
+`localElements * count * width > PublicMpiByteLimit`; otherwise `otherErr` carries the concrete
+later preflight error (`mpiPrepareOtherErr`). -/
 def collectionLocalByteErr (localElems count width : ℕ)
     (otherErr : Option AgreementEntry.LocalError) : Option AgreementEntry.LocalError :=
   if localElems * count ≤ Usize.max then
@@ -1097,218 +1121,43 @@ def collectionLocalByteErr (localElems count width : ℕ)
     else some .byteLimit
   else some .byteLimit
 
-/-- **`IoFormat.Checks.bytesOk`** (`collections.rs::prepare_metadata`):
-refines `Collections.prepareMembers true calls r` (when members are compatible) directly against
-`c.bytesOk`, composing `checked_local_byte_count` and `agree_prepared` (`preparation_state_word`,
-`MPI_Allreduce(MAX, i32, 1)`, `preparation_outcome`):
-- when `c.bytesOk = false`, `preparation_outcome = .PriorityLimit` and
-  `Collections.prepareMembers true calls r = .error (.io .sizeLimit)` regardless of other ranks'
-  local errors;
-- when `c.bytesOk = true`, every rank's `checked_mul` and `checked_local_byte_count` succeed with
-  exact byte counts `≤ PublicMpiByteLimit`; if a later preflight error occurs (`otherErr`),
-  `preparation_outcome = .Precondition` and `Collections.prepareMembers true calls r` returns that
-  non-priority error (or `.collectivePrecondition`); if `∀ s, otherErr s = none`,
-  `preparation_outcome = .Ok` and `prepare_metadata` proceeds to `descriptor_agreement` and
-  `agree_decomposition`. -/
-theorem bytesOk_support (sem : MpiSemantics k) {N M : ℕ} {count : Std.Usize} [NeZero count.val]
-    (c : IoFormat.Checks k count.val)
-    (calls : Fin k → Collections.Call N M count.val)
-    (hcompatAll : ∀ s i, (calls s).compatible i = true)
-    (localElems : Fin k → Std.Usize) (width : Std.Usize)
-    (helem : ∀ s, (localElems s).val = c.localElements s)
-    (hwidth : width.val = c.width) (hwidthPos : 0 < c.width)
-    (otherErr : Fin k → Option AgreementEntry.LocalError)
-    (_hotherNoPriority : ∀ s, otherErr s ≠ some .byteLimit)
-    (hshape : ∀ s, (calls s).shape =
-      collectionLocalByteErr (localElems s).val count.val width.val (otherErr s))
-    (r : Fin k) :
-    (∀ s (combined : Std.Usize), combined.val = (localElems s).val * count.val →
-      ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb ∧
-        ((c.localElements s * count.val * c.width ≤ PublicMpiByteLimit →
-            ∃ b, cb = .Ok b ∧ b.val = c.localElements s * count.val * c.width) ∧
-         (PublicMpiByteLimit < c.localElements s * count.val * c.width →
-            cb = .Err .LocalByteLimit))) ∧
-    ∃ w : Fin k → Std.I32,
-      (∀ s, preparation_state_word (preparationLocalOf (calls s).shape) = ok (w s)) ∧
-      ∀ red : Std.I32,
-        [red.val] = sem.allreduceMax (fun s => [(w s).val]) r →
-        ∃ outcome, preparation_outcome red = ok outcome ∧
-          (c.bytesOk = false →
-            outcome = .PriorityLimit ∧
-            Collections.prepareMembers true calls r = .error (.io .sizeLimit)) ∧
-          (c.bytesOk = true →
-            (∀ s, c.localElements s * count.val ≤ Usize.max) ∧
-            (outcome = .Precondition →
-              Collections.prepareMembers true calls r =
-                .error (.io (match otherErr r with
-                  | some (.other e) => e
-                  | _ => .collectivePrecondition))) ∧
-            ((∀ s, otherErr s = none) → outcome = .Ok)) := by
-  have hmax := usize_max_ge
-  have hlimVal : PublicMpiByteLimit = 2147483647 := rfl
-  have hlimU : (2147483647#usize).val = 2147483647 := by scalar_tac
-  have hfirstAll : IoFormat.firstIncompatible (fun s => (calls s).compatible) = 2 ^ 64 - 1 :=
-    IoFormat.firstIncompatible_allCompatible _ hcompatAll
-  refine ⟨?_, ?_⟩
-  · intro s combined hcomb
-    obtain ⟨cb, hcb, hspec⟩ := checked_local_byte_count_spec combined width 2147483647#usize
-    rw [hlimU] at hspec
-    refine ⟨cb, hcb, ?_, ?_⟩
-    · intro hle
-      have hprod : combined.val * width.val ≤ 2147483647 := by
-        rw [hcomb, helem s, hwidth]; rw [hlimVal] at hle; exact hle
-      simp only [hprod, ↓reduceIte] at hspec
-      cases cb with
-      | Ok b =>
-        simp only [resultVal, core.result.Result.Ok.injEq] at hspec
-        exact ⟨b, rfl, by rw [hspec, hcomb, helem s, hwidth]⟩
-      | Err e => simp [resultVal] at hspec
-    · intro hgt
-      have hprod : ¬ combined.val * width.val ≤ 2147483647 := by
-        rw [hcomb, helem s, hwidth]; rw [hlimVal] at hgt; omega
-      simp only [hprod, ↓reduceIte] at hspec
-      cases cb with
-      | Ok b => simp [resultVal] at hspec
-      | Err e =>
-        simp only [resultVal, core.result.Result.Err.injEq] at hspec
-        rw [hspec]
-  · obtain ⟨w, hw, hst⟩ := agreePrepared_final sem (fun s => (calls s).shape) r
-    refine ⟨w, hw, fun red hred => ?_⟩
-    obtain ⟨outcome, hout, hagree⟩ := hst red hred
-    have hprepEq : Collections.prepareMembers true calls r =
-        (match AgreementEntry.agreePrepared (fun s => (calls s).shape) r with
-         | .error e => .error (.io e)
-         | .ok () =>
-           match Agreement.descriptorAgreement (fun s => (calls s).primary) r with
-           | .error e => .error (.io e)
-           | .ok () =>
-             match Agreement.agreeControls (fun s => (calls s).axes) r with
-             | .error e => .error (.io e)
-             | .ok () => .ok (calls r).dims) := by
-      unfold Collections.prepareMembers
-      rw [ite_eq_right (not_not.mpr hfirstAll)]
-      simp only [↓reduceIte, Bind.bind, Except.bind, Except.mapError]
-      cases AgreementEntry.agreePrepared (fun s => (calls s).shape) r with
-      | error e => rfl
-      | ok u =>
-        cases u
-        cases Agreement.descriptorAgreement (fun s => (calls s).primary) r with
-        | error e => rfl
-        | ok u2 =>
-          cases u2
-          cases Agreement.agreeControls (fun s => (calls s).axes) r <;> rfl
-    refine ⟨outcome, hout, ?_, ?_⟩
-    · intro hbad
-      have hex : ∃ s : Fin k, PublicMpiByteLimit < c.localElements s * count.val * c.width := by
-        by_contra hall
-        have hall' : ∀ s, c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := fun s =>
-          Nat.le_of_not_lt fun h => hall ⟨s, h⟩
-        have ht : c.bytesOk = true := by
-          unfold IoFormat.Checks.bytesOk
-          rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff]
-          intro s _; exact decide_eq_true (hall' s)
-        rw [ht] at hbad; cases hbad
-      obtain ⟨s, hs⟩ := hex
-      have hsErr : (calls s).shape = some .byteLimit := by
-        rw [hshape s]; unfold collectionLocalByteErr; rw [helem s, hwidth]
-        by_cases h1 : c.localElements s * count.val ≤ Usize.max
-        · rw [ite_eq_left h1, ite_eq_right (by omega)]
-        · rw [ite_eq_right h1]
-      have hagreeErr : AgreementEntry.agreePrepared (fun s => (calls s).shape) r = .error .sizeLimit := by
-        unfold AgreementEntry.agreePrepared
-        have hle2 : ∀ q : Fin k, preparationStateNat ((calls q).shape) ≤ 2 := by
-          intro q; cases (calls q).shape with
-          | none => simp [preparationStateNat]
-          | some e => cases e <;> simp [preparationStateNat]
-        have hsupLe : (univ.sup' univ_nonempty fun q => preparationStateNat ((calls q).shape)) ≤ 2 :=
-          Finset.sup'_le _ _ fun q _ => hle2 q
-        have hsupGe : 2 ≤ (univ.sup' univ_nonempty fun q => preparationStateNat ((calls q).shape)) := by
-          have hs2 : preparationStateNat ((calls s).shape) = 2 := by rw [hsErr]; rfl
-          exact hs2 ▸ Finset.le_sup' (fun q => preparationStateNat ((calls q).shape)) (mem_univ s)
-        have hsupEq : (univ.sup' univ_nonempty fun q => preparationStateNat ((calls q).shape)) = 2 :=
-          Nat.le_antisymm hsupLe hsupGe
-        change (match univ.sup' univ_nonempty (fun q => preparationStateNat ((calls q).shape)) with
-          | 0 => Except.ok ()
-          | 2 => Except.error PreAgreementError.sizeLimit
-          | _ => match (calls r).shape with
-              | some (.other e) => Except.error e
-              | _ => Except.error PreAgreementError.collectivePrecondition) = .error .sizeLimit
-        rw [hsupEq]; rfl
-      have houtP : outcome = .PriorityLimit := by
-        rw [sem.allreduceMax_lanes 1 _ (fun _ => rfl) r] at hred
-        simp only [List.ofFn_succ, List.ofFn_zero, List.cons.injEq, and_true] at hred
-        have hwv : ∀ q, (w q).val = (preparationStateNat ((calls q).shape) : ℤ) := by
-          intro q
-          have hq := hw q
-          obtain ⟨w', hw', hv'⟩ := preparation_state_word_spec ((calls q).shape)
-          have heq := ok_inj (hq.symm.trans hw')
-          rw [heq, hv']
-        have hfun : (fun q : Fin k => [(w q).val].getD (0 : Fin 1).val 0) =
-            fun q => (preparationStateNat ((calls q).shape) : ℤ) := by
-          funext q; simp [hwv q]
-        have hred2 : red.val = 2 := by
-          rw [hred, hfun]
-          have hle2 : ∀ q : Fin k, (preparationStateNat ((calls q).shape) : ℤ) ≤ 2 := fun q => by
-            cases (calls q).shape with
-            | none => simp [preparationStateNat]
-            | some e => cases e <;> simp [preparationStateNat]
-          have hs2 : (preparationStateNat ((calls s).shape) : ℤ) = 2 := by rw [hsErr]; rfl
-          have hge : (2 : ℤ) ≤ univ.sup' univ_nonempty (fun q => (preparationStateNat ((calls q).shape) : ℤ)) :=
-            hs2 ▸ Finset.le_sup' (fun q => (preparationStateNat ((calls q).shape) : ℤ)) (mem_univ s)
-          have hle : univ.sup' univ_nonempty (fun q => (preparationStateNat ((calls q).shape) : ℤ)) ≤ 2 :=
-            Finset.sup'_le _ _ fun q _ => hle2 q
-          omega
-        rw [preparation_outcome_spec, hred2] at hout
-        exact (ok_inj hout).symm
-      refine ⟨houtP, ?_⟩
-      rw [hprepEq, hagreeErr]
-    · intro hgood
-      have hfitAll : ∀ s : Fin k, c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := by
-        intro s
-        unfold IoFormat.Checks.bytesOk at hgood
-        rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff] at hgood
-        exact of_decide_eq_true (hgood s (mem_univ s))
-      have hfitU : ∀ s : Fin k, c.localElements s * count.val ≤ Usize.max := by
-        intro s
-        have h1 := hfitAll s
-        have h2 : c.localElements s * count.val ≤ c.localElements s * count.val * c.width :=
-          Nat.le_mul_of_pos_right _ hwidthPos
-        rw [hlimVal] at h1
-        omega
-      have hshapeEq : ∀ s : Fin k, (calls s).shape = otherErr s := by
-        intro s
-        rw [hshape s]; unfold collectionLocalByteErr; rw [helem s, hwidth]
-        rw [ite_eq_left (hfitU s), ite_eq_left (hfitAll s)]
-      refine ⟨hfitU, ?_, ?_⟩
-      · intro hprec
-        rw [hprec] at hagree
-        rw [hprepEq, hagree, hshapeEq r]
-        cases otherErr r with
-        | none => rfl
-        | some e => cases e <;> rfl
-      · intro hnone
-        have hzero : AgreementEntry.agreePrepared (fun s => (calls s).shape) r = .ok () := by
-          unfold AgreementEntry.agreePrepared
-          change (match univ.sup' univ_nonempty (fun q => preparationStateNat ((calls q).shape)) with
-            | 0 => Except.ok ()
-            | 2 => Except.error PreAgreementError.sizeLimit
-            | _ => match (calls r).shape with
-                | some (.other e) => Except.error e
-                | _ => Except.error PreAgreementError.collectivePrecondition) = .ok ()
-          have h0 : (fun q : Fin k => preparationStateNat ((calls q).shape)) = fun _ => 0 := by
-            funext q; rw [hshapeEq q, hnone q]; rfl
-          simp [h0]
-        rw [hzero] at hagree
-        cases h : outcome with
-        | Ok => rfl
-        | PriorityLimit => rw [h] at hagree; cases hagree
-        | Precondition =>
-          rw [h] at hagree
-          cases hr : (calls r).shape with
-          | none => rw [hr] at hagree; cases hagree
-          | some e => cases e <;> rw [hr] at hagree <;> cases hagree
+/-- Concrete non-byte-limit local preparation error in `collections::prepare_metadata`
+(`preflight = Some kind`, `collections.rs:144-190`) after `checked_mul` and
+`checked_local_byte_count` pass:
+1. combined rank `extra.len() + 1 + N > 1024` (or `extra.len() + 1 > Usize.max`) → `.sizeLimit`
+2. `try_vec_cap(n)` reservation fails (`!reserveDims`) → `.allocationFailed`
+3. `mpi_io::build_layout`:
+   - `mpi_subarray_rank` fails (`N + dims.length = 0`, `> 1024`, or `> PublicMpiByteLimit`) → `.sizeLimit`
+   - `format::native_subarray`'s three `try_vec_zeroed(rank)` reservations fail (`!reserveLayout`) → `.allocationFailed`
+   - `mpi_subarray_words` fails (`IoFormat.buildMpiLayout ... = none`) → `.sizeLimit`
+4. `check_mpi_global_payload(kind, global, dims, width, Usize.max)` fails → `.sizeLimit`.
+By construction this never returns `some .byteLimit`. -/
+def mpiPrepareOtherErr (kind : GlobalPayloadKind) {N : ℕ}
+    (global spatial starts : Fin N → ℕ) (dims : List ℕ)
+    (combined width : ℕ) (reserveDims reserveLayout : Bool) :
+    Option AgreementEntry.LocalError :=
+  if dims.length > Usize.max ∨ 1024 < dims.length + N then
+    some (.other .sizeLimit)
+  else if !reserveDims then
+    some (.other .allocationFailed)
+  else if 1024 < N + dims.length + 1 then
+    some (.other .sizeLimit)
+  else if !reserveLayout then
+    some (.other .allocationFailed)
+  else if (IoFormat.buildMpiLayout global spatial starts dims combined width).isNone then
+    some (.other .sizeLimit)
+  else match globalPayloadSpec kind (List.ofFn global) dims width Usize.max with
+    | .Ok () => none
+    | .Err _ => some (.other .sizeLimit)
 
-/-! ## 6. `IoFormat.Checks.run` (`collections.rs::{mpi_read, named_read_collection, hdf5_read, hdf5_named_read}`) -/
+private lemma mpiPrepareOtherErr_ne_byteLimit (kind : GlobalPayloadKind) {N : ℕ}
+    (global spatial starts : Fin N → ℕ) (dims : List ℕ)
+    (combined width : ℕ) (reserveDims reserveLayout : Bool) :
+    mpiPrepareOtherErr kind global spatial starts dims combined width reserveDims reserveLayout ≠
+      some .byteLimit := by
+  unfold mpiPrepareOtherErr
+  split_ifs
+  all_goals first | (simp; done) | (cases globalPayloadSpec kind (List.ofFn global) dims width Usize.max <;> simp)
 
 /-- HDF5's local `prepare_metadata` branch: reserve the trailing count axis only after
 checking the combined rank. `count = 0` never reaches this branch (`header` rejects it). -/
@@ -1333,15 +1182,65 @@ def collectionReadStaging (memberLen count width : ℕ) (reserve : ℕ → Bool)
   else if reserve bytes then .ok (len, bytes)
   else .error .allocationFailed
 
-/-- Terminal outcome of a collection read entry (`collections.rs`):
-either an `IoFormat.Checks.run` `(step, staged)` pair, or an explicit pre-staging rejection
-(`.preStagingError err` with **zero staging calls**, covering rank overflow, dimension reservation,
-`build_layout`, `check_mpi_global_payload`, `descriptor_agreement` / divergent file paths, and
-`agree_decomposition`). -/
-inductive CollectionRunOutcome where
-  | step (s : IoFormat.IoStep) (staged : Bool)
-  | preStagingError (err : PreAgreementError)
-  deriving DecidableEq
+/-- Exact local error of `mpi_io::read_mpi_inner`'s post-`stage_collection` / pre-`prepare_mpi_options`
+`agree_prepared("path preparation")` (`mpi_io.rs:582-601`): runs `checked_local_byte_count`, a
+second `build_layout` (with its own three `try_vec_zeroed(rank)` reservations `reserveLayout2`),
+and `path_cstring`. Any failure here (including rank-0 second `build_layout` `AllocationFailed`)
+occurs after 1 staging call and before `prepare_mpi_options`, and is bound to `Checks.stagingOk = false`
+(`(.staging, true)`). -/
+def anonMpiPathPrepErr {N : ℕ} (global spatial starts : Fin N → ℕ) (dims : List ℕ)
+    (combined width : ℕ) (pathOk reserveLayout2 : Bool) :
+    Option AgreementEntry.LocalError :=
+  if PublicMpiByteLimit < combined * width then
+    some .byteLimit
+  else if !reserveLayout2 then
+    some (.other .allocationFailed)
+  else if (IoFormat.buildMpiLayout global spatial starts dims combined width).isNone then
+    some (.other .sizeLimit)
+  else if !pathOk then
+    some (.other .invalidPath)
+  else none
+
+/-- Exact local error of `named_mpi::read_named_inner`'s post-`stage_collection` / pre-`open_named_ready`
+target preparation (`preflight_path`'s `path_cstring` + `prepare_read_target`'s second `build_layout`
+and `reserve_agreed`, `named_mpi.rs:1447-1457`). Bound to `Checks.stagingOk = false`
+(`(.staging, true)`); native `MPI_Info` creation inside `open_named_ready` (`FAIL_INFO_SET`)
+belongs to `Checks.validationOk = false` (`(.validation, true)`). -/
+def namedMpiTargetPrepErr {N : ℕ} (global spatial starts : Fin N → ℕ) (dims : List ℕ)
+    (combined width : ℕ) (pathOk reserveLayout2 reserveTarget : Bool) :
+    Option AgreementEntry.LocalError :=
+  if !pathOk then
+    some (.other .invalidPath)
+  else if PublicMpiByteLimit < combined * width then
+    some .byteLimit
+  else if !reserveLayout2 then
+    some (.other .allocationFailed)
+  else if (IoFormat.buildMpiLayout global spatial starts dims combined width).isNone then
+    some (.other .sizeLimit)
+  else if !reserveTarget then
+    some (.other .allocationFailed)
+  else none
+
+/-- Exact local error of `hdf5_io::preflight_hdf5`'s post-`stage_collection` / pre-`validate_options`
+staging preparation (`descriptor_path` + `prepare_read_staging`, `hdf5_io.rs:186-187,2502-2548`):
+- `!pathOk` → `.invalidPath`;
+- combined rank `N + dims.length` outside `1..=32` (`H5S_MAX_RANK = 32`, e.g. rank 33
+  `SizeLimit("HDF5 rank")` before `validate_options`) → `.sizeLimit`;
+- `try_vec_cap(rank)` x 3 (`!reserveH5Layout`) → `.allocationFailed`;
+- `to_hsize` (`!hsizeOk`) → `.sizeLimit`;
+- `combined * width > Usize.max` → `.sizeLimit`;
+- `staging.try_reserve_exact(bytes)` (`!reserveH5Staging`) → `.allocationFailed`.
+Bound to `Checks.stagingOk = false` (`(.staging, true)` with 1 staging call) on both `.anonHdf5`
+and `.namedHdf5`. -/
+def hdf5ReadStagingErr (spatialRank dimsLen combined width : ℕ)
+    (pathOk reserveH5Layout hsizeOk reserveH5Staging : Bool) : Option PreAgreementError :=
+  if !pathOk then some .invalidPath
+  else if spatialRank + dimsLen = 0 ∨ 32 < spatialRank + dimsLen then some .sizeLimit
+  else if !reserveH5Layout then some .allocationFailed
+  else if !hsizeOk then some .sizeLimit
+  else if Usize.max < combined * width then some .sizeLimit
+  else if !reserveH5Staging then some .allocationFailed
+  else none
 
 /-- Helper linking `values_equal_u64` on `collection_fixed_header` to `headerOk`. -/
 private lemma valuesEqual_fixed_iff (sem : MpiSemantics k)
@@ -1588,13 +1487,16 @@ def postShapePrepareStage (sem : MpiSemantics k) (ranks : Std.U64)
                                         onPreStagingErr onPrepared
 
 private theorem postShapePrepareStage_holds (sem : MpiSemantics k) (ranks : Std.U64)
-    (hranks : ranks.val = k) {N M count : ℕ} (hne : count ≠ 0)
+    (hranks : ranks.val = k) {N M count : ℕ} (hne : count ≠ 0) [NeZero count]
     (calls : Fin k → Collections.Call N M count) (r : Fin k)
     {onPreStagingErr : PreAgreementError → Prop} {onPrepared : Prop}
-    (hErr : ∀ e, onPreStagingErr e) (hOk : onPrepared) :
+    (hErr : ∀ e, (Agreement.descriptorAgreement (fun s => (calls s).primary) r = .error e ∨
+      (Agreement.descriptorAgreement (fun s => (calls s).primary) r = .ok () ∧
+        Agreement.agreeControls (fun s => (calls s).axes) r = .error e)) → onPreStagingErr e)
+    (hOk : Agreement.descriptorAgreement (fun s => (calls s).primary) r = .ok () →
+      Agreement.agreeControls (fun s => (calls s).axes) r = .ok () → onPrepared) :
     postShapePrepareStage sem ranks hne calls r onPreStagingErr onPrepared := by
   unfold postShapePrepareStage
-  let : NeZero count := ⟨hne⟩
   intro op path shape extra grid decomposition permutation type_code width
     hop hpath hshape hextra hgrid hdecomp hperm htype hwidth out hout
   obtain ⟨built, localLen, fixed, hbuilt, hstep⟩ :=
@@ -1605,35 +1507,46 @@ private theorem postShapePrepareStage_holds (sem : MpiSemantics k) (ranks : Std.
   obtain ⟨fixedEq, hfeq, hfeqSpec⟩ := hstep minFixed maxFixed hminF hmaxF
   refine ⟨fixedEq, hfeq, ?_⟩
   cases hfeqT : fixedEq
-  · simp only [Bool.not_false, ↓reduceIte]; exact hErr _
+  · simp only [Bool.not_false, ↓reduceIte]
+    simp only [hfeqT, Bool.not_false, ↓reduceIte] at hfeqSpec
+    cases hb : built r with
+    | error e => rw [hb] at hfeqSpec; exact hErr e (.inl hfeqSpec)
+    | ok _ => rw [hb] at hfeqSpec; exact hErr .collectiveDescriptorMismatch (.inl hfeqSpec)
   · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
     simp only [hfeqT, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hfeqSpec
     cases hb : built r with
-    | error e => exact hErr e
+    | error e => rw [hb] at hfeqSpec; exact hErr e (.inl hfeqSpec)
     | ok _ =>
       rw [hb] at hfeqSpec
       intro desc hdesc
       obtain ⟨lim, hlim, hlimSpec⟩ := hfeqSpec desc hdesc
       refine ⟨lim, hlim, ?_⟩
       cases lim with
-      | Err _ => exact hErr .sizeLimit
+      | Err _ => exact hErr .sizeLimit (.inl hlimSpec)
       | Ok total =>
         obtain ⟨htot, wDesc, hwDesc, hstDesc⟩ := hlimSpec
         refine ⟨htot, wDesc, hwDesc, fun redDesc hredDesc => ?_⟩
         obtain ⟨descAllocOk, hdao, hdaoSpec⟩ := hstDesc redDesc hredDesc
         refine ⟨descAllocOk, hdao, ?_⟩
         cases hdaoT : descAllocOk
-        · simp only [Bool.not_false, ↓reduceIte]; exact hErr _
+        · simp only [Bool.not_false, ↓reduceIte]
+          simp only [hdaoT, Bool.false_eq_true, ↓reduceIte] at hdaoSpec
+          by_cases ha : (calls r).primary.allocates = true
+          · rw [ite_eq_left ha] at hdaoSpec ⊢; exact hErr .collectivePrecondition (.inl hdaoSpec)
+          · rw [ite_eq_right ha] at hdaoSpec ⊢; exact hErr .allocationFailed (.inl hdaoSpec)
         · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
           intro gathered hgath
           simp only [hdaoT, ↓reduceIte] at hdaoSpec
-          obtain ⟨descEq, hdeq, _⟩ := hdaoSpec gathered hgath
+          obtain ⟨descEq, hdeq, hdeqSpec⟩ := hdaoSpec gathered hgath
           refine ⟨descEq, hdeq, ?_⟩
           cases hdeqT : descEq
-          · simp only [Bool.not_false, ↓reduceIte]; exact hErr .collectiveDescriptorMismatch
+          · simp only [Bool.not_false, ↓reduceIte]
+            simp only [hdeqT, Bool.false_eq_true, ↓reduceIte] at hdeqSpec
+            exact hErr .collectiveDescriptorMismatch (.inl hdeqSpec)
           · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            simp only [hdeqT, ↓reduceIte] at hdeqSpec
             exact agreeControlsStage_holds sem ranks hranks (fun s => (calls s).axes) r
-              (fun e _ => hErr e) (fun _ => hOk)
+              (fun e he => hErr e (.inr ⟨hdeqSpec, he⟩)) (fun hax => hOk hdeqSpec hax)
 
 private lemma incompatible_step_helper (sem : MpiSemantics k)
     {C : Type} (inst : MpiProtocolKernel.MemberCompatibility C) (members : Fin k → C)
@@ -1689,8 +1602,18 @@ private lemma agreePrepared_bytesOk_helper (sem : MpiSemantics k) {count : Std.U
       ∀ redB : Std.I32,
         [redB.val] = sem.allreduceMax (fun s => [(wB s).val]) r →
         ∃ outB, preparation_outcome redB = ok outB ∧
-          (outB = .PriorityLimit → c.bytesOk = false) ∧
-          (outB = .Ok → c.bytesOk = true) := by
+          (outB = .PriorityLimit ↔ c.bytesOk = false) ∧
+          (outB = .Precondition → c.bytesOk = true ∧
+            Agreement.phase (fun s => (otherErr s).isNone) = false) ∧
+          (outB = .Ok → c.bytesOk = true ∧
+            Agreement.phase (fun s => (otherErr s).isNone) = true) ∧
+          AgreementEntry.agreePrepared localErr r =
+            match outB with
+            | .Ok => .ok ()
+            | .PriorityLimit => .error .sizeLimit
+            | .Precondition => match localErr r with
+                | some (.other e) => .error e
+                | _ => .error .collectivePrecondition := by
   have hmax := usize_max_ge
   have hlimVal : PublicMpiByteLimit = 2147483647 := rfl
   let localErr (s : Fin k) : Option AgreementEntry.LocalError :=
@@ -1698,84 +1621,606 @@ private lemma agreePrepared_bytesOk_helper (sem : MpiSemantics k) {count : Std.U
   obtain ⟨wB, hwB, hstB⟩ := agreePrepared_final sem localErr r
   refine ⟨wB, hwB, fun redB hredB => ?_⟩
   obtain ⟨outB, houtB, hagreeB⟩ := hstB redB hredB
-  refine ⟨outB, houtB, ?_, ?_⟩
-  · intro hpr
-    by_contra hnotF
-    have hgood : c.bytesOk = true := Bool.eq_true_of_not_eq_false hnotF
-    have hfitAll : ∀ s : Fin k, c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := by
-      intro s; unfold IoFormat.Checks.bytesOk at hgood
+  have hredEq : redB.val = univ.sup' univ_nonempty (fun s => (preparationStateNat (localErr s) : ℤ)) := by
+    rw [sem.allreduceMax_lanes 1 _ (fun _ => rfl) r] at hredB
+    simp only [List.ofFn_succ, List.ofFn_zero, List.cons.injEq, and_true] at hredB
+    rw [hredB]
+    congr 1; funext s
+    obtain ⟨w', hw', hv'⟩ := preparation_state_word_spec (localErr s)
+    have heqw := ok_inj ((hwB s).symm.trans hw')
+    simp only [heqw, hv']; rfl
+  have hfitImpliesLocal : c.bytesOk = true → ∀ s : Fin k, localErr s = otherErr s := by
+    intro hgood s
+    have h1 : c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := by
+      unfold IoFormat.Checks.bytesOk at hgood
       rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff] at hgood
       exact of_decide_eq_true (hgood s (mem_univ s))
-    have hno2 : ∀ s : Fin k, preparationStateNat (localErr s) ≤ 1 := by
-      intro s
-      have h1 := hfitAll s
-      have h2 : c.localElements s * count.val ≤ Usize.max := by
-        have := Nat.le_mul_of_pos_right (c.localElements s * count.val) hwidthPos
-        rw [hlimVal] at h1; omega
-      have hle : localErr s = otherErr s := by
+    have h2 : c.localElements s * count.val ≤ Usize.max := by
+      have := Nat.le_mul_of_pos_right (c.localElements s * count.val) hwidthPos
+      rw [hlimVal] at h1; omega
+    dsimp only [localErr]; unfold collectionLocalByteErr; rw [helem s, hwidth]
+    rw [ite_eq_left h2, ite_eq_left h1]
+  have hpriIff : outB = .PriorityLimit ↔ c.bytesOk = false := by
+    constructor
+    · intro hpr
+      by_contra hnotF
+      have hgood : c.bytesOk = true := Bool.eq_true_of_not_eq_false hnotF
+      have hredLe1 : redB.val ≤ 1 := by
+        rw [hredEq]; apply Finset.sup'_le _ _; intro s _
+        rw [hfitImpliesLocal hgood s]
+        cases ho : otherErr s with
+        | none => simp [preparationStateNat]
+        | some e =>
+          cases e with
+          | byteLimit => exact absurd ho (hotherNoPriority s)
+          | other _ => simp [preparationStateNat]
+      rw [preparation_outcome_spec] at houtB
+      have houtEq := ok_inj houtB
+      rw [hpr] at houtEq
+      by_cases h0 : redB.val = 0
+      · simp [h0] at houtEq
+      · by_cases h2 : redB.val = 2
+        · omega
+        · simp [h0, h2] at houtEq
+    · intro hbad
+      have hex : ∃ s : Fin k, PublicMpiByteLimit < c.localElements s * count.val * c.width := by
+        by_contra hall
+        have hall' : ∀ s, c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := fun s =>
+          Nat.le_of_not_lt fun h => hall ⟨s, h⟩
+        have ht : c.bytesOk = true := by
+          unfold IoFormat.Checks.bytesOk
+          rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff]
+          intro s _; exact decide_eq_true (hall' s)
+        rw [ht] at hbad; cases hbad
+      obtain ⟨s, hs⟩ := hex
+      have hsErr : localErr s = some .byteLimit := by
         dsimp only [localErr]; unfold collectionLocalByteErr; rw [helem s, hwidth]
-        rw [ite_eq_left h2, ite_eq_left h1]
-      rw [hle]
+        split_ifs <;> first | rfl | omega
+      have hredLe2 : redB.val ≤ 2 := by
+        rw [hredEq]; apply Finset.sup'_le _ _; intro q _
+        cases localErr q with
+        | none => simp [preparationStateNat]
+        | some e => cases e <;> simp [preparationStateNat]
+      have hredGe2 : 2 ≤ redB.val := by
+        rw [hredEq]
+        have hs2 : (preparationStateNat (localErr s) : ℤ) = 2 := by rw [hsErr]; rfl
+        exact hs2 ▸ Finset.le_sup' (fun q => (preparationStateNat (localErr q) : ℤ)) (mem_univ s)
+      have hred2 : redB.val = 2 := by omega
+      rw [preparation_outcome_spec, hred2] at houtB
+      exact (ok_inj houtB).symm
+  refine ⟨outB, houtB, hpriIff, ?_, ?_, hagreeB⟩
+  · intro hprec
+    have hgood : c.bytesOk = true := by
+      cases hc : c.bytesOk
+      · have hpr := hpriIff.mpr hc; rw [hprec] at hpr; cases hpr
+      · rfl
+    refine ⟨hgood, ?_⟩
+    by_contra hnotF
+    have hphT : Agreement.phase (fun s => (otherErr s).isNone) = true :=
+      Bool.eq_true_of_not_eq_false hnotF
+    have hallNone : ∀ s, otherErr s = none := fun s => by
+      have hs := (Agreement.phase_iff _).mp hphT s
       cases ho : otherErr s with
-      | none => simp [preparationStateNat]
-      | some e =>
-        cases e with
-        | byteLimit => exact absurd ho (hotherNoPriority s)
-        | other _ => simp [preparationStateNat]
-    rw [sem.allreduceMax_lanes 1 _ (fun _ => rfl) r] at hredB
-    simp only [List.ofFn_succ, List.ofFn_zero, List.cons.injEq, and_true] at hredB
-    have hredLe1 : redB.val ≤ 1 := by
-      rw [hredB]
-      apply Finset.sup'_le _ _
-      intro s _
-      obtain ⟨w', hw', hv'⟩ := preparation_state_word_spec (localErr s)
-      have heqw := ok_inj ((hwB s).symm.trans hw')
-      simp only [heqw, hv']
-      exact Int.ofNat_le.mpr (hno2 s)
-    rw [preparation_outcome_spec] at houtB
+      | none => rfl
+      | some _ => simp [ho] at hs
+    have hred0 : redB.val = 0 := by
+      rw [hredEq]
+      have h0 : (fun s : Fin k => (preparationStateNat (localErr s) : ℤ)) = fun _ => 0 := by
+        funext s; rw [hfitImpliesLocal hgood s, hallNone s]; rfl
+      rw [h0]; exact Finset.sup'_const _ _
+    rw [preparation_outcome_spec, hred0] at houtB
     have houtEq := ok_inj houtB
-    rw [hpr] at houtEq
-    by_cases h0 : redB.val = 0
-    · simp [h0] at houtEq
-    · by_cases h2 : redB.val = 2
-      · omega
-      · simp [h0, h2] at houtEq
+    rw [hprec] at houtEq; cases houtEq
   · intro hokB
-    unfold IoFormat.Checks.bytesOk
-    rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff]
-    intro s _
-    by_contra hgt
-    have hgt' : PublicMpiByteLimit < c.localElements s * count.val * c.width := by
-      have := Bool.eq_false_iff.mp (Bool.eq_false_of_not_eq_true hgt)
-      simp at this; exact this
-    have hsErr : localErr s = some .byteLimit := by
-      dsimp only [localErr]; unfold collectionLocalByteErr; rw [helem s, hwidth]
-      split_ifs <;> first | rfl | omega
-    rw [sem.allreduceMax_lanes 1 _ (fun _ => rfl) r] at hredB
-    simp only [List.ofFn_succ, List.ofFn_zero, List.cons.injEq, and_true] at hredB
-    have hredGe2 : 2 ≤ redB.val := by
-      rw [hredB]
-      obtain ⟨w', hw', hv'⟩ := preparation_state_word_spec (localErr s)
-      have heqw := ok_inj ((hwB s).symm.trans hw')
-      have hs2 : [(wB s).val].getD (0 : Fin 1).val 0 = 2 := by
-        simp only [heqw, hv', hsErr]; rfl
-      exact hs2 ▸ Finset.le_sup' (fun q => [(wB q).val].getD (0 : Fin 1).val 0) (mem_univ s)
-    rw [preparation_outcome_spec] at houtB
-    have houtEq := ok_inj houtB
-    rw [hokB] at houtEq
-    by_cases h0 : redB.val = 0
-    · omega
-    · by_cases h2 : redB.val = 2
-      · simp [h2] at houtEq
-      · simp [h0, h2] at houtEq
+    have hgood : c.bytesOk = true := by
+      cases hc : c.bytesOk
+      · have hpr := hpriIff.mpr hc; rw [hokB] at hpr; cases hpr
+      · rfl
+    refine ⟨hgood, ?_⟩
+    rw [Agreement.phase_iff]
+    intro s
+    have hred0 : redB.val = 0 := by
+      rw [preparation_outcome_spec] at houtB
+      have houtEq := ok_inj houtB
+      rw [hokB] at houtEq
+      by_cases h0 : redB.val = 0
+      · exact h0
+      · by_cases h2 : redB.val = 2
+        · simp [h2] at houtEq
+        · simp [h0, h2] at houtEq
+    have hsLe : (preparationStateNat (localErr s) : ℤ) ≤ 0 := by
+      have := Finset.le_sup' (fun q => (preparationStateNat (localErr q) : ℤ)) (mem_univ s)
+      omega
+    rw [hfitImpliesLocal hgood s] at hsLe
+    cases ho : otherErr s with
+    | none => rfl
+    | some e => rw [ho] at hsLe; cases e <;> simp [preparationStateNat] at hsLe
+
+private lemma mpiPrepareKernels_helper (kind : GlobalPayloadKind) {N : ℕ}
+    (spatialRank : Std.Usize) (hN : spatialRank.val = N)
+    (global spatial starts : Fin N → ℕ) (dims : List ℕ)
+    (globalS dimsS localS startsS : Slice Std.Usize)
+    (hglobal : vals globalS = List.ofFn global)
+    (hlocal : vals localS = List.ofFn spatial)
+    (hstarts : vals startsS = List.ofFn starts)
+    (hdims : vals dimsS = dims)
+    (combined width : Std.Usize) (wordMaxU64 : Std.U64) (hwordMax : wordMaxU64.val = Usize.max)
+    (reserveDims reserveLayout : Bool) :
+    ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb ∧
+      (combined.val * width.val ≤ PublicMpiByteLimit →
+        ∃ b, cb = .Ok b ∧ b.val = combined.val * width.val ∧
+          (dims.length ≤ Usize.max ∧ dims.length + N ≤ 1024 ∧ reserveDims = true →
+            ∃ rk, mpi_subarray_rank spatialRank (Slice.len dimsS) = ok rk ∧
+              match rk with
+              | .Err _ =>
+                  mpiPrepareOtherErr kind global spatial starts dims combined.val width.val
+                    reserveDims reserveLayout = some (.other .sizeLimit)
+              | .Ok rank =>
+                  (reserveLayout = false →
+                    mpiPrepareOtherErr kind global spatial starts dims combined.val width.val
+                      reserveDims reserveLayout = some (.other .allocationFailed)) ∧
+                  (reserveLayout = true →
+                    ∀ g0 l0 s0 : Slice Std.I32,
+                      g0.length = rank.val → l0.length = rank.val → s0.length = rank.val →
+                      ∃ (rSub : core.result.Result Unit SubarrayWordError) (g' l' s' : Slice Std.I32),
+                        mpi_subarray_words globalS dimsS localS startsS width g0 l0 s0 =
+                          ok (rSub, g', l', s') ∧
+                        match rSub with
+                        | .Err _ =>
+                            mpiPrepareOtherErr kind global spatial starts dims combined.val width.val
+                              reserveDims reserveLayout = some (.other .sizeLimit)
+                        | .Ok () =>
+                            ∃ empty, subarray_empty b dimsS = ok empty ∧
+                              ∃ gpRes, check_mpi_global_payload kind globalS dimsS width wordMaxU64 =
+                                ok gpRes ∧
+                              (gpRes = .Ok () ↔
+                                mpiPrepareOtherErr kind global spatial starts dims combined.val width.val
+                                  reserveDims reserveLayout = none)))) ∧
+      (PublicMpiByteLimit < combined.val * width.val → cb = .Err .LocalByteLimit) := by
+  have hlimVal : PublicMpiByteLimit = 2147483647 := rfl
+  have hlimU : (2147483647#usize).val = 2147483647 := by scalar_tac
+  obtain ⟨cb, hcb, hspec⟩ := checked_local_byte_count_spec combined width 2147483647#usize
+  rw [hlimU] at hspec
+  refine ⟨cb, hcb, ?_, ?_⟩
+  · intro hle
+    have hprod : combined.val * width.val ≤ 2147483647 := by rw [← hlimVal]; exact hle
+    simp only [hprod, ↓reduceIte] at hspec
+    cases cb with
+    | Err _ => simp [resultVal] at hspec
+    | Ok b =>
+      simp only [resultVal, core.result.Result.Ok.injEq] at hspec
+      refine ⟨b, rfl, hspec, ?_⟩
+      intro ⟨hdimsU, hrank1024, hresDims⟩
+      obtain ⟨cb2, hcb2, hlay⟩ := MpiSubarrayRefinement.buildMpiLayout_final
+        global spatial starts dims globalS dimsS localS spatialRank hN hglobal hlocal hdims
+        combined width 2147483647#usize hlimU
+      have hcbEq : cb2 = .Ok b := ok_inj (hcb2.symm.trans hcb)
+      subst hcbEq
+      obtain ⟨rk, hrk, hrkSpec⟩ := hlay
+      refine ⟨rk, hrk, ?_⟩
+      have hdimsLen : (Slice.len dimsS).val = dims.length := by
+        rw [Slice.len_val, ← vals_length, hdims]
+      obtain ⟨rk2, hrk2, hrkVal⟩ := mpi_subarray_rank_spec spatialRank (Slice.len dimsS)
+      have hrkEq : rk = rk2 := ok_inj (hrk.symm.trans hrk2)
+      subst hrkEq
+      rw [hN, hdimsLen] at hrkVal
+      cases rk with
+      | Err _ =>
+        have hbad : ¬ (N + dims.length + 1 ≤ 1024) := by
+          split_ifs at hrkVal with hgood
+          · simp [resultVal] at hrkVal
+          · exact hgood
+        unfold mpiPrepareOtherErr
+        rw [ite_eq_right (by omega), hresDims]
+        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        rw [ite_eq_left (by omega)]
+      | Ok rank =>
+        have hgoodRank : N + dims.length + 1 ≤ 1024 := by
+          split_ifs at hrkVal with hgood
+          · exact hgood
+          · simp [resultVal] at hrkVal
+        have hnotSubBad : ¬ (1024 < N + dims.length + 1) := by omega
+        refine ⟨?_, ?_⟩
+        · intro hrf
+          unfold mpiPrepareOtherErr
+          rw [ite_eq_right (by omega), hresDims]
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+          rw [ite_eq_right hnotSubBad, hrf]
+          simp
+        · intro hrt g0 l0 s0 hg0 hl0 hs0
+          obtain ⟨rSub, g', l', s', hw, hSubSpec⟩ := hrkSpec g0 l0 s0 hg0 hl0 hs0 startsS hstarts
+          refine ⟨rSub, g', l', s', hw, ?_⟩
+          cases rSub with
+          | Err _ =>
+            unfold mpiPrepareOtherErr
+            rw [ite_eq_right (by omega), hresDims]
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            rw [ite_eq_right hnotSubBad, hrt]
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            rw [hSubSpec]; rfl
+          | Ok u =>
+            cases u
+            obtain ⟨empty, hempty, layout, hlaySome, _⟩ := hSubSpec
+            refine ⟨empty, hempty, ?_⟩
+            refine ⟨globalPayloadSpec kind (globalS.val.map (·.val)) (dimsS.val.map (·.val))
+              width.val wordMaxU64.val,
+              check_mpi_global_payload_refines_spec kind globalS dimsS width wordMaxU64, ?_⟩
+            have hgv : globalS.val.map (·.val) = List.ofFn global := hglobal
+            have hdv : dimsS.val.map (·.val) = dims := hdims
+            rw [hgv, hdv, hwordMax]
+            unfold mpiPrepareOtherErr
+            rw [ite_eq_right (by omega), hresDims]
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            rw [ite_eq_right hnotSubBad, hrt]
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+            rw [hlaySome]
+            simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte]
+            cases globalPayloadSpec kind (List.ofFn global) dims width.val Usize.max <;> simp
+  · intro hgt
+    have hprod : ¬ combined.val * width.val ≤ 2147483647 := by rw [← hlimVal]; omega
+    simp only [hprod, ↓reduceIte] at hspec
+    cases cb with
+    | Ok _ => simp [resultVal] at hspec
+    | Err e =>
+      simp only [resultVal, core.result.Result.Err.injEq] at hspec
+      rw [hspec]
+
+private lemma agreePrepared_noPriority_helper (sem : MpiSemantics k)
+    (localErr : Fin k → Option AgreementEntry.LocalError)
+    (hnoPriority : ∀ s, localErr s ≠ some .byteLimit) (r : Fin k) :
+    ∃ w : Fin k → Std.I32,
+      (∀ s, preparation_state_word (preparationLocalOf (localErr s)) = ok (w s)) ∧
+      ∀ red : Std.I32,
+        [red.val] = sem.allreduceMax (fun s => [(w s).val]) r →
+        ∃ out, preparation_outcome red = ok out ∧
+          out ≠ .PriorityLimit ∧
+          (out = .Precondition ↔ Agreement.phase (fun s => (localErr s).isNone) = false) ∧
+          (out = .Ok ↔ Agreement.phase (fun s => (localErr s).isNone) = true) := by
+  obtain ⟨w, hw, hst⟩ := agreePrepared_final sem localErr r
+  refine ⟨w, hw, fun red hred => ?_⟩
+  obtain ⟨out, hout, _⟩ := hst red hred
+  have hredEq : red.val = univ.sup' univ_nonempty (fun s => (preparationStateNat (localErr s) : ℤ)) := by
+    rw [sem.allreduceMax_lanes 1 _ (fun _ => rfl) r] at hred
+    simp only [List.ofFn_succ, List.ofFn_zero, List.cons.injEq, and_true] at hred
+    rw [hred]
+    congr 1; funext s
+    obtain ⟨w', hw', hv'⟩ := preparation_state_word_spec (localErr s)
+    have heqw := ok_inj ((hw s).symm.trans hw')
+    simp only [heqw, hv']; rfl
+  have hredLe1 : red.val ≤ 1 := by
+    rw [hredEq]; apply Finset.sup'_le _ _; intro s _
+    cases h : localErr s with
+    | none => simp [preparationStateNat]
+    | some e =>
+      cases e with
+      | byteLimit => exact absurd h (hnoPriority s)
+      | other _ => simp [preparationStateNat]
+  have hredGe0 : 0 ≤ red.val := by
+    rw [hredEq]
+    have h0 := Finset.le_sup' (fun q : Fin k => (preparationStateNat (localErr q) : ℤ)) (mem_univ (0 : Fin k))
+    omega
+  have houtEq : out = if red.val = 0 then .Ok else if red.val = 2 then .PriorityLimit else .Precondition := by
+    rw [preparation_outcome_spec] at hout
+    exact (ok_inj hout).symm
+  have hnoP : out ≠ .PriorityLimit := by
+    rw [houtEq]
+    by_cases h0 : red.val = 0
+    · simp [h0]
+    · have hne2 : red.val ≠ 2 := by omega
+      simp [h0, hne2]
+  have hokIff : out = .Ok ↔ Agreement.phase (fun s => (localErr s).isNone) = true := by
+    constructor
+    · intro hok
+      have h0 : red.val = 0 := by
+        rw [houtEq] at hok
+        by_cases hz : red.val = 0
+        · exact hz
+        · have hne2 : red.val ≠ 2 := by omega
+          simp [hz, hne2] at hok
+      rw [Agreement.phase_iff]
+      intro s
+      have hsLe : (preparationStateNat (localErr s) : ℤ) ≤ 0 := by
+        have := Finset.le_sup' (fun q => (preparationStateNat (localErr q) : ℤ)) (mem_univ s)
+        omega
+      cases h : localErr s with
+      | none => rfl
+      | some e => rw [h] at hsLe; cases e <;> simp [preparationStateNat] at hsLe
+    · intro hph
+      have hall : ∀ s, localErr s = none := fun s => by
+        have hs := (Agreement.phase_iff _).mp hph s
+        cases h : localErr s with
+        | none => rfl
+        | some _ => simp [h] at hs
+      have h0 : red.val = 0 := by
+        rw [hredEq]
+        have hf : (fun s : Fin k => (preparationStateNat (localErr s) : ℤ)) = fun _ => 0 := by
+          funext s; rw [hall s]; rfl
+        rw [hf]; exact Finset.sup'_const _ _
+      rw [houtEq]; simp [h0]
+  refine ⟨out, hout, hnoP, ?_, hokIff⟩
+  cases out with
+  | Ok =>
+    have hT := hokIff.mp rfl
+    simp [hT]
+  | PriorityLimit => exact absurd rfl hnoP
+  | Precondition =>
+    have hF : Agreement.phase (fun s => (localErr s).isNone) = false := by
+      cases h : Agreement.phase (fun s => (localErr s).isNone)
+      · rfl
+      · have heq := hokIff.mpr h; cases heq
+    simp [hF]
+
+/-! ## 6. `IoFormat.Checks.bytesOk` (`collections.rs::prepare_metadata`) -/
+
+/-- **`IoFormat.Checks.bytesOk`** (`collections.rs::prepare_metadata`):
+refines `prepare_metadata` across its whole domain (`domain = all`):
+1. `first_incompatible` + `incompatible_index`: any incompatible member returns
+   `Err(Incompatible { index })` immediately (byte gate not reached);
+2. when all members are compatible and `preflight = none` (HDF5), the MPI byte gate is not reached;
+   rank/dimension reservation (`collectionPreparedDims`, explicit `reserveDims` arm) runs under
+   `agree_local` (`phase_word`, `phase_passed`), followed by `descriptor_agreement` and
+   `agree_decomposition`;
+3. when all members are compatible and `preflight = some kind` (MPI), `checked_local_byte_count`
+   plus the concrete post-byte checks (`mpiPrepareOtherErr`: rank, `reserveDims`, `build_layout`
+   via `mpi_subarray_rank` / `reserveLayout` / `mpi_subarray_words` / `subarray_empty`, and
+   `check_mpi_global_payload`) run under `agree_prepared` (`preparation_state_word`,
+   `preparation_outcome`):
+   - `outcome = .PriorityLimit ↔ c.bytesOk = false` (returning `SizeLimit("MPI local byte count")`
+     regardless of later errors on any rank);
+   - `outcome = .Precondition → c.bytesOk = true` (returning the concrete rank/alloc/layout/global-payload
+     error or `.collectivePrecondition`);
+   - `outcome = .Ok → c.bytesOk = true ∧ ∀ s, otherErr s = none` (proceeding to
+     `descriptor_agreement` and `agree_decomposition`). -/
+theorem bytesOk_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+    {N M : ℕ} {count : Std.Usize} [NeZero count.val]
+    (c : IoFormat.Checks k count.val)
+    (preflight : Option GlobalPayloadKind)
+    {C : Type} (inst : MpiProtocolKernel.MemberCompatibility C) (members : Fin k → C)
+    (hcompat : ∀ s (i : Std.Usize) (hi : i.val < count.val),
+      inst.compatible (members s) i = ok (c.compatible s ⟨i.val, hi⟩))
+    (calls : Fin k → Collections.Call N M count.val)
+    (hcallsCompat : ∀ s i, (calls s).compatible i = c.compatible s i)
+    (localElems : Fin k → Std.Usize) (width : Std.Usize)
+    (helem : ∀ s, (localElems s).val = c.localElements s)
+    (hwidth : width.val = c.width) (hwidthPos : 0 < c.width)
+    (spatialRank : Std.Usize) (hN : spatialRank.val = N)
+    (global spatial starts : Fin k → Fin N → ℕ)
+    (globalS dimsS localS startsS : Fin k → Slice Std.Usize)
+    (hglobal : ∀ s, vals (globalS s) = List.ofFn (global s))
+    (hlocal : ∀ s, vals (localS s) = List.ofFn (spatial s))
+    (hstarts : ∀ s, vals (startsS s) = List.ofFn (starts s))
+    (hdims : ∀ s, vals (dimsS s) = (calls s).dims)
+    (wordMaxU64 : Std.U64) (hwordMax : wordMaxU64.val = Usize.max)
+    (reserveDims reserveLayout : Fin k → Bool)
+    (hshape : ∀ kind, preflight = some kind → ∀ s, (calls s).shape =
+      collectionLocalByteErr (localElems s).val count.val width.val
+        (mpiPrepareOtherErr kind (global s) (spatial s) (starts s) (calls s).dims
+          ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)))
+    (r : Fin k) :
+    ∃ bad : Fin k → Std.U64,
+      (∀ s, first_incompatible inst (members s) count = ok (bad s)) ∧
+      ∀ firstBad : Std.U64,
+        [(firstBad.val : ℤ)] = sem.allreduceMin (fun s => [((bad s).val : ℤ)]) r →
+        ∃ badIdx, incompatible_index firstBad = ok badIdx ∧
+          match badIdx with
+          | some idx =>
+              idx.val = IoFormat.firstIncompatible c.compatible ∧
+              Collections.prepareMembers preflight.isSome calls r = .error (.incompatible idx.val)
+          | none =>
+              match preflight with
+              | none =>
+                  let localShapeErr (s : Fin k) : Option PreAgreementError :=
+                    match collectionPreparedDims (calls s) (fun _ => reserveDims s) with
+                    | .ok _ => none
+                    | .error err => some err
+                  ∃ wLoc : Fin k → Std.I32,
+                    (∀ s, phase_word (localShapeErr s).isNone = ok (wLoc s)) ∧
+                    ∀ redLoc : Std.I32,
+                      [redLoc.val] = sem.allreduceMin (fun s => [(wLoc s).val]) r →
+                      ∃ locPassed, phase_passed redLoc = ok locPassed ∧
+                        (locPassed = true →
+                          postShapePrepareStage sem ranks NeZero.out calls r
+                            (fun e => Agreement.descriptorAgreement (fun s => (calls s).primary) r = .error e ∨
+                              (Agreement.descriptorAgreement (fun s => (calls s).primary) r = .ok () ∧
+                                Agreement.agreeControls (fun s => (calls s).axes) r = .error e))
+                            (Agreement.descriptorAgreement (fun s => (calls s).primary) r = .ok () ∧
+                              Agreement.agreeControls (fun s => (calls s).axes) r = .ok ()))
+              | some kind =>
+                  let otherErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                    mpiPrepareOtherErr kind (global s) (spatial s) (starts s) (calls s).dims
+                      ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+                  (∀ s (combined : Std.Usize), combined.val = (localElems s).val * count.val →
+                    ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb ∧
+                      (c.localElements s * count.val * c.width ≤ PublicMpiByteLimit →
+                        ∃ b, cb = .Ok b ∧ b.val = c.localElements s * count.val * c.width ∧
+                          ((calls s).dims.length ≤ Usize.max ∧ (calls s).dims.length + N ≤ 1024 ∧
+                            reserveDims s = true →
+                            ∃ rk, mpi_subarray_rank spatialRank (Slice.len (dimsS s)) = ok rk ∧
+                              match rk with
+                              | .Err _ => otherErr s = some (.other .sizeLimit)
+                              | .Ok rank =>
+                                  (reserveLayout s = false → otherErr s = some (.other .allocationFailed)) ∧
+                                  (reserveLayout s = true →
+                                    ∀ g0 l0 s0 : Slice Std.I32,
+                                      g0.length = rank.val → l0.length = rank.val → s0.length = rank.val →
+                                      ∃ (rSub : core.result.Result Unit SubarrayWordError) (g' l' s' : Slice Std.I32),
+                                        mpi_subarray_words (globalS s) (dimsS s) (localS s) (startsS s)
+                                          width g0 l0 s0 = ok (rSub, g', l', s') ∧
+                                        match rSub with
+                                        | .Err _ => otherErr s = some (.other .sizeLimit)
+                                        | .Ok () =>
+                                            ∃ empty, subarray_empty b (dimsS s) = ok empty ∧
+                                              ∃ gpRes, check_mpi_global_payload kind (globalS s) (dimsS s)
+                                                width wordMaxU64 = ok gpRes ∧
+                                              (gpRes = .Ok () ↔ otherErr s = none)))) ∧
+                      (PublicMpiByteLimit < c.localElements s * count.val * c.width →
+                        cb = .Err .LocalByteLimit)) ∧
+                  ∃ wB : Fin k → Std.I32,
+                    (∀ s, preparation_state_word (preparationLocalOf (calls s).shape) = ok (wB s)) ∧
+                    ∀ redB : Std.I32,
+                      [redB.val] = sem.allreduceMax (fun s => [(wB s).val]) r →
+                      ∃ outcome, preparation_outcome redB = ok outcome ∧
+                        (outcome = .PriorityLimit ↔ c.bytesOk = false) ∧
+                        (c.bytesOk = false →
+                          outcome = .PriorityLimit ∧
+                          Collections.prepareMembers true calls r = .error (.io .sizeLimit)) ∧
+                        (c.bytesOk = true →
+                          (∀ s, c.localElements s * count.val ≤ Usize.max) ∧
+                          (outcome = .Precondition →
+                            Collections.prepareMembers true calls r =
+                              .error (.io (match otherErr r with
+                                | some (.other e) => e
+                                | _ => .collectivePrecondition))) ∧
+                          (outcome = .Ok →
+                            (∀ s, otherErr s = none) ∧
+                            postShapePrepareStage sem ranks NeZero.out calls r
+                              (fun e => Collections.prepareMembers true calls r = .error (.io e))
+                              (Collections.prepareMembers true calls r = .ok (calls r).dims))) := by
+  have hmax := usize_max_ge
+  have hlimVal : PublicMpiByteLimit = 2147483647 := rfl
+  have hcompatEq : (fun s => (calls s).compatible) = c.compatible := by
+    funext s i; exact hcallsCompat s i
+  obtain ⟨bad, hbad, hfi⟩ := incompatible_step_helper sem inst members count c.compatible hcompat r
+  refine ⟨bad, hbad, fun firstBad hfb => ?_⟩
+  obtain ⟨badIdx, hbi, hbiSpec⟩ := hfi firstBad hfb
+  refine ⟨badIdx, hbi, ?_⟩
+  cases badIdx with
+  | some idx =>
+    obtain ⟨hidxEq, hneMax⟩ := hbiSpec
+    refine ⟨hidxEq, ?_⟩
+    unfold Collections.prepareMembers
+    rw [hcompatEq, ite_eq_left hneMax, hidxEq]
+    simp [Bind.bind, Except.bind, throw, throwThe, MonadExceptOf.throw]
+  | none =>
+    cases preflight with
+    | none =>
+      let localShapeErr (s : Fin k) : Option PreAgreementError :=
+        match collectionPreparedDims (calls s) (fun _ => reserveDims s) with
+        | .ok _ => none
+        | .error err => some err
+      obtain ⟨wLoc, hwLoc, hstLoc⟩ := agreeLocal_final sem localShapeErr r
+      refine ⟨wLoc, hwLoc, fun redLoc hredLoc => ?_⟩
+      obtain ⟨locPassed, hlp, _⟩ := hstLoc redLoc hredLoc
+      exact ⟨locPassed, hlp, fun _ =>
+        postShapePrepareStage_holds sem ranks hranks NeZero.out calls r
+          (fun _ h => h) (fun h1 h2 => ⟨h1, h2⟩)⟩
+    | some kind =>
+      let otherErr (s : Fin k) : Option AgreementEntry.LocalError :=
+        mpiPrepareOtherErr kind (global s) (spatial s) (starts s) (calls s).dims
+          ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+      have hsh : ∀ s, (calls s).shape =
+          collectionLocalByteErr (localElems s).val count.val width.val (otherErr s) :=
+        hshape kind rfl
+      have hnoPri : ∀ s, otherErr s ≠ some .byteLimit := fun s =>
+        mpiPrepareOtherErr_ne_byteLimit kind (global s) (spatial s) (starts s) (calls s).dims
+          ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+      refine ⟨?_, ?_⟩
+      · intro s combined hcomb
+        obtain ⟨cb, hcb, hleS, hgtS⟩ := mpiPrepareKernels_helper kind spatialRank hN
+          (global s) (spatial s) (starts s) (calls s).dims (globalS s) (dimsS s) (localS s) (startsS s)
+          (hglobal s) (hlocal s) (hstarts s) (hdims s) combined width wordMaxU64 hwordMax
+          (reserveDims s) (reserveLayout s)
+        refine ⟨cb, hcb, ?_, ?_⟩
+        · intro hle
+          have hle' : combined.val * width.val ≤ PublicMpiByteLimit := by
+            rw [hcomb, helem s, hwidth]; exact hle
+          obtain ⟨b, hb, hbv, hrest⟩ := hleS hle'
+          refine ⟨b, hb, by rw [hbv, hcomb, helem s, hwidth], ?_⟩
+          intro hcond
+          simpa only [otherErr, hcomb] using hrest hcond
+        · intro hgt
+          apply hgtS; rw [hcomb, helem s, hwidth]; exact hgt
+      · obtain ⟨wB, hwB, hstB⟩ := agreePrepared_bytesOk_helper sem c localElems width
+          helem hwidth hwidthPos otherErr hnoPri r
+        have hwB' : ∀ s, preparation_state_word (preparationLocalOf (calls s).shape) = ok (wB s) := by
+          intro s; rw [hsh s]; exact hwB s
+        refine ⟨wB, hwB', fun redB hredB => ?_⟩
+        obtain ⟨outcome, hout, hpriIff, hprecSpec, hokSpec, hagree⟩ := hstB redB hredB
+        have hshFun : (fun s => (calls s).shape) =
+            fun s => collectionLocalByteErr (localElems s).val count.val width.val (otherErr s) :=
+          funext hsh
+        have hprepEq : Collections.prepareMembers true calls r =
+            (match AgreementEntry.agreePrepared (fun s => (calls s).shape) r with
+             | .error e => .error (.io e)
+             | .ok () =>
+               match Agreement.descriptorAgreement (fun s => (calls s).primary) r with
+               | .error e => .error (.io e)
+               | .ok () =>
+                 match Agreement.agreeControls (fun s => (calls s).axes) r with
+                 | .error e => .error (.io e)
+                 | .ok () => .ok (calls r).dims) := by
+          unfold Collections.prepareMembers
+          rw [hcompatEq, ite_eq_right (not_not.mpr hbiSpec)]
+          simp only [↓reduceIte, Bind.bind, Except.bind, Except.mapError]
+          cases AgreementEntry.agreePrepared (fun s => (calls s).shape) r with
+          | error e => rfl
+          | ok u =>
+            cases u
+            cases Agreement.descriptorAgreement (fun s => (calls s).primary) r with
+            | error e => rfl
+            | ok u2 =>
+              cases u2
+              cases Agreement.agreeControls (fun s => (calls s).axes) r <;> rfl
+        refine ⟨outcome, hout, hpriIff, ?_, ?_⟩
+        · intro hbad
+          have hpr := hpriIff.mpr hbad
+          refine ⟨hpr, ?_⟩
+          rw [hprepEq, hshFun, hagree, hpr]
+        · intro hgood
+          have hfitAll : ∀ s : Fin k, c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := by
+            intro s; unfold IoFormat.Checks.bytesOk at hgood
+            rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff] at hgood
+            exact of_decide_eq_true (hgood s (mem_univ s))
+          have hfitU : ∀ s : Fin k, c.localElements s * count.val ≤ Usize.max := by
+            intro s
+            have h1 := hfitAll s
+            have := Nat.le_mul_of_pos_right (c.localElements s * count.val) hwidthPos
+            rw [hlimVal] at h1; omega
+          have hlocalEq : ∀ s : Fin k,
+              collectionLocalByteErr (localElems s).val count.val width.val (otherErr s) = otherErr s := by
+            intro s; unfold collectionLocalByteErr; rw [helem s, hwidth]
+            rw [ite_eq_left (hfitU s), ite_eq_left (hfitAll s)]
+          refine ⟨hfitU, ?_, ?_⟩
+          · intro hprec
+            rw [hprepEq, hshFun, hagree, hprec]
+            dsimp only
+            rw [hlocalEq r]
+            cases ho : otherErr r with
+            | none => simp [otherErr] at ho; rw [ho]
+            | some e => simp [otherErr] at ho; rw [ho]; cases e <;> rfl
+          · intro hok
+            have hph := (hokSpec hok).2
+            have hallNone : ∀ s, otherErr s = none := fun s => by
+              have hs := (Agreement.phase_iff _).mp hph s
+              cases ho : otherErr s with
+              | none => rfl
+              | some _ => simp [ho] at hs
+            have hagrOk : AgreementEntry.agreePrepared (fun s => (calls s).shape) r = .ok () := by
+              rw [hshFun, hagree, hok]
+            refine ⟨hallNone, postShapePrepareStage_holds sem ranks hranks NeZero.out calls r
+              (fun e he => ?_) (fun hd ha => ?_)⟩
+            · rcases he with hd | ⟨hdo, ha⟩
+              · rw [hprepEq, hagrOk, hd]
+              · rw [hprepEq, hagrOk, hdo, ha]
+            · rw [hprepEq, hagrOk, hd, ha]
+
+/-! ## 7. `IoFormat.Checks.run` (`collections.rs::{mpi_read, named_read_collection, hdf5_read, hdf5_named_read}`) -/
 
 /-- **`IoFormat.Checks.run`** for anonymous MPI collection reads (`collections.rs::mpi_read`):
-composes `header` (`collection_fixed_header`, `values_equal_u64`, `collection_is_empty`),
-`prepare_metadata` (`first_incompatible`, `incompatible_index`, `checked_local_byte_count` +
-`otherErr` + `agree_prepared`, `descriptor_agreement`, `agree_decomposition` — rejecting any
-pre-staging mismatch such as divergent paths with **0 staging calls**), `stage_collection`
-(`phase_word`, `phase_passed`), and the abstract target options, validation, cleanup, and publish outcomes. -/
-theorem checksRun_anonMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+complete phase binding across `header`, `prepare_metadata`, `stage_collection`,
+`read_mpi_inner`'s `agree_prepared("path preparation")` (second `build_layout`),
+`prepare_mpi_options` (`agree_options`), and backend validation/cleanup/publish:
+- `preparedOk = false` → `(.preparation, false)` (0 staging calls): rank/dims-alloc/`build_layout`/
+  `check_mpi_global_payload` (`outB = .Precondition`), `descriptor_agreement` (including divergent
+  paths), and `agree_decomposition`;
+- `stagingOk = false` → `(.staging, true)` (1 staging call): `stage_collection` OR `read_mpi_inner`'s
+  post-staging / pre-options `agree_prepared("path preparation")` (second `build_layout` / `path_cstring`);
+- `optionsOk = false` → `(.options, true)` (1 staging call): `prepare_mpi_options`'s `agree_options`
+  (when `hasOptions = true`; `optionsOk = true` when `hasOptions = false`);
+- `validationOk = false` → `(.validation, true)`: `InfoGuard::new`, `reserve_agreed`, `open_mpi`,
+  header/schema read & validation;
+- `cleanupOk = false` → `(.cleanup, true)`: `post_read_cleanup`; else `(.publish, true)`. -/
+theorem checksRun_anonMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -1788,14 +2233,42 @@ theorem checksRun_anonMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hran
     (localElems : Fin k → Std.Usize) (width : Std.Usize)
     (helem : ∀ s, (localElems s).val = c.localElements s)
     (hwidth : width.val = c.width) (hwidthPos : 0 < c.width)
-    (otherErr : Fin k → Option AgreementEntry.LocalError)
-    (hotherNoPriority : ∀ s, otherErr s ≠ some .byteLimit)
+    (spatialRank : Std.Usize) (hN : spatialRank.val = N)
+    (global spatial starts : Fin k → Fin N → ℕ)
     (calls : Fin k → Collections.Call N M count.val)
-    (reserve : Fin k → ℕ → Bool)
-    (hstage : c.stagingOk = Agreement.phase (fun s =>
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    (globalS dimsS localS startsS : Fin k → Slice Std.Usize)
+    (hglobal : ∀ s, vals (globalS s) = List.ofFn (global s))
+    (hlocal : ∀ s, vals (localS s) = List.ofFn (spatial s))
+    (hstarts : ∀ s, vals (startsS s) = List.ofFn (starts s))
+    (hdims : ∀ (hpos : count.val ≠ 0) (s : Fin k),
+      haveI : NeZero count.val := ⟨hpos⟩
+      vals (dimsS s) = (calls s).dims)
+    (wordMaxU64 : Std.U64) (hwordMax : wordMaxU64.val = Usize.max)
+    (reserveDims reserveLayout : Fin k → Bool)
+    (hprepared : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.preparedOk =
+        (Agreement.phase (fun s =>
+          (mpiPrepareOtherErr .Read (global s) (spatial s) (starts s) (calls s).dims
+            ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)).isNone) &&
+        (Agreement.descriptorAgreement (fun s => (calls s).primary) r).isOk &&
+        (Agreement.agreeControls (fun s => (calls s).axes) r).isOk))
+    (reserveStage : Fin k → ℕ → Bool)
+    (pathOk2 reserveLayout2 : Fin k → Bool)
+    (hstage : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.stagingOk =
+        (Agreement.phase (fun s =>
+          (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk) &&
+        Agreement.phase (fun s =>
+          (anonMpiPathPrepErr (global s) (spatial s) (starts s) (calls s).dims
+            ((localElems s).val * count.val) width.val (pathOk2 s) (reserveLayout2 s)).isNone)))
+    (hasOptions : Bool)
+    (optsCalls : Fin k → Agreement.Controls)
+    (hoptsOk : c.optionsOk = true ↔
+      (hasOptions = true → Agreement.agreeControls optsCalls r = .ok ())) :
     let stageFlags (s : Fin k) :=
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
+      (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk
     ∃ fixed : Fin k → Array Std.U64 5#usize,
       (∀ s, collection_fixed_header (operation s) (counts s) = ok (fixed s)) ∧
       ∀ minH maxH : Slice Std.U64,
@@ -1815,36 +2288,75 @@ theorem checksRun_anonMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hran
                       match badIdx with
                       | some idx => c.run .anonMpi = (.incompatible idx.val, false)
                       | none =>
-                          (∀ s (combined : Std.Usize), combined.val = (localElems s).val * count.val →
-                            ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb) ∧
-                          let localErr (s : Fin k) : Option AgreementEntry.LocalError :=
-                            collectionLocalByteErr (localElems s).val count.val width.val (otherErr s)
-                          ∃ wB : Fin k → Std.I32,
-                            (∀ s, preparation_state_word (preparationLocalOf (localErr s)) = ok (wB s)) ∧
-                            ∀ redB : Std.I32,
-                              [redB.val] = sem.allreduceMax (fun s => [(wB s).val]) r →
-                              ∃ outB, preparation_outcome redB = ok outB ∧
-                                (outB = .PriorityLimit → c.run .anonMpi = (.sizeLimit, false)) ∧
-                                (outB = .Precondition →
-                                  ∃ out : CollectionRunOutcome,
-                                    out = .preStagingError (match otherErr r with
-                                      | some (.other e) => e
-                                      | _ => .collectivePrecondition)) ∧
-                                (outB = .Ok →
-                                  c.bytesOk = true ∧
-                                  ∃ (hpos : count.val ≠ 0), postShapePrepareStage sem ranks hpos calls r
-                                    (fun e => ∃ out : CollectionRunOutcome, out = .preStagingError e)
-                                    (∃ wS : Fin k → Std.I32,
-                                      (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
-                                      ∀ redS : Std.I32,
-                                        [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
-                                        ∃ stagedOk, phase_passed redS = ok stagedOk ∧
-                                          c.run .anonMpi =
-                                            if !stagedOk then (.staging, true)
-                                            else if !c.optionsOk then (.options, true)
-                                            else if !c.validationOk then (.validation, true)
-                                            else if !c.cleanupOk then (.cleanup, true)
-                                            else (.publish, true))))) := by
+                          ∃ (hpos : count.val ≠ 0),
+                            haveI : NeZero count.val := ⟨hpos⟩
+                            let otherErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                              mpiPrepareOtherErr .Read (global s) (spatial s) (starts s) (calls s).dims
+                                ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+                            (∀ s (combined : Std.Usize), combined.val = (localElems s).val * count.val →
+                              ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb ∧
+                                (c.localElements s * count.val * c.width ≤ PublicMpiByteLimit →
+                                  ∃ b, cb = .Ok b ∧
+                                    ((calls s).dims.length ≤ Usize.max ∧ (calls s).dims.length + N ≤ 1024 ∧
+                                      reserveDims s = true →
+                                      ∃ rk, mpi_subarray_rank spatialRank (Slice.len (dimsS s)) = ok rk ∧
+                                        match rk with
+                                        | .Err _ => otherErr s = some (.other .sizeLimit)
+                                        | .Ok rank =>
+                                            (reserveLayout s = true →
+                                              ∀ g0 l0 s0 : Slice Std.I32,
+                                                g0.length = rank.val → l0.length = rank.val → s0.length = rank.val →
+                                                ∃ (rSub : core.result.Result Unit SubarrayWordError) (g' l' s' : Slice Std.I32),
+                                                  mpi_subarray_words (globalS s) (dimsS s) (localS s) (startsS s)
+                                                    width g0 l0 s0 = ok (rSub, g', l', s') ∧
+                                                  match rSub with
+                                                  | .Err _ => otherErr s = some (.other .sizeLimit)
+                                                  | .Ok () =>
+                                                      ∃ emptyS, subarray_empty b (dimsS s) = ok emptyS ∧
+                                                        ∃ gpRes, check_mpi_global_payload .Read (globalS s) (dimsS s)
+                                                          width wordMaxU64 = ok gpRes ∧
+                                                        (gpRes = .Ok () ↔ otherErr s = none))))) ∧
+                            let localErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                              collectionLocalByteErr (localElems s).val count.val width.val (otherErr s)
+                            ∃ wB : Fin k → Std.I32,
+                              (∀ s, preparation_state_word (preparationLocalOf (localErr s)) = ok (wB s)) ∧
+                              ∀ redB : Std.I32,
+                                [redB.val] = sem.allreduceMax (fun s => [(wB s).val]) r →
+                                ∃ outB, preparation_outcome redB = ok outB ∧
+                                  (outB = .PriorityLimit → c.run .anonMpi = (.sizeLimit, false)) ∧
+                                  (outB = .Precondition → c.run .anonMpi = (.preparation, false)) ∧
+                                  (outB = .Ok →
+                                    postShapePrepareStage sem ranks hpos calls r
+                                      (fun _ => c.run .anonMpi = (.preparation, false))
+                                      (∃ wS : Fin k → Std.I32,
+                                        (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
+                                        ∀ redS : Std.I32,
+                                          [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
+                                          ∃ stagedOk, phase_passed redS = ok stagedOk ∧
+                                            (stagedOk = false → c.run .anonMpi = (.staging, true)) ∧
+                                            (stagedOk = true →
+                                              let pathPrepErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                                                anonMpiPathPrepErr (global s) (spatial s) (starts s) (calls s).dims
+                                                  ((localElems s).val * count.val) width.val (pathOk2 s) (reserveLayout2 s)
+                                              ∃ wP : Fin k → Std.I32,
+                                                (∀ s, preparation_state_word (preparationLocalOf (pathPrepErr s)) = ok (wP s)) ∧
+                                                ∀ redP : Std.I32,
+                                                  [redP.val] = sem.allreduceMax (fun s => [(wP s).val]) r →
+                                                  ∃ outP, preparation_outcome redP = ok outP ∧
+                                                    (outP = .Precondition → c.run .anonMpi = (.staging, true)) ∧
+                                                    (outP = .Ok →
+                                                      if hasOptions then
+                                                        agreeControlsStage sem ranks optsCalls r
+                                                          (fun _ => c.run .anonMpi = (.options, true))
+                                                          (c.run .anonMpi =
+                                                            if !c.validationOk then (.validation, true)
+                                                            else if !c.cleanupOk then (.cleanup, true)
+                                                            else (.publish, true))
+                                                      else
+                                                        c.run .anonMpi =
+                                                          if !c.validationOk then (.validation, true)
+                                                          else if !c.cleanupOk then (.cleanup, true)
+                                                          else (.publish, true))))))) := by
   intro stageFlags
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
@@ -1873,34 +2385,125 @@ theorem checksRun_anonMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hran
       cases badIdx with
       | some idx =>
         obtain ⟨hidxEq, hneMax⟩ := hbiSpec
-        unfold IoFormat.Checks.run; simp [hct, hcNe, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
+        unfold IoFormat.Checks.run
+        simp [hct, hcNe, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
       | none =>
-        obtain ⟨wB, hwB, hstB⟩ := agreePrepared_bytesOk_helper sem c localElems width
-          helem hwidth hwidthPos otherErr hotherNoPriority r
-        refine ⟨fun s combined _ => ?_, wB, hwB, fun redB hredB => ?_⟩
-        · obtain ⟨cb, hcb, _⟩ := checked_local_byte_count_spec combined width 2147483647#usize
-          exact ⟨cb, hcb⟩
-        · obtain ⟨outB, houtB, hprF, hokT⟩ := hstB redB hredB
-          refine ⟨outB, houtB,
-            fun hpr => by unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hprF hpr],
-            fun _ => ⟨_, rfl⟩,
-            fun hokB => ?_⟩
-          have hbt := hokT hokB
-          refine ⟨hbt, hcNe, postShapePrepareStage_holds sem ranks hranks hcNe calls r (fun e => ⟨_, rfl⟩) ?_⟩
-          obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
-          refine ⟨wS, hwS, fun redS hredS => ?_⟩
-          refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_⟩
-          have hstEq : Agreement.phase stageFlags = c.stagingOk := hstage.symm
-          rw [hstEq]
-          unfold IoFormat.Checks.run
-          simp [hct, hcNe, hbiSpec, hbt]
+        refine ⟨hcNe, ?_, ?_⟩
+        · intro s combined hcomb
+          obtain ⟨cb, hcb, hleS, _⟩ := mpiPrepareKernels_helper .Read spatialRank hN
+            (global s) (spatial s) (starts s) (calls s).dims (globalS s) (dimsS s) (localS s) (startsS s)
+            (hglobal s) (hlocal s) (hstarts s) (hdims hcNe s) combined width wordMaxU64 hwordMax
+            (reserveDims s) (reserveLayout s)
+          refine ⟨cb, hcb, fun hle => ?_⟩
+          have hle' : combined.val * width.val ≤ PublicMpiByteLimit := by
+            rw [hcomb, helem s, hwidth]; exact hle
+          obtain ⟨b, hb, _, hrest⟩ := hleS hle'
+          refine ⟨b, hb, fun hcond => ?_⟩
+          obtain ⟨rk, hrk, hrkSpec⟩ := hrest hcond
+          refine ⟨rk, hrk, ?_⟩
+          cases rk with
+          | Err _ => simpa only [hcomb] using hrkSpec
+          | Ok rank =>
+            intro hrl g0 l0 s0 hg0 hl0 hs0
+            obtain ⟨rSub, g', l', s', hw, hSub⟩ := hrkSpec.2 hrl g0 l0 s0 hg0 hl0 hs0
+            refine ⟨rSub, g', l', s', hw, ?_⟩
+            cases rSub with
+            | Err _ => simpa only [hcomb] using hSub
+            | Ok u => cases u; simpa only [hcomb] using hSub
+        · let otherErr (s : Fin k) : Option AgreementEntry.LocalError :=
+            mpiPrepareOtherErr .Read (global s) (spatial s) (starts s) (calls s).dims
+              ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+          have hnoPri : ∀ s, otherErr s ≠ some .byteLimit := fun s =>
+            mpiPrepareOtherErr_ne_byteLimit .Read (global s) (spatial s) (starts s) (calls s).dims
+              ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+          obtain ⟨wB, hwB, hstB⟩ := agreePrepared_bytesOk_helper sem c localElems width
+            helem hwidth hwidthPos otherErr hnoPri r
+          refine ⟨wB, hwB, fun redB hredB => ?_⟩
+          obtain ⟨outB, houtB, hpriIff, hprecSpec, hokSpec, _⟩ := hstB redB hredB
+          refine ⟨outB, houtB, ?_, ?_, ?_⟩
+          · intro hpr
+            have hbf := hpriIff.mp hpr
+            unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hbf]
+          · intro hprec
+            obtain ⟨hbt, hphF⟩ := hprecSpec hprec
+            have hprepF : c.preparedOk = false := by
+              rw [hprepared hcNe]; simp [otherErr] at hphF; simp [hphF]
+            unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hbt, hprepF]
+          · intro hokB
+            obtain ⟨hbt, hphT⟩ := hokSpec hokB
+            refine postShapePrepareStage_holds sem ranks hranks hcNe calls r
+              (fun _ he => ?_) (fun hdesc hax => ?_)
+            · have hprepF : c.preparedOk = false := by
+                rw [hprepared hcNe]
+                rcases he with hd | ⟨_, ha⟩
+                · simp [hd, Except.isOk, Except.toBool]
+                · simp [ha, Except.isOk, Except.toBool]
+              unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hbt, hprepF]
+            · have hprepT : c.preparedOk = true := by
+                rw [hprepared hcNe]; simp [otherErr] at hphT
+                simp [hphT, hdesc, hax, Except.isOk, Except.toBool]
+              obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
+              refine ⟨wS, hwS, fun redS hredS => ?_⟩
+              refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_, ?_⟩
+              · intro hsf
+                have hstF : c.stagingOk = false := by
+                  rw [hstage hcNe]; simp [stageFlags] at hsf; simp [hsf]
+                unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hbt, hprepT, hstF]
+              · intro hst1T
+                let pathPrepErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                  anonMpiPathPrepErr (global s) (spatial s) (starts s) (calls s).dims
+                    ((localElems s).val * count.val) width.val (pathOk2 s) (reserveLayout2 s)
+                have hnoPri2 : ∀ s, pathPrepErr s ≠ some .byteLimit := by
+                  intro s
+                  have h1 : c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := by
+                    unfold IoFormat.Checks.bytesOk at hbt
+                    rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff] at hbt
+                    exact of_decide_eq_true (hbt s (mem_univ s))
+                  dsimp only [pathPrepErr]; unfold anonMpiPathPrepErr
+                  rw [helem s, hwidth, ite_eq_right (by omega)]
+                  split_ifs <;> decide
+                obtain ⟨wP, hwP, hstP⟩ := agreePrepared_noPriority_helper sem pathPrepErr hnoPri2 r
+                refine ⟨wP, hwP, fun redP hredP => ?_⟩
+                obtain ⟨outP, houtP, _, hprecP, hokP⟩ := hstP redP hredP
+                refine ⟨outP, houtP, ?_, ?_⟩
+                · intro hpPrec
+                  have hppF := hprecP.mp hpPrec
+                  have hstF : c.stagingOk = false := by
+                    rw [hstage hcNe]; simp [pathPrepErr] at hppF; simp [hppF]
+                  unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hbt, hprepT, hstF]
+                · intro hpOk
+                  have hppT := hokP.mp hpOk
+                  have hstT : c.stagingOk = true := by
+                    rw [hstage hcNe]; simp [stageFlags] at hst1T; simp [pathPrepErr] at hppT
+                    simp [hst1T, hppT]
+                  cases hOpt : hasOptions with
+                  | false =>
+                    have hopT : c.optionsOk = true := hoptsOk.mpr (by simp [hOpt])
+                    simp only [Bool.false_eq_true, ↓reduceIte]
+                    unfold IoFormat.Checks.run
+                    simp [hct, hcNe, hbiSpec, hbt, hprepT, hstT, hopT]
+                  | true =>
+                    simp only [↓reduceIte]
+                    apply agreeControlsStage_holds sem ranks hranks optsCalls r
+                    · intro _ herr
+                      have hopF : c.optionsOk = false := by
+                        cases ho : c.optionsOk
+                        · rfl
+                        · have hok := hoptsOk.mp ho hOpt; rw [herr] at hok; cases hok
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hbiSpec, hbt, hprepT, hstT, hopF]
+                    · intro hok
+                      have hopT : c.optionsOk = true := hoptsOk.mpr (fun _ => hok)
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hbiSpec, hbt, hprepT, hstT, hopT]
 
 /-- **`IoFormat.Checks.run`** for named MPI collection reads
-(`collections.rs::named_read_collection`): composes `header`, `agree_name` (`agreeName_final`),
-`agree_options` (`agreeControls_final`), `prepare_metadata` (`first_incompatible`,
-`incompatible_index`, `checked_local_byte_count` + `otherErr` + `agree_prepared`,
-`descriptor_agreement`, `agree_decomposition`), `stage_collection`, and target validation/cleanup/publish. -/
-theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+(`collections.rs::named_read_collection`):
+complete phase binding across `header`, `agree_name`, `agree_options`, `prepare_metadata`,
+`stage_collection`, `read_named_inner`'s `preflight_path` + `prepare_read_target`, and
+`open_named_ready` (including native `MPI_Info` creation / `FAIL_INFO_SET` under `validationOk`),
+cleanup, and publish. -/
+theorem checksRun_namedMpi_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -1917,14 +2520,39 @@ theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
     (localElems : Fin k → Std.Usize) (width : Std.Usize)
     (helem : ∀ s, (localElems s).val = c.localElements s)
     (hwidth : width.val = c.width) (hwidthPos : 0 < c.width)
-    (otherErr : Fin k → Option AgreementEntry.LocalError)
-    (hotherNoPriority : ∀ s, otherErr s ≠ some .byteLimit)
+    (spatialRank : Std.Usize) (hN : spatialRank.val = N)
+    (global spatial starts : Fin k → Fin N → ℕ)
     (calls : Fin k → Collections.Call N M count.val)
-    (reserve : Fin k → ℕ → Bool)
-    (hstage : c.stagingOk = Agreement.phase (fun s =>
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    (globalS dimsS localS startsS : Fin k → Slice Std.Usize)
+    (hglobal : ∀ s, vals (globalS s) = List.ofFn (global s))
+    (hlocal : ∀ s, vals (localS s) = List.ofFn (spatial s))
+    (hstarts : ∀ s, vals (startsS s) = List.ofFn (starts s))
+    (hdims : ∀ (hpos : count.val ≠ 0) (s : Fin k),
+      haveI : NeZero count.val := ⟨hpos⟩
+      vals (dimsS s) = (calls s).dims)
+    (wordMaxU64 : Std.U64) (hwordMax : wordMaxU64.val = Usize.max)
+    (reserveDims reserveLayout : Fin k → Bool)
+    (hprepared : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.preparedOk =
+        (Agreement.phase (fun s =>
+          (mpiPrepareOtherErr .Named (global s) (spatial s) (starts s) (calls s).dims
+            ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)).isNone) &&
+        (Agreement.descriptorAgreement (fun s => (calls s).primary) r).isOk &&
+        (Agreement.agreeControls (fun s => (calls s).axes) r).isOk))
+    (reserveStage : Fin k → ℕ → Bool)
+    (pathOk2 reserveLayout2 reserveTarget : Fin k → Bool)
+    (hstage : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.stagingOk =
+        (Agreement.phase (fun s =>
+          (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk) &&
+        Agreement.phase (fun s =>
+          (namedMpiTargetPrepErr (global s) (spatial s) (starts s) (calls s).dims
+            ((localElems s).val * count.val) width.val
+            (pathOk2 s) (reserveLayout2 s) (reserveTarget s)).isNone))) :
     let stageFlags (s : Fin k) :=
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
+      (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk
     ∃ fixed : Fin k → Array Std.U64 5#usize,
       (∀ s, collection_fixed_header (operation s) (counts s) = ok (fixed s)) ∧
       ∀ minH maxH : Slice Std.U64,
@@ -1936,7 +2564,6 @@ theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
             ∃ empty, collection_is_empty count = ok empty ∧
               (empty = true → c.run .namedMpi = (.empty, false)) ∧
               (empty = false →
-                -- Stage 3: `agree_name`
                 ∃ (valid : Fin k → Bool) (wValid : Fin k → Std.I32),
                   (∀ s,
                     (∃ b, valid_named_key_structure (names s) = ok b ∧
@@ -1949,10 +2576,8 @@ theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
                       (allValid = true →
                         (c.nameOk = false → c.run .namedMpi = (.name, false)) ∧
                         (c.nameOk = true →
-                          -- Stage 4: `agree_options` via `agreeControls_final`
                           agreeControlsStage sem ranks optsCalls r
                             (fun _ => c.run .namedMpi = (.options, false))
-                            -- Stage 5: `prepare_metadata`
                             (∃ bad : Fin k → Std.U64,
                               (∀ s, first_incompatible inst (members s) count = ok (bad s)) ∧
                               ∀ firstBad : Std.U64,
@@ -1961,35 +2586,68 @@ theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
                                   match badIdx with
                                   | some idx => c.run .namedMpi = (.incompatible idx.val, false)
                                   | none =>
-                                      (∀ s (combined : Std.Usize), combined.val = (localElems s).val * count.val →
-                                        ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb) ∧
-                                      let localErr (s : Fin k) : Option AgreementEntry.LocalError :=
-                                        collectionLocalByteErr (localElems s).val count.val width.val (otherErr s)
-                                      ∃ wB : Fin k → Std.I32,
-                                        (∀ s, preparation_state_word (preparationLocalOf (localErr s)) = ok (wB s)) ∧
-                                        ∀ redB : Std.I32,
-                                          [redB.val] = sem.allreduceMax (fun s => [(wB s).val]) r →
-                                          ∃ outB, preparation_outcome redB = ok outB ∧
-                                            (outB = .PriorityLimit → c.run .namedMpi = (.sizeLimit, false)) ∧
-                                            (outB = .Precondition →
-                                              ∃ out : CollectionRunOutcome,
-                                                out = .preStagingError (match otherErr r with
-                                                  | some (.other e) => e
-                                                  | _ => .collectivePrecondition)) ∧
-                                            (outB = .Ok →
-                                              c.bytesOk = true ∧
-                                              ∃ (hpos : count.val ≠ 0), postShapePrepareStage sem ranks hpos calls r
-                                                (fun e => ∃ out : CollectionRunOutcome, out = .preStagingError e)
-                                                (∃ wS : Fin k → Std.I32,
-                                                  (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
-                                                  ∀ redS : Std.I32,
-                                                    [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
-                                                    ∃ stagedOk, phase_passed redS = ok stagedOk ∧
-                                                      c.run .namedMpi =
-                                                        if !stagedOk then (.staging, true)
-                                                        else if !c.validationOk then (.validation, true)
-                                                        else if !c.cleanupOk then (.cleanup, true)
-                                                        else (.publish, true)))))))) := by
+                                      ∃ (hpos : count.val ≠ 0),
+                                        haveI : NeZero count.val := ⟨hpos⟩
+                                        let otherErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                                          mpiPrepareOtherErr .Named (global s) (spatial s) (starts s) (calls s).dims
+                                            ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+                                        (∀ s (combined : Std.Usize), combined.val = (localElems s).val * count.val →
+                                          ∃ cb, checked_local_byte_count combined width 2147483647#usize = ok cb ∧
+                                            (c.localElements s * count.val * c.width ≤ PublicMpiByteLimit →
+                                              ∃ b, cb = .Ok b ∧
+                                                ((calls s).dims.length ≤ Usize.max ∧ (calls s).dims.length + N ≤ 1024 ∧
+                                                  reserveDims s = true →
+                                                  ∃ rk, mpi_subarray_rank spatialRank (Slice.len (dimsS s)) = ok rk ∧
+                                                    match rk with
+                                                    | .Err _ => otherErr s = some (.other .sizeLimit)
+                                                    | .Ok rank =>
+                                                        (reserveLayout s = true →
+                                                          ∀ g0 l0 s0 : Slice Std.I32,
+                                                            g0.length = rank.val → l0.length = rank.val → s0.length = rank.val →
+                                                            ∃ (rSub : core.result.Result Unit SubarrayWordError) (g' l' s' : Slice Std.I32),
+                                                              mpi_subarray_words (globalS s) (dimsS s) (localS s) (startsS s)
+                                                                width g0 l0 s0 = ok (rSub, g', l', s') ∧
+                                                              match rSub with
+                                                              | .Err _ => otherErr s = some (.other .sizeLimit)
+                                                              | .Ok () =>
+                                                                  ∃ emptyS, subarray_empty b (dimsS s) = ok emptyS ∧
+                                                                    ∃ gpRes, check_mpi_global_payload .Named (globalS s) (dimsS s)
+                                                                      width wordMaxU64 = ok gpRes ∧
+                                                                    (gpRes = .Ok () ↔ otherErr s = none))))) ∧
+                                        let localErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                                          collectionLocalByteErr (localElems s).val count.val width.val (otherErr s)
+                                        ∃ wB : Fin k → Std.I32,
+                                          (∀ s, preparation_state_word (preparationLocalOf (localErr s)) = ok (wB s)) ∧
+                                          ∀ redB : Std.I32,
+                                            [redB.val] = sem.allreduceMax (fun s => [(wB s).val]) r →
+                                            ∃ outB, preparation_outcome redB = ok outB ∧
+                                              (outB = .PriorityLimit → c.run .namedMpi = (.sizeLimit, false)) ∧
+                                              (outB = .Precondition → c.run .namedMpi = (.preparation, false)) ∧
+                                              (outB = .Ok →
+                                                postShapePrepareStage sem ranks hpos calls r
+                                                  (fun _ => c.run .namedMpi = (.preparation, false))
+                                                  (∃ wS : Fin k → Std.I32,
+                                                    (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
+                                                    ∀ redS : Std.I32,
+                                                      [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
+                                                      ∃ stagedOk, phase_passed redS = ok stagedOk ∧
+                                                        (stagedOk = false → c.run .namedMpi = (.staging, true)) ∧
+                                                        (stagedOk = true →
+                                                          let targetPrepErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                                                            namedMpiTargetPrepErr (global s) (spatial s) (starts s) (calls s).dims
+                                                              ((localElems s).val * count.val) width.val
+                                                              (pathOk2 s) (reserveLayout2 s) (reserveTarget s)
+                                                          ∃ wP : Fin k → Std.I32,
+                                                            (∀ s, preparation_state_word (preparationLocalOf (targetPrepErr s)) = ok (wP s)) ∧
+                                                            ∀ redP : Std.I32,
+                                                              [redP.val] = sem.allreduceMax (fun s => [(wP s).val]) r →
+                                                              ∃ outP, preparation_outcome redP = ok outP ∧
+                                                                (outP = .Precondition → c.run .namedMpi = (.staging, true)) ∧
+                                                                (outP = .Ok →
+                                                                  c.run .namedMpi =
+                                                                    if !c.validationOk then (.validation, true)
+                                                                    else if !c.cleanupOk then (.cleanup, true)
+                                                                    else (.publish, true)))))))))) := by
   intro stageFlags
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
@@ -2025,14 +2683,14 @@ theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
       · intro _
         refine ⟨fun hnmF => by unfold IoFormat.Checks.run; simp [hct, hcNe, hnmF], fun hnmT => ?_⟩
         apply agreeControlsStage_holds sem ranks hranks optsCalls r
-        · intro _ hoptErr
+        · intro _ herr
           have hopF : c.optionsOk = false := by
             cases ho : c.optionsOk
             · rfl
-            · have hok := hoptsOk.mp ho; rw [hoptErr] at hok; cases hok
+            · have ha := hoptsOk.mp ho; rw [herr] at ha; cases ha
           unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopF]
-        · intro hoptOk
-          have hopT : c.optionsOk = true := hoptsOk.mpr hoptOk
+        · intro hok
+          have hopT : c.optionsOk = true := hoptsOk.mpr hok
           obtain ⟨bad, hbad, hfi⟩ := incompatible_step_helper sem inst members count c.compatible hcompat r
           refine ⟨bad, hbad, fun firstBad hfb => ?_⟩
           obtain ⟨badIdx, hbi, hbiSpec⟩ := hfi firstBad hfb
@@ -2040,34 +2698,109 @@ theorem checksRun_namedMpi_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
           cases badIdx with
           | some idx =>
             obtain ⟨hidxEq, hneMax⟩ := hbiSpec
-            unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
+            unfold IoFormat.Checks.run
+            simp [hct, hcNe, hnmT, hopT, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
           | none =>
-            obtain ⟨wB, hwB, hstB⟩ := agreePrepared_bytesOk_helper sem c localElems width
-              helem hwidth hwidthPos otherErr hotherNoPriority r
-            refine ⟨fun s combined _ => ?_, wB, hwB, fun redB hredB => ?_⟩
-            · obtain ⟨cb, hcb, _⟩ := checked_local_byte_count_spec combined width 2147483647#usize
-              exact ⟨cb, hcb⟩
-            · obtain ⟨outB, houtB, hprF, hokT⟩ := hstB redB hredB
-              refine ⟨outB, houtB,
-                fun hpr => by unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hprF hpr],
-                fun _ => ⟨_, rfl⟩,
-                fun hokB => ?_⟩
-              have hbt := hokT hokB
-              refine ⟨hbt, hcNe, postShapePrepareStage_holds sem ranks hranks hcNe calls r (fun e => ⟨_, rfl⟩) ?_⟩
-              obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
-              refine ⟨wS, hwS, fun redS hredS => ?_⟩
-              refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_⟩
-              have hstEq : Agreement.phase stageFlags = c.stagingOk := hstage.symm
-              rw [hstEq]
-              unfold IoFormat.Checks.run
-              simp [hct, hcNe, hnmT, hopT, hbiSpec, hbt]
+            refine ⟨hcNe, ?_, ?_⟩
+            · intro s combined hcomb
+              obtain ⟨cb, hcb, hleS, _⟩ := mpiPrepareKernels_helper .Named spatialRank hN
+                (global s) (spatial s) (starts s) (calls s).dims (globalS s) (dimsS s) (localS s) (startsS s)
+                (hglobal s) (hlocal s) (hstarts s) (hdims hcNe s) combined width wordMaxU64 hwordMax
+                (reserveDims s) (reserveLayout s)
+              refine ⟨cb, hcb, fun hle => ?_⟩
+              have hle' : combined.val * width.val ≤ PublicMpiByteLimit := by
+                rw [hcomb, helem s, hwidth]; exact hle
+              obtain ⟨b, hb, _, hrest⟩ := hleS hle'
+              refine ⟨b, hb, fun hcond => ?_⟩
+              obtain ⟨rk, hrk, hrkSpec⟩ := hrest hcond
+              refine ⟨rk, hrk, ?_⟩
+              cases rk with
+              | Err _ => simpa only [hcomb] using hrkSpec
+              | Ok rank =>
+                intro hrl g0 l0 s0 hg0 hl0 hs0
+                obtain ⟨rSub, g', l', s', hw, hSub⟩ := hrkSpec.2 hrl g0 l0 s0 hg0 hl0 hs0
+                refine ⟨rSub, g', l', s', hw, ?_⟩
+                cases rSub with
+                | Err _ => simpa only [hcomb] using hSub
+                | Ok u => cases u; simpa only [hcomb] using hSub
+            · let otherErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                mpiPrepareOtherErr .Named (global s) (spatial s) (starts s) (calls s).dims
+                  ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+              have hnoPri : ∀ s, otherErr s ≠ some .byteLimit := fun s =>
+                mpiPrepareOtherErr_ne_byteLimit .Named (global s) (spatial s) (starts s) (calls s).dims
+                  ((localElems s).val * count.val) width.val (reserveDims s) (reserveLayout s)
+              obtain ⟨wB, hwB, hstB⟩ := agreePrepared_bytesOk_helper sem c localElems width
+                helem hwidth hwidthPos otherErr hnoPri r
+              refine ⟨wB, hwB, fun redB hredB => ?_⟩
+              obtain ⟨outB, houtB, hpriIff, hprecSpec, hokSpec, _⟩ := hstB redB hredB
+              refine ⟨outB, houtB, ?_, ?_, ?_⟩
+              · intro hpr
+                have hbf := hpriIff.mp hpr
+                unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hbf]
+              · intro hprec
+                obtain ⟨hbt, hphF⟩ := hprecSpec hprec
+                have hprepF : c.preparedOk = false := by
+                  rw [hprepared hcNe]; simp [otherErr] at hphF; simp [hphF]
+                unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hbt, hprepF]
+              · intro hokB
+                obtain ⟨hbt, hphT⟩ := hokSpec hokB
+                refine postShapePrepareStage_holds sem ranks hranks hcNe calls r
+                  (fun _ he => ?_) (fun hdesc hax => ?_)
+                · have hprepF : c.preparedOk = false := by
+                    rw [hprepared hcNe]
+                    rcases he with hd | ⟨_, ha⟩
+                    · simp [hd, Except.isOk, Except.toBool]
+                    · simp [ha, Except.isOk, Except.toBool]
+                  unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hbt, hprepF]
+                · have hprepT : c.preparedOk = true := by
+                    rw [hprepared hcNe]; simp [otherErr] at hphT
+                    simp [hphT, hdesc, hax, Except.isOk, Except.toBool]
+                  obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
+                  refine ⟨wS, hwS, fun redS hredS => ?_⟩
+                  refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_, ?_⟩
+                  · intro hsf
+                    have hstF : c.stagingOk = false := by
+                      rw [hstage hcNe]; simp [stageFlags] at hsf; simp [hsf]
+                    unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hbt, hprepT, hstF]
+                  · intro hst1T
+                    let targetPrepErr (s : Fin k) : Option AgreementEntry.LocalError :=
+                      namedMpiTargetPrepErr (global s) (spatial s) (starts s) (calls s).dims
+                        ((localElems s).val * count.val) width.val
+                        (pathOk2 s) (reserveLayout2 s) (reserveTarget s)
+                    have hnoPri2 : ∀ s, targetPrepErr s ≠ some .byteLimit := by
+                      intro s
+                      have h1 : c.localElements s * count.val * c.width ≤ PublicMpiByteLimit := by
+                        unfold IoFormat.Checks.bytesOk at hbt
+                        rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff] at hbt
+                        exact of_decide_eq_true (hbt s (mem_univ s))
+                      dsimp only [targetPrepErr]; unfold namedMpiTargetPrepErr
+                      rw [helem s, hwidth]
+                      split_ifs <;> first | decide | omega
+                    obtain ⟨wP, hwP, hstP⟩ := agreePrepared_noPriority_helper sem targetPrepErr hnoPri2 r
+                    refine ⟨wP, hwP, fun redP hredP => ?_⟩
+                    obtain ⟨outP, houtP, _, hprecP, hokP⟩ := hstP redP hredP
+                    refine ⟨outP, houtP, ?_, ?_⟩
+                    · intro hpPrec
+                      have hppF := hprecP.mp hpPrec
+                      have hstF : c.stagingOk = false := by
+                        rw [hstage hcNe]; simp [targetPrepErr] at hppF; simp [hppF]
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hnmT, hopT, hbiSpec, hbt, hprepT, hstF]
+                    · intro hpOk
+                      have hppT := hokP.mp hpOk
+                      have hstT : c.stagingOk = true := by
+                        rw [hstage hcNe]; simp [stageFlags] at hst1T; simp [targetPrepErr] at hppT
+                        simp [hst1T, hppT]
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hnmT, hopT, hbiSpec, hbt, hprepT, hstT]
 
 /-- **`IoFormat.Checks.run`** for anonymous HDF5 collection reads (`collections.rs::hdf5_read`):
-skips the MPI local byte cap (`preflight = None`), while STILL composing `header`,
-`first_incompatible`/`incompatible_index`, rank/dimension-reservation `agree_local`,
-`descriptor_agreement` (so divergent paths across ranks reject with **0 staging calls**),
-`agree_decomposition`, `stage_collection`, and target options/validation/cleanup/publish. -/
-theorem checksRun_anonHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+complete phase binding across `header`, `prepare_metadata` (`preflight = None`, byte gate skipped),
+`stage_collection`, `preflight_hdf5`'s `descriptor_path` + `prepare_read_staging` (including
+rank-33 `SizeLimit("HDF5 rank")` before `validate_options`!), `validate_options`
+(`validate_hdf5_controls` + `agree_controls` + `agree_filter_capability`), and backend
+validation/cleanup/publish. -/
+theorem checksRun_anonHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -2079,11 +2812,37 @@ theorem checksRun_anonHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
       inst.compatible (members s) i = ok (c.compatible s ⟨i.val, hi⟩))
     (reserveDims : Fin k → ℕ → Bool)
     (calls : Fin k → Collections.Call N M count.val)
-    (reserve : Fin k → ℕ → Bool)
-    (hstage : c.stagingOk = Agreement.phase (fun s =>
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    (hprepared : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.preparedOk =
+        (Agreement.phase (fun s => (collectionPreparedDims (calls s) (reserveDims s)).isOk) &&
+        (Agreement.descriptorAgreement (fun s => (calls s).primary) r).isOk &&
+        (Agreement.agreeControls (fun s => (calls s).axes) r).isOk))
+    (reserveStage : Fin k → ℕ → Bool)
+    (pathOk2 reserveH5Layout hsizeOk reserveH5Staging : Fin k → Bool)
+    (hstage : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.stagingOk =
+        (Agreement.phase (fun s =>
+          (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk) &&
+        Agreement.phase (fun s =>
+          (hdf5ReadStagingErr N (calls s).dims.length (c.localElements s * count.val) c.width
+            (pathOk2 s) (reserveH5Layout s) (hsizeOk s) (reserveH5Staging s)).isNone)))
+    (hasOptions : Bool)
+    (hasChunks : Fin k → Bool) (chunks : Fin k → Slice Std.Usize)
+    (ctrlRank ctrlWidth : Std.Usize)
+    (shuffle hasDeflate : Fin k → Bool) (deflateLevel : Fin k → Std.U8) (collective : Fin k → Bool)
+    (optsCalls : Fin k → Agreement.Controls)
+    (filterCapOk : Bool)
+    (hoptsOk : c.optionsOk = true ↔
+      (hasOptions = true →
+        (∀ s, IoControls.hdf5ControlsValid
+          (filtersOf (hasChunks s) (chunks s) (shuffle s) (hasDeflate s) (deflateLevel s))
+          ctrlRank.val ctrlWidth.val (collective s) = true) ∧
+        Agreement.agreeControls optsCalls r = .ok () ∧
+        filterCapOk = true)) :
     let stageFlags (s : Fin k) :=
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
+      (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk
     let localShapeErr (s : Fin k) : Option PreAgreementError :=
       match collectionPreparedDims (calls s) (reserveDims s) with
       | .ok _ => none
@@ -2112,24 +2871,58 @@ theorem checksRun_anonHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
                             ∀ redLoc : Std.I32,
                               [redLoc.val] = sem.allreduceMin (fun s => [(wLoc s).val]) r →
                               ∃ locPassed, phase_passed redLoc = ok locPassed ∧
-                                (locPassed = false →
-                                  ∃ out : CollectionRunOutcome,
-                                    out = .preStagingError ((localShapeErr r).getD .collectivePrecondition)) ∧
+                                (locPassed = false → c.run .anonHdf5 = (.preparation, false)) ∧
                                 (locPassed = true →
-                                  ∃ (hpos : count.val ≠ 0), postShapePrepareStage sem ranks hpos calls r
-                                    (fun e => ∃ out : CollectionRunOutcome, out = .preStagingError e)
-                                    (∃ wS : Fin k → Std.I32,
-                                      (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
-                                      ∀ redS : Std.I32,
-                                        [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
-                                        ∃ stagedOk, phase_passed redS = ok stagedOk ∧
-                                          c.run .anonHdf5 =
-                                            if !stagedOk then (.staging, true)
-                                            else if !c.optionsOk then (.options, true)
-                                            else if !c.validationOk then (.validation, true)
-                                            else if !c.cleanupOk then (.cleanup, true)
-                                            else (.publish, true))))) := by
+                                  ∃ (hpos : count.val ≠ 0),
+                                    haveI : NeZero count.val := ⟨hpos⟩
+                                    postShapePrepareStage sem ranks hpos calls r
+                                      (fun _ => c.run .anonHdf5 = (.preparation, false))
+                                      (∃ wS : Fin k → Std.I32,
+                                        (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
+                                        ∀ redS : Std.I32,
+                                          [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
+                                          ∃ stagedOk, phase_passed redS = ok stagedOk ∧
+                                            (stagedOk = false → c.run .anonHdf5 = (.staging, true)) ∧
+                                            (stagedOk = true →
+                                              let h5PrepErr (s : Fin k) : Option PreAgreementError :=
+                                                hdf5ReadStagingErr N (calls s).dims.length
+                                                  (c.localElements s * count.val) c.width
+                                                  (pathOk2 s) (reserveH5Layout s) (hsizeOk s) (reserveH5Staging s)
+                                              ∃ wH : Fin k → Std.I32,
+                                                (∀ s, phase_word (h5PrepErr s).isNone = ok (wH s)) ∧
+                                                ∀ redH : Std.I32,
+                                                  [redH.val] = sem.allreduceMin (fun s => [(wH s).val]) r →
+                                                  ∃ h5StagedOk, phase_passed redH = ok h5StagedOk ∧
+                                                    (h5StagedOk = false → c.run .anonHdf5 = (.staging, true)) ∧
+                                                    (h5StagedOk = true →
+                                                      if hasOptions then
+                                                        ∃ (ctrlOk : Fin k → Bool) (wCtrl : Fin k → Std.I32),
+                                                          (∀ s,
+                                                            validate_hdf5_controls (hasChunks s) (chunks s) ctrlRank ctrlWidth
+                                                              (shuffle s) (hasDeflate s) (deflateLevel s) (collective s) =
+                                                              ok (ctrlOk s) ∧
+                                                            phase_word (ctrlOk s) = ok (wCtrl s)) ∧
+                                                          ∀ redCtrl : Std.I32,
+                                                            [redCtrl.val] = sem.allreduceMin (fun s => [(wCtrl s).val]) r →
+                                                            ∃ allCtrl, phase_passed redCtrl = ok allCtrl ∧
+                                                              (allCtrl = false → c.run .anonHdf5 = (.options, true)) ∧
+                                                              (allCtrl = true →
+                                                                agreeControlsStage sem ranks optsCalls r
+                                                                  (fun _ => c.run .anonHdf5 = (.options, true))
+                                                                  (c.run .anonHdf5 =
+                                                                    if !filterCapOk then (.options, true)
+                                                                    else if !c.validationOk then (.validation, true)
+                                                                    else if !c.cleanupOk then (.cleanup, true)
+                                                                    else (.publish, true)))
+                                                      else
+                                                        c.run .anonHdf5 =
+                                                          if !c.validationOk then (.validation, true)
+                                                          else if !c.cleanupOk then (.cleanup, true)
+                                                          else (.publish, true))))))) := by
   intro stageFlags localShapeErr
+  have hlocEq : ∀ s, (localShapeErr s).isNone = (collectionPreparedDims (calls s) (reserveDims s)).isOk := by
+    intro s; dsimp only [localShapeErr]
+    cases collectionPreparedDims (calls s) (reserveDims s) <;> rfl
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
   obtain ⟨headerEq, heq, heqIff⟩ := valuesEqual_fixed_iff sem operation counts r fixed hwire minH maxH hminH hmaxH
@@ -2157,27 +2950,111 @@ theorem checksRun_anonHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hra
       cases badIdx with
       | some idx =>
         obtain ⟨hidxEq, hneMax⟩ := hbiSpec
-        unfold IoFormat.Checks.run; simp [hct, hcNe, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
-      | none =>
-        obtain ⟨wLoc, hwLoc, hstLoc⟩ := agreeLocal_final sem localShapeErr r
-        refine ⟨wLoc, hwLoc, fun redLoc hredLoc => ?_⟩
-        obtain ⟨locPassed, hlp, _⟩ := hstLoc redLoc hredLoc
-        refine ⟨locPassed, hlp, fun _ => ⟨_, rfl⟩, fun _ => ?_⟩
-        refine ⟨hcNe, postShapePrepareStage_holds sem ranks hranks hcNe calls r (fun e => ⟨_, rfl⟩) ?_⟩
-        obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
-        refine ⟨wS, hwS, fun redS hredS => ?_⟩
-        refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_⟩
-        have hstEq : Agreement.phase stageFlags = c.stagingOk := hstage.symm
-        rw [hstEq]
         unfold IoFormat.Checks.run
-        simp [hct, hcNe, hbiSpec]
+        simp [hct, hcNe, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
+      | none =>
+        obtain ⟨wLoc, hwLoc, hstLoc⟩ := phase_final sem (fun s => (localShapeErr s).isNone) r
+        refine ⟨wLoc, hwLoc, fun redLoc hredLoc => ?_⟩
+        refine ⟨Agreement.phase (fun s => (localShapeErr s).isNone), hstLoc redLoc hredLoc, ?_, ?_⟩
+        · intro hlocF
+          have hprepF : c.preparedOk = false := by
+            rw [hprepared hcNe]
+            have hfn : (fun s => (collectionPreparedDims (calls s) (reserveDims s)).isOk) =
+                (fun s => (localShapeErr s).isNone) := funext fun s => (hlocEq s).symm
+            rw [hfn, hlocF]; rfl
+          unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hprepF]
+        · intro hlocT
+          refine ⟨hcNe, postShapePrepareStage_holds sem ranks hranks hcNe calls r
+            (fun _ he => ?_) (fun hdesc hax => ?_)⟩
+          · have hprepF : c.preparedOk = false := by
+              rw [hprepared hcNe]
+              rcases he with hd | ⟨_, ha⟩
+              · simp [hd, Except.isOk, Except.toBool]
+              · simp [ha, Except.isOk, Except.toBool]
+            unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hprepF]
+          · have hprepT : c.preparedOk = true := by
+              rw [hprepared hcNe]
+              have hfn : (fun s => (collectionPreparedDims (calls s) (reserveDims s)).isOk) =
+                  (fun s => (localShapeErr s).isNone) := funext fun s => (hlocEq s).symm
+              rw [hfn, hlocT]; simp [hdesc, hax, Except.isOk, Except.toBool]
+            obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
+            refine ⟨wS, hwS, fun redS hredS => ?_⟩
+            refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_, ?_⟩
+            · intro hsf
+              have hstF : c.stagingOk = false := by
+                rw [hstage hcNe]; simp [stageFlags] at hsf; simp [hsf]
+              unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hprepT, hstF]
+            · intro hst1T
+              let h5PrepErr (s : Fin k) : Option PreAgreementError :=
+                hdf5ReadStagingErr N (calls s).dims.length (c.localElements s * count.val) c.width
+                  (pathOk2 s) (reserveH5Layout s) (hsizeOk s) (reserveH5Staging s)
+              obtain ⟨wH, hwH, hstH⟩ := phase_final sem (fun s => (h5PrepErr s).isNone) r
+              refine ⟨wH, hwH, fun redH hredH => ?_⟩
+              refine ⟨Agreement.phase (fun s => (h5PrepErr s).isNone), hstH redH hredH, ?_, ?_⟩
+              · intro hh5F
+                have hstF : c.stagingOk = false := by
+                  rw [hstage hcNe]; simp [h5PrepErr] at hh5F; simp [hh5F]
+                unfold IoFormat.Checks.run; simp [hct, hcNe, hbiSpec, hprepT, hstF]
+              · intro hh5T
+                have hstT : c.stagingOk = true := by
+                  rw [hstage hcNe]; simp [stageFlags] at hst1T; simp [h5PrepErr] at hh5T
+                  simp [hst1T, hh5T]
+                cases hOpt : hasOptions with
+                | false =>
+                  have hopT : c.optionsOk = true := hoptsOk.mpr (by simp [hOpt])
+                  simp only [Bool.false_eq_true, ↓reduceIte]
+                  unfold IoFormat.Checks.run
+                  simp [hct, hcNe, hbiSpec, hprepT, hstT, hopT]
+                | true =>
+                  simp only [↓reduceIte]
+                  let ctrlOk (s : Fin k) : Bool :=
+                    IoControls.hdf5ControlsValid
+                      (filtersOf (hasChunks s) (chunks s) (shuffle s) (hasDeflate s) (deflateLevel s))
+                      ctrlRank.val ctrlWidth.val (collective s)
+                  obtain ⟨wCtrl, hwCtrl, hstCtrl⟩ := phase_final sem ctrlOk r
+                  refine ⟨ctrlOk, wCtrl, fun s => ⟨validate_hdf5_controls_refines_spec (hasChunks s) (chunks s)
+                    ctrlRank ctrlWidth (shuffle s) (hasDeflate s) (deflateLevel s) (collective s), hwCtrl s⟩,
+                    fun redCtrl hredCtrl => ?_⟩
+                  refine ⟨Agreement.phase ctrlOk, hstCtrl redCtrl hredCtrl, ?_, ?_⟩
+                  · intro hcf
+                    have hopF : c.optionsOk = false := by
+                      cases ho : c.optionsOk
+                      · rfl
+                      · obtain ⟨hall, _, _⟩ := hoptsOk.mp ho hOpt
+                        have hpt : Agreement.phase ctrlOk = true := (Agreement.phase_iff ctrlOk).mpr hall
+                        rw [hpt] at hcf; cases hcf
+                    unfold IoFormat.Checks.run
+                    simp [hct, hcNe, hbiSpec, hprepT, hstT, hopF]
+                  · intro hctCtrl
+                    have hallCtrl : ∀ s, ctrlOk s = true := (Agreement.phase_iff ctrlOk).mp hctCtrl
+                    apply agreeControlsStage_holds sem ranks hranks optsCalls r
+                    · intro _ herr
+                      have hopF : c.optionsOk = false := by
+                        cases ho : c.optionsOk
+                        · rfl
+                        · obtain ⟨_, ha, _⟩ := hoptsOk.mp ho hOpt; rw [herr] at ha; cases ha
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hbiSpec, hprepT, hstT, hopF]
+                    · intro hok
+                      cases hfc : filterCapOk with
+                      | false =>
+                        have hopF : c.optionsOk = false := by
+                          cases ho : c.optionsOk
+                          · rfl
+                          · obtain ⟨_, _, hf⟩ := hoptsOk.mp ho hOpt; rw [hfc] at hf; cases hf
+                        unfold IoFormat.Checks.run
+                        simp [hct, hcNe, hbiSpec, hprepT, hstT, hopF]
+                      | true =>
+                        have hopT : c.optionsOk = true := hoptsOk.mpr (fun _ => ⟨hallCtrl, hok, hfc⟩)
+                        unfold IoFormat.Checks.run
+                        simp [hct, hcNe, hbiSpec, hprepT, hstT, hopT]
 
 /-- **`IoFormat.Checks.run`** for named HDF5 collection reads (`collections.rs::hdf5_named_read`):
-composes `header`, `agree_name` (`agreeName_final`), `hdf5_io::validate_controls`
-(`validate_hdf5_controls`), `prepare_metadata` (`first_incompatible`, `incompatible_index`,
-rank/dim-alloc `agree_local`, `descriptor_agreement`, `agree_decomposition`), `stage_collection`,
-and target validation/cleanup/publish. -/
-theorem checksRun_namedHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
+complete phase binding across `header`, `agree_name`, `validate_controls`
+(`validate_hdf5_controls` + `agree_controls`), `prepare_metadata` (`preflight = None`),
+`stage_collection`, `preflight_hdf5`'s `descriptor_path` + `prepare_read_staging`, and backend
+validation/cleanup/publish. -/
+theorem checksRun_namedHdf5_final (sem : MpiSemantics k) (ranks : Std.U64) (hranks : ranks.val = k)
     {N M : ℕ} {count : Std.Usize}
     (c : IoFormat.Checks k count.val)
     (operation : Fin k → Std.U64) (counts : Fin k → Std.Usize) (r : Fin k)
@@ -2189,20 +3066,35 @@ theorem checksRun_namedHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hr
     (hasChunks : Fin k → Bool) (chunks : Fin k → Slice Std.Usize)
     (ctrlRank ctrlWidth : Std.Usize)
     (shuffle hasDeflate : Fin k → Bool) (deflateLevel : Fin k → Std.U8) (collective : Fin k → Bool)
-    (hoptsOk : c.optionsOk = true →
-      ∀ s, IoControls.hdf5ControlsValid
+    (optsCalls : Fin k → Agreement.Controls)
+    (hoptsOk : c.optionsOk = true ↔
+      (∀ s, IoControls.hdf5ControlsValid
         (filtersOf (hasChunks s) (chunks s) (shuffle s) (hasDeflate s) (deflateLevel s))
-        ctrlRank.val ctrlWidth.val (collective s) = true)
+        ctrlRank.val ctrlWidth.val (collective s) = true) ∧
+      Agreement.agreeControls optsCalls r = .ok ())
     {C : Type} (inst : MpiProtocolKernel.MemberCompatibility C) (members : Fin k → C)
     (hcompat : ∀ s (i : Std.Usize) (hi : i.val < count.val),
       inst.compatible (members s) i = ok (c.compatible s ⟨i.val, hi⟩))
     (reserveDims : Fin k → ℕ → Bool)
     (calls : Fin k → Collections.Call N M count.val)
-    (reserve : Fin k → ℕ → Bool)
-    (hstage : c.stagingOk = Agreement.phase (fun s =>
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk)) :
+    (hprepared : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.preparedOk =
+        (Agreement.phase (fun s => (collectionPreparedDims (calls s) (reserveDims s)).isOk) &&
+        (Agreement.descriptorAgreement (fun s => (calls s).primary) r).isOk &&
+        (Agreement.agreeControls (fun s => (calls s).axes) r).isOk))
+    (reserveStage : Fin k → ℕ → Bool)
+    (pathOk2 reserveH5Layout hsizeOk reserveH5Staging : Fin k → Bool)
+    (hstage : ∀ (hpos : count.val ≠ 0),
+      haveI : NeZero count.val := ⟨hpos⟩
+      c.stagingOk =
+        (Agreement.phase (fun s =>
+          (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk) &&
+        Agreement.phase (fun s =>
+          (hdf5ReadStagingErr N (calls s).dims.length (c.localElements s * count.val) c.width
+            (pathOk2 s) (reserveH5Layout s) (hsizeOk s) (reserveH5Staging s)).isNone))) :
     let stageFlags (s : Fin k) :=
-      (collectionReadStaging (c.localElements s) count.val c.width (reserve s)).isOk
+      (collectionReadStaging (c.localElements s) count.val c.width (reserveStage s)).isOk
     let localShapeErr (s : Fin k) : Option PreAgreementError :=
       match collectionPreparedDims (calls s) (reserveDims s) with
       | .ok _ => none
@@ -2240,9 +3132,9 @@ theorem checksRun_namedHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hr
                               ∃ allCtrl, phase_passed redCtrl = ok allCtrl ∧
                                 (allCtrl = false → c.run .namedHdf5 = (.options, false)) ∧
                                 (allCtrl = true →
-                                  (c.optionsOk = false → c.run .namedHdf5 = (.options, false)) ∧
-                                  (c.optionsOk = true →
-                                    ∃ bad : Fin k → Std.U64,
+                                  agreeControlsStage sem ranks optsCalls r
+                                    (fun _ => c.run .namedHdf5 = (.options, false))
+                                    (∃ bad : Fin k → Std.U64,
                                       (∀ s, first_incompatible inst (members s) count = ok (bad s)) ∧
                                       ∀ firstBad : Std.U64,
                                         [(firstBad.val : ℤ)] = sem.allreduceMin (fun s => [((bad s).val : ℤ)]) r →
@@ -2255,23 +3147,38 @@ theorem checksRun_namedHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hr
                                                 ∀ redLoc : Std.I32,
                                                   [redLoc.val] = sem.allreduceMin (fun s => [(wLoc s).val]) r →
                                                   ∃ locPassed, phase_passed redLoc = ok locPassed ∧
-                                                    (locPassed = false →
-                                                      ∃ out : CollectionRunOutcome,
-                                                        out = .preStagingError ((localShapeErr r).getD .collectivePrecondition)) ∧
+                                                    (locPassed = false → c.run .namedHdf5 = (.preparation, false)) ∧
                                                     (locPassed = true →
-                                                      ∃ (hpos : count.val ≠ 0), postShapePrepareStage sem ranks hpos calls r
-                                                        (fun e => ∃ out : CollectionRunOutcome, out = .preStagingError e)
-                                                        (∃ wS : Fin k → Std.I32,
-                                                          (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
-                                                          ∀ redS : Std.I32,
-                                                            [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
-                                                            ∃ stagedOk, phase_passed redS = ok stagedOk ∧
-                                                              c.run .namedHdf5 =
-                                                                if !stagedOk then (.staging, true)
-                                                                else if !c.validationOk then (.validation, true)
-                                                                else if !c.cleanupOk then (.cleanup, true)
-                                                                else (.publish, true))))))))) := by
+                                                      ∃ (hpos : count.val ≠ 0),
+                                                        haveI : NeZero count.val := ⟨hpos⟩
+                                                        postShapePrepareStage sem ranks hpos calls r
+                                                          (fun _ => c.run .namedHdf5 = (.preparation, false))
+                                                          (∃ wS : Fin k → Std.I32,
+                                                            (∀ s, phase_word (stageFlags s) = ok (wS s)) ∧
+                                                            ∀ redS : Std.I32,
+                                                              [redS.val] = sem.allreduceMin (fun s => [(wS s).val]) r →
+                                                              ∃ stagedOk, phase_passed redS = ok stagedOk ∧
+                                                                (stagedOk = false → c.run .namedHdf5 = (.staging, true)) ∧
+                                                                (stagedOk = true →
+                                                                  let h5PrepErr (s : Fin k) : Option PreAgreementError :=
+                                                                    hdf5ReadStagingErr N (calls s).dims.length
+                                                                      (c.localElements s * count.val) c.width
+                                                                      (pathOk2 s) (reserveH5Layout s) (hsizeOk s) (reserveH5Staging s)
+                                                                  ∃ wH : Fin k → Std.I32,
+                                                                    (∀ s, phase_word (h5PrepErr s).isNone = ok (wH s)) ∧
+                                                                    ∀ redH : Std.I32,
+                                                                      [redH.val] = sem.allreduceMin (fun s => [(wH s).val]) r →
+                                                                      ∃ h5StagedOk, phase_passed redH = ok h5StagedOk ∧
+                                                                        (h5StagedOk = false → c.run .namedHdf5 = (.staging, true)) ∧
+                                                                        (h5StagedOk = true →
+                                                                          c.run .namedHdf5 =
+                                                                            if !c.validationOk then (.validation, true)
+                                                                            else if !c.cleanupOk then (.cleanup, true)
+                                                                            else (.publish, true))))))))))) := by
   intro stageFlags localShapeErr
+  have hlocEq : ∀ s, (localShapeErr s).isNone = (collectionPreparedDims (calls s) (reserveDims s)).isOk := by
+    intro s; dsimp only [localShapeErr]
+    cases collectionPreparedDims (calls s) (reserveDims s) <;> rfl
   choose fixed hfixed hwire using fun s => collection_fixed_header_spec (operation s) (counts s)
   refine ⟨fixed, hfixed, fun minH maxH hminH hmaxH => ?_⟩
   obtain ⟨headerEq, heq, heqIff⟩ := valuesEqual_fixed_iff sem operation counts r fixed hwire minH maxH hminH hmaxH
@@ -2318,35 +3225,80 @@ theorem checksRun_namedHdf5_support (sem : MpiSemantics k) (ranks : Std.U64) (hr
           have hopF : c.optionsOk = false := by
             cases ho : c.optionsOk
             · rfl
-            · have hall : ∀ s, ctrlOk s = true := hoptsOk ho
-              have hpt : Agreement.phase ctrlOk = true := by
-                unfold Agreement.phase
-                rw [PencilSpec.Algorithm.Array.Preflight.collectiveValid_iff]
-                intro s _; exact hall s
+            · obtain ⟨hall, _⟩ := hoptsOk.mp ho
+              have hpt : Agreement.phase ctrlOk = true := (Agreement.phase_iff ctrlOk).mpr hall
               rw [hpt] at hcf; cases hcf
           unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopF]
-        · intro _
-          refine ⟨fun hopF => by unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopF], fun hopT => ?_⟩
-          obtain ⟨bad, hbad, hfi⟩ := incompatible_step_helper sem inst members count c.compatible hcompat r
-          refine ⟨bad, hbad, fun firstBad hfb => ?_⟩
-          obtain ⟨badIdx, hbi, hbiSpec⟩ := hfi firstBad hfb
-          refine ⟨badIdx, hbi, ?_⟩
-          cases badIdx with
-          | some idx =>
-            obtain ⟨hidxEq, hneMax⟩ := hbiSpec
-            unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
-          | none =>
-            obtain ⟨wLoc, hwLoc, hstLoc⟩ := agreeLocal_final sem localShapeErr r
-            refine ⟨wLoc, hwLoc, fun redLoc hredLoc => ?_⟩
-            obtain ⟨locPassed, hlp, _⟩ := hstLoc redLoc hredLoc
-            refine ⟨locPassed, hlp, fun _ => ⟨_, rfl⟩, fun _ => ?_⟩
-            refine ⟨hcNe, postShapePrepareStage_holds sem ranks hranks hcNe calls r (fun e => ⟨_, rfl⟩) ?_⟩
-            obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
-            refine ⟨wS, hwS, fun redS hredS => ?_⟩
-            refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_⟩
-            have hstEq : Agreement.phase stageFlags = c.stagingOk := hstage.symm
-            rw [hstEq]
-            unfold IoFormat.Checks.run
-            simp [hct, hcNe, hnmT, hopT, hbiSpec]
+        · intro hctCtrl
+          have hallCtrl : ∀ s, ctrlOk s = true := (Agreement.phase_iff ctrlOk).mp hctCtrl
+          apply agreeControlsStage_holds sem ranks hranks optsCalls r
+          · intro _ herr
+            have hopF : c.optionsOk = false := by
+              cases ho : c.optionsOk
+              · rfl
+              · obtain ⟨_, ha⟩ := hoptsOk.mp ho; rw [herr] at ha; cases ha
+            unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopF]
+          · intro hok
+            have hopT : c.optionsOk = true := hoptsOk.mpr ⟨hallCtrl, hok⟩
+            obtain ⟨bad, hbad, hfi⟩ := incompatible_step_helper sem inst members count c.compatible hcompat r
+            refine ⟨bad, hbad, fun firstBad hfb => ?_⟩
+            obtain ⟨badIdx, hbi, hbiSpec⟩ := hfi firstBad hfb
+            refine ⟨badIdx, hbi, ?_⟩
+            cases badIdx with
+            | some idx =>
+              obtain ⟨hidxEq, hneMax⟩ := hbiSpec
+              unfold IoFormat.Checks.run
+              simp [hct, hcNe, hnmT, hopT, show IoFormat.firstIncompatible c.compatible ≠ 18446744073709551615 from hneMax, hidxEq]
+            | none =>
+              obtain ⟨wLoc, hwLoc, hstLoc⟩ := phase_final sem (fun s => (localShapeErr s).isNone) r
+              refine ⟨wLoc, hwLoc, fun redLoc hredLoc => ?_⟩
+              refine ⟨Agreement.phase (fun s => (localShapeErr s).isNone), hstLoc redLoc hredLoc, ?_, ?_⟩
+              · intro hlocF
+                have hprepF : c.preparedOk = false := by
+                  rw [hprepared hcNe]
+                  have hfn : (fun s => (collectionPreparedDims (calls s) (reserveDims s)).isOk) =
+                      (fun s => (localShapeErr s).isNone) := funext fun s => (hlocEq s).symm
+                  rw [hfn, hlocF]; rfl
+                unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hprepF]
+              · intro hlocT
+                refine ⟨hcNe, postShapePrepareStage_holds sem ranks hranks hcNe calls r
+                  (fun _ he => ?_) (fun hdesc hax => ?_)⟩
+                · have hprepF : c.preparedOk = false := by
+                    rw [hprepared hcNe]
+                    rcases he with hd | ⟨_, ha⟩
+                    · simp [hd, Except.isOk, Except.toBool]
+                    · simp [ha, Except.isOk, Except.toBool]
+                  unfold IoFormat.Checks.run; simp [hct, hcNe, hnmT, hopT, hbiSpec, hprepF]
+                · have hprepT : c.preparedOk = true := by
+                    rw [hprepared hcNe]
+                    have hfn : (fun s => (collectionPreparedDims (calls s) (reserveDims s)).isOk) =
+                        (fun s => (localShapeErr s).isNone) := funext fun s => (hlocEq s).symm
+                    rw [hfn, hlocT]; simp [hdesc, hax, Except.isOk, Except.toBool]
+                  obtain ⟨wS, hwS, hstS⟩ := phase_final sem stageFlags r
+                  refine ⟨wS, hwS, fun redS hredS => ?_⟩
+                  refine ⟨Agreement.phase stageFlags, hstS redS hredS, ?_, ?_⟩
+                  · intro hsf
+                    have hstF : c.stagingOk = false := by
+                      rw [hstage hcNe]; simp [stageFlags] at hsf; simp [hsf]
+                    unfold IoFormat.Checks.run
+                    simp [hct, hcNe, hnmT, hopT, hbiSpec, hprepT, hstF]
+                  · intro hst1T
+                    let h5PrepErr (s : Fin k) : Option PreAgreementError :=
+                      hdf5ReadStagingErr N (calls s).dims.length (c.localElements s * count.val) c.width
+                        (pathOk2 s) (reserveH5Layout s) (hsizeOk s) (reserveH5Staging s)
+                    obtain ⟨wH, hwH, hstH⟩ := phase_final sem (fun s => (h5PrepErr s).isNone) r
+                    refine ⟨wH, hwH, fun redH hredH => ?_⟩
+                    refine ⟨Agreement.phase (fun s => (h5PrepErr s).isNone), hstH redH hredH, ?_, ?_⟩
+                    · intro hh5F
+                      have hstF : c.stagingOk = false := by
+                        rw [hstage hcNe]; simp [h5PrepErr] at hh5F; simp [hh5F]
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hnmT, hopT, hbiSpec, hprepT, hstF]
+                    · intro hh5T
+                      have hstT : c.stagingOk = true := by
+                        rw [hstage hcNe]; simp [stageFlags] at hst1T; simp [h5PrepErr] at hh5T
+                        simp [hst1T, hh5T]
+                      unfold IoFormat.Checks.run
+                      simp [hct, hcNe, hnmT, hopT, hbiSpec, hprepT, hstT]
 
 end PencilSpec.Impl.Io.FormatGatesRefinement

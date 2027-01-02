@@ -9828,3 +9828,5 @@ fn chunked_read_protocol_and_wire_calls() {
 
     support::cleanup_owned_temp_dir(&world, &dir);
 }
+
+mod format_scan_11b1c;

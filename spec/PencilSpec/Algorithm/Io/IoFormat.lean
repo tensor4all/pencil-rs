@@ -831,7 +831,7 @@ inductive Path where
   deriving DecidableEq
 
 inductive IoStep where
-  | header | empty | name | options | incompatible (index : ℕ) | sizeLimit
+  | header | empty | name | options | incompatible (index : ℕ) | sizeLimit | preparation
   | staging | validation | cleanup | publish
   deriving DecidableEq
 
@@ -847,6 +847,7 @@ structure Checks (ranks count : ℕ) where
   stagingOk : Bool
   validationOk : Bool
   cleanupOk : Bool
+  preparedOk : Bool := true
 
 namespace Checks
 variable (c : Checks ranks count)
@@ -869,6 +870,7 @@ def run (path : Path) : IoStep × Bool :=
   else if firstIncompatible c.compatible ≠ 2 ^ 64 - 1 then
     (.incompatible (firstIncompatible c.compatible), false)
   else if (path == .anonMpi || path == .namedMpi) && !c.bytesOk then (.sizeLimit, false)
+  else if !c.preparedOk then (.preparation, false)
   else if !c.stagingOk then (.staging, true)
   else if (path == .anonHdf5 || path == .anonMpi) && !c.optionsOk then (.options, true)
   else if !c.validationOk then (.validation, true)
@@ -886,8 +888,8 @@ theorem publication (path : Path) (before staged : Fin ranks → α) :
   · intro success
     refine ⟨?_, by funext r; simp [read, success]⟩
     unfold run at success
-    split_ifs at success
-    rename_i valid cleanup
+    repeat' (split at success; next _ => cases success)
+    rename_i _ _ _ _ _ _ _ _ _ valid cleanup
     simpa using And.intro valid cleanup
   · intro failed; funext r; simp [read, failed]
 
@@ -942,7 +944,7 @@ theorem namedMpiCollection_byteLimit_refines_spec (c : Checks ranks count)
   mpi_limit _ _ (.inr rfl) header nonempty (fun _ => ⟨name, options⟩) compatible before staged
 
 def exampleChecks : Checks 2 2 :=
-  ⟨true, true, true, fun _ _ => true, fun r => if r = 0 then 0 else 2^28, 4, true, true, true⟩
+  ⟨true, true, true, fun _ _ => true, fun r => if r = 0 then 0 else 2^28, 4, true, true, true, true⟩
 
 theorem collection_order :
     let bad : Checks 2 2 := { exampleChecks with
@@ -971,7 +973,7 @@ theorem collection_below_limit :
   decide
 
 theorem empty_collection_first :
-    let empty : Checks 1 0 := ⟨true, false, false, fun _ => Fin.elim0, fun _ => 0, 4, true, true, true⟩
+    let empty : Checks 1 0 := ⟨true, false, false, fun _ => Fin.elim0, fun _ => 0, 4, true, true, true, true⟩
     ∀ path, empty.run path = (.empty, false) := by
   intro empty path; rfl
 
