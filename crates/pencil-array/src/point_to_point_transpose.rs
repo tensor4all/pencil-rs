@@ -67,7 +67,7 @@ use crate::{
     preflight::{DescriptorAgreement, agree_descriptor_and_bits},
     preflight_kernel::{PreflightOutcome, preflight_outcome},
     transpose::{
-        CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange,
+        CommunicationMode, OverlapError, POINT_TO_POINT_RESERVED_TAG, PreparedExchange, Timing,
         TransposeError, TransposePlanCore, TransposeTiming, TransposeWorkspace,
         TransposeWorkspaceRequirements, active_source_slice, impl_transpose_plan_api, timed,
         timed_total,
@@ -111,7 +111,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         mut destination: PencilArrayViewMut<'_, T, N, M>,
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
-        mut timing: Option<&mut TransposeTiming>,
+        mut timing: Option<&mut Timing>,
         unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
@@ -271,7 +271,7 @@ impl<const N: usize, const M: usize> PointToPointTransposePlan<N, M> {
         array: &mut ManyPencilArray<T, N, M>,
         workspace: &mut TransposeWorkspace<T>,
         operation: u64,
-        mut timing: Option<&mut TransposeTiming>,
+        mut timing: Option<&mut Timing>,
         unpack: impl crate::transpose::Unpack<T>,
     ) -> Result<(), TransposeError>
     where
@@ -382,7 +382,7 @@ fn execute_point_to_point_exchange_core<'p, S, T, E, R, P, A, const N: usize, co
     local_reservation_error: E,
     pack: P,
     after_receive: A,
-    mut timing: Option<&mut TransposeTiming>,
+    mut timing: Option<&mut Timing>,
 ) -> Result<(S, R), E>
 where
     S: AsRef<PreparedExchange<'p>>,
@@ -421,14 +421,16 @@ where
         let prepared = preflight?;
         let send_len = prepared.as_ref().requirements.send_len;
         let receive_len = prepared.as_ref().requirements.receive_len;
-        timed(timing.as_deref_mut().map(|t| &mut t.pack), || {
+        let [pack_step, post_receive, receive_wait, send_wait, _] =
+            transpose_kernel::p2p_timing_steps();
+        timed(timing.as_deref_mut(), pack_step, || {
             pack(prepared.as_ref(), &mut workspace.send_buffer[..send_len]);
         });
         #[cfg(test)]
         P2P_TRACE.with_borrow_mut(|v| v.push(P2pTraceEvent::Pack));
         scope(|receive_scope| {
             let mut receive_requests = receive_requests;
-            let subcommunicator = timed(timing.as_deref_mut().map(|t| &mut t.post_receive), || {
+            let subcommunicator = timed(timing.as_deref_mut(), post_receive, || {
                 let subcommunicator = plan
                     .source
                     .topology()
@@ -516,7 +518,7 @@ where
                         .immediate_send_with_tag(send_scope, segment, POINT_TO_POINT_RESERVED_TAG),
                 );
             }
-            timed(timing.as_deref_mut().map(|t| &mut t.receive_wait), || {
+            timed(timing.as_deref_mut(), receive_wait, || {
                 for request in receive_requests.drain(..) {
                     #[cfg(not(test))]
                     request.wait_without_status();
@@ -538,7 +540,7 @@ where
             &workspace.send_buffer[..send_len],
             &workspace.receive_buffer[..receive_len],
         );
-        timed(timing.map(|t| &mut t.send_wait), || {
+        timed(timing, send_wait, || {
             for request in send_requests.drain(..) {
                 #[cfg(not(test))]
                 request.wait_without_status();
@@ -616,7 +618,7 @@ fn execute_point_to_point_exchange<'p, 'a, S, T, const N: usize, const M: usize>
     preflight: Result<S, TransposeError>,
     workspace: &mut TransposeWorkspace<T>,
     agreement: (&DescriptorAgreement, usize),
-    timing: Option<&mut TransposeTiming>,
+    timing: Option<&mut Timing>,
     skip_self_pack: bool,
 ) -> Result<S, TransposeError>
 where

@@ -20,7 +20,9 @@ use crate::{
         DescriptorAgreement, agree_descriptor_and_preflight, agree_descriptor_words, agree_header,
     },
     transpose_kernel::{
-        self, AxisRange, DESCRIPTOR_SCHEMA, ExchangeKey, PeerSegment, TransposeKernelError,
+        self, AxisRange, DESCRIPTOR_SCHEMA, ExchangeKey, PeerSegment, TimingFields, TimingStep,
+        TransposeKernelError, alltoallv_timing_steps, execute_operation, execute_operations,
+        p2p_timing_steps, timing_field,
     },
 };
 
@@ -36,17 +38,23 @@ const COUNT_MAX: usize = Count::MAX as usize;
 // The operation word combines transport and operation; keep these values
 // stable because they are part of the collective preflight protocol.
 const OPERATION_ALLTOALLV_NEW: u64 = 1;
-const OPERATION_ALLTOALLV_VIEWS: u64 = 2;
-pub(crate) const OPERATION_ALLTOALLV_IN_PLACE: u64 = 3;
+const OPERATION_ALLTOALLV_VIEWS: u64 = execute_operations(true, false).0;
+const OPERATION_ALLTOALLV_IN_PLACE: u64 = execute_operations(true, true).0;
 const OPERATION_POINT_TO_POINT_NEW: u64 = 4;
-const OPERATION_POINT_TO_POINT_VIEWS: u64 = 5;
-const OPERATION_POINT_TO_POINT_IN_PLACE: u64 = 6;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_VIEWS: u64 = execute_operations(false, false).0;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_IN_PLACE: u64 = execute_operations(false, true).0;
 // Keep additive array operations outside the FFT protocol's operation range.
 const OPERATION_POINT_TO_POINT_CALLBACK: u64 = 0x10001;
-const OPERATION_POINT_TO_POINT_TIMED_VIEWS: u64 = 0x10002;
-const OPERATION_POINT_TO_POINT_TIMED_IN_PLACE: u64 = 0x10003;
-const OPERATION_ALLTOALLV_TIMED_VIEWS: u64 = 0x10004;
-const OPERATION_ALLTOALLV_TIMED_IN_PLACE: u64 = 0x10005;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_TIMED_VIEWS: u64 = execute_operations(false, false).1;
+#[cfg(test)]
+const OPERATION_POINT_TO_POINT_TIMED_IN_PLACE: u64 = execute_operations(false, true).1;
+#[cfg(test)]
+const OPERATION_ALLTOALLV_TIMED_VIEWS: u64 = execute_operations(true, false).1;
+#[cfg(test)]
+const OPERATION_ALLTOALLV_TIMED_IN_PLACE: u64 = execute_operations(true, true).1;
 const OPERATION_POINT_TO_POINT_CALLBACK_IN_PLACE: u64 = 0x10006;
 const INVALID_AXIS: u64 = u64::MAX;
 pub(crate) const POINT_TO_POINT_RESERVED_TAG: mpi::Tag = 0x5054;
@@ -87,29 +95,24 @@ impl CommunicationMode {
         self.pick(OPERATION_ALLTOALLV_NEW, OPERATION_POINT_TO_POINT_NEW)
     }
 
+    #[inline(always)]
     pub(crate) fn views_operation(self) -> u64 {
-        self.pick(OPERATION_ALLTOALLV_VIEWS, OPERATION_POINT_TO_POINT_VIEWS)
+        execute_operation(self == Self::AllToAllv, false, false)
     }
 
+    #[inline(always)]
     pub(crate) fn in_place_operation(self) -> u64 {
-        self.pick(
-            OPERATION_ALLTOALLV_IN_PLACE,
-            OPERATION_POINT_TO_POINT_IN_PLACE,
-        )
+        execute_operation(self == Self::AllToAllv, true, false)
     }
 
+    #[inline(always)]
     pub(crate) fn timed_views_operation(self) -> u64 {
-        self.pick(
-            OPERATION_ALLTOALLV_TIMED_VIEWS,
-            OPERATION_POINT_TO_POINT_TIMED_VIEWS,
-        )
+        execute_operation(self == Self::AllToAllv, false, true)
     }
 
+    #[inline(always)]
     pub(crate) fn timed_in_place_operation(self) -> u64 {
-        self.pick(
-            OPERATION_ALLTOALLV_TIMED_IN_PLACE,
-            OPERATION_POINT_TO_POINT_TIMED_IN_PLACE,
-        )
+        execute_operation(self == Self::AllToAllv, true, true)
     }
 
     pub(crate) fn callback_operation(self) -> u64 {
@@ -121,6 +124,14 @@ impl CommunicationMode {
             OPERATION_ALLTOALLV_IN_PLACE,
             OPERATION_POINT_TO_POINT_CALLBACK_IN_PLACE,
         )
+    }
+
+    #[inline(always)]
+    fn unpack_timing_step(self) -> TimingStep {
+        match self {
+            Self::AllToAllv => alltoallv_timing_steps()[2],
+            Self::PointToPoint => p2p_timing_steps()[4],
+        }
     }
 }
 
@@ -733,10 +744,10 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         destination: &mut [T],
         receive: &[T],
         extra_count: usize,
-        timing: Option<&mut TransposeTiming>,
+        timing: Option<&mut Timing>,
         unpack: impl Unpack<T>,
     ) {
-        timed(timing.map(|t| &mut t.unpack), || {
+        timed(timing, self.mode.unpack_timing_step(), || {
             self.unpack_views(source, destination, receive, extra_count, unpack);
         });
     }
@@ -769,12 +780,12 @@ impl<const N: usize, const M: usize> TransposePlanCore<N, M> {
         array: &mut ManyPencilArray<T, N, M>,
         prepared: &PreparedInPlace<'_>,
         workspace: &TransposeWorkspace<T>,
-        timing: Option<&mut TransposeTiming>,
+        timing: Option<&mut Timing>,
         unpack: impl Unpack<T>,
     ) {
         let extra_count = array.extra_shape().element_count();
         let req = prepared.exchange.requirements;
-        timed(timing.map(|t| &mut t.unpack), || {
+        timed(timing, self.mode.unpack_timing_step(), || {
             #[cfg(test)]
             use crate::{alltoallv_transpose::AllToAllvStage, preflight::record_protocol_stage};
             #[cfg(test)]
@@ -1093,28 +1104,81 @@ macro_rules! impl_transpose_plan_api {
 }
 pub(crate) use impl_transpose_plan_api;
 
-/// Runs one local execution phase, recording its wall-clock duration in `sink`.
-/// Without a sink the clock is not read at all.
-pub(crate) fn timed<R>(sink: Option<&mut Duration>, phase: impl FnOnce() -> R) -> R {
-    let Some(sink) = sink else {
+pub(crate) type Timing = TimingFields<Duration>;
+
+/// Runs one local execution phase, recording its wall-clock duration when profiling.
+#[inline(always)]
+pub(crate) fn timed<R>(
+    timing: Option<&mut Timing>,
+    step: TimingStep,
+    phase: impl FnOnce() -> R,
+) -> R {
+    let Some(timing) = timing else {
         return phase();
     };
     let started = Instant::now();
     let result = phase();
-    *sink = started.elapsed();
+    *timing_field(timing, step) = elapsed(started, step);
     result
+}
+
+#[inline(always)]
+fn elapsed(started: Instant, _step: TimingStep) -> Duration {
+    #[cfg(test)]
+    if let Some(sample) = TIMING_SAMPLES.with_borrow_mut(|samples| {
+        let samples = samples.as_mut()?;
+        samples.push(_step);
+        Some(Duration::from_nanos(samples.len() as u64))
+    }) {
+        return sample;
+    }
+    started.elapsed()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TIMING_SAMPLES: std::cell::RefCell<Option<Vec<TimingStep>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs a timed transpose body and fills `timing.total` across the full call.
 pub(crate) fn timed_total(
-    body: impl FnOnce(Option<&mut TransposeTiming>) -> Result<(), TransposeError>,
+    body: impl FnOnce(Option<&mut Timing>) -> Result<(), TransposeError>,
 ) -> Result<TransposeTiming, TransposeError> {
     let total = Instant::now();
-    let mut timing = TransposeTiming::default();
+    let mut timing = TimingFields {
+        pack: Duration::ZERO,
+        post_receive: Duration::ZERO,
+        receive_wait: Duration::ZERO,
+        collective_wait: Duration::ZERO,
+        unpack: Duration::ZERO,
+        send_wait: Duration::ZERO,
+        total: Duration::ZERO,
+    };
     body(Some(&mut timing))?;
-    timing.total = total.elapsed();
-    Ok(timing)
+    *timing_field(&mut timing, TimingStep::Total) = elapsed(total, TimingStep::Total);
+    let TimingFields {
+        pack,
+        post_receive,
+        receive_wait,
+        collective_wait,
+        unpack,
+        send_wait,
+        total,
+    } = timing;
+    Ok(TransposeTiming {
+        pack,
+        post_receive,
+        receive_wait,
+        collective_wait,
+        unpack,
+        send_wait,
+        total,
+    })
 }
+
+#[cfg(test)]
+#[path = "tests/transpose_timing.rs"]
+mod timing_tests;
 
 fn single_changed_axis<const N: usize, const M: usize>(
     source: &Pencil<N, M>,

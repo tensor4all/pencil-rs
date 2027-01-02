@@ -35,15 +35,17 @@ def stageFault : Faults 2 ℕ := { quiet with stage := fun r p => if r = 0 ∧ p
 def overlapFault : Faults 2 ℕ := { quiet with overlapPanic := some (0, 1, .intermediate) }
 
 def single (ip ov : Bool) (kind : Execution) (f : Faults 2 ℕ) : Job 2 ℕ :=
-  ⟨⟨0, .forward, ip, .pointToPoint, ov⟩, kind, 1, fun _ => none, f, fun _ => 1,
-    true, !ip && !ov, fun _ => .cpu, fun _ => serialEngine⟩
+  { run := ⟨0, .forward, ip, .pointToPoint, ov⟩, kind, transitions := 1
+    structural := fun _ => none, faults := f, expected := fun _ => 1
+    directFinal := !ip && !ov, backends := fun _ => .cpu, engines := fun _ => serialEngine }
 
 def setup (calls : Fin 2 → RankCall) (coll : (calls 0).collection = true)
     (bounded : ∀ r, (calls r).Bounded) (wf : ∀ r, (calls r).WellFormed)
     (count : (calls 0).sources = 2) (checks : Fin 2 → Fin 2 → Option Error)
     (faults : Fin 2 → Faults 2 ℕ) : Setup 2 2 ℕ :=
-  ⟨calls, 0, coll, bounded, wf, count, checks, fun _ => .sameType, 1, faults, fun _ _ => 1,
-    !(calls 0).inPlace && !(calls 0).overlap⟩
+  { calls, plan := 0, collection := coll, bounded, wellFormed := wf, count, checks
+    kind := fun _ => .sameType, transitions := 1, faults, expected := fun _ _ => 1
+    directFinal := !(calls 0).inPlace && !(calls 0).overlap }
 
 theorem call_bounded (ip ov : Bool) (method : Method) : (call ip ov method).Bounded := by
   simp [RankCall.Bounded, call, desc]
@@ -268,7 +270,7 @@ theorem m_early_carrier_commit :
   obtain ⟨-, -, -, -, -, -, -, carrier, -⟩ := h
   cases carrier
 
-def overlapJob : Job 2 ℕ := single false true .sameType overlapFault
+def overlapJob : Job 2 ℕ := { single false true .sameType overlapFault with transitions := 2 }
 
 def poisonedWs : Ws := ⟨0, some false, none, 0⟩
 
@@ -287,9 +289,9 @@ theorem m_reuse_unusable_workspace_single_run :
       .done .oopOverlapPanic (fun r => if r = 0 then .unwind else .peerPanicked) (fun _ => member)
         (fun _ => poisonedWs) := rfl
   have obliged : Obliged overlapJob (fun _ => oopWs) := fun ip => absurd ip (by decide)
-  have b4 := runner.advance (idle_reachable oopWs rfl) (RunMove.start obliged h)
-  have b0 := runner.advance (runner.advance (runner.advance (runner.advance b4 .advance) .advance)
-    .advance) .advance
+  have busy := runner.advance (idle_reachable oopWs rfl) (RunMove.start obliged h)
+  have b2 := runner.advance (runner.advance (runner.advance busy .advance) .advance) .advance
+  have b0 := runner.advance (runner.advance b2 .advance) .advance
   refine ⟨runner.advance b0 (.finish obliged h), fun o => absurd (o rfl 0) (by decide),
     ⟨_, _, _, rfl⟩, fun out y next r => unusable_outside_contract _ _ _ _ _ _ _ _ rfl, _, rfl⟩
 
@@ -313,6 +315,88 @@ theorem m_fail_mutates_suffix :
     .fail (by decide) rfl (by decide) rfl, ?_⟩
   refine reject_two 0 (by decide) fun errors bad => ?_
   exact absurd ((bad.2.1 0).2 1 (by decide)) (by decide)
+
+/-- The single-stage inverse `rfftn` from `uneven_staged_c2r_empty_boundary_checks` has no
+transverse stage. A fault in the real boundary still commits the staging layout, and a successful
+reverse initial move writes every destination. A fault before the check prevents that write. -/
+theorem w_staged_c2r :
+    let j := { single false true .complexToReal quiet with
+      run := ⟨0, .inverse, false, .pointToPoint, true⟩, transitions := 0, initial := some true }
+    let codes : Fin 2 → ℕ := fun r => if r = 0 then 7 else Acc.peerCode
+    let boundaryFault := { quiet with
+      stage := fun r p => if r = 0 ∧ p = 1 then some 7 else none
+      overlapPanic := some (0, 2, .staging) }
+    let badMove (p : ℕ) : Option (Fin 2 → ℕ) := if p = 2 then some (fun _ => 8) else none
+    j.route = [.check, .stage true false, .transition true] ∧
+    { j with faults := boundaryFault }.halt = .failed codes (fun _ => true) ∧
+    { j with faults := { boundaryFault with transition := badMove } }.halt =
+      .failed (fun _ => 8) (fun _ => false) ∧
+    { j with transitions := 1, faults := stageFault }.halt = .failed codes (fun _ => false) := by
+  intro j codes boundaryFault badMove
+  refine ⟨rfl, ?_, rfl, ?_⟩
+  · change Halt.failed (Acc.start.stage boundaryFault 1 true false).codes (fun _ => true) = _
+    exact congrArg (fun c => Halt.failed c (fun _ => true)) (funext fun r => by fin_cases r <;> rfl)
+  · change Halt.failed (Acc.start.stage stageFault 0 true false).codes (fun _ => false) = _
+    exact congrArg (fun c => Halt.failed c (fun _ => false)) (funext fun r => by fin_cases r <;> rfl)
+
+/-- Direct single-stage output, staged R2C with a real-layout callback, and the single-stage
+reverse `has_init` path all reach the common invocation contract. -/
+theorem w_route_variants :
+    let direct := { single false false .sameType quiet with transitions := 0 }
+    let staged := { single false true .realToComplex quiet with initial := some true }
+    let reverse := { direct with run := { direct.run with dir := .inverse }, initial := some true }
+    let x : Fin 2 → Member ℕ := fun _ => member
+    let ws : Fin 2 → Ws := fun _ => { oopWs with staging := some true }
+    direct.route = [.stage false true] ∧
+    staged.route = [.transition false (some .staging), .stage true false,
+      .transition false (some .intermediate), .stage false true] ∧
+    reverse.route = [.stage true false, .transition true] ∧
+    ∀ j ∈ [direct, staged, reverse], (j.invoke x ws).toStandalone = .completed .success ∧
+      Contract j x ws (j.invoke x ws) := by
+  refine ⟨rfl, rfl, rfl, ?_⟩
+  intro j hj
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hj
+  rcases hj with rfl | rfl | rfl <;> exact ⟨rfl, invoke_contract _ _ _ (fun _ => .inl rfl) (fun _ => rfl)⟩
+
+/-- `irfftn` forward calls its identity initial move. `rfftn` inverse stops the complex moves
+at the boundary, with a separate trailing real move when staged. Same-type reverse
+copy-out and in-place runs have no extra FFT stages. -/
+theorem w_gate_order :
+    route .complexToReal 2 (dir := .forward) =
+      [.transition false none false, .stage false false, .transition, .stage false false,
+        .transition, .check, .stage false true] ∧
+    route .complexToReal 2 (dir := .inverse) (initial := some true) =
+      [.stage true false, .transition, .stage false false, .transition,
+        .check, .stage true false, .transition true] ∧
+    route .sameType 1 (dir := .inverse) (overlap := true) =
+      [.stage true false, .transition false (some .intermediate), .stage false false, .copyOut] ∧
+    route .sameType 0 (initial := some false) =
+      [.transition false none false, .stage false false, .copyOut] ∧
+    route .sameType 2 (dir := .inverse) (inPlace := true) (initial := some true) =
+      [.stage false false, .transition, .stage false false, .transition, .stage false false,
+        .transition] := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+/-- On the final forward move the split FFT runs inside the callback, so the panic agreement
+can follow destination writes. A failed earlier stage still suppresses that rank's FFT. -/
+theorem w_final_overlap_may_write :
+    let faults := { stageFault with overlapPanic := overlapFault.overlapPanic }
+    (single false true .sameType faults).halt =
+      .overlapPanic 0 .intermediate (fun r => r != 0) := by
+  change Halt.overlapPanic 0 .intermediate _ = _
+  congr 1
+  funext r
+  fin_cases r <;> rfl
+
+/-- Only the initial real buffer is poisoned if the staged R2C callback unwinds. -/
+theorem w_staged_r2c_poison :
+    let j := { single false true .realToComplex quiet with
+      initial := some true
+      faults := { quiet with overlapPanic := some (0, 0, .staging) } }
+    let ws := { oopWs with staging := some true }
+    j.invoke (fun _ => member) (fun _ => ws) =
+      .done .oopOverlapPanic (fun r => if r = 0 then .unwind else .peerPanicked)
+        (fun _ => member) (fun _ => ws.poison .staging) := rfl
 
 /-! ## Allocation-free collection inner `begin_run` & fused standalone descriptor agreement -/
 

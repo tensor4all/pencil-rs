@@ -1062,7 +1062,17 @@ pub(crate) fn aggregate_cleanup_result<C: CommunicatorCollectives>(
 ) -> Option<IoError> {
     let failed = i32::from(local.is_some());
     let mut any_failed = 0;
-    comm.all_reduce_into(&failed, &mut any_failed, SystemOperation::max());
+    let op = SystemOperation::max();
+    comm.all_reduce_into(&failed, &mut any_failed, op);
+    #[cfg(test)]
+    crate::mpi_preflight_tests::record_native_wire(
+        crate::mpi_preflight_tests::NativeWireCall::Cleanup {
+            comm: comm.as_raw(),
+            op: op.as_raw(),
+            local: failed,
+            reduced: any_failed,
+        },
+    );
     if any_failed == 0 {
         None
     } else {
