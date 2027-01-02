@@ -24,7 +24,9 @@ Finals and support theorems for named-scan and `ScanContracts` declarations:
   come from `check_append_target`)
 - `scanFileBounded_final` (`named_mpi.rs::scan_file_bounded`: `NamedScan.scanFileBounded`),
   composing `NamedScanRootRefinement.scanRoot_final` with `COMMIT_MARKER` (`0x434f4d4d49545445`),
-  `containerForUsize`, host allocation exits, and every transport/reservation/decode gate.
+  `containerForUsize`, host allocation exits, and transport, reservation, and decode gates.
+  The ledger keeps the end-to-end row pending until chunk delivery and the codec kernel chains
+  have entry-local evidence.
 -/
 
 namespace PencilSpec.Impl.Io.NamedScanProtocolRefinement
@@ -669,10 +671,10 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                 (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
                                                 (decode_named_report rep = ok okFields ∧
                                                   valid_named_catalog_report okFields sizeU limitU = ok true ∧
-                                                  -- Stage 5: report validation + non-root receive reservation (`scan_agree`)
-                                                  ∀ (reportValidOk receiveAllocOk : Fin k → Bool),
+                                                  -- The agreed report validates as above; only the test fault can override it.
+                                                  ∀ (reportFaultOk receiveAllocOk : Fin k → Bool),
                                                     let prepFlag (s : Fin k) : Bool :=
-                                                      reportValidOk s && (decide (s.val = 0) || receiveAllocOk s)
+                                                      reportFaultOk s && (decide (s.val = 0) || receiveAllocOk s)
                                                     ∃ wPrep : Fin k → Std.I32,
                                                       (∀ s, phase_word (prepFlag s) = ok (wPrep s)) ∧
                                                       ∀ redPrep : Std.I32,
@@ -697,9 +699,12 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                                       ∀ (peerAllocOk decodeFaultOk : Fin k → Bool),
                                                                         ∃ (decOk : Fin k → Bool) (dSink' : Fin k → S),
                                                                           (∀ s,
-                                                                            if peerAllocOk s then
+                                                                            if s.val = 0 then
+                                                                              decOk s = true ∧ dSink' s = dSink s
+                                                                            else if peerAllocOk s then
                                                                               decode_named_catalog sInst catSlice nRecsU tailU sizeU (dSink s) =
                                                                                 ok (decOk s, dSink' s) ∧
+                                                                              (decOk s = true → dModel.records (dSink' s) = rs) ∧
                                                                               ((∀ sk nm tp wd gl ex off b sk',
                                                                                 sInst.push_record sk nm tp wd gl ex off = ok (b, sk') → b = true) →
                                                                                 decOk s = true ∧ dModel.records (dSink' s) = rs)
@@ -715,6 +720,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                                                                                 (decPassed = false →
                                                                                   ∃ out : ScanBoundedOutcome k, out = .peerDecodeFailed) ∧
                                                                                 (decPassed = true →
+                                                                                  (∀ s, s.val ≠ 0 → dModel.records (dSink' s) = rs) ∧
                                                                                   NamedScan.scanFileBounded (containerForUsize c) limitU.val chunkU.val
                                                                                     (fun s => (sizesU s).val) =
                                                                                     .ok (fun _ => ⟨rs, tailU.val, c.size,
@@ -874,9 +880,9 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
               · rw [hcatLen]; exact hminBytes
             refine ⟨out', hw, hbytesEq, rep, hrep, fun reportBcastOk =>
               stageReportBcast_holds sem r reportBcastOk ⟨.reportBroadcastFailed, rfl⟩
-                ⟨hdec, hvrep, fun reportValidOk receiveAllocOk => ?_⟩⟩
+                ⟨hdec, hvrep, fun reportFaultOk receiveAllocOk => ?_⟩⟩
             let prepFlag (s : Fin k) : Bool :=
-              reportValidOk s && (decide (s.val = 0) || receiveAllocOk s)
+              reportFaultOk s && (decide (s.val = 0) || receiveAllocOk s)
             obtain ⟨wPrep, hwPrep, hstPrep⟩ := phase_final sem prepFlag r
             refine ⟨wPrep, hwPrep, fun redPrep hredPrep => ?_⟩
             refine ⟨Agreement.phase prepFlag, hstPrep redPrep hredPrep,
@@ -887,22 +893,32 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
             intro catSlice hcatSlice S sInst dModel dSink hdEmpty peerAllocOk decodeFaultOk
             have hdecAlg : NamedScan.decodeCatalog (rs.flatMap NamedScan.wire) rs.length tailU.val c.size = some rs :=
               NamedScan.decodeCatalog_encodeCatalog_of_scanRoot (c := containerForUsize c) hscanU hencOk
-            -- Per-rank decode result when `peerAllocOk s = true`
             have hperRank : ∀ s : Fin k, ∃ (dOk : Bool) (ds' : S),
-                if peerAllocOk s then
+                if s.val = 0 then dOk = true ∧ ds' = dSink s
+                else if peerAllocOk s then
                   decode_named_catalog sInst catSlice nRecsU tailU sizeU (dSink s) = ok (dOk, ds') ∧
+                  (dOk = true → dModel.records ds' = rs) ∧
                   ((∀ sk nm tp wd gl ex off b sk',
                     sInst.push_record sk nm tp wd gl ex off = ok (b, sk') → b = true) →
                     dOk = true ∧ dModel.records ds' = rs)
                 else
                   dOk = false ∧ ds' = dSink s := by
               intro s
+              by_cases hroot : s.val = 0
+              · simp only [hroot, ↓reduceIte]
+                exact ⟨true, dSink s, rfl, rfl⟩
+              simp only [hroot, ↓reduceIte]
               by_cases hpa : peerAllocOk s
               · simp only [hpa, ↓reduceIte]
                 obtain ⟨wrapperRes, dOk, ds', hdecK, hwrap, hsnd, hcmp⟩ :=
                   NamedCatalogCodecRefinement.decodeCatalog_final catSlice nRecsU tailU sizeU
                     (some ⟨S, sInst, dModel, ⟨dSink s, hdEmpty s⟩⟩)
-                refine ⟨dOk, ds', hdecK, fun hpush => ?_⟩
+                have hrecEq (hdT : dOk = true) : dModel.records ds' = rs := by
+                  have hsome : wrapperRes = some (dModel.records ds') := by rw [hwrap, hdT]; rfl
+                  obtain ⟨hdecRes, _⟩ := hsnd _ hsome
+                  rw [hcatSlice, hnRecs, hsizeU, hdecAlg] at hdecRes
+                  exact (Option.some.inj hdecRes).symm
+                refine ⟨dOk, ds', hdecK, hrecEq, fun hpush => ?_⟩
                 have hdT : dOk = true := by
                   cases dOk with
                   | true => rfl
@@ -911,12 +927,7 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
                     have hcontra := hcmp hpush hnone
                     rw [hcatSlice, hnRecs, hsizeU, hdecAlg] at hcontra
                     exact absurd hfitU hcontra
-                have hrecEq : dModel.records ds' = rs := by
-                  have hsome : wrapperRes = some (dModel.records ds') := by rw [hwrap, hdT]; rfl
-                  obtain ⟨hdecRes, _⟩ := hsnd _ hsome
-                  rw [hcatSlice, hnRecs, hsizeU, hdecAlg] at hdecRes
-                  exact (Option.some.inj hdecRes).symm
-                exact ⟨hdT, hrecEq⟩
+                exact ⟨hdT, hrecEq hdT⟩
               · simp only [hpa, Bool.false_eq_true, ↓reduceIte]
                 exact ⟨false, dSink s, rfl, rfl⟩
             choose decOk dSink' hdecSpec using hperRank
@@ -925,7 +936,16 @@ theorem scanFileBounded_final (sem : MpiSemantics k)
             obtain ⟨wDec, hwDec, hstDec⟩ := phase_final sem finalDecFlag r
             refine ⟨decOk, dSink', hdecSpec, wDec, hwDec, fun redDec hredDec => ?_⟩
             refine ⟨Agreement.phase finalDecFlag, hstDec redDec hredDec,
-              fun _ => ⟨.peerDecodeFailed, rfl⟩, fun _ => ?_⟩
+              fun _ => ⟨.peerDecodeFailed, rfl⟩, fun hpass => ?_⟩
+            refine ⟨?_, ?_⟩
+            · intro s hroot
+              have hs := (Agreement.phase_iff finalDecFlag).mp hpass s
+              have hroot' : s ≠ 0 := fun h => hroot (congrArg Fin.val h)
+              have hflags : peerAllocOk s = true ∧ decOk s = true ∧ decodeFaultOk s = true := by
+                simpa [finalDecFlag, hroot', Bool.and_eq_true, and_assoc] using hs
+              have hd := hdecSpec s
+              simp only [hroot, hflags.1, ↓reduceIte] at hd
+              exact hd.2.1 hflags.2.1
             have hcSz : (containerForUsize c).size = c.size := rfl
             have htailHi' : tailU.val ≤ c.size := by simpa [hcSz] using htailHi
             have hlenLe' : rs.length ≤ limitU.val := hlenLe

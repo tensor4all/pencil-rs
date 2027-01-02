@@ -24,7 +24,9 @@ import PencilSpec.Impl.Io.NamedRecordRefinement
 /-!
 # Format gates, parallel HDF5 attribute reads, and collection check-order refinement (#445, PR 11b1)
 
-Finals for the format-gate, parallel-attribute, and collection check-order declarations:
+Finals for the two collective format gates and staged support for parallel attributes and
+collection checks. The ledger keeps the staged rows pending where entry inputs or outcomes have
+not been bound to the Rust producer:
 - `anyOk_final` (`mpi_io.rs::collective_state`: `IoFormat.anyOk`)
 - `metadataGateImpl_final` (`hdf5_io.rs::metadata_gate`: `IoFormat.metadataGateImpl`)
 - `readParallel_final` (`hdf5_io.rs::read_schema_metadata`: `HeaderDecisions.Attributes.readParallel`),
@@ -507,6 +509,8 @@ def readAgreedAttrPhaseStage (sem : MpiSemantics k) (r : Fin k)
                                                                       (∀ (localVals : Fin k → Slice Std.U64)
                                                                         (valBytes : Fin k → Slice Std.U8)
                                                                         (hlv : ∀ s, (localVals s).length = (len s).val),
+                                                                        (∀ s, toBytes (valBytes s) =
+                                                                          (localVals s).val.flatMap (fun w => Agreement.le64 w.val)) →
                                                                         ∀ lenSlice : Fin k → Slice Std.U64,
                                                                           (∀ s, wireU64 (lenSlice s) = [((valBytes s).length : ℤ)]) →
                                                                           ∀ minBL maxBL : Slice Std.U64,
@@ -593,7 +597,7 @@ theorem readAgreedAttrPhaseStage_holds (sem : MpiSemantics k) (r : Fin k)
   apply agreedQueryStage_holds sem r readOk
     (closeHandlesStage_holds sem r (hErr _) (hErr _) [closeMem, closeSpace, closeType, closeAttr])
   apply closeHandlesStage_holds sem r (hErr _)
-  intro localVals valBytes hlvLen lenSlice hlenSlice minBL maxBL hminBL hmaxBL
+  intro localVals valBytes hlvLen _ lenSlice hlenSlice minBL maxBL hminBL hmaxBL
   obtain ⟨blEq, hblEq, hblSpec⟩ :=
     agreeBytes_final sem valBytes r lenSlice hlenSlice minBL maxBL hminBL hmaxBL
   refine ⟨blEq, hblEq, fun _ => hErr _, fun hblT => ?_⟩

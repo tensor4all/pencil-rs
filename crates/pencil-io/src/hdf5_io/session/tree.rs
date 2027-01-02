@@ -696,9 +696,8 @@ mod tests {
             let root = f
                 .create_group("pencil_io_tree_v4")
                 .map_err(|e| e.to_string())?;
-            // root (1) + a (1) + 256 buckets * 255 = 65,280 + 254 direct = 65,536 objects;
-            // wait: 1 (root) + 1 (a) + 256 (b000..b255) + 255 * 255 (65,025) + 253 = 65,536!
-            // Then sibling `z` is the 65,537th object, passing root's initial count=2 check.
+            // Fill the cap below `a`, keeping each group's link count below the cap.
+            // The root's second child `z` is visited only after `a` fills the set.
             let a = root.create_group("a").map_err(|e| e.to_string())?;
             let mut created = 2usize; // root + a
             let mut bucket_idx = 0usize;
@@ -822,11 +821,12 @@ mod tests {
         world.barrier();
         {
             let session = RawH5File::open(comm, &ok_path).into_session(comm, &ok_path);
-            let cat = session.inspect_tree().unwrap();
-            every_rank_11b1(&world, || {
-                cat.len() == 1 && cat[0].name.as_deref() == Some("leaf")
-            });
+            let cat = session.inspect_tree();
             close_raw_session(session);
+            every_rank_11b1(
+                &world,
+                || matches!(&cat, Ok(entries) if entries.len() == 1 && entries[0].name.as_deref() == Some("leaf")),
+            );
         }
 
         // 2. Missing root `/pencil_io_tree_v4` rejected directly inside `inspect_tree` (`self.root()`).
@@ -839,8 +839,8 @@ mod tests {
         {
             let session = RawH5File::open(comm, &no_root).into_session(comm, &no_root);
             let res = session.inspect_tree();
-            every_rank_11b1(&world, || res.is_err());
             close_raw_session(session);
+            every_rank_11b1(&world, || res.is_err());
         }
 
         cleanup_owned_temp_dir_11b1(&world, &directory);

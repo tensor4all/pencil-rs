@@ -252,14 +252,23 @@ pub(crate) fn collective_state<C: CommunicatorCollectives>(
     let local = crate::mpi_protocol_kernel::phase_word(local_ok);
     let mut minimum = 0;
     let mut maximum = 0;
-    #[cfg(test)]
-    COLLECTIVE_STATE_WIRE_TRACE
-        .with(|trace| trace.borrow_mut().push(("MIN", "i32", 1, comm.as_raw())));
-    comm.all_reduce_into(&local, &mut minimum, SystemOperation::min());
-    #[cfg(test)]
-    COLLECTIVE_STATE_WIRE_TRACE
-        .with(|trace| trace.borrow_mut().push(("MAX", "i32", 1, comm.as_raw())));
-    comm.all_reduce_into(&local, &mut maximum, SystemOperation::max());
+    let reduce = |out: &mut i32, op: SystemOperation| {
+        #[cfg(test)]
+        {
+            let name = if op.as_raw() == SystemOperation::min().as_raw() {
+                "MIN"
+            } else if op.as_raw() == SystemOperation::max().as_raw() {
+                "MAX"
+            } else {
+                "other"
+            };
+            COLLECTIVE_STATE_WIRE_TRACE
+                .with(|trace| trace.borrow_mut().push((name, "i32", 1, comm.as_raw())));
+        }
+        comm.all_reduce_into(&local, out, op);
+    };
+    reduce(&mut minimum, SystemOperation::min());
+    reduce(&mut maximum, SystemOperation::max());
     crate::mpi_protocol_kernel::collective_state_flags(minimum, maximum)
 }
 

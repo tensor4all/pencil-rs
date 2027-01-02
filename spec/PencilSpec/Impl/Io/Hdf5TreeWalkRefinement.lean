@@ -22,7 +22,7 @@ import PencilSpec.Impl.Io.FormatGatesRefinement
 /-!
 # HDF5 session tree walk and leaf metadata refinement (#445, PR 11b1)
 
-Fully staged finals for all seven `Hdf5TreeWalk` declarations:
+The handle acquisition final and staged support for the remaining `Hdf5TreeWalk` declarations:
 - `acquire_final` (`hdf5_io.rs::collective_handle_phase`: `Hdf5TreeWalk.acquire`)
 - `readLeafMetadata_final` (`hdf5_io.rs::read_leaf_metadata`: `Hdf5TreeWalk.readLeafMetadata`)
 - `enter_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`: `Hdf5TreeWalk.enter`)
@@ -31,8 +31,9 @@ Fully staged finals for all seven `Hdf5TreeWalk` declarations:
 - `walkDfs_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`: `Hdf5TreeWalk.walkDfs`)
 - `inspectTree_final` (`hdf5_io/session/tree.rs::Hdf5FileSession::inspect_tree`: `Hdf5TreeWalk.inspectTree`)
 
-Every stage matches Rust's exact order in `crates/pencil-io/src/hdf5_io.rs` and
-`crates/pencil-io/src/hdf5_io/session/tree.rs`:
+The staged lemmas separate these gates in `crates/pencil-io/src/hdf5_io.rs` and
+`crates/pencil-io/src/hdf5_io/session/tree.rs`. The ledger keeps the walk and leaf rows pending
+until native values, acquired resources, and the actual event stream are bound end to end:
 - attributes are read and bound only as each `readAgreedAttrPhaseStage` succeeds (with per-attribute
   acquired-handle reverse cleanup), never pre-bound before failure;
 - `read_leaf_metadata` distinguishes `LeafCatalogKind.parallel` vs `.session`, checks native shape
@@ -45,8 +46,9 @@ Every stage matches Rust's exact order in `crates/pencil-io/src/hdf5_io.rs` and
   `tree_child_count_within_bound`, not excluded by a premise);
 - dataset resources close BEFORE the metadata byte gate and separate `out.try_reserve(1)` exit;
 - `unwind` closes frames sequentially until the first abort (no fabricated aggregate MIN/MAX);
-- `tick`, `walkDfs`, and `inspectTree` compose the verified staged steps directly without assuming
-  model `Reaches` or demanding root-close after a DFS abort.
+- `tick`, `walkDfs`, and `inspectTree` compose staged steps without assuming model `Reaches` or
+  demanding root-close after a DFS abort. The current walk success theorem relates its output to
+  an event list of the same length, not necessarily the list reached by Rust.
 -/
 
 namespace PencilSpec.Impl.Io.Hdf5TreeWalkRefinement
