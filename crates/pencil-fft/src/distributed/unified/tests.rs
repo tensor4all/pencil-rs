@@ -4237,7 +4237,7 @@ fn real_inverse_into_route_execution() {
         }
 
         // 5. Uneven-layout staged C2R (`[1, 4]`, axes `[1]`, scalar extra, default layout):
-        //    at 4 ranks, ranks 1..3 have 0-length boundary scratch while caller dst holds 1
+        //    at 4 ranks, ranks 0..=2 have 0-length boundary scratch while caller dst holds 1
         //    element initialized to `-123.5`; inverse_into must recover constant `2.0` on all
         //    ranks.
         {
@@ -4330,6 +4330,48 @@ fn real_inverse_into_route_execution() {
                 expected_sentinel.as_slice(),
                 "C2R pre-boundary rejection must preserve caller destination sentinel on every rank"
             );
+        }
+
+        // Two transverse stages: rank 0 fails stage 2 and skips stage 1, but
+        // still reaches the pre-boundary agreement alongside healthy peers.
+        if ranks >= 2 {
+            let input = Pencil::<3, 1>::new_default(Arc::clone(topology), [4, 4, 4]).unwrap();
+            let extra = ExtraShape::scalar();
+            let plan = MpiFftPlan::<f64, Complex<f64>, 3, 1>::rfftn(
+                Arc::clone(&input),
+                extra.clone(),
+                &FftnOptions::default().axes(vec![0, 1, 2]),
+                DistributedLayout::default(),
+                Ok(&mut *serial),
+            )
+            .unwrap();
+            let mut ws = plan.allocate_workspace().unwrap();
+            let spec = PencilArray::from_elem(
+                Arc::clone(plan.output_pencil()),
+                extra.clone(),
+                Complex::new(0.0, 0.0),
+            )
+            .unwrap();
+            let mut dst = PencilArray::from_elem(input, extra, -123.5).unwrap();
+            let rank = topology.rank();
+            if rank == 0 {
+                inject_stage_failure();
+            }
+            let err = plan
+                .inverse_into(&spec, &mut dst, &mut ws, &run, &mut *serial)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    (rank, &err),
+                    (0, MpiFftError::Fft(FftError::PreparationFailed))
+                ) || rank != 0
+                    && matches!(
+                        err,
+                        MpiFftError::Fft(FftError::CollectivePreconditionFailed)
+                    ),
+                "rank {rank} did not reject at C2R pre-boundary agreement: {err:?}"
+            );
+            assert!(dst.as_slice().iter().all(|&value| value == -123.5));
         }
     });
 }

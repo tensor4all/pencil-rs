@@ -601,91 +601,88 @@ def isC2rDir : UnifiedBuildRoute.Orientation → ApiDir → Bool
   | .r2c, .inverse | .c2r, .forward => true
   | _, _ => false
 
-/-- Runtime state `(mid, dst, localOk)` during a C2R route (`real.rs::UnifiedCore::run_c2r`):
-pre-boundary transverse steps update `mid` (`ws.intermediate`) and record per-rank local stage
-status in `localOk` (`outcome.first_error.is_none()`), never touching `dst`. -/
-structure C2rBufState (M : ℕ) where
+/-- Per-rank C2R state. `active = none` means the intermediate is poisoned;
+`localOk = false` alone does not invalidate its layout. -/
+structure C2rBufState (N M : ℕ) where
   mid : (Fin M → ℕ) → List ℂ
   dst : (Fin M → ℕ) → List ℂ
   localOk : (Fin M → ℕ) → Bool
+  active : (Fin M → ℕ) → Option (Pencil N M)
 
-/-- One executed pre-boundary C2R action (`unified.rs:1597-1616,1684-1741`; `real.rs:389-494`):
-- Collective `.Move`: executes `MoveStep` on `mid` across all ranks, preserving `localOk`.
-- Local `.Stage`: on every valid rank `c`:
-  1. if `okBefore c = false`, `outcome.stage` skips the local stage (`okAfter c = false`,
-     `midAfter c = midBefore c`);
-  2. if `okBefore c = true` and the stage fails locally, `outcome.stage` records the first error
-     (`okAfter c = false`) while committing the output layout so later transitions still run;
-  3. if `okBefore c = true` and the stage succeeds, `okAfter c = true` and `StageStepRealRank`
-     writes rank `c`'s transformed lines into `midAfter c`. -/
+open Classical in
+/-- Pre-boundary actions of `run_c2r`. Identity moves do not inspect or commit a layout;
+nonidentity in-place moves require a matching active source on every rank. The first inverse
+stage writes from the external source and commits even on a local FFT error. Other stages work
+in place (including the overlap callback), so do not change the active layout. -/
 noncomputable def ActionExecRealC2r (mk : MoveOutOfPlaceKernels) (sk : StageRealKernels)
     {N M : ℕ} (p : Plan N) (P : Pencil N M) (legs : List (Leg N M)) (d : ApiDir)
-    (act : RunAction) (midBefore : (Fin M → ℕ) → List ℂ) (okBefore : (Fin M → ℕ) → Bool)
-    (midAfter : (Fin M → ℕ) → List ℂ) (okAfter : (Fin M → ℕ) → Bool) : Prop :=
+    (act : RunAction) (before after : C2rBufState N M) : Prop :=
   match act with
   | .Move tr bwd =>
     ∃ (l : Leg N M) (target : MoveTarget),
       legs[tr.val]? = some l ∧
-      okAfter = okBefore ∧
-      MoveStep mk target p.extra.prod
-        (onGrid P (if bwd then l.before else l.source))
-        (onGrid P (if bwd then l.source else l.before))
-        midBefore midAfter
+      before.localOk = after.localOk ∧ target ≠ .views ∧
+      let src := onGrid P (if bwd then l.before else l.source)
+      let dst := onGrid P (if bwd then l.source else l.before)
+      (∀ c, src.Valid c →
+        if src = dst then after.active c = before.active c
+        else before.active c = some src ∧ after.active c = some dst) ∧
+      MoveStep mk target p.extra.prod src dst before.mid after.mid
   | .Stage st =>
     ∃ (l : Leg N M) (dstBefore : (Fin M → ℕ) → List ℂ),
       legs[st.val]? = some l ∧
-      let P_in_s := onGrid P (match d with | .forward => l.before | .inverse => l.after)
-      let P_out_s := onGrid P (match d with | .forward => l.after | .inverse => l.before)
-      ∀ c, P_out_s.Valid c →
-        (okBefore c = false ∧ okAfter c = false ∧ midAfter c = midBefore c) ∨
-        (okBefore c = true ∧ okAfter c = false) ∨
-        (okBefore c = true ∧ okAfter c = true ∧
-          StageStepRealRank sk p d l.axis p.extra.prod P_in_s P_out_s midBefore dstBefore midAfter c)
+      let src := onGrid P (match d with | .forward => l.before | .inverse => l.after)
+      let dst := onGrid P (match d with | .forward => l.after | .inverse => l.before)
+      let splitSrc := d = .inverse ∧ st.val + 1 = legs.length
+      ∀ c, dst.Valid c →
+        (before.localOk c = false ∧ after.localOk c = false ∧
+          after.mid c = before.mid c ∧ after.active c = before.active c) ∨
+        (before.localOk c = true ∧
+          after.active c = (if splitSrc then some dst else before.active c) ∧
+          (after.localOk c = false ∨
+            (after.localOk c = true ∧ (splitSrc ∨ before.active c = some src) ∧
+              StageStepRealRank sk p d l.axis p.extra.prod src dst before.mid dstBefore after.mid c)))
 
-/-- Pre-boundary transverse execution (`real.rs:384-494`) of `m` actions driven by `run_action`:
-every step updates `(st.mid, st.localOk)` via `ActionExecRealC2r` and never touches `st.dst`. -/
+/-- Pre-boundary transverse execution of `m` actions driven by `run_action`, with no destination
+writes. A move that fails its layout precondition cannot extend this prefix to the C2R gate. -/
 inductive C2rPreSteps (mk : MoveOutOfPlaceKernels) (sk : StageRealKernels) {N M : ℕ}
     (p : Plan N) (P : Pencil N M) (legs : List (Leg N M)) (d : ApiDir)
-    (stage_count : Std.Usize) : ℕ → C2rBufState M → C2rBufState M → Prop where
-  | zero (st : C2rBufState M) : C2rPreSteps mk sk p P legs d stage_count 0 st st
-  | step {k : ℕ} {st₀ : C2rBufState M} {mid₁ mid₂ dst₁ : (Fin M → ℕ) → List ℂ}
-      {ok₁ ok₂ : (Fin M → ℕ) → Bool}
-      (hprev : C2rPreSteps mk sk p P legs d stage_count k st₀ ⟨mid₁, dst₁, ok₁⟩)
+    (stage_count : Std.Usize) : ℕ → C2rBufState N M → C2rBufState N M → Prop where
+  | zero (st : C2rBufState N M) : C2rPreSteps mk sk p P legs d stage_count 0 st st
+  | step {k : ℕ} {st₀ before after : C2rBufState N M}
+      (hprev : C2rPreSteps mk sk p P legs d stage_count k st₀ before)
       (hact : ∀ step : Std.Usize, step.val = k →
         ∃ act, run_action stage_count (decide (d = .inverse)) step = ok (.Ok act) ∧
-          ActionExecRealC2r mk sk p P legs d act mid₁ ok₁ mid₂ ok₂) :
-      C2rPreSteps mk sk p P legs d stage_count (k + 1) st₀ ⟨mid₂, dst₁, ok₂⟩
+          ActionExecRealC2r mk sk p P legs d act before after)
+      (hdst : after.dst = before.dst) :
+      C2rPreSteps mk sk p P legs d stage_count (k + 1) st₀ after
 
 /-- Structural preservation: no pre-boundary transverse step writes `dst`. -/
 lemma c2rPreSteps_dst {mk sk N M} {p : Plan N} {P : Pencil N M} {legs : List (Leg N M)}
-    {d : ApiDir} {stage_count : Std.Usize} {m : ℕ} {st₀ st₁ : C2rBufState M}
+    {d : ApiDir} {stage_count : Std.Usize} {m : ℕ} {st₀ st₁ : C2rBufState N M}
     (h : C2rPreSteps mk sk p P legs d stage_count m st₀ st₁) : st₁.dst = st₀.dst := by
   induction h with
   | zero _ => rfl
-  | step _ _ ih => exact ih
+  | step _ _ hdst ih => exact hdst.trans ih
 
-/-- Initial pre-boundary state before `C2rPreSteps` (`real.rs:384-456`):
-- `o = .r2c`: starts directly with `⟨srcBufs, dstBefore, fun _ => true⟩` (`outcome.first_error = None`).
-- `o = .c2r`: runs `outcome.local(|| copy_into(intermediate, ..., src))`, which on each valid rank
-  either succeeds (`localOk c = true ∧ mid c = srcBufs c`) or records a local failure
-  (`localOk c = false`), leaving `dst = dstBefore` untouched. -/
+/-- Inverse R2C starts with the external source and has not used the workspace layout yet.
+Forward C2R writes through `overwrite_with`: success commits the source layout, and a writer
+error leaves the intermediate poisoned. Preflight supplies the registered layout and storage. -/
 def C2rInitState {N M : ℕ} (P_in : Pencil N M) (o : UnifiedBuildRoute.Orientation)
-    (srcBufs dstBefore : (Fin M → ℕ) → List ℂ) (st₀ : C2rBufState M) : Prop :=
+    (srcBufs dstBefore : (Fin M → ℕ) → List ℂ) (st₀ : C2rBufState N M) : Prop :=
   match o with
-  | .r2c => st₀ = ⟨srcBufs, dstBefore, fun _ => true⟩
+  | .r2c => st₀ = ⟨srcBufs, dstBefore, fun _ => true, st₀.active⟩
   | .c2r => st₀.dst = dstBefore ∧
       ∀ c, P_in.Valid c →
-        (st₀.localOk c = true ∧ st₀.mid c = srcBufs c) ∨ st₀.localOk c = false
+        (st₀.localOk c = true ∧ st₀.mid c = srcBufs c ∧ st₀.active c = some P_in) ∨
+        (st₀.localOk c = false ∧ st₀.active c = none)
 
-/-- Post-loop intermediate view check before `outcome.agree` (`real.rs:495-512`):
-when `o = .r2c ∧ stageLen = 1` (`direct_src = true`), `real.rs` skips `intermediate.active_view()`
-so `okGate = okBefore`; otherwise `intermediate.active_view()` can only record a new local failure
-on a previously ok rank (`okGate c = true → okBefore c = true`). -/
+/-- The preflighted intermediate can expose any committed registered layout via `active_view`;
+a poisoned intermediate cannot expose a view. The single-stage inverse reads `src` directly. -/
 def C2rViewCheck {N M : ℕ} (P_in : Pencil N M) (o : UnifiedBuildRoute.Orientation)
-    (stageLen : ℕ) (okBefore okGate : (Fin M → ℕ) → Bool) : Prop :=
-  match o, stageLen with
-  | .r2c, 1 => okGate = okBefore
-  | _, _ => ∀ c, P_in.Valid c → okGate c = true → okBefore c = true
+    (stageLen : ℕ) (st : C2rBufState N M) (okGate : (Fin M → ℕ) → Bool) : Prop :=
+  let directSrc := match o, stageLen with | .r2c, 1 => true | _, _ => false
+  ∀ c, P_in.Valid c → okGate c = (st.localOk c && (directSrc || (st.active c).isSome))
 
 /-- Outcome of a real route execution (`execute_real` -> `run_r2c` / `run_c2r`): either C2R
 pre-boundary collective agreement exited before any destination write (`.rejected okGate dst`,
@@ -748,21 +745,21 @@ inductive C2rRun (mk : MoveOutOfPlaceKernels) (sk : StageRealKernels) {N M : ℕ
     (o : UnifiedBuildRoute.Orientation) (stage_count bidx : Std.Usize)
     (srcBufs dstBefore : (Fin M → ℕ) → List ℂ) :
     RealExecOutcome M → Prop where
-  | preAgreeReject {st₀ st₁ : C2rBufState M} {okGate : (Fin M → ℕ) → Bool}
+  | preAgreeReject {st₀ st₁ : C2rBufState N M} {okGate : (Fin M → ℕ) → Bool}
       (hinit : C2rInitState P_in o srcBufs dstBefore st₀)
       (hpre : match o with
         | .r2c => C2rPreSteps mk sk p P legs .inverse stage_count (2 * legs.length - 2) st₀ st₁
         | .c2r => C2rPreSteps mk sk p P legs .forward stage_count (2 * legs.length - 1) st₀ st₁)
-      (hview : C2rViewCheck P_in o legs.length st₁.localOk okGate)
+      (hview : C2rViewCheck P_in o legs.length st₁ okGate)
       (hfail : ∃ c, P_in.Valid c ∧ okGate c = false) :
       C2rRun mk sk p P P_in legs o stage_count bidx srcBufs dstBefore (.rejected okGate st₁.dst)
-  | boundaryComplete {st₀ st₁ : C2rBufState M} {okGate : (Fin M → ℕ) → Bool}
+  | boundaryComplete {st₀ st₁ : C2rBufState N M} {okGate : (Fin M → ℕ) → Bool}
       {dstAfter : (Fin M → ℕ) → List ℂ}
       (hinit : C2rInitState P_in o srcBufs dstBefore st₀)
       (hpre : match o with
         | .r2c => C2rPreSteps mk sk p P legs .inverse stage_count (2 * legs.length - 2) st₀ st₁
         | .c2r => C2rPreSteps mk sk p P legs .forward stage_count (2 * legs.length - 1) st₀ st₁)
-      (hview : C2rViewCheck P_in o legs.length st₁.localOk okGate)
+      (hview : C2rViewCheck P_in o legs.length st₁ okGate)
       (hok : ∀ c, P_in.Valid c → okGate c = true)
       (hbnd : C2rBoundaryWrite mk sk p P legs o stage_count bidx st₁.mid st₁.dst dstAfter) :
       C2rRun mk sk p P P_in legs o stage_count bidx srcBufs dstBefore (.completed dstAfter)
@@ -1262,37 +1259,35 @@ private lemma onGrid_valid_iff {N M : ℕ} (P : Pencil N M) (l : StageLayout N M
 
 private lemma actionExecRealC2r_mono {mk sk N M} {p : Plan N} {P : Pencil N M}
     {legs : List (Leg N M)} {d : ApiDir} {act : RunAction}
-    {mid₁ mid₂ : (Fin M → ℕ) → List ℂ} {ok₁ ok₂ : (Fin M → ℕ) → Bool}
-    (hact : ActionExecRealC2r mk sk p P legs d act mid₁ ok₁ mid₂ ok₂) :
-    ∀ c, P.Valid c → ok₂ c = true → ok₁ c = true := by
+    {before after : C2rBufState N M}
+    (hact : ActionExecRealC2r mk sk p P legs d act before after) :
+    ∀ c, P.Valid c → after.localOk c = true → before.localOk c = true := by
   cases act with
   | Move tr bwd =>
-    obtain ⟨_, _, _, rfl, -⟩ := hact
-    intro _ _ h; exact h
+    obtain ⟨_, _, _, hsame, _, _, _⟩ := hact
+    rw [hsame]; exact fun _ _ h => h
   | Stage st =>
     obtain ⟨l, _, _, hper⟩ := hact
     intro c hc hok2
-    rcases hper c ((onGrid_valid_iff P _ c).mpr hc) with ⟨_, hf, _⟩ | ⟨_, hf⟩ | ⟨hok1, _, _⟩
-    · rw [hf] at hok2; cases hok2
+    rcases hper c ((onGrid_valid_iff P _ c).mpr hc) with ⟨_, hf, _⟩ | ⟨hok1, _, _⟩
     · rw [hf] at hok2; cases hok2
     · exact hok1
 
 private lemma actionExecRealC2r_allOk_to_real {mk sk N M} {p : Plan N} {P : Pencil N M}
     {legs : List (Leg N M)} {d : ApiDir} {act : RunAction}
-    {mid₁ mid₂ : (Fin M → ℕ) → List ℂ} {ok₁ ok₂ : (Fin M → ℕ) → Bool}
-    (hact : ActionExecRealC2r mk sk p P legs d act mid₁ ok₁ mid₂ ok₂)
-    (hok2 : ∀ c, P.Valid c → ok₂ c = true) :
-    ActionExecReal mk sk p P legs d act mid₁ mid₂ := by
+    {before after : C2rBufState N M}
+    (hact : ActionExecRealC2r mk sk p P legs d act before after)
+    (hok2 : ∀ c, P.Valid c → after.localOk c = true) :
+    ActionExecReal mk sk p P legs d act before.mid after.mid := by
   cases act with
   | Move tr bwd =>
-    obtain ⟨l, tgt, hl, -, hmove⟩ := hact
+    obtain ⟨l, tgt, hl, -, -, -, hmove⟩ := hact
     exact ⟨l, tgt, hl, hmove⟩
   | Stage st =>
     obtain ⟨l, dstB, hl, hper⟩ := hact
     refine ⟨l, dstB, hl, fun c hc => ?_⟩
-    have hcP : P.Valid c := (onGrid_valid_iff P _ c).mp hc
-    have h2 : ok₂ c = true := hok2 c hcP
-    rcases hper c hc with ⟨_, hf, _⟩ | ⟨_, hf⟩ | ⟨_, _, hsr⟩
+    have h2 := hok2 c ((onGrid_valid_iff P _ c).mp hc)
+    rcases hper c hc with ⟨_, hf, _⟩ | ⟨_, _, hf | ⟨_, _, hsr⟩⟩
     · rw [hf] at h2; cases h2
     · rw [hf] at h2; cases h2
     · exact hsr
@@ -1301,7 +1296,7 @@ private lemma actionExecRealC2r_allOk_to_real {mk sk N M} {p : Plan N} {P : Penc
 with `localOk = true` and every step satisfied full `ActionExecReal` (`StepPrefixExec`). -/
 private lemma c2rPreSteps_allOk {mk sk N M} {p : Plan N} {P : Pencil N M}
     {legs : List (Leg N M)} {d : ApiDir} {stage_count : Std.Usize} {m : ℕ}
-    {st₀ st₁ : C2rBufState M}
+    {st₀ st₁ : C2rBufState N M}
     (h : C2rPreSteps mk sk p P legs d stage_count m st₀ st₁) (hm : m ≤ Usize.max)
     (hall : ∀ c, P.Valid c → st₁.localOk c = true) :
     (∀ c, P.Valid c → st₀.localOk c = true) ∧
@@ -1309,14 +1304,14 @@ private lemma c2rPreSteps_allOk {mk sk N M} {p : Plan N} {P : Pencil N M}
   induction h with
   | zero st =>
     exact ⟨hall, fun _ => st.mid, rfl, rfl, fun k => Fin.elim0 k⟩
-  | @step k st₀ mid₁ mid₂ dst₁ ok₁ ok₂ _ hact ih =>
+  | @step k st₀ before after _ hact _ ih =>
     have hk_le : k ≤ Usize.max := by omega
     obtain ⟨act0, _, hact0⟩ := hact (mkUsize k hk_le) (by simp [mkUsize])
-    have hok1 : ∀ c, P.Valid c → ok₁ c = true := fun c hc =>
+    have hok1 : ∀ c, P.Valid c → before.localOk c = true := fun c hc =>
       actionExecRealC2r_mono hact0 c hc (hall c hc)
     obtain ⟨hok0, bufs, h0, hlast, hsteps⟩ := ih hk_le hok1
     let bufs' : Fin (k + 2) → (Fin M → ℕ) → List ℂ := fun i =>
-      if hi : i.val ≤ k then bufs ⟨i.val, by omega⟩ else mid₂
+      if hi : i.val ≤ k then bufs ⟨i.val, by omega⟩ else after.mid
     refine ⟨hok0, bufs', ?_, ?_, fun j step hstep => ?_⟩
     · simp [bufs', h0]
     · simp [bufs']
@@ -1328,11 +1323,11 @@ private lemma c2rPreSteps_allOk {mk sk N M} {p : Plan N} {P : Pencil N M}
         rw [h1, h2]
         exact hsteps ⟨j.val, hj⟩ step hstep
       · have hjk : j.val = k := by omega
-        have h1 : bufs' j.castSucc = mid₁ := by
+        have h1 : bufs' j.castSucc = before.mid := by
           simp only [bufs', Fin.val_castSucc, show j.val ≤ k by omega, ↓reduceDIte]
           have : (⟨j.val, by omega⟩ : Fin (k + 1)) = Fin.last k := Fin.ext hjk
           rw [this, hlast]
-        have h2 : bufs' j.succ = mid₂ := by
+        have h2 : bufs' j.succ = after.mid := by
           simp only [bufs', Fin.val_succ, show ¬ j.val + 1 ≤ k by omega, ↓reduceDIte]
         rw [h1, h2]
         obtain ⟨act, hrun, hac2r⟩ := hact step (by omega)
@@ -1598,22 +1593,9 @@ theorem realRouteExec_eq_runActions {N M : ℕ} (p : Plan N) (bound : Fin N → 
       have hst1_ok : ∀ c, P.Valid c → st₁.localOk c = true := by
         intro c hcP
         have hc0 : (onGrid P (startLayout cur last d)).Valid c := (onGrid_valid_iff P _ c).mpr hcP
-        have hgate : okGate c = true := hokAll c hc0
-        cases o with
-        | r2c =>
-          cases hlen1 : legs.length with
-          | zero => omega
-          | succ m =>
-            cases m with
-            | zero =>
-              simp only [C2rViewCheck, hlen1] at hview
-              rw [hview] at hgate; exact hgate
-            | succ m' =>
-              simp only [C2rViewCheck, hlen1] at hview
-              exact hview c hc0 hgate
-        | c2r =>
-          simp only [C2rViewCheck] at hview
-          exact hview c hc0 hgate
+        have hgate := hokAll c hc0
+        rw [hview c hc0] at hgate
+        exact (Bool.and_eq_true_iff.mp hgate).1
       have hStepReal : ∀ (d' : ApiDir) (m : ℕ) (hm : m ≤ 2 * legs.length)
           (hsrc' : ∀ c, (onGrid P (startLayout cur last d')).Valid c →
             ((onGrid P (startLayout cur last d')).layout c).localLen * p.extra.prod ≤ (st₀.mid c).length ∧
@@ -1774,7 +1756,7 @@ theorem realRouteExec_eq_runActions {N M : ℕ} (p : Plan N) (bound : Fin N → 
           intro c hc
           have hok0c := hok0_c2r c ((onGrid_valid_iff P _ c).mp hc)
           have hmid_eq : st₀.mid c = srcBufs c := by
-            rcases hinit.2 c hc with ⟨_, hm⟩ | hf
+            rcases hinit.2 c hc with ⟨_, hm, _⟩ | ⟨hf, _⟩
             · exact hm
             · rw [hf] at hok0c; cases hok0c
           rw [hmid_eq]
