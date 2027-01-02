@@ -5802,8 +5802,19 @@ fn hdf5_find_dataset_and_f18_n5_precedence() {
             assert_eq!(dst.as_slice(), &[-777, -777]);
         }
 
-        // Happy path decodes expected payload.
+        // Six scalars and three shape/provenance attributes each agree one LE word.
+        crate::mpi_io::take_agreement_wire_trace();
         super::read_hdf5_named(&fixture, "a", dst.view_mut()).unwrap();
+        let trace = crate::mpi_io::take_agreement_wire_trace();
+        for op in ["MIN", "MAX"] {
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|&&(o, ty, n, _)| (o, ty, n) == (op, "u8", 8))
+                    .count(),
+                9
+            );
+        }
         assert_eq!(
             dst.as_slice(),
             &[(10 + rank * 2) as i32, (10 + rank * 2 + 1) as i32]
@@ -6562,6 +6573,15 @@ fn hdf5_named_read_collection_protocol_and_wire_calls() {
         assert_eq!(trace[0], ("MIN", "u64", 5, raw));
         assert_eq!(trace[1], ("MAX", "u64", 5, raw));
         assert_eq!(trace[2], ("MIN", "i32", 1, raw));
+        for op in ["MIN", "MAX"] {
+            assert_eq!(
+                trace
+                    .iter()
+                    .filter(|&&(o, ty, n, _)| (o, ty, n) == (op, "u8", 8))
+                    .count(),
+                10
+            );
+        }
         assert_eq!(
             d0.as_slice(),
             &[(20 + rank * 2) as i32, (20 + rank * 2 + 1) as i32]

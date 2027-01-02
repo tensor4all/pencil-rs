@@ -43,8 +43,7 @@ Aeneas-extracted kernels and `MpiSemantics`:
 - `hdf5Write_final` (`collections.rs::hdf5_named_write`: `NamedCollections.hdf5Write`)
 - `hdf5Read_final` (`collections.rs::hdf5_named_read`: `NamedCollections.hdf5Read`)
 
-The stages distinguish protocol exits from the coarser `NamedCollections` model. The
-native attribute-reading and descriptor handoffs have the limits documented below.
+The stages distinguish protocol exits from the coarser `NamedCollections` model.
 -/
 
 namespace PencilSpec.Impl.Io.NamedCollectionsProtocolRefinement
@@ -566,8 +565,12 @@ theorem checkAbsent_final {α : Type} (sem : MpiSemantics k)
                                                 (checkAbsent true key works).run before =
                                                   (.ok (), some file)))
                 | (file, _) =>
-                  ∀ code : ℤ, ∃ out : CheckAbsentOutcome,
-                    out = .nativeError "H5Fopen" code ∧
+                  ∀ commCloseOk : Fin k → Bool,
+                    if ¬ (∀ t, commCloseOk t = true) then
+                      ∃ out : CheckAbsentOutcome, out = .failStop
+                    else
+                    ∀ code : ℤ, ∃ out : CheckAbsentOutcome,
+                      out = .nativeError "H5Fopen" code ∧
                     (checkAbsent true key works).run before =
                       (.error (.io .collectivePrecondition), file)) := by
   refine ⟨rfl, ?_⟩
@@ -591,10 +594,18 @@ theorem checkAbsent_final {α : Type} (sem : MpiSemantics k)
       | mk mfile success =>
       cases mfile with
       | none =>
+        intro commCloseOk
+        by_cases hc : ¬ (∀ t, commCloseOk t = true)
+        · rw [ite_eq_left hc]; exact ⟨.failStop, rfl⟩
+        rw [ite_eq_right hc]
         exact fun code => ⟨.nativeError "H5Fopen" code, rfl, run_error (openFile_error hopen (.inl rfl))⟩
       | some file =>
         cases success with
         | false =>
+          intro commCloseOk
+          by_cases hc : ¬ (∀ t, commCloseOk t = true)
+          · rw [ite_eq_left hc]; exact ⟨.failStop, rfl⟩
+          rw [ite_eq_right hc]
           exact fun code => ⟨.nativeError "H5Fopen" code, rfl, run_error (openFile_error hopen (.inr rfl))⟩
         | true =>
           intro groupOpenOk
@@ -674,12 +685,9 @@ inductive ParallelAttrReadError where
   | native
   deriving DecidableEq
 
-/-- Failure modes of `hdf5_io::read_original_name` (`hdf5_io.rs:1626-1669`) before byte
-comparison. -/
 inductive OriginalNameReadError where
-  | nativeOrPrecondition
-  | allocationFailed
-  | missingNul
+  | attrOpen | attrType | attrSpace | nativeType | malformedType | allocationFailed
+  | peerAllocation | nativeRead | peerRead | missingNul
   deriving DecidableEq
 
 /-- Exact runtime outcome of the named dataset lookup, raw original-name check, sequential
@@ -706,37 +714,237 @@ inductive FindDatasetOutcome (α : Type) where
   | found (value : α)
   deriving DecidableEq
 
-/-- The scalar (`len = 1`) continuation of `read_agreed_attr_phase`. The native
-attribute reads and byte-agreement result are inputs here; this does not derive them
-from `read_attr_phase` or `agree_bytes`. -/
-def ParallelScalarAttrStage {α : Type} (attr : Hdf5SchemaAttr)
-    (readRes : Except ParallelAttrReadError (Fin k → Std.U64))
-    (bytesAgree : Bool)
-    (onErr : FindDatasetOutcome α → Prop)
-    (onOk : Slice Std.U64 → Std.U64 → Prop) : Prop :=
-  match readRes with
-  | .error e => onErr (.attrReadError attr e)
-  | .ok vs =>
-      if !bytesAgree then
-        onErr (.attrReadError attr .collectivePrecondition)
-      else
-        (∀ s, vs s = vs 0) →
-        ∀ sl : Slice Std.U64, sl.val = [vs 0] → onOk sl (vs 0)
+/-- Native observations, before `read_attr_phase` checks or agrees any of them. The
+reserve and read inputs are indexed by the length actually obtained from HDF5. -/
+structure ParallelAttrInput where
+  existsQuery : Except ℤ Bool
+  attrOpenOk : Bool
+  typeOpenOk : Bool
+  typeMatches : Bool
+  spaceOpenOk : Bool
+  shape : Except ℤ (List Std.U64)
+  isScalar : Bool
+  reserve : ℕ → Bool
+  memoryOpenOk : Bool
+  readCode : ℤ
+  values : ℕ → Slice Std.U64
 
-/-- The vector continuation of `read_agreed_attr_phase`, with the same input boundary
-as `ParallelScalarAttrStage`. -/
-def ParallelVecAttrStage {α : Type} (attr : Hdf5SchemaAttr)
-    (readRes : Except ParallelAttrReadError (Fin k → Slice Std.U64))
-    (bytesAgree : Bool)
-    (onErr : FindDatasetOutcome α → Prop)
-    (onOk : Slice Std.U64 → Prop) : Prop :=
-  match readRes with
-  | .error e => onErr (.attrReadError attr e)
-  | .ok slices =>
-      if !bytesAgree then
-        onErr (.attrReadError attr .collectivePrecondition)
-      else
-        (∀ s, (slices s).val = (slices 0).val) → onOk (slices 0)
+/-- Parallel `attribute_length`: checked conversion precedes the expected/max test. -/
+def parallelAttrLength (shape : List Std.U64) (scalar : Bool) (expected : Option ℕ)
+    (maxLen : ℕ) : Except ParallelAttrReadError ℕ := do
+  let n ← match shape with
+    | [] => if scalar then .ok 1 else .error .metadataMismatch
+    | [d] => if d.val ≤ Usize.max then .ok d.val else .error .invalidAttrLength
+    | _ => .error .metadataMismatch
+  if n ≤ maxLen ∧ (expected.isNone ∨ expected = some n) then pure n
+  else throw .metadataMismatch
+
+def attrMetadataGate (sem : MpiSemantics k) (r : Fin k) (flags : Fin k → Bool) (localError : ParallelAttrReadError) :
+    Except ParallelAttrReadError Unit :=
+  let word := fun t => [if flags t then (1 : ℤ) else 0]
+  if sem.allreduceMin word r = [1] then .ok ()
+  else if sem.allreduceMax word r = [0] then .error localError
+  else .error .metadataMismatch
+
+def attrPhase (sem : MpiSemantics k) (r : Fin k) (flags : Fin k → Bool) (localError : ParallelAttrReadError) :
+    Except ParallelAttrReadError Unit :=
+  if sem.allreduceMin (fun t => [if flags t then (1 : ℤ) else 0]) r = [1] then .ok ()
+  else .error localError
+
+private def nativeOrPeer (successHere : Bool) : ParallelAttrReadError :=
+  if successHere then .collectivePrecondition else .native
+
+/-- `read_attr_phase` in read mode, conditional on the native handle closes returning.
+`values` is the native payload decoded as little-endian words, not a read result:
+missing, malformed, unrepresentable, unreserved and unread payloads cannot reach it. -/
+def parallelAttrRead (sem : MpiSemantics k) (input : Fin k → ParallelAttrInput) (r : Fin k)
+    (expected : Option ℕ) (maxLen : ℕ) :
+    Except ParallelAttrReadError (Fin k → Slice Std.U64) := do
+  attrPhase sem r (fun t => (input t).existsQuery.isOk) (nativeOrPeer (input r).existsQuery.isOk)
+  attrMetadataGate sem r (fun t => (input t).existsQuery == .ok true) .metadataMismatch
+  attrPhase sem r (fun t => (input t).attrOpenOk) .collectivePrecondition
+  attrPhase sem r (fun t => (input t).typeOpenOk) .collectivePrecondition
+  attrMetadataGate sem r (fun t => (input t).typeMatches) .metadataMismatch
+  attrPhase sem r (fun t => (input t).spaceOpenOk) .collectivePrecondition
+  attrPhase sem r (fun t => (input t).shape.isOk) (nativeOrPeer (input r).shape.isOk)
+  let lengths := fun t => (input t).shape.toOption.elim (.error .metadataMismatch)
+    (fun shape => parallelAttrLength shape (input t).isScalar expected maxLen)
+  attrMetadataGate sem r (fun t => (lengths t).isOk)
+    (match lengths r with | .error e => e | .ok _ => .metadataMismatch)
+  let length := fun t => (lengths t).toOption.getD 0
+  let reserve := fun t => if length t * 8 > Usize.max then some ParallelAttrReadError.sizeLimit
+    else if (input t).reserve (length t) then none else some .allocationFailed
+  attrPhase sem r (fun t => (reserve t).isNone) ((reserve r).getD .collectivePrecondition)
+  attrPhase sem r (fun t => (input t).memoryOpenOk) .collectivePrecondition
+  attrPhase sem r (fun t => decide (0 ≤ (input t).readCode)) (nativeOrPeer (decide (0 ≤ (input r).readCode)))
+  pure (fun t => (input t).values (length t))
+
+/-- Original-name inputs remain bytes; no UTF-8 premise or conversion precedes
+comparison with the requested name. The name type query, reserve, read, and NUL gate
+are distinct error sites. -/
+structure OriginalNameInput where
+  attrOpenOk : Bool
+  typeOpenOk : Bool
+  spaceOpenOk : Bool
+  scalarShape : Bool
+  size : Except ℤ Std.Usize
+  stringTypeMatches : Bool
+  reserve : Std.Usize → Bool
+  readCode : ℤ
+  bytes : Std.Usize → Slice Std.U8
+
+private def namePhase (sem : MpiSemantics k) (r : Fin k) (flags : Fin k → Bool) (err : OriginalNameReadError) :
+    Except OriginalNameReadError Unit :=
+  if sem.allreduceMin (fun t => [if flags t then (1 : ℤ) else 0]) r = [1] then .ok ()
+  else .error err
+
+def parallelOriginalNameRead (sem : MpiSemantics k) (input : Fin k → OriginalNameInput) (r : Fin k) :
+    Except OriginalNameReadError (Fin k → List Std.U8) := do
+  namePhase sem r (fun t => (input t).attrOpenOk) .attrOpen
+  namePhase sem r (fun t => (input t).typeOpenOk) .attrType
+  namePhase sem r (fun t => (input t).spaceOpenOk) .attrSpace
+  let size := fun t => (input t).size.toOption.getD 0#usize
+  namePhase sem r (fun t => (input t).size.isOk && (input t).scalarShape &&
+    decide (1 ≤ (size t).val ∧ (size t).val ≤ 1025) && (input t).stringTypeMatches)
+    (if (input r).size.isOk then .malformedType else .nativeType)
+  namePhase sem r (fun t => (input t).reserve (size t))
+    (if (input r).reserve (size r) then .peerAllocation else .allocationFailed)
+  namePhase sem r (fun t => decide (0 ≤ (input t).readCode))
+    (if 0 ≤ (input r).readCode then .peerRead else .nativeRead)
+  let bytes := fun t => ((input t).bytes (size t)).val
+  namePhase sem r (fun t => (bytes t).getLast? == some 0#u8) .missingNul
+  pure (fun t => (bytes t).dropLast)
+
+/-- The stack byte buffer in `read_agreed_attr_phase` contains exactly the LE words. -/
+def attrBytes (sl : Slice Std.U64) : Agreement.Bytes :=
+  (sl.val.map (fun w => Agreement.le64 w.val)).flatten
+
+structure AttrByteKernels where
+  lengthEqual : Slice Std.U64 → Slice Std.U64 → Result Bool
+  chunkCount : Std.Usize → Result Std.Usize
+  chunkBounds : Std.Usize → Std.Usize → Result (Std.Usize × Std.Usize)
+  bytesEqual : Slice Std.U8 → Slice Std.U8 → Result Bool
+
+local notation "attrByteKernels" => (AttrByteKernels.mk MpiProtocolKernel.values_equal_u64
+  MpiProtocolKernel.agreement_chunk_count MpiProtocolKernel.agreement_chunk_bounds
+  MpiProtocolKernel.bytes_equal_u8)
+
+/-- A read that reaches `agree_bytes` supplies its actual re-encoded payload,
+then follows `agreeBytes_final` through length and chunk agreement. -/
+def AttrBytesStage (sem : MpiSemantics k) (r : Fin k) (values : Fin k → Slice Std.U64)
+    (onErr onOk : Prop) (wire : AttrByteKernels := attrByteKernels) : Prop :=
+  ∀ bytes : Fin k → Slice Std.U8, (∀ t, toBytes (bytes t) = attrBytes (values t)) →
+    ∀ lens : Fin k → Slice Std.U64, (∀ t, wireU64 (lens t) = [((bytes t).length : ℤ)]) →
+    ∀ mn mx : Slice Std.U64,
+      wireU64 mn = sem.allreduceMin (fun t => wireU64 (lens t)) r →
+      wireU64 mx = sem.allreduceMax (fun t => wireU64 (lens t)) r →
+      ∃ eq, wire.lengthEqual mn mx = ok eq ∧
+        if !eq then onErr
+        else ∃ n, wire.chunkCount (bytes r).len = ok n ∧
+          (∀ c : Std.Usize, c.val < n.val →
+            (∀ j < c.val, chunkAgrees (fun t => toBytes (bytes t)) (bytes r).length j) →
+            ∃ start stop, wire.chunkBounds (bytes r).len c = ok (start, stop) ∧
+              start.val = c.val * 512 ∧
+              stop.val = start.val + min 512 ((bytes r).length - start.val) ∧
+              stop.val ≤ (bytes r).length ∧
+              ∀ chunk : Fin k → Slice Std.U8,
+                (∀ t, toBytes (chunk t) = ((toBytes (bytes t)).drop start.val).take (stop.val - start.val)) →
+                ∀ low high : Slice Std.U8,
+                  wireU8 low = sem.allreduceMin (fun t => wireU8 (chunk t)) r →
+                  wireU8 high = sem.allreduceMax (fun t => wireU8 (chunk t)) r →
+                  ∃ eq, wire.bytesEqual low high = ok eq ∧
+                    (eq = true ↔ chunkAgrees (fun t => toBytes (bytes t)) (bytes r).length c.val) ∧
+                    (eq = false → onErr)) ∧
+          ((∀ c < n.val, chunkAgrees (fun t => toBytes (bytes t)) (bytes r).length c) → onOk)
+
+private theorem attrBytesStage_holds (sem : MpiSemantics k) (r : Fin k)
+    (values : Fin k → Slice Std.U64) (onErr onOk : Prop)
+    (hErr : onErr) (hOk : onOk) : AttrBytesStage sem r values onErr onOk := by
+  intro bytes hbytes lens hlens mn mx hmn hmx
+  obtain ⟨eq, heq, htail⟩ := agreeBytes_final sem bytes r lens hlens mn mx hmn hmx
+  refine ⟨eq, heq, ?_⟩
+  cases eq with
+  | false => exact hErr
+  | true =>
+    obtain ⟨_, n, hn, _, hchunks, _⟩ := htail
+    refine ⟨n, hn, ?_, fun _ => hOk⟩
+    intro c hc hp
+    obtain ⟨start, stop, hbound, hs, ht, hle, hstep⟩ := hchunks c hc hp
+    refine ⟨start, stop, hbound, hs, ht, hle, fun chunk hchunk lo hi hlo hhi => ?_⟩
+    obtain ⟨eq, heq, hcontent, _⟩ := hstep chunk hchunk lo hi hlo hhi
+    exact ⟨eq, heq, hcontent, fun _ => hErr⟩
+
+private theorem attrBytesStage_mono {sem : MpiSemantics k} {r : Fin k}
+    {values : Fin k → Slice Std.U64} {P Q P' Q' : Prop}
+    (h : AttrBytesStage sem r values P Q) (herr : P → P') (hok : Q → Q') :
+    AttrBytesStage sem r values P' Q' := by
+  intro bytes hbytes lens hlens mn mx hmn hmx
+  obtain ⟨eq, heq, htail⟩ := h bytes hbytes lens hlens mn mx hmn hmx
+  refine ⟨eq, heq, ?_⟩
+  cases eq with
+  | false => exact herr htail
+  | true =>
+    obtain ⟨n, hn, hchunks, halt⟩ := htail
+    refine ⟨n, hn, ?_, fun ha => hok (halt ha)⟩
+    intro c hc hp
+    obtain ⟨start, stop, hbound, hs, ht, hle, hstep⟩ := hchunks c hc hp
+    refine ⟨start, stop, hbound, hs, ht, hle, fun chunk hchunk lo hi hlo hhi => ?_⟩
+    obtain ⟨eq, heq, hcontent, hfail⟩ := hstep chunk hchunk lo hi hlo hhi
+    exact ⟨eq, heq, hcontent, fun hf => herr (hfail hf)⟩
+
+/-- At a scalar attribute, a successful raw transfer provides exactly one word.
+The singleton witness is tied to the bytes being agreed, not a separate input value. -/
+def ParallelScalarAttrStage {α : Type} (sem : MpiSemantics k) (r : Fin k)
+    (attr : Hdf5SchemaAttr) (onErr : FindDatasetOutcome α → Prop)
+    (onOk : Slice Std.U64 → Std.U64 → Prop) (wire : AttrByteKernels := attrByteKernels) : Prop :=
+  ∀ input : Fin k → ParallelAttrInput,
+    match parallelAttrRead sem input r (some 1) 1 with
+    | .error e => onErr (.attrReadError attr e)
+    | .ok values => AttrBytesStage sem r values (onErr (.attrReadError attr .collectivePrecondition))
+        (∀ v : Std.U64, (values r).val = [v] → onOk (values r) v) wire
+
+def ParallelVecAttrStage {α : Type} (sem : MpiSemantics k) (r : Fin k)
+    (attr : Hdf5SchemaAttr) (expected : Option ℕ) (maxLen : ℕ)
+    (onErr : FindDatasetOutcome α → Prop) (onOk : Slice Std.U64 → Prop)
+    (wire : AttrByteKernels := attrByteKernels) : Prop :=
+  ∀ input : Fin k → ParallelAttrInput,
+    match parallelAttrRead sem input r expected maxLen with
+    | .error e => onErr (.attrReadError attr e)
+    | .ok values => AttrBytesStage sem r values (onErr (.attrReadError attr .collectivePrecondition))
+        (onOk (values r)) wire
+
+private theorem parallelScalarAttrStage_holds {α : Type} (sem : MpiSemantics k) (r : Fin k)
+    (attr : Hdf5SchemaAttr) (onErr : FindDatasetOutcome α → Prop)
+    (onOk : Slice Std.U64 → Std.U64 → Prop)
+    (he : ∀ e, onErr (.attrReadError attr e))
+    (ho : ∀ sl v, sl.val = [v] → onOk sl v) : ParallelScalarAttrStage sem r attr onErr onOk := by
+  intro input
+  cases h : parallelAttrRead sem input r (some 1) 1 with
+  | error e => exact he e
+  | ok slices => exact attrBytesStage_holds sem r slices _ _ (he _) (ho (slices r))
+
+private theorem parallelScalarAttrStage_mono {α : Type} {sem : MpiSemantics k} {r : Fin k}
+    {attr : Hdf5SchemaAttr} {P P' : FindDatasetOutcome α → Prop}
+    {Q Q' : Slice Std.U64 → Std.U64 → Prop}
+    (h : ParallelScalarAttrStage sem r attr P Q) (he : ∀ o, P o → P' o)
+    (ho : ∀ sl v, Q sl v → Q' sl v) : ParallelScalarAttrStage sem r attr P' Q' := by
+  intro input
+  have hi := h input
+  cases hr : parallelAttrRead sem input r (some 1) 1 with
+  | error e => simp only [hr] at hi; exact he _ hi
+  | ok slices =>
+    simp only [hr] at hi
+    exact attrBytesStage_mono hi (he _) (fun h v hv => ho _ _ (h v hv))
+
+private theorem parallelVecAttrStage_holds {α : Type} (sem : MpiSemantics k) (r : Fin k)
+    (attr : Hdf5SchemaAttr) (expected : Option ℕ) (maxLen : ℕ)
+    (onErr : FindDatasetOutcome α → Prop) (onOk : Slice Std.U64 → Prop)
+    (he : ∀ e, onErr (.attrReadError attr e)) (ho : ∀ sl, onOk sl) :
+    ParallelVecAttrStage sem r attr expected maxLen onErr onOk := by
+  intro input
+  cases h : parallelAttrRead sem input r expected maxLen with
+  | error e => exact he e
+  | ok slices => exact attrBytesStage_holds sem r slices _ _ (he _) (ho (slices r))
 
 /-- `finish_schema_shapes` (`hdf5_io.rs:1975-2020`) + dataset datatype/dimensions checks
 (`hdf5_io.rs:1459-1484`), reached only after scalar attributes and commit marker pass
@@ -744,14 +952,10 @@ def ParallelVecAttrStage {α : Type} (attr : Hdf5SchemaAttr)
 def Hdf5ShapeAndDatasetStage {α : Type} (sem : MpiSemantics k) (r : Fin k)
     (vglobal vextra : Slice Std.Usize) (vwidth : Std.Usize) (er : Std.U64)
     (onOutcome : FindDatasetOutcome α → Prop) (value : α) : Prop :=
-  ∀ (extraRead : Except ParallelAttrReadError (Fin k → Slice Std.U64))
-    (extraBytesAgree extraAbsentQueryOk : Bool) (extraAbsentExists : Fin k → Bool)
-    (globalRead gridRead permRead : Except ParallelAttrReadError (Fin k → Slice Std.U64))
-    (globalBytesAgree gridBytesAgree permBytesAgree : Bool),
     let afterExtra (extraSl : Slice Std.U64) : Prop :=
-      ParallelVecAttrStage .globalShape globalRead globalBytesAgree onOutcome fun globalSl =>
-        ParallelVecAttrStage .writerGrid gridRead gridBytesAgree onOutcome fun gridSl =>
-          ParallelVecAttrStage .writerPermutation permRead permBytesAgree onOutcome fun permSl =>
+      ParallelVecAttrStage sem r .globalShape (some vglobal.length) vglobal.length onOutcome fun globalSl =>
+        ParallelVecAttrStage sem r .writerGrid none 1024 onOutcome fun gridSl =>
+          ParallelVecAttrStage sem r .writerPermutation (some vglobal.length) vglobal.length onOutcome fun permSl =>
             ∃ ec bf vs gs xs gr pr,
               FormatKernel.element_count_u64_two globalSl extraSl = ok ec ∧
               SerialLayoutKernel.shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf ∧
@@ -796,8 +1000,9 @@ def Hdf5ShapeAndDatasetStage {α : Type} (sem : MpiSemantics k) (r : Fin k)
                           else
                             onOutcome (.found value)
     if 0 < er.val then
-      ParallelVecAttrStage .extraShape extraRead extraBytesAgree onOutcome afterExtra
+      ParallelVecAttrStage sem r .extraShape (some er.val) er.val onOutcome afterExtra
     else
+      ∀ (extraAbsentQueryOk : Bool) (extraAbsentExists : Fin k → Bool),
       if !extraAbsentQueryOk then
         onOutcome (.extraAbsentCheckFailed false)
       else
@@ -817,12 +1022,10 @@ private theorem hdf5ShapeAndDatasetStage_holds {α : Type} (sem : MpiSemantics k
     (hOther : ∀ o, (∀ v, o ≠ .found v) → onOutcome o)
     (hFound : onOutcome (.found value)) :
     Hdf5ShapeAndDatasetStage sem r vglobal vextra vwidth er onOutcome value := by
-  intro extraRead extraBytesAgree extraAbsentQueryOk extraAbsentExists
-    globalRead gridRead permRead globalBytesAgree gridBytesAgree permBytesAgree
   have hafter : ∀ extraSl : Slice Std.U64,
-      ParallelVecAttrStage .globalShape globalRead globalBytesAgree onOutcome fun globalSl =>
-        ParallelVecAttrStage .writerGrid gridRead gridBytesAgree onOutcome fun gridSl =>
-          ParallelVecAttrStage .writerPermutation permRead permBytesAgree onOutcome fun permSl =>
+      ParallelVecAttrStage sem r .globalShape (some vglobal.length) vglobal.length onOutcome fun globalSl =>
+        ParallelVecAttrStage sem r .writerGrid none 1024 onOutcome fun gridSl =>
+          ParallelVecAttrStage sem r .writerPermutation (some vglobal.length) vglobal.length onOutcome fun permSl =>
             ∃ ec bf vs gs xs gr pr,
               FormatKernel.element_count_u64_two globalSl extraSl = ok ec ∧
               SerialLayoutKernel.shape_bytes_fit ec false (UScalar.cast .U64 vwidth) = ok bf ∧
@@ -867,74 +1070,47 @@ private theorem hdf5ShapeAndDatasetStage_holds {α : Type} (sem : MpiSemantics k
                           else
                             onOutcome (.found value) := by
     intro extraSl
-    cases globalRead with
-    | error e => exact hOther _ (fun _ hc => by cases hc)
-    | ok gsl =>
-      dsimp only [ParallelVecAttrStage]
-      cases globalBytesAgree with
-      | false => exact hOther _ (fun _ hc => by cases hc)
-      | true =>
-        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        intro _
-        cases gridRead with
-        | error e => exact hOther _ (fun _ hc => by cases hc)
-        | ok grsl =>
-          dsimp only [ParallelVecAttrStage]
-          cases gridBytesAgree with
-          | false => exact hOther _ (fun _ hc => by cases hc)
-          | true =>
-            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-            intro _
-            cases permRead with
-            | error e => exact hOther _ (fun _ hc => by cases hc)
-            | ok psl =>
-              dsimp only [ParallelVecAttrStage]
-              cases permBytesAgree with
-              | false => exact hOther _ (fun _ hc => by cases hc)
-              | true =>
-                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                intro _
-                obtain ⟨ec, hec, _⟩ := wp_spec_to_exists (element_count_u64_two_spec (gsl 0) extraSl)
-                have hbf := shape_bytes_fit_spec ec false (UScalar.cast .U64 vwidth)
-                obtain ⟨vs, hvs, _⟩ := wp_spec_to_exists (valid_shape_spec (gsl 0))
-                have hgs := (same_extents_iff (gsl 0) vglobal).1
-                have hxs := (same_extents_iff extraSl vextra).1
-                obtain ⟨gr, hgr, _⟩ := check_writer_grid_refines_both_backends (grsl 0) vglobal.len
-                have hpr := is_permutation_refines_spec (psl 0) vglobal.len
-                refine ⟨ec, _, vs, _, _, gr, _, hec, hbf, hvs, hgs, hxs, hgr, hpr, ?_⟩
-                intro shapeFlags hsr minSh maxSh hminSh hmaxSh
-                obtain ⟨hallSh, _, _⟩ :=
-                  collective_state_spec sem shapeFlags r minSh maxSh hminSh hmaxSh
-                cases hs : decide (minSh = 1) with
-                | false =>
-                  simp only [Bool.not_false, ↓reduceIte]
-                  exact hOther _ (fun _ hc => by cases hc)
-                | true =>
-                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                  refine ⟨hsr.symm.trans (hallSh.mp hs r), ?_⟩
-                  intro dtypeQueryOk dtypeFlags minDt maxDt _ _
-                  split_ifs
-                  · exact hOther _ (fun _ hc => by cases hc)
-                  · exact hOther _ (fun _ hc => by cases hc)
-                  · intro dimsQueryOk dimsFlags minDm maxDm _ _
-                    split_ifs
-                    · exact hOther _ (fun _ hc => by cases hc)
-                    · exact hOther _ (fun _ hc => by cases hc)
-                    · exact hFound
+    apply parallelVecAttrStage_holds sem r _ _ _ _ _ (fun e => hOther _ (fun _ h => by cases h))
+    intro globalSl
+    apply parallelVecAttrStage_holds sem r _ _ _ _ _ (fun e => hOther _ (fun _ h => by cases h))
+    intro gridSl
+    apply parallelVecAttrStage_holds sem r _ _ _ _ _ (fun e => hOther _ (fun _ h => by cases h))
+    intro permSl
+    obtain ⟨ec, hec, _⟩ := wp_spec_to_exists (element_count_u64_two_spec globalSl extraSl)
+    have hbf := shape_bytes_fit_spec ec false (UScalar.cast .U64 vwidth)
+    obtain ⟨vs, hvs, _⟩ := wp_spec_to_exists (valid_shape_spec globalSl)
+    have hgs := (same_extents_iff globalSl vglobal).1
+    have hxs := (same_extents_iff extraSl vextra).1
+    obtain ⟨gr, hgr, _⟩ := check_writer_grid_refines_both_backends gridSl vglobal.len
+    have hpr := is_permutation_refines_spec permSl vglobal.len
+    refine ⟨ec, _, vs, _, _, gr, _, hec, hbf, hvs, hgs, hxs, hgr, hpr, ?_⟩
+    dsimp only
+    intro shapeFlags hsr minSh maxSh hminSh hmaxSh
+    obtain ⟨hallSh, _, _⟩ :=
+      collective_state_spec sem shapeFlags r minSh maxSh hminSh hmaxSh
+    cases hs : decide (minSh = 1) with
+    | false =>
+      simp only [Bool.not_false, ↓reduceIte]
+      exact hOther _ (fun _ hc => by cases hc)
+    | true =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      refine ⟨hsr.symm.trans (hallSh.mp hs r), ?_⟩
+      intro dtypeQueryOk dtypeFlags minDt maxDt _ _
+      split_ifs
+      · exact hOther _ (fun _ hc => by cases hc)
+      · exact hOther _ (fun _ hc => by cases hc)
+      · intro dimsQueryOk dimsFlags minDm maxDm _ _
+        split_ifs
+        · exact hOther _ (fun _ hc => by cases hc)
+        · exact hOther _ (fun _ hc => by cases hc)
+        · exact hFound
   dsimp only [Hdf5ShapeAndDatasetStage]
   by_cases her : 0 < er.val
   · rw [ite_eq_left her]
-    cases extraRead with
-    | error e => exact hOther _ (fun _ hc => by cases hc)
-    | ok esl =>
-      dsimp only [ParallelVecAttrStage]
-      cases extraBytesAgree with
-      | false => exact hOther _ (fun _ hc => by cases hc)
-      | true =>
-        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        intro _
-        exact hafter (esl 0)
+    exact parallelVecAttrStage_holds sem r _ _ _ _ _
+      (fun _ => hOther _ (fun _ h => by cases h)) hafter
   · rw [ite_eq_right her]
+    intro extraAbsentQueryOk extraAbsentExists
     cases extraAbsentQueryOk with
     | false => rw [ite_eq_left (by decide)]; exact hOther _ (fun _ hc => by cases hc)
     | true =>
@@ -985,14 +1161,16 @@ theorem findDataset_final {α : Type} (sem : MpiSemantics k) (file : Hdf5File α
                       else
                         ∀ (d : Dataset α),
                           file.find? (fun e => e.link == hexLink key) = some d →
-                          ∀ (origNameRead : Except OriginalNameReadError (Fin k → Slice Std.U8))
+                          ∀ (original : Fin k → OriginalNameInput)
                             (expected : Slice Std.U8),
                             toBytes expected = key.toUTF8.data.toList →
-                            match origNameRead with
+                            match parallelOriginalNameRead sem original r with
                             | .error err =>
                                 ∃ out : FindDatasetOutcome α,
                                   out = .originalNameReadError err
-                            | .ok actual =>
+                            | .ok rawName =>
+                                ∀ actual : Fin k → Slice Std.U8,
+                                  (∀ t, (actual t).val = rawName t) →
                                 ∃ nameEq : Fin k → Bool,
                                   (∀ s, Hdf5ControlKernel.named_bytes_equal (actual s) expected =
                                     ok (nameEq s)) ∧
@@ -1012,19 +1190,16 @@ theorem findDataset_final {α : Type} (sem : MpiSemantics k) (file : Hdf5File α
                                       (∀ s, toBytes (actual s) = key.toUTF8.data.toList) ∧
                                       ((∀ s, toBytes (actual s) = d.name.toUTF8.data.toList) →
                                         d.name = key) ∧
-                                      ∀ (verRead commitRead rankRead typeRead :
-                                            Except ParallelAttrReadError (Fin k → Std.U64))
-                                        (verAgree commitAgree rankAgree typeAgree : Bool),
-                                        ParallelScalarAttrStage (α := α) .version verRead verAgree
+                                        ParallelScalarAttrStage (α := α) sem r .version
                                           (fun o => ∃ out : FindDatasetOutcome α, out = o)
                                           fun version ver =>
-                                        ParallelScalarAttrStage (α := α) .commit commitRead commitAgree
+                                        ParallelScalarAttrStage (α := α) sem r .commit
                                           (fun o => ∃ out : FindDatasetOutcome α, out = o)
                                           fun _commit cm =>
-                                        ParallelScalarAttrStage (α := α) .rank rankRead rankAgree
+                                        ParallelScalarAttrStage (α := α) sem r .rank
                                           (fun o => ∃ out : FindDatasetOutcome α, out = o)
                                           fun rank _rv =>
-                                        ParallelScalarAttrStage (α := α) .typeCode typeRead typeAgree
+                                        ParallelScalarAttrStage (α := α) sem r .typeCode
                                           (fun o => ∃ out : FindDatasetOutcome α, out = o)
                                           fun code cv =>
                                           ∃ retW retRes,
@@ -1038,15 +1213,10 @@ theorem findDataset_final {α : Type} (sem : MpiSemantics k) (file : Hdf5File α
                                                   ver.val = 4 ∧ retW.isSome = true
                                             | .Ok _ =>
                                                 ¬ (ver.val = 4 ∧ retW.isSome = true) ∧
-                                                ∀ (widthRead extraRankRead :
-                                                      Except ParallelAttrReadError (Fin k → Std.U64))
-                                                  (widthAgree extraRankAgree : Bool),
-                                                  ParallelScalarAttrStage (α := α) .width widthRead
-                                                    widthAgree
+                                                  ParallelScalarAttrStage (α := α) sem r .width
                                                     (fun o => ∃ out : FindDatasetOutcome α, out = o)
                                                     fun width _wv =>
-                                                  ParallelScalarAttrStage (α := α) .extraRank
-                                                    extraRankRead extraRankAgree
+                                                  ParallelScalarAttrStage (α := α) sem r .extraRank
                                                     (fun o => ∃ out : FindDatasetOutcome α, out = o)
                                                     fun extraRank ev =>
                                                     ∀ (vglobal vextra : Fin k → Slice Std.Usize)
@@ -1164,10 +1334,11 @@ theorem findDataset_final {α : Type} (sem : MpiSemantics k) (file : Hdf5File α
       by_cases hdallf : ∀ s, datasetOpenOk s = false
       · rw [ite_eq_left hdallf]; exact ⟨.datasetOpenFailed, rfl⟩
       rw [ite_eq_right hdallf]
-      intro d hfind origNameRead expected hexp
-      cases origNameRead with
+      intro d hfind original expected hexp
+      cases hname : parallelOriginalNameRead sem original r with
       | error err => exact ⟨.originalNameReadError err, rfl⟩
-      | ok actual =>
+      | ok rawName =>
+        intro actual hactual
         let nmEq : Fin k → Bool := fun s => decide (toBytes (actual s) = toBytes expected)
         refine ⟨nmEq, fun s => named_bytes_equal_spec (actual s) expected,
           fun minNm maxNm hminNm hmaxNm => ?_⟩
@@ -1193,163 +1364,119 @@ theorem findDataset_final {α : Type} (sem : MpiSemantics k) (file : Hdf5File α
             rw [← hexp]; exact of_decide_eq_true hs
           have hdEqOf : (∀ s, toBytes (actual s) = d.name.toUTF8.data.toList) → d.name = key :=
             fun hact => (string_eq_iff_utf8 d.name key).mp ((hact 0).symm.trans (hallBytes 0))
-          refine ⟨hallBytes, hdEqOf, fun verRead commitRead rankRead typeRead
-            verAgree commitAgree rankAgree typeAgree => ?_⟩
-          cases verRead with
-          | error e => exact ⟨_, rfl⟩
-          | ok vvals =>
-            dsimp only [ParallelScalarAttrStage]
-            cases verAgree with
-            | false => exact ⟨_, rfl⟩
+          refine ⟨hallBytes, hdEqOf, ?_⟩
+          apply parallelScalarAttrStage_holds sem r _ _ _ (fun e => ⟨_, rfl⟩)
+          intro version vv hver
+          apply parallelScalarAttrStage_holds sem r _ _ _ (fun e => ⟨_, rfl⟩)
+          intro _commit cm _
+          apply parallelScalarAttrStage_holds sem r _ _ _ (fun e => ⟨_, rfl⟩)
+          intro rank rv hrv
+          apply parallelScalarAttrStage_holds sem r _ _ _ (fun e => ⟨_, rfl⟩)
+          intro code cv hcv
+          obtain ⟨retW, retRes, hretW, hretRes, _⟩ :=
+            hdf5Retired_final version (cv)
+          refine ⟨retW, retRes, hretW, hretRes, ?_⟩
+          have hchkR : SerialLayoutKernel.check_retired_scalar version retW.isSome =
+              ok (if vv = 4#u64 ∧ retW.isSome = true then .Err .RetiredScalar
+                  else .Ok (decide (vv = 4#u64))) := by
+            unfold SerialLayoutKernel.check_retired_scalar SerialLayoutKernel.FORMAT_VERSION
+            have hlen1 : Slice.len version = 1#usize :=
+              UScalar.eq_of_val_eq (by rw [Slice.len_val, Slice.length, hver]; rfl)
+            have hidx0 : Slice.index_usize version 0#usize = ok (vv) := by
+              have hlt : (0#usize).val < version.length := by
+                rw [Slice.length, hver]; simp
+              simpa [hver] using slice_index_ok version 0#usize hlt
+            simp only [hlen1, ↓reduceIte, hidx0, bind_ok]
+            by_cases hv4 : vv = 4#u64
+            · simp only [hv4, decide_true, ↓reduceIte, true_and]
+              cases retW.isSome <;> rfl
+            · simp only [hv4, decide_false, Bool.false_eq_true, ↓reduceIte, false_and]
+          have hresEq := ok_inj (hretRes.symm.trans hchkR)
+          cases retRes with
+          | Err _ =>
+            by_cases hcond : vv = 4#u64 ∧ retW.isSome = true
+            · exact ⟨.unsupportedScalar (cv).val, rfl,
+                by rw [hcond.1]; rfl, hcond.2⟩
+            · rw [ite_eq_right hcond] at hresEq; cases hresEq
+          | Ok _ =>
+            have hnotRet : ¬ ((vv).val = 4 ∧ retW.isSome = true) := by
+              rintro ⟨hv4, hrT⟩
+              have h4eq : vv = 4#u64 := UScalar.eq_of_val_eq hv4
+              have hcond : vv = 4#u64 ∧ retW.isSome = true := ⟨h4eq, hrT⟩
+              rw [ite_eq_left hcond] at hresEq; cases hresEq
+            refine ⟨hnotRet, ?_⟩
+            apply parallelScalarAttrStage_holds sem r _ _ _ (fun e => ⟨_, rfl⟩)
+            intro width wv hwv
+            apply parallelScalarAttrStage_holds sem r _ _ _ (fun e => ⟨_, rfl⟩)
+            intro extraRank ev hev vglobal vextra vcode vwidth
+            have her := (combined_rank_in_range_iff (ev) 0#u64).1
+            obtain ⟨hComp, hInc, hInv, hExh⟩ :=
+              commit_state_exhaustive (cm)
+            obtain ⟨cs, hcs, _⟩ := hExh .parallelHdf5
+            refine ⟨_, _, _, _, _, _, cs,
+              fun s => ⟨scalar_matches_1 version (vv) 4#u64 hver,
+                scalar_matches_1 rank (rv) _ hrv,
+                scalar_matches_1 code (cv) _ hcv,
+                scalar_matches_1 width (wv) _ hwv,
+                scalar_matches_1 extraRank (ev) _ hev⟩,
+              her, hcs, ?_⟩
+            intro minG maxG hminG hmaxG
+            obtain ⟨hallG, hmixG, hallGF⟩ :=
+              collective_state_spec sem _ r minG maxG hminG hmaxG
+            cases hg : decide (minG = 1) with
+            | false =>
+              simp only [Bool.not_false, ↓reduceIte]
+              cases hmx : decide (maxG = 1 ∧ minG = 0) with
+              | true =>
+                simp only [↓reduceIte]
+                exact ⟨.scalarMetadataMismatch, rfl, hmixG.mp hmx⟩
+              | false =>
+                simp only [Bool.false_eq_true, ↓reduceIte]
+                have hgrF := hallGF.mp ⟨hg, hmx⟩ r
+                by_cases hmr : (decide ((vv).val = (4#u64).val) &&
+                    decide ((rv).val = (UScalar.cast .U64 (vglobal r).len).val) &&
+                    decide ((cv).val = (vcode r).val) &&
+                    decide ((wv).val = (UScalar.cast .U64 (vwidth r)).val) &&
+                    decide ((ev).val = (UScalar.cast .U64 (vextra r).len).val) &&
+                    decide ((ev).val ≤ 1024)) = true
+                · simp only [hmr, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  cases cs with
+                  | Incomplete =>
+                    refine ⟨.incompleteFile, rfl, hInc.mp hcs, fun hact hunc => ?_⟩
+                    unfold findDataset; rw [hfind]; simp [hdEqOf hact, hunc]
+                  | Invalid =>
+                    exact ⟨.invalidCommit, rfl, hInv.mp hcs⟩
+                  | Complete =>
+                    have hgrF' := hallGF.mp ⟨hg, hmx⟩ r
+                    dsimp only at hgrF'
+                    rw [hmr] at hgrF'
+                    cases hgrF'
+                · have hmrF := Bool.eq_false_iff.mpr hmr
+                  simp only [hmrF, Bool.not_false, ↓reduceIte]
+                  refine ⟨.scalarMetadataMismatch, rfl, fun hact => ⟨fun hunc => ?_, fun hcom => ?_⟩⟩
+                  · unfold findDataset; rw [hfind]; simp [hdEqOf hact, hunc]
+                  · unfold findDataset; rw [hfind]; simp [hdEqOf hact, hcom]
             | true =>
               simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-              intro _ version hver
-              cases commitRead with
-              | error e => exact ⟨_, rfl⟩
-              | ok cvals =>
-                dsimp only [ParallelScalarAttrStage]
-                cases commitAgree with
-                | false => exact ⟨_, rfl⟩
-                | true =>
-                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                  intro _ _commit _hcm
-                  cases rankRead with
-                  | error e => exact ⟨_, rfl⟩
-                  | ok rvals =>
-                    dsimp only [ParallelScalarAttrStage]
-                    cases rankAgree with
-                    | false => exact ⟨_, rfl⟩
-                    | true =>
-                      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                      intro _ rank hrv
-                      cases typeRead with
-                      | error e => exact ⟨_, rfl⟩
-                      | ok tvals =>
-                        dsimp only [ParallelScalarAttrStage]
-                        cases typeAgree with
-                        | false => exact ⟨_, rfl⟩
-                        | true =>
-                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                          intro _ code hcv
-                          obtain ⟨retW, retRes, hretW, hretRes, _⟩ :=
-                            hdf5Retired_final version (tvals 0)
-                          refine ⟨retW, retRes, hretW, hretRes, ?_⟩
-                          have hchkR : SerialLayoutKernel.check_retired_scalar version retW.isSome =
-                              ok (if vvals 0 = 4#u64 ∧ retW.isSome = true then .Err .RetiredScalar
-                                  else .Ok (decide (vvals 0 = 4#u64))) := by
-                            unfold SerialLayoutKernel.check_retired_scalar SerialLayoutKernel.FORMAT_VERSION
-                            have hlen1 : Slice.len version = 1#usize :=
-                              UScalar.eq_of_val_eq (by rw [Slice.len_val, Slice.length, hver]; rfl)
-                            have hidx0 : Slice.index_usize version 0#usize = ok (vvals 0) := by
-                              have hlt : (0#usize).val < version.length := by
-                                rw [Slice.length, hver]; simp
-                              simpa [hver] using slice_index_ok version 0#usize hlt
-                            simp only [hlen1, ↓reduceIte, hidx0, bind_ok]
-                            by_cases hv4 : vvals 0 = 4#u64
-                            · simp only [hv4, decide_true, ↓reduceIte, true_and]
-                              cases retW.isSome <;> rfl
-                            · simp only [hv4, decide_false, Bool.false_eq_true, ↓reduceIte, false_and]
-                          have hresEq := ok_inj (hretRes.symm.trans hchkR)
-                          cases retRes with
-                          | Err _ =>
-                            by_cases hcond : vvals 0 = 4#u64 ∧ retW.isSome = true
-                            · exact ⟨.unsupportedScalar (tvals 0).val, rfl,
-                                by rw [hcond.1]; rfl, hcond.2⟩
-                            · rw [ite_eq_right hcond] at hresEq; cases hresEq
-                          | Ok _ =>
-                            have hnotRet : ¬ ((vvals 0).val = 4 ∧ retW.isSome = true) := by
-                              rintro ⟨hv4, hrT⟩
-                              have h4eq : vvals 0 = 4#u64 := UScalar.eq_of_val_eq hv4
-                              have hcond : vvals 0 = 4#u64 ∧ retW.isSome = true := ⟨h4eq, hrT⟩
-                              rw [ite_eq_left hcond] at hresEq; cases hresEq
-                            refine ⟨hnotRet, fun widthRead extraRankRead widthAgree extraRankAgree => ?_⟩
-                            cases widthRead with
-                            | error e => exact ⟨_, rfl⟩
-                            | ok wvals =>
-                              dsimp only [ParallelScalarAttrStage]
-                              cases widthAgree with
-                              | false => exact ⟨_, rfl⟩
-                              | true =>
-                                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                                intro _ width hwv
-                                cases extraRankRead with
-                                | error e => exact ⟨_, rfl⟩
-                                | ok evals =>
-                                  dsimp only [ParallelScalarAttrStage]
-                                  cases extraRankAgree with
-                                  | false => exact ⟨_, rfl⟩
-                                  | true =>
-                                    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                                    intro _ extraRank hev
-                                    intro vglobal vextra vcode vwidth
-                                    have her := (combined_rank_in_range_iff (evals 0) 0#u64).1
-                                    obtain ⟨hComp, hInc, hInv, hExh⟩ :=
-                                      commit_state_exhaustive (cvals 0)
-                                    obtain ⟨cs, hcs, _⟩ := hExh .parallelHdf5
-                                    refine ⟨_, _, _, _, _, _, cs,
-                                      fun s => ⟨scalar_matches_1 version (vvals 0) 4#u64 hver,
-                                        scalar_matches_1 rank (rvals 0) _ hrv,
-                                        scalar_matches_1 code (tvals 0) _ hcv,
-                                        scalar_matches_1 width (wvals 0) _ hwv,
-                                        scalar_matches_1 extraRank (evals 0) _ hev⟩,
-                                      her, hcs, ?_⟩
-                                    intro minG maxG hminG hmaxG
-                                    obtain ⟨hallG, hmixG, hallGF⟩ :=
-                                      collective_state_spec sem _ r minG maxG hminG hmaxG
-                                    cases hg : decide (minG = 1) with
-                                    | false =>
-                                      simp only [Bool.not_false, ↓reduceIte]
-                                      cases hmx : decide (maxG = 1 ∧ minG = 0) with
-                                      | true =>
-                                        simp only [↓reduceIte]
-                                        exact ⟨.scalarMetadataMismatch, rfl, hmixG.mp hmx⟩
-                                      | false =>
-                                        simp only [Bool.false_eq_true, ↓reduceIte]
-                                        have hgrF := hallGF.mp ⟨hg, hmx⟩ r
-                                        by_cases hmr : (decide ((vvals 0).val = (4#u64).val) &&
-                                            decide ((rvals 0).val = (UScalar.cast .U64 (vglobal r).len).val) &&
-                                            decide ((tvals 0).val = (vcode r).val) &&
-                                            decide ((wvals 0).val = (UScalar.cast .U64 (vwidth r)).val) &&
-                                            decide ((evals 0).val = (UScalar.cast .U64 (vextra r).len).val) &&
-                                            decide ((evals 0).val ≤ 1024)) = true
-                                        · simp only [hmr, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                                          cases cs with
-                                          | Incomplete =>
-                                            refine ⟨.incompleteFile, rfl, hInc.mp hcs, fun hact hunc => ?_⟩
-                                            unfold findDataset; rw [hfind]; simp [hdEqOf hact, hunc]
-                                          | Invalid =>
-                                            exact ⟨.invalidCommit, rfl, hInv.mp hcs⟩
-                                          | Complete =>
-                                            have hgrF' := hallGF.mp ⟨hg, hmx⟩ r
-                                            dsimp only at hgrF'
-                                            rw [hmr] at hgrF'
-                                            cases hgrF'
-                                        · have hmrF := Bool.eq_false_iff.mpr hmr
-                                          simp only [hmrF, Bool.not_false, ↓reduceIte]
-                                          refine ⟨.scalarMetadataMismatch, rfl, fun hact => ⟨fun hunc => ?_, fun hcom => ?_⟩⟩
-                                          · unfold findDataset; rw [hfind]; simp [hdEqOf hact, hunc]
-                                          · unfold findDataset; rw [hfind]; simp [hdEqOf hact, hcom]
-                                    | true =>
-                                      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                                      have hallGT := hallG.mp hg
-                                      have hmrT : ∀ s, (decide ((vvals 0).val = (4#u64).val) &&
-                                          decide ((rvals 0).val = (UScalar.cast .U64 (vglobal s).len).val) &&
-                                          decide ((tvals 0).val = (vcode s).val) &&
-                                          decide ((wvals 0).val = (UScalar.cast .U64 (vwidth s)).val) &&
-                                          decide ((evals 0).val = (UScalar.cast .U64 (vextra s).len).val) &&
-                                          decide ((evals 0).val ≤ 1024)) = true :=
-                                        fun s => (Bool.and_eq_true _ _).mp (hallGT s) |>.1
-                                      have hcsEq : cs = .Complete := by
-                                        have hc := ((Bool.and_eq_true _ _).mp (hallGT r)).2
-                                        cases cs with
-                                        | Complete => rfl
-                                        | Incomplete => simp at hc
-                                        | Invalid => simp at hc
-                                      subst hcsEq
-                                      refine ⟨hmrT, rfl, hComp.mp hcs, fun hact hcom => ?_,
-                                        hdf5ShapeAndDatasetStage_holds sem r (vglobal r) (vextra r)
-                                          (vwidth r) (evals 0) d.value _ (fun o _ => ⟨o, rfl⟩) ⟨_, rfl⟩⟩
-                                      unfold findDataset; rw [hfind]; simp [hdEqOf hact, hcom]
+              have hallGT := hallG.mp hg
+              have hmrT : ∀ s, (decide ((vv).val = (4#u64).val) &&
+                  decide ((rv).val = (UScalar.cast .U64 (vglobal s).len).val) &&
+                  decide ((cv).val = (vcode s).val) &&
+                  decide ((wv).val = (UScalar.cast .U64 (vwidth s)).val) &&
+                  decide ((ev).val = (UScalar.cast .U64 (vextra s).len).val) &&
+                  decide ((ev).val ≤ 1024)) = true :=
+                fun s => (Bool.and_eq_true _ _).mp (hallGT s) |>.1
+              have hcsEq : cs = .Complete := by
+                have hc := ((Bool.and_eq_true _ _).mp (hallGT r)).2
+                cases cs with
+                | Complete => rfl
+                | Incomplete => simp at hc
+                | Invalid => simp at hc
+              subst hcsEq
+              refine ⟨hmrT, rfl, hComp.mp hcs, fun hact hcom => ?_,
+                hdf5ShapeAndDatasetStage_holds sem r (vglobal r) (vextra r)
+                  (vwidth r) (ev) d.value _ (fun o _ => ⟨o, rfl⟩) ⟨_, rfl⟩⟩
+              unfold findDataset; rw [hfind]; simp [hdEqOf hact, hcom]
 
 /-! ## 3. Common collection preparation composition (`Collections` + `AgreementEntry`) -/
 
@@ -1370,17 +1497,276 @@ def collectionStaging {N M : ℕ} (count : Std.Usize) [NeZero count.val]
   if elements > Usize.max ∨ elements * (calls r).width > Usize.max then some .sizeLimit
   else reserve r
 
-/-- Nonempty collection preparation. The member MIN/index and MPI/HDF5 shape gates
-come from `prepareMembers_final`; the continuation uses its model result for the
-primary descriptor and decomposition handoff, not their wire stages. After that
-handoff, `stage_collection` checks both word bounds and agrees the reservation. -/
-def CollectionPrepStage {N M : ℕ} (sem : MpiSemantics k) (_ranks : Std.U64)
+open PencilSpec.Impl.MpiProtocolKernel (OptionHints primary_path_has_nul write_primary_descriptor
+  primary_fixed_header values_equal_u64 allgather_total phase_word phase_passed
+  gathered_chunks_equal options_descriptor_size write_options_descriptor)
+
+structure CollectionDescriptorKernels where
+  pathHasNul : Slice Std.U8 → Result Bool
+  pathSpec : ∀ ps, pathHasNul ps = ok ((toBytes ps).contains 0)
+  writePrimary : Slice Std.U8 → Slice Std.U8 → Std.U64 →
+    Slice Std.Usize → Slice Std.Usize → Slice Std.Usize → Slice Std.Usize → Slice Std.Usize →
+    Std.U64 → Std.Usize → Result (core.result.Result Std.Usize MpiProtocolKernel.PrimaryDescriptorError × Slice Std.U8)
+  fixed : Std.U64 → Std.Usize → Bool → Result (Array Std.U64 5#usize)
+  gatheredEqual : Slice Std.U8 → Slice Std.U8 → Result Bool
+  axesSize : {H : Type} → OptionHints H → Std.Usize → H → Std.Usize →
+    Result (core.result.Result Std.Usize MpiProtocolKernel.MpiProtocolKernelError)
+  writeAxes : {H : Type} → OptionHints H → Slice Std.U8 → Std.U64 →
+    Slice Std.U64 → H → Std.Usize → Std.Usize → Std.Usize → Result (Bool × Slice Std.U8)
+
+local notation "collectionDescriptorKernels" => (CollectionDescriptorKernels.mk primary_path_has_nul primary_path_has_nul_spec
+  write_primary_descriptor primary_fixed_header gathered_chunks_equal
+  (@options_descriptor_size) (@write_options_descriptor))
+
+/-- The primary descriptor and decomposition wire stages of `prepare_metadata`.
+The result continuation is reached only on their corresponding failure or final success. -/
+def CollectionDescriptorStage {N M count : ℕ} [NeZero count]
+    (sem : MpiSemantics k) (ranks : Std.U64) (calls : Fin k → Collections.Call N M count)
+    (r : Fin k) (onResult : Except Collections.CollectionError (List ℕ) → Prop)
+    (wire : CollectionDescriptorKernels := collectionDescriptorKernels) : Prop :=
+  ∀ (op : Fin k → Std.U64) (path : Fin k → Option (Slice Std.U8))
+    (shape extra grid decomposition permutation : Fin k → Slice Std.Usize)
+    (type_code : Fin k → Std.U64) (width : Fin k → Std.Usize),
+    (∀ s, (calls s).primary.operation = (op s).val) →
+    (∀ s, (calls s).primary.path = (path s).map toBytes) →
+    (∀ s, (calls s).primary.shape = vals (shape s)) →
+    (∀ s, (calls s).primary.extra = vals (extra s)) →
+    (∀ s, (calls s).primary.grid = vals (grid s)) →
+    (∀ s, (calls s).primary.decomp = vals (decomposition s)) →
+    (∀ s, (calls s).primary.perm = vals (permutation s)) →
+    (∀ s, (calls s).primary.typeCode = (type_code s).val) →
+    (∀ s, (calls s).primary.width = (width s).val) →
+    ∀ (out : ∀ (s : Fin k) (ps : Slice Std.U8),
+        path s = some ps → (toBytes ps).contains 0 = false → Slice Std.U8),
+      (∀ s ps hp hn, (out s ps hp hn).length = 64 * 1024) →
+      ∃ (built : Fin k → Except PreAgreementError Agreement.Bytes)
+        (localLen : Fin k → Std.Usize) (fixed : Fin k → Array Std.U64 5#usize),
+        (∀ s,
+          (match path s with
+          | none => built s = .error .invalidPath ∧ localLen s = 0#usize
+          | some _ => ∀ (ps : Slice Std.U8) (hps : path s = some ps),
+              ∃ hasNul, ∃ hnul : wire.pathHasNul ps = ok hasNul,
+                if hn : hasNul then
+                  built s = .error .invalidPath ∧ localLen s = 0#usize
+                else
+                  ∃ wr out',
+                    wire.writePrimary (out s ps hps (by
+                      rw [wire.pathSpec] at hnul
+                      have heq := ok_inj hnul
+                      rw [heq]; exact Bool.eq_false_iff.mpr hn))
+                      ps (op s) (shape s) (extra s) (grid s) (decomposition s) (permutation s)
+                      (type_code s) (width s) = ok (wr, out') ∧
+                    match wr with
+                    | .Err .SizeLimit => built s = .error .sizeLimit ∧ localLen s = 0#usize
+                    | .Ok l => localLen s = l ∧ l.val ≤ out'.length ∧
+                        built s = .ok ((toBytes out').take l.val)) ∧
+          wire.fixed (op s) (localLen s) (built s).isOk = ok (fixed s)) ∧
+        ∀ minFixed maxFixed : Slice Std.U64,
+          wireU64 minFixed = sem.allreduceMin (fun s => wireU64 (fixed s).to_slice) r →
+          wireU64 maxFixed = sem.allreduceMax (fun s => wireU64 (fixed s).to_slice) r →
+          ∃ fixedEq, values_equal_u64 minFixed maxFixed = ok fixedEq ∧
+            if !fixedEq then
+              onResult (
+                .error (.io (match built r with
+                  | .error e => e
+                  | .ok _ => .collectiveDescriptorMismatch)))
+            else
+              match built r with
+              | .error e => onResult (.error (.io e))
+              | .ok _ =>
+                ∀ desc : Fin k → Slice Std.U8,
+                  (∀ s, built s = .ok (toBytes (desc s))) →
+                  ∃ lim, allgather_total (desc r).len ranks = ok lim ∧
+                    match lim with
+                    | .Err _ => onResult (.error (.io .sizeLimit))
+                    | .Ok total =>
+                        total.val = (desc r).length * k ∧
+                        ∃ wDesc : Fin k → Std.I32,
+                          (∀ s, phase_word (calls s).primary.allocates = ok (wDesc s)) ∧
+                          ∀ redDesc : Std.I32,
+                            [redDesc.val] = sem.allreduceMin (fun s => [(wDesc s).val]) r →
+                            ∃ descAllocOk, phase_passed redDesc = ok descAllocOk ∧
+                              if !descAllocOk then
+                                onResult (
+                                  .error (.io (if (calls r).primary.allocates then
+                                    .collectivePrecondition else .allocationFailed)))
+                              else
+                                ∀ gathered : Slice Std.U8,
+                                  wireU8 gathered = sem.allgather (fun s => wireU8 (desc s)) r →
+                                  ∃ descEq, wire.gatheredEqual gathered (desc r) = ok descEq ∧
+                                    if !descEq then
+                                      onResult (
+                                        .error (.io .collectiveDescriptorMismatch))
+                                    else
+                                      ∀ {HA : Type} (instA : OptionHints HA) (hA : Fin k → HA)
+                                        (axesExtra : Fin k → Slice Std.U64)
+                                        (max_key_a max_val_a : Fin k → Std.Usize),
+                                        (∀ s, (calls s).axes.extra = (axesExtra s).val.map (·.val)) →
+                                        (∀ s, HintBytes instA (hA s) []) →
+                                        ∀ (outA : ∀ (s : Fin k) (sz : Std.Usize),
+                                            (calls s).axes.size = some sz.val →
+                                            (calls s).axes.builds = true → Slice Std.U8),
+                                          (∀ s sz hs hb, (outA s sz hs hb).length = sz.val) →
+                                          ∃ (localResA : Fin k → Except PreAgreementError Agreement.Bytes)
+                                            (wBuildA : Fin k → Std.I32),
+                                            (∀ s,
+                                              (∃ srA, wire.axesSize instA (axesExtra s).len (hA s) 0#usize = ok srA ∧
+                                                match srA with
+                                                | .Err _ => localResA s = .error .sizeLimit
+                                                | .Ok szA =>
+                                                    ∃ hsA : (calls s).axes.size = some szA.val,
+                                                      if hbA : (calls s).axes.builds then
+                                                        ∃ validA outA',
+                                                          wire.writeAxes instA
+                                                            (outA s szA hsA hbA) 0#u64
+                                                            (axesExtra s) (hA s) 0#usize
+                                                            (max_key_a s) (max_val_a s) =
+                                                              ok (validA, outA') ∧
+                                                          localResA s =
+                                                            if validA then .ok (toBytes outA')
+                                                            else .error .invalidInput
+                                                      else
+                                                        localResA s = .error .allocationFailed) ∧
+                                              phase_word (localResA s).isOk = ok (wBuildA s)) ∧
+                                            ∀ redBuildA : Std.I32,
+                                              [redBuildA.val] = sem.allreduceMin (fun s => [(wBuildA s).val]) r →
+                                              ∃ allBuiltA, phase_passed redBuildA = ok allBuiltA ∧
+                                                if !allBuiltA then
+                                                  onResult (
+                                                    .error (.io (match localResA r with
+                                                      | .error e => e
+                                                      | .ok _ => .collectivePrecondition)))
+                                                else
+                                                  ∀ descA : Fin k → Slice Std.U8,
+                                                    (∀ s, localResA s = .ok (toBytes (descA s))) →
+                                                    ∀ lenSliceA : Fin k → Slice Std.U64,
+                                                      (∀ s, wireU64 (lenSliceA s) = [((descA s).length : ℤ)]) →
+                                                      ∀ minLenA maxLenA : Slice Std.U64,
+                                                        wireU64 minLenA = sem.allreduceMin (fun s => wireU64 (lenSliceA s)) r →
+                                                        wireU64 maxLenA = sem.allreduceMax (fun s => wireU64 (lenSliceA s)) r →
+                                                        ∃ lenEqA, values_equal_u64 minLenA maxLenA = ok lenEqA ∧
+                                                          if !lenEqA then
+                                                            onResult (
+                                                              .error (.io .collectiveDescriptorMismatch))
+                                                          else
+                                                            ∃ limA, allgather_total (descA r).len ranks = ok limA ∧
+                                                              match limA with
+                                                              | .Err _ => onResult (.error (.io .sizeLimit))
+                                                              | .Ok totalA =>
+                                                                  totalA.val = (descA r).length * k ∧
+                                                                  ∃ wAllocA : Fin k → Std.I32,
+                                                                    (∀ s, phase_word (calls s).axes.allocates = ok (wAllocA s)) ∧
+                                                                    ∀ redAllocA : Std.I32,
+                                                                      [redAllocA.val] = sem.allreduceMin (fun s => [(wAllocA s).val]) r →
+                                                                      ∃ allocOkA, phase_passed redAllocA = ok allocOkA ∧
+                                                                        if !allocOkA then
+                                                                          onResult (
+                                                                            .error (.io (if (calls r).axes.allocates then
+                                                                              .collectivePrecondition else .allocationFailed)))
+                                                                        else
+                                                                          ∀ gatheredA : Slice Std.U8,
+                                                                            wireU8 gatheredA = sem.allgather (fun s => wireU8 (descA s)) r →
+                                                                            ∃ eqA, wire.gatheredEqual gatheredA (descA r) = ok eqA ∧
+                                                                              onResult (
+                                                                                if eqA then .ok (calls r).dims
+                                                                                else .error (.io .collectiveDescriptorMismatch))
+
+private theorem collectionDescriptorStage_mono {N M count : ℕ} [NeZero count]
+    {sem : MpiSemantics k} {ranks : Std.U64} {calls : Fin k → Collections.Call N M count}
+    {r : Fin k} {P Q : Except Collections.CollectionError (List ℕ) → Prop}
+    (h : CollectionDescriptorStage sem ranks calls r P) (next : ∀ res, P res → Q res) :
+    CollectionDescriptorStage sem ranks calls r Q := by
+  intro op path shape extra grid decomp perm code width hop hp hs he hg hd hperm hc hw out hout
+  obtain ⟨built, len, fixed, hbuild, hfixed⟩ :=
+    h op path shape extra grid decomp perm code width hop hp hs he hg hd hperm hc hw out hout
+  refine ⟨built, len, fixed, hbuild, fun mn mx hmn hmx => ?_⟩
+  obtain ⟨eq, heq, hb⟩ := hfixed mn mx hmn hmx
+  refine ⟨eq, heq, ?_⟩
+  cases eq with
+  | false => exact next _ hb
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hb ⊢
+    cases hlocal : built r with
+    | error e => exact next _ (by simpa only [hlocal] using hb)
+    | ok _ =>
+      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hlocal] at hb ⊢
+      intro desc hdesc
+      obtain ⟨lim, hlim, hl⟩ := hb desc hdesc
+      refine ⟨lim, hlim, ?_⟩
+      cases lim with
+      | Err _ => exact next _ hl
+      | Ok _ =>
+        obtain ⟨htotal, w, hw, hred⟩ := hl
+        refine ⟨htotal, w, hw, fun red hr => ?_⟩
+        obtain ⟨passed, hp, hpa⟩ := hred red hr
+        refine ⟨passed, hp, ?_⟩
+        cases passed with
+        | false => exact next _ hpa
+        | true =>
+          intro gathered hgat
+          obtain ⟨eq, heq, ha⟩ := hpa gathered hgat
+          refine ⟨eq, heq, ?_⟩
+          cases eq with
+          | false => exact next _ ha
+          | true =>
+            intro HA inst hints extra maxK maxV hextra hh out hout
+            obtain ⟨loc, w, hw, hred⟩ := ha inst hints extra maxK maxV hextra hh out hout
+            refine ⟨loc, w, hw, fun red hr => ?_⟩
+            obtain ⟨allBuilt, hb, htail⟩ := hred red hr
+            refine ⟨allBuilt, hb, ?_⟩
+            cases allBuilt with
+            | false => exact next _ htail
+            | true =>
+              intro desc hdesc lens hlens mn mx hmn hmx
+              obtain ⟨eq, heq, htail⟩ := htail desc hdesc lens hlens mn mx hmn hmx
+              refine ⟨eq, heq, ?_⟩
+              cases eq with
+              | false => exact next _ htail
+              | true =>
+                obtain ⟨lim, hlim, htail⟩ := htail
+                refine ⟨lim, hlim, ?_⟩
+                cases lim with
+                | Err _ => exact next _ htail
+                | Ok _ =>
+                  obtain ⟨htot, w, hw, hred⟩ := htail
+                  refine ⟨htot, w, hw, fun red hr => ?_⟩
+                  obtain ⟨allocated, ha, htail⟩ := hred red hr
+                  refine ⟨allocated, ha, ?_⟩
+                  cases allocated with
+                  | false => exact next _ htail
+                  | true =>
+                    intro gathered hg
+                    obtain ⟨eq, heq, htail⟩ := htail gathered hg
+                    exact ⟨eq, heq, next _ htail⟩
+
+structure CollectionPrepareKernels where
+  memberCompatible : Bool → Bool → Slice Std.Usize → Slice Std.Usize → Std.Usize → Std.Usize → Result Bool
+  firstIncompatible : {C : Type} → MpiProtocolKernel.MemberCompatibility C → C → Std.Usize → Result Std.U64
+  incompatibleIndex : Std.U64 → Result (Option Std.Usize)
+  preparedWord : MpiProtocolKernel.PreparationLocal → Result Std.I32
+  preparedOutcome : Std.I32 → Result MpiProtocolKernel.PreparationOutcome
+  descriptor : CollectionDescriptorKernels
+
+local notation "collectionPrepareKernels" => (CollectionPrepareKernels.mk MpiProtocolKernel.member_compatible
+  (@MpiProtocolKernel.first_incompatible) MpiProtocolKernel.incompatible_index
+  MpiProtocolKernel.preparation_state_word MpiProtocolKernel.preparation_outcome
+  collectionDescriptorKernels)
+
+/-- Nonempty collection preparation: member index, shape, primary descriptor,
+decomposition, and only then staging and the continuation (which may open the file). -/
+def CollectionPrepStage {N M : ℕ} (sem : MpiSemantics k) (ranks : Std.U64)
     (count : Std.Usize) [NeZero count.val] (preflight : Bool)
     (calls : Fin k → Collections.Call N M count.val)
     (staging : Fin k → Option PreAgreementError) (r : Fin k)
     (onIncompatible : ℕ → Prop)
     (onPrepErr : PreAgreementError → Prop)
-    (onOk : List ℕ → Prop) : Prop :=
+    (onOk : List ℕ → Prop) (wire : CollectionPrepareKernels := collectionPrepareKernels) : Prop :=
+  let afterDescriptor := CollectionDescriptorStage sem ranks calls r (fun res =>
+    match res with
+    | .error (.io e) => onPrepErr e
+    | .error (.incompatible idx) => onIncompatible idx
+    | .error .empty => False
+    | .ok dims => StagingStage sem (collectionStaging count calls staging) r onPrepErr (onOk dims)) wire.descriptor
   ∀ {C : Type} (inst : MpiProtocolKernel.MemberCompatibility C) (members : Fin k → C)
     (sameComm sameLayout : Fin k → Fin count.val → Bool)
     (firstExtra : Fin k → Slice Std.Usize)
@@ -1396,13 +1782,13 @@ def CollectionPrepStage {N M : ℕ} (sem : MpiSemantics k) (_ranks : Std.U64)
     (∀ s i, (memLen s i).val = ((calls s).members i).localLen) →
     (∀ s (i : Std.Usize) (hi : i.val < count.val),
       inst.compatible (members s) i =
-        MpiProtocolKernel.member_compatible (sameComm s ⟨i.val, hi⟩) (sameLayout s ⟨i.val, hi⟩)
+        wire.memberCompatible (sameComm s ⟨i.val, hi⟩) (sameLayout s ⟨i.val, hi⟩)
           (firstExtra s) (memExtra s ⟨i.val, hi⟩) (firstLen s) (memLen s ⟨i.val, hi⟩)) →
     ∃ bad : Fin k → Std.U64,
-      (∀ s, MpiProtocolKernel.first_incompatible inst (members s) count = ok (bad s)) ∧
+      (∀ s, wire.firstIncompatible inst (members s) count = ok (bad s)) ∧
       ∀ firstBad : Std.U64,
         [(firstBad.val : ℤ)] = sem.allreduceMin (fun s => [((bad s).val : ℤ)]) r →
-        ∃ badIdx, MpiProtocolKernel.incompatible_index firstBad = ok badIdx ∧
+        ∃ badIdx, wire.incompatibleIndex firstBad = ok badIdx ∧
           match badIdx with
           | some idx =>
               idx.val = IoFormat.firstIncompatible (fun s => (calls s).compatible) ∧
@@ -1410,25 +1796,24 @@ def CollectionPrepStage {N M : ℕ} (sem : MpiSemantics k) (_ranks : Std.U64)
               onIncompatible idx.val
           | none =>
               (if preflight then
-                PreparedStage sem (fun s => (calls s).shape) r
-                  (fun e => Collections.prepareMembers true calls r = .error (.io e) ∧ onPrepErr e)
-                  (match Collections.prepareMembers true calls r with
-                   | .error (.io e) => onPrepErr e
-                   | .error (.incompatible idx) => onIncompatible idx
-                   | .error .empty => False
-                   | .ok dims =>
-                       StagingStage sem (collectionStaging count calls staging) r onPrepErr (onOk dims))
+                let onError := fun e => Collections.prepareMembers true calls r = .error (.io e) ∧ onPrepErr e
+                ∃ words : Fin k → Std.I32,
+                  (∀ s, wire.preparedWord (preparationLocalOf (calls s).shape) = ok (words s)) ∧
+                  ∀ reduced : Std.I32,
+                    [reduced.val] = sem.allreduceMax (fun s => [(words s).val]) r →
+                    ∃ outcome, wire.preparedOutcome reduced = ok outcome ∧
+                      match outcome with
+                      | .PriorityLimit => onError .sizeLimit
+                      | .Precondition => onError (match (calls r).shape with
+                          | some (.other e) => e
+                          | _ => .collectivePrecondition)
+                      | .Ok => afterDescriptor
               else
                 StagingStage sem (fun s => (calls s).shape.map fun
                     | .byteLimit => .sizeLimit
                     | .other e => e) r
                   (fun e => Collections.prepareMembers false calls r = .error (.io e) ∧ onPrepErr e)
-                  (match Collections.prepareMembers false calls r with
-                   | .error (.io e) => onPrepErr e
-                   | .error (.incompatible idx) => onIncompatible idx
-                   | .error .empty => False
-                   | .ok dims =>
-                       StagingStage sem (collectionStaging count calls staging) r onPrepErr (onOk dims)))
+                  afterDescriptor)
 
 private lemma except_mapError_ne_empty {β : Type} (x : Except PreAgreementError β)
     (f : β → Except Collections.CollectionError (List ℕ))
@@ -1478,69 +1863,58 @@ private lemma collectionPrepStage_of_prepareMembers {N M : ℕ}
   cases badIdx with
   | some idx => exact ⟨hbr.1, hbr.2, hInc idx hbr.2⟩
   | none =>
+    have finish (res : Except Collections.CollectionError (List ℕ))
+        (hpm : Collections.prepareMembers preflight calls r = res) :
+        match res with
+        | .error (.io e) => onPrepErr e
+        | .error (.incompatible idx) => onIncompatible idx
+        | .error .empty => False
+        | .ok dims => StagingStage sem (collectionStaging count calls staging) r onPrepErr (onOk dims) := by
+      cases res with
+      | error e =>
+        cases e with
+        | io e => exact hErr e hpm
+        | incompatible idx => exact hInc idx hpm
+        | empty => exact prepareMembers_ne_empty count.val _ calls r hpm
+      | ok dims =>
+        obtain ⟨w, hw, hstg⟩ := agreeLocal_final sem (collectionStaging count calls staging) r
+        refine ⟨w, hw, fun red hred => ?_⟩
+        obtain ⟨pass, hp, hres⟩ := hstg red hred
+        refine ⟨pass, hp, ?_⟩
+        cases pass with
+        | false => exact hStgFail dims _ hpm hres
+        | true => exact hStgOk dims hpm hres
     cases preflight with
     | true =>
       simp only [↓reduceIte] at hbr ⊢
-      obtain ⟨wShape, hwShape, hshRest⟩ := hbr
-      refine ⟨wShape, hwShape, fun redShape hredShape => ?_⟩
-      obtain ⟨shapeOut, hshapeOut, hsoBr⟩ := hshRest redShape hredShape
-      refine ⟨shapeOut, hshapeOut, ?_⟩
-      cases shapeOut with
-      | PriorityLimit => exact ⟨hsoBr, hErr _ hsoBr⟩
-      | Precondition => exact ⟨hsoBr, hErr _ hsoBr⟩
+      obtain ⟨w, hw, hshape⟩ := hbr
+      refine ⟨w, hw, fun red hred => ?_⟩
+      obtain ⟨out, hout, htail⟩ := hshape red hred
+      refine ⟨out, hout, ?_⟩
+      cases out with
+      | PriorityLimit => exact ⟨htail, hErr _ htail⟩
+      | Precondition => exact ⟨htail, hErr _ htail⟩
       | Ok =>
-        cases hpm : Collections.prepareMembers true calls r with
-        | error ce =>
-          cases ce with
-          | io e => exact hErr e hpm
-          | incompatible idx => exact hInc idx hpm
-          | empty => exact absurd hpm (prepareMembers_ne_empty count.val _ calls r)
-        | ok dims =>
-          obtain ⟨wStg, hwStg, hstg⟩ := agreeLocal_final sem (collectionStaging count calls staging) r
-          refine ⟨wStg, hwStg, fun redStg hredStg => ?_⟩
-          obtain ⟨stgOk, hstgOk, hstgRes⟩ := hstg redStg hredStg
-          refine ⟨stgOk, hstgOk, ?_⟩
-          cases stgOk with
-          | false =>
-            simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte] at hstgRes ⊢
-            exact hStgFail dims _ hpm hstgRes
-          | true =>
-            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hstgRes ⊢
-            exact hStgOk dims hpm hstgRes
+        refine collectionDescriptorStage_mono htail (fun res h => ?_)
+        rcases res with e | dims
+        · cases e <;> exact finish _ h
+        · exact finish _ h
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte] at hbr ⊢
-      obtain ⟨wShape, hwShape, hshRest⟩ := hbr
-      have hwEq : ∀ s, MpiProtocolKernel.phase_word
-          (((calls s).shape.map fun | .byteLimit => PreAgreementError.sizeLimit | .other e => e).isNone) =
-          ok (wShape s) := fun s => by
-        have := hwShape s; cases hsh : (calls s).shape <;> simp [hsh] at this ⊢ <;> exact this
-      refine ⟨wShape, hwEq, fun redShape hredShape => ?_⟩
-      obtain ⟨shapeOk, hshapeOk, hsoBr⟩ := hshRest redShape hredShape
-      refine ⟨shapeOk, hshapeOk, ?_⟩
-      cases shapeOk with
-      | false =>
-        simp only [Bool.not_false, ↓reduceIte] at hsoBr ⊢
-        exact ⟨hsoBr, hErr _ hsoBr⟩
-      | true =>
-        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hsoBr ⊢
-        cases hpm : Collections.prepareMembers false calls r with
-        | error ce =>
-          cases ce with
-          | io e => exact hErr e hpm
-          | incompatible idx => exact hInc idx hpm
-          | empty => exact absurd hpm (prepareMembers_ne_empty count.val _ calls r)
-        | ok dims =>
-          obtain ⟨wStg, hwStg, hstg⟩ := agreeLocal_final sem (collectionStaging count calls staging) r
-          refine ⟨wStg, hwStg, fun redStg hredStg => ?_⟩
-          obtain ⟨stgOk, hstgOk, hstgRes⟩ := hstg redStg hredStg
-          refine ⟨stgOk, hstgOk, ?_⟩
-          cases stgOk with
-          | false =>
-            simp only [Bool.not_false, Bool.false_eq_true, ↓reduceIte] at hstgRes ⊢
-            exact hStgFail dims _ hpm hstgRes
-          | true =>
-            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hstgRes ⊢
-            exact hStgOk dims hpm hstgRes
+      obtain ⟨w, hw, hshape⟩ := hbr
+      refine ⟨w, fun s => ?_, fun red hred => ?_⟩
+      · have h := hw s
+        cases hs : (calls s).shape <;> simp [hs] at h ⊢ <;> exact h
+      · obtain ⟨pass, hp, htail⟩ := hshape red hred
+        refine ⟨pass, hp, ?_⟩
+        cases pass with
+        | false => exact ⟨htail, hErr _ htail⟩
+        | true =>
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at htail ⊢
+          refine collectionDescriptorStage_mono htail (fun res h => ?_)
+          rcases res with e | dims
+          · cases e <;> exact finish _ h
+          · exact finish _ h
 
 /-- Helper building `ControlsStage` (`agree_options`) from `AgreementProtocolRefinement.agreeControls_final`. -/
 private lemma controlsStage_of_agreeControls' (sem : MpiSemantics k) (ranks : Std.U64)
@@ -1952,6 +2326,19 @@ private lemma mpiScanStage_holds (sem : MpiSemantics k) (r : Fin k) (max_records
 
 /-! ## 5. `NamedCollections.mpiWrite` (`collections.rs::named_write_collection`) -/
 
+/-- The collection calls pass `None` for the local close error. Native close failures
+fail-stop earlier; the post-cleanup MAX still sees the root-only injected error.
+`true` identifies its owner, which sees the injected error rather than the peer precondition. -/
+def MpiPostCleanupStage (sem : MpiSemantics k) (r : Fin k)
+    (onResult : Option Bool → Prop) : Prop :=
+  ∀ (inject : Fin k → Bool) (reduced : ℤ),
+    let failed : Fin k → Bool := fun t => inject t && decide (t = 0)
+    [reduced] = sem.allreduceMax (fun t => [if failed t then (1 : ℤ) else 0]) r →
+    onResult (if reduced = 0 then none else some (failed r))
+
+def mpiCleanupProjection (result : Option Bool) : Except Failure Unit :=
+  if result.isSome then .error .collectivePrecondition else .ok ()
+
 /-- Exact runtime outcome of `collections.rs::named_write_collection` (`named_mpi.rs::write_named`),
 distinguishing `CollectionIoError::Incompatible { index }`, `MpiScanError`, exact create/append
 container-size overflow, and `finish_record_commit`'s `IoError::CommitUncertain { stage }`
@@ -1974,7 +2361,7 @@ inductive MpiWriteOutcome where
   | containerSizeLimit
   | primary (err : Failure)
   | commitUncertain (stage : String)
-  | cleanup (err : Failure)
+  | cleanup (injectedHere : Bool)
   | committed
   deriving DecidableEq
 
@@ -1982,6 +2369,51 @@ inductive MpiWriteOutcome where
 `offset.checked_add(record_len).filter(|&n| i64::try_from(n).is_ok())`. -/
 def containerEndFits (offset recordLen : ℕ) : Prop :=
   offset + recordLen ≤ Usize.max ∧ offset + recordLen ≤ I64.max
+
+def MpiWriteFinishStage (sem : MpiSemantics k) (r : Fin k) (s : Steps)
+    (model : Steps → Prop)
+    (decideCommit : Bool → Bool → Bool → Result MpiProtocolKernel.RecordCommitOutcome :=
+      MpiProtocolKernel.record_commit_outcome) : Prop :=
+  ∀ markerAttempted : Bool,
+    MpiPostCleanupStage sem r fun cleanup =>
+      let steps := { s with cleanup := mpiCleanupProjection cleanup }
+      ∃ outcome out,
+        decideCommit (!s.transfer.isOk) cleanup.isSome
+          markerAttempted = ok outcome ∧ model steps ∧
+        match outcome with
+        | .Committed => out = MpiWriteOutcome.committed ∧ steps.finish = .ok ()
+        | .Primary => ∃ e, s.transfer = .error e ∧ out = MpiWriteOutcome.primary e ∧
+            steps.finish = .error (.io e)
+        | .Cleanup => ∃ owner, s.transfer = .ok () ∧ cleanup = some owner ∧
+            markerAttempted = false ∧ out = MpiWriteOutcome.cleanup owner ∧
+            steps.finish = .error (.io .collectivePrecondition)
+        | .CommitUncertain => s.transfer = .ok () ∧ markerAttempted = true ∧
+            out = MpiWriteOutcome.commitUncertain "named commit or cleanup" ∧
+            cleanup.isSome = true ∧ steps.finish = .error (.io .collectivePrecondition)
+
+private theorem mpiWriteFinishStage_holds (sem : MpiSemantics k) (r : Fin k) (s : Steps)
+    (model : Steps → Prop) (hm : ∀ cleanup, model {s with cleanup := mpiCleanupProjection cleanup}) :
+    MpiWriteFinishStage sem r s model := by
+  intro ma inject reduced
+  dsimp only
+  intro _
+  generalize (if reduced = 0 then none else some (inject r && decide (r = 0))) = cleanup
+  have hmodel := hm cleanup
+  clear hm
+  cases ht : s.transfer with
+  | error e =>
+    rw [ht] at hmodel
+    exact ⟨.Primary, .primary e, by cases cleanup <;> cases ma <;> rfl, hmodel,
+      e, rfl, rfl, rfl⟩
+  | ok _ =>
+    rw [ht] at hmodel
+    cases cleanup with
+    | none => exact ⟨.Committed, .committed, by cases ma <;> rfl, hmodel, rfl, rfl⟩
+    | some owner =>
+      cases ma with
+      | false => exact ⟨.Cleanup, .cleanup owner, rfl, hmodel, owner, rfl, rfl, rfl, rfl, rfl⟩
+      | true => exact ⟨.CommitUncertain, .commitUncertain "named commit or cleanup", rfl,
+          hmodel, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- **`NamedCollections.mpiWrite`** (`collections.rs::named_write_collection`), staged in exact
 Rust execution order under `MpiSemantics` on `domain = all`:
@@ -2179,66 +2611,17 @@ theorem mpiWrite_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                                                                                    ∃ out : MpiWriteOutcome,
                                                                                      out = .containerSizeLimit) ∧
                                                                                  (containerEndFits size.val recordLen.val →
-                                                                                   ∀ markerAttempted : Bool,
-                                                                                     ∃ outcome out,
-                                                                                       MpiProtocolKernel.record_commit_outcome
-                                                                                         (!s.transfer.isOk) (!s.cleanup.isOk)
-                                                                                         markerAttempted = ok outcome ∧
-                                                                                       match outcome with
-                                                                                       | .Committed =>
-                                                                                           out = MpiWriteOutcome.committed ∧
-                                                                                           s.finish = .ok ()
-                                                                                       | .Primary =>
-                                                                                           ∃ e, s.transfer = .error e ∧
-                                                                                             out = MpiWriteOutcome.primary e ∧
-                                                                                             s.finish = .error (.io e)
-                                                                                       | .Cleanup =>
-                                                                                           ∃ e, s.transfer = .ok () ∧
-                                                                                             s.cleanup = .error e ∧
-                                                                                             markerAttempted = false ∧
-                                                                                             out = MpiWriteOutcome.cleanup e ∧
-                                                                                             s.finish = .error (.io e)
-                                                                                       | .CommitUncertain =>
-                                                                                           s.transfer = .ok () ∧
-                                                                                           markerAttempted = true ∧
-                                                                                           out = MpiWriteOutcome.commitUncertain "named commit or cleanup" ∧
-                                                                                           ∃ ce, s.cleanup = .error ce ∧
-                                                                                             s.finish = .error (.io ce)))
+                                                                                   MpiWriteFinishStage sem r s (fun _ => True)))
                                                                    else
-                                                                     -- Create (`append = false`): NO scan, offset = CONTAINER_BYTES (32)
                                                                      (¬ containerEndFits 32 recordLen.val →
                                                                        ∃ out : MpiWriteOutcome,
                                                                          out = .containerSizeLimit) ∧
                                                                      (containerEndFits 32 recordLen.val →
-                                                                       ∀ markerAttempted : Bool,
-                                                                         ∃ outcome out,
-                                                                           MpiProtocolKernel.record_commit_outcome
-                                                                             (!s.transfer.isOk) (!s.cleanup.isOk)
-                                                                             markerAttempted = ok outcome ∧
-                                                                           ((mpiWrite (count r).val false (keys r) value
-                                                                               { s with headerOk := true, prepared := .ok () }).run before =
-                                                                             (s.finish, some (file.write (keys r) value
-                                                                               (if s.transfer.isOk then .committed else s.image)))) ∧
-                                                                           match outcome with
-                                                                           | .Committed =>
-                                                                               out = MpiWriteOutcome.committed ∧
-                                                                               s.finish = .ok ()
-                                                                           | .Primary =>
-                                                                               ∃ e, s.transfer = .error e ∧
-                                                                                 out = MpiWriteOutcome.primary e ∧
-                                                                                 s.finish = .error (.io e)
-                                                                           | .Cleanup =>
-                                                                               ∃ e, s.transfer = .ok () ∧
-                                                                                 s.cleanup = .error e ∧
-                                                                                 markerAttempted = false ∧
-                                                                                 out = MpiWriteOutcome.cleanup e ∧
-                                                                                 s.finish = .error (.io e)
-                                                                           | .CommitUncertain =>
-                                                                               s.transfer = .ok () ∧
-                                                                               markerAttempted = true ∧
-                                                                               out = MpiWriteOutcome.commitUncertain "named commit or cleanup" ∧
-                                                                               ∃ ce, s.cleanup = .error ce ∧
-                                                                                 s.finish = .error (.io ce))
+                                                                       MpiWriteFinishStage sem r s fun steps =>
+                                                                         (mpiWrite (count r).val false (keys r) value
+                                                                           { steps with headerOk := true, prepared := .ok () }).run before =
+                                                                           (steps.finish, some (file.write (keys r) value
+                                                                             (if s.transfer.isOk then .committed else s.image))))
                                                              | (file, _) =>
                                                                  ∃ out : MpiWriteOutcome, out = .openFailed ∧
                                                                    (mpiWrite (count r).val append (keys r) value
@@ -2331,42 +2714,6 @@ theorem mpiWrite_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
               intro _
               apply infoStage_of_phase' sem infoOk r (fun e _ => ⟨.infoError e, rfl⟩)
               intro _
-              have hfinish : ∀ markerAttempted : Bool,
-                  ∃ outcome out, MpiProtocolKernel.record_commit_outcome
-                    (!s.transfer.isOk) (!s.cleanup.isOk) markerAttempted = ok outcome ∧
-                  match outcome with
-                  | .Committed => out = MpiWriteOutcome.committed ∧ s.finish = .ok ()
-                  | .Primary => ∃ e, s.transfer = .error e ∧ out = MpiWriteOutcome.primary e ∧
-                      s.finish = .error (.io e)
-                  | .Cleanup => ∃ e, s.transfer = .ok () ∧ s.cleanup = .error e ∧
-                      markerAttempted = false ∧ out = MpiWriteOutcome.cleanup e ∧
-                      s.finish = .error (.io e)
-                  | .CommitUncertain => s.transfer = .ok () ∧ markerAttempted = true ∧
-                      out = MpiWriteOutcome.commitUncertain "named commit or cleanup" ∧
-                      ∃ ce, s.cleanup = .error ce ∧ s.finish = .error (.io ce) := by
-                intro ma
-                cases ht : s.transfer with
-                | ok _ =>
-                  cases hc : s.cleanup with
-                  | ok _ =>
-                    cases ma <;>
-                      exact ⟨.Committed, .committed, rfl, rfl, by unfold Steps.finish; rw [ht, hc]; rfl⟩
-                  | error ce =>
-                    cases ma with
-                    | false =>
-                      exact ⟨.Cleanup, .cleanup ce, rfl, ce, rfl, rfl, rfl, rfl,
-                        by unfold Steps.finish; rw [ht, hc]; rfl⟩
-                    | true =>
-                      exact ⟨.CommitUncertain, .commitUncertain "named commit or cleanup", rfl, rfl, rfl, rfl, ce, rfl,
-                        by unfold Steps.finish; rw [ht, hc]; rfl⟩
-                | error te =>
-                  cases hc : s.cleanup with
-                  | ok _ =>
-                    cases ma <;>
-                      exact ⟨.Primary, .primary te, rfl, te, rfl, rfl, by unfold Steps.finish; rw [ht]; rfl⟩
-                  | error ce =>
-                    cases ma <;>
-                      exact ⟨.Primary, .primary te, rfl, te, rfl, rfl, by unfold Steps.finish; rw [ht]; rfl⟩
               cases hopen : nativeOpen (mpiFlags (if append then .update else .write))
                   (⟨[], false⟩ : MpiFile α) s.opens before with
               | mk mfile succ =>
@@ -2442,13 +2789,13 @@ theorem mpiWrite_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                             simp only [hne, ↓reduceIte, Option.some_or] at htgtRes
                             cases htgtRes
                           exact ⟨hts, fun _ => ⟨.containerSizeLimit, rfl⟩,
-                            fun _ ma => hfinish ma⟩
+                            fun _ => mpiWriteFinishStage_holds sem r s _ (fun _ => trivial)⟩
                       | false =>
                         simp only [Bool.false_eq_true, ↓reduceIte] at hopen ⊢
-                        refine ⟨fun _ => ⟨.containerSizeLimit, rfl⟩, fun _ ma => ?_⟩
-                        obtain ⟨outcome, out, hout, hmatch⟩ := hfinish ma
+                        refine ⟨fun _ => ⟨.containerSizeLimit, rfl⟩, fun _ => ?_⟩
+                        apply mpiWriteFinishStage_holds
+                        intro cleanup
                         have hnonApp : file.checkTarget false (keys r) = .ok () := rfl
-                        refine ⟨outcome, out, hout, ?_, hmatch⟩
                         rw [mpiWrite_run]
                         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hnonApp]; rfl
 
@@ -2473,7 +2820,7 @@ inductive MpiReadOutcome (α : Type) where
   | notFound
   | metadataMismatch
   | primary (err : Failure)
-  | cleanup (err : Failure)
+  | cleanup (injectedHere : Bool)
   | published (value : α)
   deriving DecidableEq
 
@@ -2639,14 +2986,16 @@ theorem mpiRead_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : St
                                                                                inst rn recCount = ok foundIdx ∧
                                                                              match foundIdx with
                                                                              | none =>
-                                                                                 ∃ out : MpiReadOutcome α,
-                                                                                   out = .notFound ∧
-                                                                                   (∀ rec ∈ scanned,
-                                                                                     rec.fields.name ≠ (keys r).toUTF8.data.toList) ∧
-                                                                                   (file.find (keys r) = .error .notFound →
-                                                                                     (mpiRead (count r).val (keys r)
-                                                                                       { s with headerOk := true, prepared := .ok () }).run before =
-                                                                                       (.error .notFound, some file))
+                                                                                 MpiPostCleanupStage sem r fun cleanup =>
+                                                                                   let steps := { s with cleanup := mpiCleanupProjection cleanup }
+                                                                                   ∃ out : MpiReadOutcome α,
+                                                                                     out = .notFound ∧
+                                                                                     (∀ rec ∈ scanned,
+                                                                                       rec.fields.name ≠ (keys r).toUTF8.data.toList) ∧
+                                                                                     (file.find (keys r) = .error .notFound →
+                                                                                       (mpiRead (count r).val (keys r)
+                                                                                         { steps with headerOk := true, prepared := .ok () }).run before =
+                                                                                         (.error .notFound, some file))
                                                                              | some idx =>
                                                                                  ∃ hlt : idx.val < scanned.length,
                                                                                    let entry := scanned[idx.val]'hlt
@@ -2683,23 +3032,25 @@ theorem mpiRead_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : St
                                                                                            payloadOffset = entry.payloadOffset →
                                                                                            ∀ (val : α),
                                                                                              file.find (keys r) = .ok val →
-                                                                                             ∃ (out : MpiReadOutcome α) (published : Bool),
-                                                                                               match s.transfer, s.cleanup with
-                                                                                               | .error e, _ =>
-                                                                                                   out = .primary e ∧ published = false ∧
-                                                                                                   (mpiRead (count r).val (keys r)
-                                                                                                     { s with headerOk := true, prepared := .ok () }).run before =
-                                                                                                     (.error (.io e), some file)
-                                                                                               | .ok (), .error ce =>
-                                                                                                   out = .cleanup ce ∧ published = false ∧
-                                                                                                   (mpiRead (count r).val (keys r)
-                                                                                                     { s with headerOk := true, prepared := .ok () }).run before =
-                                                                                                     (.error (.io ce), some file)
-                                                                                               | .ok (), .ok () =>
-                                                                                                   out = .published val ∧ published = true ∧
-                                                                                                   (mpiRead (count r).val (keys r)
-                                                                                                     { s with headerOk := true, prepared := .ok () }).run before =
-                                                                                                     (.ok val, some file))
+                                                                                             MpiPostCleanupStage sem r fun cleanup =>
+                                                                                               let steps := { s with cleanup := mpiCleanupProjection cleanup }
+                                                                                               ∃ (out : MpiReadOutcome α) (published : Bool),
+                                                                                                 match s.transfer, cleanup with
+                                                                                                 | .error e, _ =>
+                                                                                                     out = .primary e ∧ published = false ∧
+                                                                                                     (mpiRead (count r).val (keys r)
+                                                                                                       { steps with headerOk := true, prepared := .ok () }).run before =
+                                                                                                       (.error (.io e), some file)
+                                                                                                 | .ok (), some owner =>
+                                                                                                     out = .cleanup owner ∧ published = false ∧
+                                                                                                     (mpiRead (count r).val (keys r)
+                                                                                                       { steps with headerOk := true, prepared := .ok () }).run before =
+                                                                                                       (.error (.io .collectivePrecondition), some file)
+                                                                                                 | .ok (), none =>
+                                                                                                     out = .published val ∧ published = true ∧
+                                                                                                     (mpiRead (count r).val (keys r)
+                                                                                                       { steps with headerOk := true, prepared := .ok () }).run before =
+                                                                                                       (.ok val, some file))
                                                              | (file, _) =>
                                                                  ∃ out : MpiReadOutcome α, out = .openFailed ∧
                                                                    (mpiRead (count r).val (keys r)
@@ -2849,6 +3200,7 @@ theorem mpiRead_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : St
                       refine ⟨foundIdx, hfoundIdx, ?_⟩
                       cases foundIdx with
                       | none =>
+                        intro inject reduced _ _
                         refine ⟨.notFound, rfl, hfoundPost, fun hnf => ?_⟩
                         rw [mpiRead_run]
                         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hnf]
@@ -2864,6 +3216,10 @@ theorem mpiRead_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : St
                           refine ⟨hrt.symm.trans hmatchMeta.1, hrw.symm.trans hmatchMeta.2.1,
                             hrg.symm.trans hmatchMeta.2.2.1, hre.symm.trans (hmatchMeta.2.2.2.trans hextra),
                             fun _ _ val hfv => ?_⟩
+                          intro inject reduced
+                          dsimp only
+                          intro _
+                          generalize (if reduced = 0 then none else some (inject r && decide (r = 0))) = cleanup
                           cases ht : s.transfer with
                           | error e =>
                             refine ⟨.primary e, false, rfl, rfl, ?_⟩
@@ -2871,17 +3227,17 @@ theorem mpiRead_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : St
                             simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk,
                               hopen, hfv, Steps.finish, ht]; rfl
                           | ok _ =>
-                            cases hc : s.cleanup with
-                            | error ce =>
-                              refine ⟨.cleanup ce, false, rfl, rfl, ?_⟩
+                            cases cleanup with
+                            | some owner =>
+                              refine ⟨.cleanup owner, false, rfl, rfl, ?_⟩
                               rw [mpiRead_run]
                               simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk,
-                                hopen, hfv, Steps.finish, ht, hc]; rfl
-                            | ok _ =>
+                                hopen, hfv, Steps.finish, ht, mpiCleanupProjection]; rfl
+                            | none =>
                               refine ⟨.published val, true, rfl, rfl, ?_⟩
                               rw [mpiRead_run]
                               simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk,
-                                hopen, hfv, Steps.finish, ht, hc]; rfl
+                                hopen, hfv, Steps.finish, ht, mpiCleanupProjection]; rfl
                         · simp only [hmatchMeta, decide_false, Bool.not_false, ↓reduceIte]
                           refine ⟨.metadataMismatch, rfl, fun val hfv => ?_⟩
                           rw [mpiRead_run]
@@ -3086,8 +3442,12 @@ theorem hdf5Write_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : 
                                                                                         some (writeDataset file2 (keys r) value
                                                                                           (if s.transfer.isOk then .committed else s.image))))
                                                                         | (file2, _) =>
-                                                                            ∀ code : ℤ, ∃ out : Hdf5WriteOutcome,
-                                                                              out = .nativeOpenError (if app then "H5Fopen" else "H5Fcreate") code ∧
+                                                                            ∀ commCloseOk : Fin k → Bool,
+                                                                              if ¬ (∀ t, commCloseOk t = true) then
+                                                                                ∃ out : Hdf5WriteOutcome, out = .failStop
+                                                                              else
+                                                                              ∀ code : ℤ, ∃ out : Hdf5WriteOutcome,
+                                                                                out = .nativeOpenError (if app then "H5Fopen" else "H5Fcreate") code ∧
                                                                               (open2Works = s.opens →
                                                                                 (hdf5Write (count r).val app (keys r) value
                                                                                   { s with headerOk := true, prepared := .ok () }).run before =
@@ -3175,8 +3535,12 @@ theorem hdf5Write_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : 
                                                                                                                   (.ok (), some file1),
                                                                                                                 afterAbsence true (some file1) hok1)
                                                                               | (file1, _) =>
-                                                                                  ∀ code : ℤ, ∃ out : Hdf5WriteOutcome,
-                                                                                    out = .absentCheckFailed (.nativeError "H5Fopen" code) ∧
+                                                                                  ∀ commCloseOk : Fin k → Bool,
+                                                                                    if ¬ (∀ t, commCloseOk t = true) then
+                                                                                      ∃ out : Hdf5WriteOutcome, out = .absentCheckFailed .failStop
+                                                                                    else
+                                                                                    ∀ code : ℤ, ∃ out : Hdf5WriteOutcome,
+                                                                                      out = .absentCheckFailed (.nativeError "H5Fopen" code) ∧
                                                                                     (hdf5Write (count r).val true (keys r) value
                                                                                       { s with headerOk := true, prepared := .ok () }).run before =
                                                                                       (.error (.io .collectivePrecondition), file1))
@@ -3305,8 +3669,12 @@ theorem hdf5Write_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : 
                                             some (writeDataset file2 (keys r) value
                                               (if s.transfer.isOk then .committed else s.image))))
                             | (file2, _) =>
-                                ∀ code : ℤ, ∃ out : Hdf5WriteOutcome,
-                                  out = .nativeOpenError (if app then "H5Fopen" else "H5Fcreate") code ∧
+                                ∀ commCloseOk : Fin k → Bool,
+                                  if ¬ (∀ t, commCloseOk t = true) then
+                                    ∃ out : Hdf5WriteOutcome, out = .failStop
+                                  else
+                                  ∀ code : ℤ, ∃ out : Hdf5WriteOutcome,
+                                    out = .nativeOpenError (if app then "H5Fopen" else "H5Fcreate") code ∧
                                   (open2Works = s.opens →
                                     (hdf5Write (count r).val app (keys r) value
                                       { s with headerOk := true, prepared := .ok () }).run before =
@@ -3327,6 +3695,10 @@ theorem hdf5Write_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : 
                     | mk mf2 succ2 =>
                       cases mf2 with
                       | none =>
+                        intro commCloseOk
+                        by_cases hc : ¬ (∀ t, commCloseOk t = true)
+                        · rw [ite_eq_left hc]; exact ⟨.failStop, rfl⟩
+                        rw [ite_eq_right hc]
                         intro code
                         refine ⟨.nativeOpenError (if app then "H5Fopen" else "H5Fcreate") code, rfl, fun heq => ?_⟩
                         subst heq
@@ -3335,6 +3707,10 @@ theorem hdf5Write_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : 
                       | some file2 =>
                         cases succ2 with
                         | false =>
+                          intro commCloseOk
+                          by_cases hc : ¬ (∀ t, commCloseOk t = true)
+                          · rw [ite_eq_left hc]; exact ⟨.failStop, rfl⟩
+                          rw [ite_eq_right hc]
                           intro code
                           refine ⟨.nativeOpenError (if app then "H5Fopen" else "H5Fcreate") code, rfl, fun heq => ?_⟩
                           subst heq
@@ -3386,16 +3762,26 @@ theorem hdf5Write_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : 
                       rw [hop1] at hca1
                       cases mf1 with
                       | none =>
+                        intro commCloseOk
+                        have hclose := hca1 commCloseOk
+                        by_cases hc : ¬ (∀ t, commCloseOk t = true)
+                        · rw [ite_eq_left hc]; exact ⟨.absentCheckFailed .failStop, rfl⟩
+                        rw [ite_eq_right hc] at hclose ⊢
                         intro code
-                        obtain ⟨_, _, hcaErr⟩ := hca1 code
+                        obtain ⟨_, _, hcaErr⟩ := hclose code
                         refine ⟨.absentCheckFailed (.nativeError "H5Fopen" code), rfl, ?_⟩
                         rw [hdf5Write_run]
                         simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hcaErr]
                       | some file1 =>
                         cases succ1 with
                         | false =>
+                          intro commCloseOk
+                          have hclose := hca1 commCloseOk
+                          by_cases hc : ¬ (∀ t, commCloseOk t = true)
+                          · rw [ite_eq_left hc]; exact ⟨.absentCheckFailed .failStop, rfl⟩
+                          rw [ite_eq_right hc] at hclose ⊢
                           intro code
-                          obtain ⟨_, _, hcaErr⟩ := hca1 code
+                          obtain ⟨_, _, hcaErr⟩ := hclose code
                           refine ⟨.absentCheckFailed (.nativeError "H5Fopen" code), rfl, ?_⟩
                           rw [hdf5Write_run]
                           simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hcaErr]
@@ -3658,14 +4044,16 @@ theorem hdf5Read_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                                                                                               else
                                                                                                 ∀ (d : Dataset α),
                                                                                                   file.find? (fun e => e.link == hexLink (keys r)) = some d →
-                                                                                                  ∀ (origNameRead : Except OriginalNameReadError (Fin k → Slice Std.U8))
+                                                                                                  ∀ (original : Fin k → OriginalNameInput)
                                                                                                     (expected : Slice Std.U8),
                                                                                                     toBytes expected = (keys r).toUTF8.data.toList →
-                                                                                                    match origNameRead with
+                                                                                                    match parallelOriginalNameRead sem original r with
                                                                                                     | .error err =>
                                                                                                         ∃ out : Hdf5ReadOutcome α,
                                                                                                           out = .findFailed (.originalNameReadError err)
-                                                                                                    | .ok actual =>
+                                                                                                    | .ok rawName =>
+                                                                                                        ∀ actual : Fin k → Slice Std.U8,
+                                                                                                          (∀ t, (actual t).val = rawName t) →
                                                                                                         ∃ nameEq : Fin k → Bool,
                                                                                                           (∀ t, Hdf5ControlKernel.named_bytes_equal (actual t) expected = ok (nameEq t)) ∧
                                                                                                           ∀ minNm maxNm : ℤ,
@@ -3681,19 +4069,16 @@ theorem hdf5Read_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                                                                                                                     { s with headerOk := true, prepared := .ok () }).run before =
                                                                                                                     (.error (.io .metadataMismatch), some file))
                                                                                                             else
-                                                                                                              ∀ (verRead commitRead rankRead typeRead :
-                                                                                                                    Except ParallelAttrReadError (Fin k → Std.U64))
-                                                                                                                (verAgree commitAgree rankAgree typeAgree : Bool),
-                                                                                                                ParallelScalarAttrStage (α := α) .version verRead verAgree
+                                                                                                                ParallelScalarAttrStage (α := α) sem r .version
                                                                                                                   (fun o => ∃ out : Hdf5ReadOutcome α, out = .findFailed o)
                                                                                                                   fun version ver =>
-                                                                                                                ParallelScalarAttrStage (α := α) .commit commitRead commitAgree
+                                                                                                                ParallelScalarAttrStage (α := α) sem r .commit
                                                                                                                   (fun o => ∃ out : Hdf5ReadOutcome α, out = .findFailed o)
                                                                                                                   fun _commit cm =>
-                                                                                                                ParallelScalarAttrStage (α := α) .rank rankRead rankAgree
+                                                                                                                ParallelScalarAttrStage (α := α) sem r .rank
                                                                                                                   (fun o => ∃ out : Hdf5ReadOutcome α, out = .findFailed o)
                                                                                                                   fun rank _rv =>
-                                                                                                                ParallelScalarAttrStage (α := α) .typeCode typeRead typeAgree
+                                                                                                                ParallelScalarAttrStage (α := α) sem r .typeCode
                                                                                                                   (fun o => ∃ out : Hdf5ReadOutcome α, out = .findFailed o)
                                                                                                                   fun code cv =>
                                                                                                                   ∃ retW retRes,
@@ -3705,13 +4090,10 @@ theorem hdf5Read_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                                                                                                                           out = .findFailed (.unsupportedScalar cv.val) ∧
                                                                                                                           ver.val = 4 ∧ retW.isSome = true
                                                                                                                     | .Ok _ =>
-                                                                                                                        ∀ (widthRead extraRankRead :
-                                                                                                                              Except ParallelAttrReadError (Fin k → Std.U64))
-                                                                                                                          (widthAgree extraRankAgree : Bool),
-                                                                                                                          ParallelScalarAttrStage (α := α) .width widthRead widthAgree
+                                                                                                                          ParallelScalarAttrStage (α := α) sem r .width
                                                                                                                             (fun o => ∃ out : Hdf5ReadOutcome α, out = .findFailed o)
                                                                                                                             fun width _wv =>
-                                                                                                                          ParallelScalarAttrStage (α := α) .extraRank extraRankRead extraRankAgree
+                                                                                                                          ParallelScalarAttrStage (α := α) sem r .extraRank
                                                                                                                             (fun o => ∃ out : Hdf5ReadOutcome α, out = .findFailed o)
                                                                                                                             fun extraRank ev =>
                                                                                                                             ∀ (vglobal vextra : Fin k → Slice Std.Usize)
@@ -3952,12 +4334,14 @@ theorem hdf5Read_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                             by_cases hdf : ∀ t, datasetOpenOk t = false
                             · rw [ite_eq_left hdf]; exact ⟨.findFailed .datasetOpenFailed, rfl⟩
                             rw [ite_eq_right hdf]; rw [ite_eq_right hdf] at hds
-                            intro d hfind origNameRead expected hexp
-                            have hon := hds d hfind origNameRead expected hexp
-                            cases origNameRead with
+                            intro d hfind original expected hexp
+                            have hon := hds d hfind original expected hexp
+                            cases hname : parallelOriginalNameRead sem original r with
                             | error err => exact ⟨.findFailed (.originalNameReadError err), rfl⟩
-                            | ok actual =>
-                              obtain ⟨nameEq, hnameEq, hnmRest⟩ := hon
+                            | ok rawName =>
+                              intro actual hactual
+                              rw [hname] at hon
+                              obtain ⟨nameEq, hnameEq, hnmRest⟩ := hon actual hactual
                               refine ⟨nameEq, hnameEq, fun minNm maxNm hminNm hmaxNm => ?_⟩
                               have hnm := hnmRest minNm maxNm hminNm hmaxNm
                               cases hn1 : decide (minNm = 1) with
@@ -3971,174 +4355,123 @@ theorem hdf5Read_final {α : Type} {N M : ℕ} (sem : MpiSemantics k) (ranks : S
                               | true =>
                                 simp only [hn1, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hnm ⊢
                                 obtain ⟨_, hdEqOf, hscAttrs⟩ := hnm
-                                intro verRead commitRead rankRead typeRead
-                                  verAgree commitAgree rankAgree typeAgree
-                                have hs1 := hscAttrs verRead commitRead rankRead typeRead
-                                  verAgree commitAgree rankAgree typeAgree
-                                cases verRead with
-                                | error e => exact ⟨_, rfl⟩
-                                | ok vvals =>
-                                  dsimp only [ParallelScalarAttrStage] at hs1 ⊢
-                                  cases verAgree with
-                                  | false => exact ⟨_, rfl⟩
+                                refine parallelScalarAttrStage_mono hscAttrs (fun o _ => ⟨.findFailed o, rfl⟩) ?_
+                                intro version vv hsc
+                                refine parallelScalarAttrStage_mono hsc (fun o _ => ⟨.findFailed o, rfl⟩) ?_
+                                intro _commit cm hsc
+                                refine parallelScalarAttrStage_mono hsc (fun o _ => ⟨.findFailed o, rfl⟩) ?_
+                                intro rank rv hsc
+                                refine parallelScalarAttrStage_mono hsc (fun o _ => ⟨.findFailed o, rfl⟩) ?_
+                                intro code cv hsc
+                                obtain ⟨retW, retRes, hretW, hretRes, hretCont⟩ := hsc
+                                refine ⟨retW, retRes, hretW, hretRes, ?_⟩
+                                cases retRes with
+                                | Err _ =>
+                                  obtain ⟨_, _, hv4, hretS⟩ := hretCont
+                                  exact ⟨.findFailed (.unsupportedScalar cv.val), rfl, hv4, hretS⟩
+                                | Ok _ =>
+                                  refine parallelScalarAttrStage_mono hretCont.2
+                                    (fun o _ => ⟨.findFailed o, rfl⟩) ?_
+                                  intro width wv hsc
+                                  refine parallelScalarAttrStage_mono hsc
+                                    (fun o _ => ⟨.findFailed o, rfl⟩) ?_
+                                  intro extraRank ev hsc vglobal vextra vcode vwidth
+                                  obtain ⟨vOk, rOk, cOk, wOk, eOk, erOk, cs,
+                                    hsm, her, hcs, hgate⟩ :=
+                                    hsc vglobal vextra vcode vwidth
+                                  refine ⟨vOk, rOk, cOk, wOk, eOk, erOk, cs, hsm, her, hcs, ?_⟩
+                                  intro minG maxG hminG hmaxG
+                                  have hg := hgate minG maxG hminG hmaxG
+                                  cases hg1 : decide (minG = 1) with
+                                  | false =>
+                                    simp only [hg1, Bool.not_false, ↓reduceIte] at hg ⊢
+                                    cases hmx : decide (maxG = 1 ∧ minG = 0) with
+                                    | true =>
+                                      simp only [hmx, ↓reduceIte] at hg ⊢
+                                      exact ⟨.findFailed .scalarMetadataMismatch, rfl⟩
+                                    | false =>
+                                      simp only [hmx, Bool.false_eq_true, ↓reduceIte] at hg ⊢
+                                      by_cases hmr : (vOk r && rOk r && cOk r && wOk r && eOk r && erOk) = true
+                                      · simp only [hmr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hg ⊢
+                                        cases cs with
+                                        | Incomplete =>
+                                          obtain ⟨_, _, _, hinc⟩ := hg
+                                          refine ⟨.findFailed .incompleteFile, rfl, fun hact hunc => ?_⟩
+                                          have hinc' := hinc hact hunc
+                                          rw [hdf5Read_run]
+                                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hinc']
+                                        | Invalid =>
+                                          exact ⟨.findFailed .invalidCommit, rfl⟩
+                                        | Complete => exact hg
+                                      · have hmrF : (vOk r && rOk r && cOk r && wOk r && eOk r && erOk) = false :=
+                                          Bool.eq_false_iff.mpr hmr
+                                        simp only [hmrF, Bool.not_false, ↓reduceIte] at hg ⊢
+                                        obtain ⟨_, _, hrel⟩ := hg
+                                        refine ⟨.findFailed .scalarMetadataMismatch, rfl, fun hact => ⟨fun hunc => ?_, fun hcom => ?_⟩⟩
+                                        · have hinc := (hrel hact).1 hunc
+                                          rw [hdf5Read_run]
+                                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hinc]
+                                        · have hok := (hrel hact).2 hcom
+                                          rw [hdf5Read_run]
+                                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hok, Steps.finish]; rfl
                                   | true =>
-                                    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hs1 ⊢
-                                    intro hvEq version hver
-                                    have hs2 := hs1 hvEq version hver
-                                    cases commitRead with
-                                    | error e => exact ⟨_, rfl⟩
-                                    | ok cvals =>
-                                      dsimp only [ParallelScalarAttrStage] at hs2 ⊢
-                                      cases commitAgree with
-                                      | false => exact ⟨_, rfl⟩
-                                      | true =>
-                                        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hs2 ⊢
-                                        intro hcEq _commit hcm
-                                        have hs3 := hs2 hcEq _commit hcm
-                                        cases rankRead with
-                                        | error e => exact ⟨_, rfl⟩
-                                        | ok rvals =>
-                                          dsimp only [ParallelScalarAttrStage] at hs3 ⊢
-                                          cases rankAgree with
-                                          | false => exact ⟨_, rfl⟩
-                                          | true =>
-                                            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hs3 ⊢
-                                            intro hrEq rank hrv
-                                            have hs4 := hs3 hrEq rank hrv
-                                            cases typeRead with
-                                            | error e => exact ⟨_, rfl⟩
-                                            | ok tvals =>
-                                              dsimp only [ParallelScalarAttrStage] at hs4 ⊢
-                                              cases typeAgree with
-                                              | false => exact ⟨_, rfl⟩
-                                              | true =>
-                                                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hs4 ⊢
-                                                intro htEq code hcv
-                                                obtain ⟨retW, retRes, hretW, hretRes, hretCont⟩ := hs4 htEq code hcv
-                                                refine ⟨retW, retRes, hretW, hretRes, ?_⟩
-                                                cases retRes with
-                                                | Err _ =>
-                                                  obtain ⟨_, _, hv4, hretS⟩ := hretCont
-                                                  exact ⟨.findFailed (.unsupportedScalar (tvals 0).val), rfl, hv4, hretS⟩
-                                                | Ok _ =>
-                                                  intro widthRead extraRankRead widthAgree extraRankAgree
-                                                  have hs5 := hretCont.2 widthRead extraRankRead widthAgree extraRankAgree
-                                                  cases widthRead with
-                                                  | error e => exact ⟨_, rfl⟩
-                                                  | ok wvals =>
-                                                    dsimp only [ParallelScalarAttrStage] at hs5 ⊢
-                                                    cases widthAgree with
-                                                    | false => exact ⟨_, rfl⟩
-                                                    | true =>
-                                                      simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hs5 ⊢
-                                                      intro hwEq width hwv
-                                                      have hs6 := hs5 hwEq width hwv
-                                                      cases extraRankRead with
-                                                      | error e => exact ⟨_, rfl⟩
-                                                      | ok evals =>
-                                                        dsimp only [ParallelScalarAttrStage] at hs6 ⊢
-                                                        cases extraRankAgree with
-                                                        | false => exact ⟨_, rfl⟩
-                                                        | true =>
-                                                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hs6 ⊢
-                                                          intro heEq extraRank hev
-                                                          intro vglobal vextra vcode vwidth
-                                                          obtain ⟨vOk, rOk, cOk, wOk, eOk, erOk, cs,
-                                                            hsm, her, hcs, hgate⟩ :=
-                                                            hs6 heEq extraRank hev vglobal vextra vcode vwidth
-                                                          refine ⟨vOk, rOk, cOk, wOk, eOk, erOk, cs, hsm, her, hcs, ?_⟩
-                                                          intro minG maxG hminG hmaxG
-                                                          have hg := hgate minG maxG hminG hmaxG
-                                                          cases hg1 : decide (minG = 1) with
-                                                          | false =>
-                                                            simp only [hg1, Bool.not_false, ↓reduceIte] at hg ⊢
-                                                            cases hmx : decide (maxG = 1 ∧ minG = 0) with
-                                                            | true =>
-                                                              simp only [hmx, ↓reduceIte] at hg ⊢
-                                                              exact ⟨.findFailed .scalarMetadataMismatch, rfl⟩
-                                                            | false =>
-                                                              simp only [hmx, Bool.false_eq_true, ↓reduceIte] at hg ⊢
-                                                              by_cases hmr : (vOk r && rOk r && cOk r && wOk r && eOk r && erOk) = true
-                                                              · simp only [hmr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hg ⊢
-                                                                cases cs with
-                                                                | Incomplete =>
-                                                                  obtain ⟨_, _, _, hinc⟩ := hg
-                                                                  refine ⟨.findFailed .incompleteFile, rfl, fun hact hunc => ?_⟩
-                                                                  have hinc' := hinc hact hunc
-                                                                  rw [hdf5Read_run]
-                                                                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hinc']
-                                                                | Invalid =>
-                                                                  exact ⟨.findFailed .invalidCommit, rfl⟩
-                                                                | Complete => exact hg
-                                                              · have hmrF : (vOk r && rOk r && cOk r && wOk r && eOk r && erOk) = false :=
-                                                                  Bool.eq_false_iff.mpr hmr
-                                                                simp only [hmrF, Bool.not_false, ↓reduceIte] at hg ⊢
-                                                                obtain ⟨_, _, hrel⟩ := hg
-                                                                refine ⟨.findFailed .scalarMetadataMismatch, rfl, fun hact => ⟨fun hunc => ?_, fun hcom => ?_⟩⟩
-                                                                · have hinc := (hrel hact).1 hunc
-                                                                  rw [hdf5Read_run]
-                                                                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hinc]
-                                                                · have hok := (hrel hact).2 hcom
-                                                                  rw [hdf5Read_run]
-                                                                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hok, Steps.finish]; rfl
-                                                          | true =>
-                                                            simp only [hg1, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hg ⊢
-                                                            obtain ⟨_, hcsEq, _, hfdOk, _⟩ := hg
-                                                            refine ⟨hcsEq, ?_⟩
-                                                            apply hdf5ShapeAndDatasetStage_holds sem r
+                                    simp only [hg1, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hg ⊢
+                                    obtain ⟨_, hcsEq, _, hfdOk, _⟩ := hg
+                                    refine ⟨hcsEq, ?_⟩
+                                    apply hdf5ShapeAndDatasetStage_holds sem r
 
-                                                              (vglobal r) (vextra r) (vwidth r) (evals 0) d.value
+                                      (vglobal r) (vextra r) (vwidth r) ev d.value
 
-                                                            · intro o hneFound
+                                    · intro o hneFound
 
-                                                              cases o with
+                                      cases o with
 
-                                                              | found v => exact absurd rfl (hneFound v)
+                                      | found v => exact absurd rfl (hneFound v)
 
-                                                              | _ => exact ⟨_, rfl⟩
+                                      | _ => exact ⟨_, rfl⟩
 
-                                                            · intro closeOk
+                                    · intro closeOk
 
-                                                              by_cases hcl : ¬ (∀ t, closeOk t = true)
+                                      by_cases hcl : ¬ (∀ t, closeOk t = true)
 
-                                                              · rw [ite_eq_left hcl]; exact ⟨.failStop, rfl⟩
+                                      · rw [ite_eq_left hcl]; exact ⟨.failStop, rfl⟩
 
-                                                              rw [ite_eq_right hcl]
+                                      rw [ite_eq_right hcl]
 
-                                                              cases ht1 : s.transfer with
+                                      cases ht1 : s.transfer with
 
-                                                              | error e =>
+                                      | error e =>
 
-                                                                refine ⟨.primary e, false, fun hact hcom => ⟨rfl, rfl, ?_⟩⟩
+                                        refine ⟨.primary e, false, fun hact hcom => ⟨rfl, rfl, ?_⟩⟩
 
-                                                                have hfok := hfdOk hact hcom
+                                        have hfok := hfdOk hact hcom
 
-                                                                rw [hdf5Read_run]
+                                        rw [hdf5Read_run]
 
-                                                                simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hfok, Steps.finish, ht1]; rfl
+                                        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hfok, Steps.finish, ht1]; rfl
 
-                                                              | ok _ =>
+                                      | ok _ =>
 
-                                                                cases hc1 : s.cleanup with
+                                        cases hc1 : s.cleanup with
 
-                                                                | error ce =>
+                                        | error ce =>
 
-                                                                  refine ⟨.cleanup ce, false, fun hact hcom => ⟨rfl, rfl, ?_⟩⟩
+                                          refine ⟨.cleanup ce, false, fun hact hcom => ⟨rfl, rfl, ?_⟩⟩
 
-                                                                  have hfok := hfdOk hact hcom
+                                          have hfok := hfdOk hact hcom
 
-                                                                  rw [hdf5Read_run]
+                                          rw [hdf5Read_run]
 
-                                                                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hfok, Steps.finish, ht1, hc1]; rfl
+                                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hfok, Steps.finish, ht1, hc1]; rfl
 
-                                                                | ok _ =>
+                                        | ok _ =>
 
-                                                                  refine ⟨.published d.value, true, fun hact hcom => ⟨rfl, rfl, ?_⟩⟩
+                                          refine ⟨.published d.value, true, fun hact hcom => ⟨rfl, rfl, ?_⟩⟩
 
-                                                                  have hfok := hfdOk hact hcom
+                                          have hfok := hfdOk hact hcom
 
-                                                                  rw [hdf5Read_run]
+                                          rw [hdf5Read_run]
 
-                                                                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hfok, Steps.finish, ht1, hc1]; rfl
+                                          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hne0, hchkOk, hopen, hfok, Steps.finish, ht1, hc1]; rfl
 
 end PencilSpec.Impl.Io.NamedCollectionsProtocolRefinement
