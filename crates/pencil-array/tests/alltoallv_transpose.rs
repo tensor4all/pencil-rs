@@ -1909,13 +1909,14 @@ fn alltoallv_transpose_integration() {
     let universe = mpi::initialize().expect("MPI initialization failed");
     let world = universe.world();
     let size = usize::try_from(world.size()).unwrap();
-    assert!(matches!(size, 1 | 4 | 6));
+    assert!(matches!(size, 1 | 2 | 4 | 6));
     let rank = usize::try_from(world.rank()).unwrap();
 
     let topology_1d = MpiTopology::<1>::new(&world, [size]).unwrap();
     let grid_2d = match size {
         6 => [2, 3],
         4 => [2, 2],
+        2 => [2, 1],
         _ => [1, 1],
     };
     // Reversed communicator ensures Cartesian coordinates, not world ranks, are used.
