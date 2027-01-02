@@ -2048,6 +2048,11 @@ fn validate_read_metadata<T: IoElement, const N: usize, const M: usize>(
     .map(|_| ())
 }
 
+#[cfg(test)]
+thread_local! {
+    static FAIL_GLOBAL_SHAPE_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn read_attr_phase(
     comm: &mpi::topology::CartesianCommunicator,
     object: native::Hid,
@@ -2136,6 +2141,12 @@ fn read_attr_phase(
         phase
     );
     let memory = handles.memory.expect("attribute memory-type agreement");
+    #[cfg(test)]
+    let attr = if phase == "HDF5 global shape metadata" && FAIL_GLOBAL_SHAPE_READ.take() {
+        -1
+    } else {
+        attr
+    };
     let code = native::attr_read(attr, memory, &mut bytes);
     attr_code_phase(comm, &mut handles, code, "H5Aread", phase)?;
     for chunk in bytes.as_chunks::<8>().0 {

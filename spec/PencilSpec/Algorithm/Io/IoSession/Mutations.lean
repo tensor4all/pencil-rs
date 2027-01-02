@@ -110,8 +110,8 @@ def inspectNoSeen [NeZero n] (lim : TreeLimits) (tree : Input n) : Result (Entri
 
 /-- Two hard links to one group. -/
 def aliased : Input 1 :=
-  ⟨fun _ => 0, [.node ⟨["a"], fun _ => 1, .group, true, true, fun _ => .opened, 0, false⟩ [],
-    .node ⟨["b"], fun _ => 1, .group, true, true, fun _ => .opened, 0, false⟩ []], false,
+  ⟨fun _ => 0, [.node ⟨["a"], fun _ => 1, .group, true, true, fun _ => .opened, 0, false, true⟩ [],
+    .node ⟨["b"], fun _ => 1, .group, true, true, fun _ => .opened, 0, false, true⟩ []], false,
     fun _ => .opened, true⟩
 
 theorem m_tree_walk_no_seen :
