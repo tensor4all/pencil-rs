@@ -449,7 +449,7 @@ fn write_named_impl<T: IoElement, const N: usize, const M: usize>(
     .map_err(NamedIoError::Io)
 }
 
-fn check_named_absent(
+pub(crate) fn check_named_absent(
     comm: &mpi::topology::CartesianCommunicator,
     path: &Path,
     link: &CStr,
@@ -468,13 +468,13 @@ fn check_named_absent(
         exists_result.map_err(|c| hdf5_error("HDF5 named link query", c))
     })??;
     let (all_exist, mixed) = collective_state(comm, exists);
-    if mixed {
-        return Err(IoError::CollectiveDescriptorMismatch.into());
+    match hdf5_control_kernel::classify_named_link_absence(all_exist, mixed) {
+        hdf5_control_kernel::NamedLinkAbsence::Mixed => {
+            Err(IoError::CollectiveDescriptorMismatch.into())
+        }
+        hdf5_control_kernel::NamedLinkAbsence::Duplicate => Err(NamedIoError::DuplicateName),
+        hdf5_control_kernel::NamedLinkAbsence::Absent => Ok(()),
     }
-    if all_exist {
-        return Err(NamedIoError::DuplicateName);
-    }
-    Ok(())
 }
 
 /// Appends a named dataset to an existing parallel HDF5 container.
@@ -1450,7 +1450,8 @@ fn validate_and_open_dataset<T: IoElement, const N: usize, const M: usize>(
     resources.dataset = Some(dataset);
     if let Some(expected) = expected_name {
         let actual = read_original_name(comm, dataset, "HDF5 original-name metadata read")?;
-        metadata_gate(comm, actual == expected, None, "original name")?;
+        let name_matches = hdf5_control_kernel::named_bytes_equal(&actual, expected);
+        metadata_gate(comm, name_matches, None, "original name")?;
     }
 
     validate_read_metadata::<T, N, M>(comm, dataset, pencil, extra_dims)?;

@@ -432,6 +432,10 @@ fn build_transitions<const N: usize, const M: usize>(
             source.same_layout(destination.as_ref()),
         ) {
             TransitionKind::Distributed => {
+                #[cfg(test)]
+                unified::tests::record_transition_protocol_step(
+                    unified::tests::TransitionProtocolStep::Forward,
+                );
                 let (forward, fwd_req) = build_one_distributed(
                     communicator,
                     Arc::clone(&source),
@@ -439,6 +443,10 @@ fn build_transitions<const N: usize, const M: usize>(
                     extra_shape,
                     method,
                 )?;
+                #[cfg(test)]
+                unified::tests::record_transition_protocol_step(
+                    unified::tests::TransitionProtocolStep::Backward,
+                );
                 let (backward, bwd_req) =
                     build_one_distributed(communicator, destination, source, extra_shape, method)?;
                 *send_slot = (*send_slot).max(fwd_req.send_len.max(bwd_req.send_len));
@@ -468,6 +476,10 @@ fn build_transitions<const N: usize, const M: usize>(
                         send_len,
                     ))
                 })();
+                #[cfg(test)]
+                unified::tests::record_transition_protocol_step(
+                    unified::tests::TransitionProtocolStep::Local,
+                );
                 let (transition, send_len) = agree_result(communicator, local)?;
                 *send_slot = (*send_slot).max(send_len);
                 transitions.push(transition);
@@ -491,6 +503,8 @@ fn build_one_distributed<const N: usize, const M: usize>(
     extra_shape: &ExtraShape,
     method: TransposeMethod,
 ) -> Result<(Transition<N, M>, TransposeWorkspaceRequirements), FftError> {
+    #[cfg(test)]
+    unified::tests::record_transition_protocol_step(unified::tests::TransitionProtocolStep::Plan);
     let plan = agree_result(
         communicator,
         match method {
@@ -502,6 +516,10 @@ fn build_one_distributed<const N: usize, const M: usize>(
                 .map_err(FftError::Transpose),
         },
     )?;
+    #[cfg(test)]
+    unified::tests::record_transition_protocol_step(
+        unified::tests::TransitionProtocolStep::WorkspaceRequirements,
+    );
     let requirements = agree_result(
         communicator,
         match &plan {
@@ -712,16 +730,24 @@ where
 }
 
 fn collective_valid<C: CommunicatorCollectives>(comm: &C, valid: bool) -> bool {
-    let value = i32::from(valid);
+    let value = route_kernel::plan_gate_word(valid);
     let mut result = 0i32;
     comm.all_reduce_into(&value, &mut result, SystemOperation::min());
-    result != 0
+    #[cfg(test)]
+    unified::tests::record_gate_min(value, result);
+    route_kernel::plan_gate_passed(result)
 }
 
 fn agree_result<C: CommunicatorCollectives, T, E>(comm: &C, result: Result<T, E>) -> Result<T, E>
 where
     E: From<FftError>,
 {
+    #[cfg(test)]
+    let result = if unified::tests::consume_reverse_plan_failure_for_test() {
+        Err(E::from(FftError::PreparationFailed))
+    } else {
+        result
+    };
     if !collective_valid(comm, result.is_ok()) {
         return Err(result
             .err()
@@ -758,6 +784,9 @@ fn initialized_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>, FftError
 fn zero_complex<R: FftReal>() -> Complex<R> {
     Complex::new(R::zero(), R::zero())
 }
+
+#[cfg(test)]
+mod agreement_entry_tests;
 
 #[cfg(test)]
 mod agreement_tests {

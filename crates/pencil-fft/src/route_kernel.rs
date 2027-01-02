@@ -1172,3 +1172,15 @@ pub fn run_action(
         }
     }
 }
+
+/// The local validity flag sent in one scalar MPI MIN.
+#[inline]
+pub fn plan_gate_word(valid: bool) -> i32 {
+    i32::from(valid)
+}
+
+/// A scalar MPI MIN admits the next step only if every rank passed.
+#[inline]
+pub fn plan_gate_passed(minimum: i32) -> bool {
+    minimum != 0
+}

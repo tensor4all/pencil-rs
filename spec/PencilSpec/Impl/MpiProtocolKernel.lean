@@ -4936,4 +4936,38 @@ def find_record_by_name
   := do
   find_record_by_name_loop RecordNamesInst names records 0#usize
 
+/-- [mpi_protocol_kernel::named_record_metadata_matches]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2951:0-2965:1
+    Visibility: public -/
+def named_record_metadata_matches
+  (rec_typ : Std.U64) (rec_width : Std.Usize) (rec_global : Slice Std.Usize)
+  (rec_extra : Slice Std.Usize) (expected_typ : Std.U64)
+  (expected_width : Std.Usize) (expected_global : Slice Std.Usize)
+  (expected_extra : Slice Std.Usize) :
+  Result Bool
+  := do
+  if rec_typ = expected_typ
+  then
+    if rec_width = expected_width
+    then
+      let b ←
+        core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqUsize rec_global
+          expected_global
+      if b
+      then
+        core.slice.cmp.PartialEqSlice.eq core.cmp.PartialEqUsize rec_extra
+          expected_extra
+      else ok false
+    else ok false
+  else ok false
+
+/-- [mpi_protocol_kernel::collective_state_flags]:
+    Source: 'crates/pencil-io/src/mpi_protocol_kernel.rs', lines 2975:0-2977:1
+    Visibility: public -/
+def collective_state_flags
+  (minimum : Std.I32) (maximum : Std.I32) : Result (Bool × Bool) := do
+  if maximum = 1#i32
+  then ok (minimum = 1#i32, minimum = 0#i32)
+  else ok (minimum = 1#i32, false)
+
 end PencilSpec.Impl.MpiProtocolKernel
