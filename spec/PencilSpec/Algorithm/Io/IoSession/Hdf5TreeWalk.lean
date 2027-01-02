@@ -94,6 +94,7 @@ structure Visit (n : ℕ) where
   opened : Fin n → Handle := fun _ => .opened
   childCount : ℕ := 0
   closeFailed : Bool := false
+  countAgreed : Bool := true
 
 inductive Tree (n : ℕ) where
   | node (visit : Visit n) (children : List (Tree n))
@@ -135,7 +136,7 @@ def enter (lim : TreeLimits) (s : Cursor n) (v : Visit n) : Result (Cursor n) :=
   else match v.kind with
     | .other => .err
     | .group => (acquire v.opened).bind fun _ =>
-        if v.childCount ≤ lim.objects - (seen 0).length then .ok next
+        if v.countAgreed ∧ v.childCount ≤ lim.objects - (seen 0).length then .ok next
         else Result.close .err v.closeFailed
     | .dataset leaf => (acquire v.opened).bind fun _ =>
         match readLeafMetadata leaf with
@@ -143,9 +144,12 @@ def enter (lim : TreeLimits) (s : Cursor n) (v : Visit n) : Result (Cursor n) :=
         | .err => Result.close .err v.closeFailed
         | .ok info =>
           let cost := paths + (info.spatialRank + info.extraRank) * 8 + info.provenanceBytes
-          if cost ≤ lim.bytes ∧ v.childCount = 0 then
-            .ok { next with used := cost, entries := s.entries ++ [(v.path, info.metadata)] }
-          else Result.close .err v.closeFailed
+          Result.close (if cost ≤ lim.bytes ∧ v.childCount = 0 then
+            .ok { next with
+              used := cost
+              entries := s.entries ++ [(v.path, info.metadata)]
+              stack := (v.path, false) :: s.stack }
+          else .err) v.closeFailed
 
 def tick (lim : TreeLimits) (s : Cursor n) : Event n → Result (Cursor n)
   | .enter v => enter lim s v
@@ -302,7 +306,8 @@ inductive ValidWalk (lim : TreeLimits) : Cursor n → List (Event n) → Cursor 
       (link : v.hard = true) (agreed : v.agreed = true) (fresh : ¬ missingFresh s v)
       (space : (s.seen 0).length < lim.objects) (handles : ∀ r, v.opened r = .opened)
       (clean : v.closeFailed = false)
-      (kind : (v.kind = .group ∧ v.childCount + ((s.seen 0).length + 1) ≤ lim.objects ∧
+      (kind : (v.kind = .group ∧ v.countAgreed = true ∧
+          v.childCount + ((s.seen 0).length + 1) ≤ lim.objects ∧
           additions = [] ∧ bytes = 0) ∨
         ∃ l, v.kind = .dataset l ∧ v.childCount = 0 ∧ ValidLeafMetadata l.metadata ∧
           l.attributesOk = true ∧ l.attrCloseFailed = false ∧ l.typeCloseFailed = false ∧
@@ -328,12 +333,13 @@ theorem walkDfs_complete_on_valid_tree (valid : ValidWalk lim s front t) :
     rw [walkDfs, tick]
     simp only [enter, parent, pathOk, agreed, link, clean, bne_self_eq_false, Bool.not_true,
       Bool.false_or, Bool.false_eq_true, fits, fresh, not_le.mpr space, or_self, ↓reduceIte]
-    rcases kind with ⟨group, room, rfl, rfl⟩ | ⟨l, leaf, empty, metaOk, attr, h1, h2, h3, h4, h5, rfl, rfl⟩
+    rcases kind with ⟨group, countAgreed, room, rfl, rfl⟩ | ⟨l, leaf, empty, metaOk, attr, h1, h2, h3, h4, h5, rfl, rfl⟩
     · have enough : v.childCount ≤ lim.objects - (s.seen 0).length.succ := by omega
-      simpa [group, opened, Result.bind, enough] using ih
+      simpa [group, opened, Result.bind, countAgreed, enough] using ih
     · rw [← add_assoc] at budget
       simp only [leaf, opened, Result.bind, readLeafMetadata, attr, h1, h2, h3, h4, h5,
-        metaOk, Bool.false_or, Bool.false_eq_true, true_and, ↓reduceIte, empty, budget]
+        metaOk, Bool.false_or, Bool.false_eq_true, true_and, ↓reduceIte, empty, budget,
+        Result.close]
       simpa only [add_assoc] using ih
 
 theorem walkDfs_rejects_child_overflow (reach : Reaches lim s front t) (rest : List (Event n))
@@ -343,7 +349,7 @@ theorem walkDfs_rejects_child_overflow (reach : Reaches lim s front t) (rest : L
   have ⟨hv, h2⟩ := enter_guards eq
   simp only [enter, hv, Bool.false_eq_true, h2, ↓reduceIte, group, List.length_cons] at eq
   have eq := bind_ok eq
-  rw [ite_eq_right (by omega)] at eq; exact close_err_ne_ok eq
+  rw [ite_eq_right (fun h => by have := h.2; omega)] at eq; exact close_err_ne_ok eq
 
 theorem walkDfs_rejects_leaf_budget (reach : Reaches lim s front t) (rest : List (Event n))
     {l : Leaf} (kind : v.kind = .dataset l)
@@ -429,13 +435,14 @@ private theorem enter_summary {lim : TreeLimits} {s t : Cursor n} {v : Visit n}
       rename_i clean leaf
       cases read
       have committed := leaf.2.2.1
-      simp only at ok
+      simp only [Result.close] at ok
+      split at ok; · contradiction
       split at ok
       · rename_i fits
         cases ok
         constructor <;> simp [linkOf, kind, committed, Node.id, Link.cost, fresh, space,
           datasets, Accepted, path] <;> (try intro _) <;> omega
-      · unfold Result.close at ok; split_ifs at ok
+      · contradiction
 
 private theorem summary_trans {lim : TreeLimits} {s t u : Cursor n} {l r}
     (a : Summary lim s t l) (b : Summary lim t u r) : Summary lim s u (l ++ r) := by

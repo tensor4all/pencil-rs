@@ -20,14 +20,14 @@ import PencilSpec.Impl.Io.AgreementEntryRefinement
 import PencilSpec.Impl.Io.FormatGatesRefinement
 
 /-!
-# HDF5 handle acquisition and tree-walk support (#445, PR 11b1a)
+# HDF5 handle acquisition, cleanup, and staged tree-walk support
 
 `acquire_final` refines `Hdf5TreeWalk.acquire` at `hdf5_io::collective_handle_phase`.
-The leaf and tree-walk lemmas below are staged support, not ledger finals.
+`unwind_final` refines sequential group cleanup. `Hdf5LeafFinal` and `Hdf5SessionFinals`
+provide the leaf and traversal result projections.
 
-The staged lemmas separate these gates in `crates/pencil-io/src/hdf5_io.rs` and
-`crates/pencil-io/src/hdf5_io/session/tree.rs`. The ledger keeps the walk and leaf rows pending
-until native values, acquired resources, and the actual event stream are bound end to end:
+The supporting lemmas separate these gates in `crates/pencil-io/src/hdf5_io.rs` and
+`crates/pencil-io/src/hdf5_io/session/tree.rs`:
 - attributes are read and bound only as each `readAgreedAttrPhaseStage` succeeds (with per-attribute
   acquired-handle reverse cleanup), never pre-bound before failure;
 - `read_leaf_metadata` distinguishes `LeafCatalogKind.parallel` vs `.session`, checks native shape
@@ -41,8 +41,8 @@ until native values, acquired resources, and the actual event stream are bound e
 - dataset resources close BEFORE the metadata byte gate and separate `out.try_reserve(1)` exit;
 - `unwind` closes frames sequentially until the first abort (no fabricated aggregate MIN/MAX);
 - `tick`, `walkDfs`, and `inspectTree` compose staged steps without assuming model `Reaches` or
-  demanding root-close after a DFS abort. The current walk success theorem relates its output to
-  an event list of the same length, not necessarily the list reached by Rust.
+  demanding root-close after a DFS abort. The equal-length success witness in `walkDfs_support`
+  is weaker than the same-stream result projection in `Hdf5SessionFinals.walkDfs_final`.
 -/
 
 namespace PencilSpec.Impl.Io.Hdf5TreeWalkRefinement
@@ -1701,7 +1701,8 @@ private lemma enter_group_ok {lim : TreeLimits} {s : Cursor k} {v : Visit k}
     (hcap : (s.seen 0).length < lim.objects)
     (hkind : v.kind = .group)
     (hopen : ∀ q, v.opened q = .opened)
-    (hchild : (s.seen 0).length + 1 + v.childCount ≤ lim.objects) :
+    (hchild : (s.seen 0).length + 1 + v.childCount ≤ lim.objects)
+    (hcount : v.countAgreed = true) :
     Hdf5TreeWalk.enter lim s v =
       .ok { seen := fun q => v.ids q :: s.seen q
             used := s.used + (String.intercalate "/" v.path).utf8ByteSize
@@ -1719,9 +1720,8 @@ private lemma enter_group_ok {lim : TreeLimits} {s : Cursor k} {v : Visit k}
   have hacq : Hdf5TreeWalk.acquire v.opened = .ok () := by
     unfold Hdf5TreeWalk.acquire; simp [hopen]
   simp only [h1, Bool.false_eq_true, ↓reduceIte, h2, hkind, hacq, Hdf5TreeWalk.Result.bind]
-  have h3 : v.childCount ≤ lim.objects - (v.ids 0 :: s.seen 0).length := by
-    simp only [List.length_cons]; omega
-  rw [ite_eq_left h3]
+  have h3 : v.childCount ≤ lim.objects - ((s.seen 0).length + 1) := by omega
+  simp [hcount, h3]
 
 private lemma enter_dataset_ok {lim : TreeLimits} {s : Cursor k} {v : Visit k} {m : Metadata}
     (hagree : v.agreed = true) (hhard : v.hard = true)
@@ -1734,13 +1734,13 @@ private lemma enter_dataset_ok {lim : TreeLimits} {s : Cursor k} {v : Visit k} {
     (hopen : ∀ q, v.opened q = .opened)
     (hleafBytes : s.used + (String.intercalate "/" v.path).utf8ByteSize +
       (m.global.length + m.extra.length) * 8 + (m.grid.length + m.permutation.length) * 8 ≤ lim.bytes)
-    (hch0 : v.childCount = 0) :
+    (hch0 : v.childCount = 0) (hclose : v.closeFailed = false) :
     Hdf5TreeWalk.enter lim s v =
       .ok { seen := fun q => v.ids q :: s.seen q
             used := s.used + (String.intercalate "/" v.path).utf8ByteSize +
               (m.global.length + m.extra.length) * 8 + (m.grid.length + m.permutation.length) * 8
             entries := s.entries ++ [(v.path, m.record.metadata)]
-            stack := (v.path, v.closeFailed) :: s.stack } := by
+            stack := (v.path, false) :: s.stack } := by
   unfold Hdf5TreeWalk.enter
   have h1 : (!v.agreed || !v.hard || !validPathImpl v.path || v.path.dropLast != parentPath s) = false := by
     simp [hagree, hhard, hpath, hparent]
@@ -1759,7 +1759,7 @@ private lemma enter_dataset_ok {lim : TreeLimits} {s : Cursor k} {v : Visit k} {
       (m.record.spatialRank + m.record.extraRank) * 8 + m.record.provenanceBytes ≤ lim.bytes := by
     unfold Metadata.record; omega
   rw [ite_eq_left ⟨hcost, hch0⟩]
-  simp only [Metadata.record]
+  simp [Hdf5TreeWalk.Result.close, hclose, Metadata.record]
 
 /-- Pre-path stages of `Hdf5FileSession::walk` (`tree.rs:47-63`):
 1. `H5Lget_name_by_idx` + `0 < len ≤ 255` (`agree_phase`);
@@ -2268,12 +2268,12 @@ theorem enter_support (sem : MpiSemantics k) (lim : TreeLimits)
     (fun path ids closeFailed countU64 hp hpar hby hfr hcap hch =>
       ⟨{ path := path, ids := ids, kind := .group, hard := true, agreed := true,
          opened := fun _ => .opened, childCount := countU64, closeFailed := closeFailed },
-       enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch⟩)
+       enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch rfl⟩)
     (fun path ids m hp hpar hby hfr hcap hval hlb =>
       ⟨{ path := path, ids := ids, kind := .dataset ⟨m, true, false, false, false, false, false⟩,
          hard := true, agreed := true, opened := fun _ => .opened, childCount := 0,
          closeFailed := false },
-       enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl⟩)
+       enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl rfl⟩)
 
 /-! ## 4. `Hdf5TreeWalk.tick` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`) -/
 
@@ -2307,12 +2307,12 @@ private theorem tickStage_holds (sem : MpiSemantics k) (lim : TreeLimits)
     unfold tickStage
     exact enterStage_holds sem lim maxObjects maxBytes hmaxObj hmaxBytes s usedU seenLenU hused hseenLen r hErr hAbort
       (fun path ids closeFailed countU64 hp hpar hby hfr hcap hch =>
-        hOk _ ⟨.enter ⟨path, ids, .group, true, true, fun _ => .opened, countU64, closeFailed⟩,
-          enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch⟩)
+        hOk _ ⟨.enter ⟨path, ids, .group, true, true, fun _ => .opened, countU64, closeFailed, true⟩,
+          enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch rfl⟩)
       (fun path ids m hp hpar hby hfr hcap hval hlb =>
         hOk _ ⟨.enter ⟨path, ids, .dataset ⟨m, true, false, false, false, false, false⟩,
-            true, true, fun _ => .opened, 0, false⟩,
-          enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl⟩)
+            true, true, fun _ => .opened, 0, false, true⟩,
+          enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl rfl⟩)
   | leave =>
     unfold tickStage
     cases hst : s.stack with
@@ -2434,12 +2434,12 @@ theorem tick_support (sem : MpiSemantics k) (lim : TreeLimits)
       (fun v' hv' => by unfold Hdf5TreeWalk.tick Hdf5TreeWalk.enter; simp [hv'])
       trivial
       (fun path ids closeFailed countU64 hp hpar hby hfr hcap hch =>
-        ⟨⟨path, ids, .group, true, true, fun _ => .opened, countU64, closeFailed⟩,
-         enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch⟩)
+        ⟨⟨path, ids, .group, true, true, fun _ => .opened, countU64, closeFailed, true⟩,
+         enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch rfl⟩)
       (fun path ids m hp hpar hby hfr hcap hval hlb =>
         ⟨⟨path, ids, .dataset ⟨m, true, false, false, false, false, false⟩,
-          true, true, fun _ => .opened, 0, false⟩,
-         enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl⟩)
+          true, true, fun _ => .opened, 0, false, true⟩,
+         enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl rfl⟩)
   | leave =>
     dsimp only
     cases hst : s.stack with
@@ -2535,6 +2535,51 @@ theorem unwind_support (sem : MpiSemantics k) (s : Cursor k) (r : Fin k)
   | nil => exact h
   | cons top rest => cases top; exact h
 
+/-- The error already returned by a child is preserved through every successful ancestor
+close. Native closes are reduced per frame, in pop order, not across the whole stack. -/
+theorem unwind_final {ε : Type} (sem : MpiSemantics k) (r : Fin k) (s : Cursor k)
+    (frames : List (Path × (Fin k → Bool))) (cause : ε) (observe : Option ε → Prop)
+    (preserve : observe (some cause)) (abort : observe none) :
+    let cursor := nativeUnwindCursor s frames
+    let onAbort := observe none ∧ Hdf5TreeWalk.unwind cursor = .aborted
+    let onDone := observe (some cause) ∧ Hdf5TreeWalk.unwind cursor = .err
+    match frames with
+    | [] => onDone
+    | (_, flags) :: tail =>
+      ∃ w : Fin k → Std.I32,
+        (∀ q, phase_word (flags q) = ok (w q)) ∧
+        ∀ mn mx : Std.I32,
+          [mn.val] = sem.allreduceMin (fun q => [(w q).val]) r →
+          [mx.val] = sem.allreduceMax (fun q => [(w q).val]) r →
+          ∃ allOk mixed, collective_state_flags mn mx = ok (allOk, mixed) ∧
+            (allOk = false → ∃ _ : ∃ q, flags q = false, onAbort) ∧
+            (allOk = true → ∃ _ : ∀ q, flags q = true,
+              closeResourcesStage sem r onAbort onDone (tail.map Prod.snd)) := by
+  have projected : (nativeUnwindCursor s frames).stack.any Prod.snd = true ↔
+      ∃ flags ∈ frames.map Prod.snd, ∃ q, flags q = false := by
+    simp [nativeUnwindCursor, List.any_eq_true, List.mem_map]
+    constructor
+    · rintro ⟨p, f, hm, hf⟩; exact ⟨f, ⟨p, hm⟩, hf⟩
+    · rintro ⟨f, ⟨p, hm⟩, hf⟩; exact ⟨p, f, hm, hf⟩
+  have closes : closeResourcesStage sem r
+      (observe none ∧ Hdf5TreeWalk.unwind (nativeUnwindCursor s frames) = .aborted)
+      (observe (some cause) ∧ Hdf5TreeWalk.unwind (nativeUnwindCursor s frames) = .err)
+      (frames.map Prod.snd) := by
+    apply closeResourcesStage_holds sem r
+    · intro fault
+      exact ⟨abort, by simp [Hdf5TreeWalk.unwind, Hdf5TreeWalk.Result.close, projected.mpr fault]⟩
+    · intro clean
+      have good : (nativeUnwindCursor s frames).stack.any Prod.snd = false := by
+        apply Bool.eq_false_iff.mpr
+        intro bad
+        obtain ⟨f, hf, q, hq⟩ := projected.mp bad
+        rw [clean f hf q] at hq
+        contradiction
+      exact ⟨preserve, by simp [Hdf5TreeWalk.unwind, Hdf5TreeWalk.Result.close, good]⟩
+  cases frames with
+  | nil => exact closes
+  | cons top tail => cases top; exact closes
+
 /-! ## 6. `Hdf5TreeWalk.walkDfs` (`hdf5_io/session/tree.rs::Hdf5FileSession::walk`) -/
 
 /-- Inductive staged DFS walk folding `tickStage` over `es : List (Event k)` (with ZERO assumed
@@ -2599,12 +2644,13 @@ private theorem cursor_bounds_of_tick_ok {lim : TreeLimits} {s t : Cursor k} {e 
     · rename_i l
       cases hacq : Hdf5TreeWalk.acquire v.opened <;> simp only [hacq, Hdf5TreeWalk.Result.bind] at htick
       · cases hrlm : Hdf5TreeWalk.readLeafMetadata l <;> rw [hrlm] at htick
-        · dsimp only at htick
+        · simp only [Hdf5TreeWalk.Result.close] at htick
+          split at htick; · contradiction
           split at htick
           · rename_i hfit
             cases htick
             refine ⟨by dsimp only; omega, fun q => by simp [hseenS q], by simp; omega⟩
-          · unfold Hdf5TreeWalk.Result.close at htick; split_ifs at htick
+          · contradiction
         · unfold Hdf5TreeWalk.Result.close at htick; split_ifs at htick
         · cases htick
       · cases htick
@@ -2793,13 +2839,13 @@ theorem walkDfs_support (sem : MpiSemantics k) (lim : TreeLimits)
         (unwindFramesStage_spec sem r s.stack (onDone := fun _ => True) trivial)
         trivial
         (fun path ids closeFailed countU64 hp hpar hby hfr hcap hch => by
-          let v' : Visit k := ⟨path, ids, .group, true, true, fun _ => .opened, countU64, closeFailed⟩
+          let v' : Visit k := ⟨path, ids, .group, true, true, fun _ => .opened, countU64, closeFailed, true⟩
           have htick : Hdf5TreeWalk.tick lim s (.enter v') = .ok {
               seen := fun q => ids q :: s.seen q
               used := s.used + (String.intercalate "/" path).utf8ByteSize
               entries := s.entries
               stack := (path, closeFailed) :: s.stack } :=
-            enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch
+            enter_group_ok rfl rfl hp hpar hby hfr hcap rfl (fun _ => rfl) hch rfl
           have hmoLe : lim.objects ≤ Usize.max := by rw [← hmaxObj]; exact usize_val_le_max maxObjects
           have hmbLe : lim.bytes ≤ Usize.max := by rw [← hmaxBytes]; exact usize_val_le_max maxBytes
           have husedS : s.used ≤ Usize.max := by rw [← hused]; exact usize_val_le_max usedU
@@ -2816,14 +2862,14 @@ theorem walkDfs_support (sem : MpiSemantics k) (lim : TreeLimits)
                 ⟨.enter v' :: es', by simp [hlen], by simp [Hdf5TreeWalk.walkDfs, htick, hwalk]⟩)⟩)
         (fun path ids m hp hpar hby hfr hcap hval hlb => by
           let v' : Visit k := ⟨path, ids, .dataset ⟨m, true, false, false, false, false, false⟩,
-            true, true, fun _ => .opened, 0, false⟩
+            true, true, fun _ => .opened, 0, false, true⟩
           have htick : Hdf5TreeWalk.tick lim s (.enter v') = .ok {
               seen := fun q => ids q :: s.seen q
               used := s.used + (String.intercalate "/" path).utf8ByteSize +
                 (m.global.length + m.extra.length) * 8 + (m.grid.length + m.permutation.length) * 8
               entries := s.entries ++ [(path, m.record.metadata)]
               stack := (path, false) :: s.stack } :=
-            enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl
+            enter_dataset_ok rfl rfl hp hpar hby hfr hcap rfl hval (fun _ => rfl) hlb rfl rfl
           have hmoLe : lim.objects ≤ Usize.max := by rw [← hmaxObj]; exact usize_val_le_max maxObjects
           have hmbLe : lim.bytes ≤ Usize.max := by rw [← hmaxBytes]; exact usize_val_le_max maxBytes
           have husedS : s.used ≤ Usize.max := by rw [← hused]; exact usize_val_le_max usedU

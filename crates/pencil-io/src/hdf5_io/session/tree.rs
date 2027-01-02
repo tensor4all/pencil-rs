@@ -333,6 +333,27 @@ mod tests {
 
         let ok_p = make_anon("ok.h5", &|_| Ok(()));
         every_rank_11b1(&world, || run_read(&ok_p, &[]).is_ok());
+        FAIL_GLOBAL_SHAPE_READ.set(world.rank() == 0);
+        let failed = run_read(&ok_p, &[]);
+        every_rank_11b1(&world, || {
+            if world.rank() == 0 {
+                matches!(
+                    failed,
+                    Err(IoError::Native {
+                        operation: "H5Aread",
+                        code: -1
+                    })
+                )
+            } else {
+                matches!(
+                    failed,
+                    Err(IoError::CollectivePrecondition {
+                        phase: "HDF5 global shape metadata"
+                    })
+                )
+            }
+        });
+        every_rank_11b1(&world, || run_read(&ok_p, &[]).is_ok());
 
         let ok_extra = directory.join("ok_extra.h5");
         let vals2: Vec<f64> = (0..32).map(|i| (i as f64) + 1.0).collect();
@@ -515,14 +536,22 @@ mod tests {
 
         let (valid_p, valid_link) = make_named("cat_ok.h5", "alpha_β".as_bytes(), &|_| Ok(()));
         let par_ok = run_leaf(&valid_p, &valid_link, LeafCatalogKind::Parallel, true);
+        let expected_provenance = [size as u64, 0, 1].map(u64::to_le_bytes).concat();
+        let matches_info = |info: &DatasetInfo, name| {
+            info.name.as_deref() == Some(name)
+                && info.scalar_type == ScalarType::F64
+                && info.global_shape == [4, 4]
+                && info.extra_shape.is_empty()
+                && info.provenance == expected_provenance
+        };
         every_rank_11b1(
             &world,
-            || matches!(&par_ok, Ok(info) if info.name.as_deref() == Some("alpha_β")),
+            || matches!(&par_ok, Ok(info) if matches_info(info, "alpha_β")),
         );
         let ses_ok = run_leaf(&valid_p, &valid_link, LeafCatalogKind::Session, false);
         every_rank_11b1(
             &world,
-            || matches!(&ses_ok, Ok(info) if info.name.as_deref() == Some("leaf")),
+            || matches!(&ses_ok, Ok(info) if matches_info(info, "leaf")),
         );
 
         // 8d2: invalid UTF-8 and NUL rejected directly inside `read_leaf_metadata`.
@@ -651,9 +680,17 @@ mod tests {
             let mut out = Vec::new();
             let mut bytes = 0;
             let res = session.walk(root, "", &mut identities, &mut bytes, &mut out);
+            // SAFETY: the session still owns the live H5Fopen identifier.
+            let groups = unsafe {
+                hdf5_metno_sys::h5f::H5Fget_obj_count(
+                    session.file.expect("open"),
+                    hdf5_metno_sys::h5f::H5F_OBJ_GROUP,
+                )
+            };
             assert!(native::group_close(&mut root) >= 0);
             let seen_len = identities.len();
             close_raw_session(session);
+            every_rank_11b1(&world, || groups == 1);
             res.map(|()| (out, seen_len))
         };
 
@@ -690,9 +727,36 @@ mod tests {
         });
         world.barrier();
         let (cat, _) = walk_raw(&ok_path).unwrap();
-        let mut names: Vec<String> = cat.into_iter().filter_map(|d| d.name).collect();
-        names.sort();
+        let names: Vec<String> = cat.into_iter().filter_map(|d| d.name).collect();
         every_rank_11b1(&world, || names == ["leaf_b", "sub/leaf_a"]);
+
+        // An empty group still performs the count query before visiting any link.
+        {
+            let session = RawH5File::open(comm, &ok_path).into_session(comm, &ok_path);
+            let file = session.file.expect("open");
+            let path = c"/pencil_io_tree_v4/empty_sub";
+            let mut group = native::group_open(file, path).expect("open empty group");
+            let id = native::hard_object_identity(file, path).expect("empty group identity");
+            let mut seen = BTreeSet::from([id]);
+            let mut bytes = 0;
+            let mut out = Vec::new();
+            let bad_group = if world.rank() == 0 { -1 } else { group };
+            let failed = session.walk(bad_group, "", &mut seen, &mut bytes, &mut out);
+            every_rank_11b1(&world, || {
+                matches!(
+                    failed,
+                    Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                        phase: "session catalog link count"
+                    }))
+                ) && seen.len() == 1
+                    && bytes == 0
+                    && out.is_empty()
+            });
+            let retry = session.walk(group, "", &mut seen, &mut bytes, &mut out);
+            every_rank_11b1(&world, || retry.is_ok() && out.is_empty());
+            assert!(native::group_close(&mut group) >= 0);
+            close_raw_session(session);
+        }
 
         // 2. Hard-link alias rejected by `tree_admit_object`.
         let alias_path = directory.join("tree_alias.h5");
@@ -762,6 +826,7 @@ mod tests {
             let mut bytes = 0;
             let res = session.walk(root, "", &mut identities, &mut bytes, &mut out);
             assert!(native::group_close(&mut root) >= 0);
+            close_raw_session(session);
             every_rank_11b1(&world, || {
                 matches!(
                     res,
@@ -770,7 +835,6 @@ mod tests {
                     }))
                 ) && identities.len() == MAX_OBJECTS
             });
-            close_raw_session(session);
         }
 
         // 4. Depth > 32 rejected by `valid_hdf5_path_bytes` and unwound cleanly.
@@ -814,7 +878,14 @@ mod tests {
         });
         world.barrier();
         let unwind_res = walk_raw(&unwind_path);
-        every_rank_11b1(&world, || unwind_res.is_err());
+        every_rank_11b1(&world, || {
+            matches!(
+                unwind_res,
+                Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                    phase: "session catalog scalar metadata"
+                }))
+            )
+        });
 
         cleanup_owned_temp_dir_11b1(&world, &directory);
     }
@@ -853,11 +924,35 @@ mod tests {
         {
             let session = RawH5File::open(comm, &ok_path).into_session(comm, &ok_path);
             let cat = session.inspect_tree();
+            let (failed, injected_ok) = if world.rank() == 0 {
+                // Match the allocator request of the same empty Vec::try_reserve(1)
+                // used by walk; do not bake in a Vec growth strategy or ABI size.
+                let mut probe = Vec::<DatasetInfo>::new();
+                probe.try_reserve(1).unwrap();
+                let bytes = probe.capacity() * std::mem::size_of::<DatasetInfo>();
+                let (result, injected) =
+                    crate::mpi_preflight_tests::with_injected_allocation_failure(
+                        Some(bytes),
+                        || session.inspect_tree(),
+                    );
+                (result, injected == Some(bytes))
+            } else {
+                (session.inspect_tree(), true)
+            };
+            let retry = session.inspect_tree();
             close_raw_session(session);
-            every_rank_11b1(
-                &world,
-                || matches!(&cat, Ok(entries) if entries.len() == 1 && entries[0].name.as_deref() == Some("leaf")),
-            );
+            every_rank_11b1(&world, || {
+                injected_ok
+                    && matches!(
+                        failed,
+                        Err(Hdf5SessionError::Io(IoError::CollectivePrecondition {
+                            phase: "session catalog allocation"
+                        }))
+                    )
+                    && matches!(cat, Ok(ref entries) if entries.len() == 1
+                        && entries[0].name.as_deref() == Some("leaf"))
+                    && matches!(retry, Ok(ref entries) if cat.as_ref().is_ok_and(|first| first == entries))
+            });
         }
 
         // 2. Missing root `/pencil_io_tree_v4` rejected directly inside `inspect_tree` (`self.root()`).
