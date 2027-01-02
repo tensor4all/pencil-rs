@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use mpi::topology::Communicator;
-use pencil_array::{ExtraShape, MpiTopology, Pencil, PencilArray};
+use pencil_array::{AxisPermutation, ExtraShape, MpiTopology, Pencil, PencilArray};
 
 use super::*;
 use crate::distributed::{CollectionError, FftError, MPI_TEST_LOCK, TransposeMethod};
@@ -12,6 +12,34 @@ thread_local! {
     /// The word lists this thread passed to `agree_words` since recording began.
     static AGREED_WORDS: std::cell::RefCell<Option<Vec<Vec<u64>>>> =
         const { std::cell::RefCell::new(None) };
+    static AGREEMENT_PROTOCOL: std::cell::RefCell<Option<Vec<AgreementProtocolEvent>>> =
+        const { std::cell::RefCell::new(None) };
+    static REVERSE_PLAN_FAILURE_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REVERSE_PLAN_FAILURE_ACTIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AgreementProtocolEvent {
+    Words(Vec<u64>),
+    GateMin { local: i32, minimum: i32 },
+    Transition(TransitionProtocolStep),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TransitionProtocolStep {
+    Forward,
+    Backward,
+    Plan,
+    WorkspaceRequirements,
+    Local,
+}
+
+fn record_protocol_event(event: impl FnOnce() -> AgreementProtocolEvent) {
+    AGREEMENT_PROTOCOL.with(|events| {
+        if let Some(events) = events.borrow_mut().as_mut() {
+            events.push(event());
+        }
+    });
 }
 
 /// The test hook of `agree_words`: copies `words` only while this thread records.
@@ -21,6 +49,40 @@ pub(crate) fn record_agreed_words(words: &[u64]) {
             agreed.push(words.to_vec());
         }
     });
+    record_protocol_event(|| AgreementProtocolEvent::Words(words.to_vec()));
+}
+
+pub(crate) fn record_gate_min(local: i32, minimum: i32) {
+    record_protocol_event(|| AgreementProtocolEvent::GateMin { local, minimum });
+}
+
+pub(crate) fn record_transition_protocol_step(step: TransitionProtocolStep) {
+    if step == TransitionProtocolStep::Backward
+        && REVERSE_PLAN_FAILURE_ARMED.with(|armed| armed.replace(false))
+    {
+        REVERSE_PLAN_FAILURE_ACTIVE.with(|active| active.set(true));
+    }
+    record_protocol_event(|| AgreementProtocolEvent::Transition(step));
+}
+
+pub(crate) fn inject_reverse_plan_failure_for_test() {
+    REVERSE_PLAN_FAILURE_ARMED.with(|armed| armed.set(true));
+}
+
+pub(crate) fn consume_reverse_plan_failure_for_test() -> bool {
+    REVERSE_PLAN_FAILURE_ACTIVE.with(|active| active.replace(false))
+}
+
+pub(crate) fn start_recording_protocol() {
+    AGREEMENT_PROTOCOL.with(|events| events.replace(Some(Vec::new())));
+}
+
+pub(crate) fn take_protocol_events() -> Vec<AgreementProtocolEvent> {
+    AGREEMENT_PROTOCOL.with(|events| events.replace(Some(Vec::new())).unwrap_or_default())
+}
+
+pub(crate) fn stop_recording_protocol() {
+    AGREEMENT_PROTOCOL.with(|events| events.replace(None));
 }
 
 /// Returns the word lists recorded on this thread since the last call and
@@ -456,6 +518,248 @@ fn on_world(check: impl FnOnce(&mpi::topology::SimpleCommunicator, &Arc<MpiTopol
         let topology = MpiTopology::<1>::new(&world, [ranks]).expect("one-dimensional grid");
         check(&world, &topology);
     }
+}
+
+fn core_descriptor_words(ranks: usize) -> Vec<u64> {
+    vec![
+        4,
+        3,
+        ranks as u64,
+        0,
+        8,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        TENFERRO_REVISION_TAG,
+    ]
+}
+
+/// Calls `build_core` directly through descriptor construction, route planning, stage-length
+/// checks, both transition kinds, and both directions of the distributed workspace gates.
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn build_core_protocol_order_including_prepare_header() {
+    on_world(|_, topology| {
+        let ranks = topology.process_grid()[0];
+        let input = Pencil::<2, 1>::new_default(Arc::clone(topology), [4, 3]).expect("input");
+        let mut engine = CpuEngine::serial();
+        let mut required = None;
+        start_recording_protocol();
+        let result = build_core::<f64, 2, 1, _>(
+            input,
+            ExtraShape::scalar(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+            |_| {
+                Ok(Request::Fft {
+                    mask: [true; 2],
+                    norm: FftNorm::Backward,
+                    boundary: None,
+                })
+            },
+            |_, _, _, _, length, _| {
+                required = Some(length);
+                Ok(())
+            },
+        );
+        let events = take_protocol_events();
+        stop_recording_protocol();
+        let (core, ()) = result.expect("direct build_core");
+        let descriptor = core_descriptor_words(ranks);
+        assert_eq!(core.descriptor.as_ref(), descriptor.as_slice());
+        assert_eq!(core.stages.len(), 2);
+        assert_eq!(pencil_layout(&core.stages[0].output), (vec![1], vec![0, 1]));
+        assert_eq!(pencil_layout(&core.stages[1].output), (vec![0], vec![1, 0]));
+        assert!(matches!(
+            &core.initial_transition.forward,
+            Transition::Identity
+        ));
+        assert!(matches!(
+            &core.transitions[0].forward,
+            Transition::AllToAllv(_)
+        ));
+        let required_from_stages = core
+            .stages
+            .iter()
+            .map(|stage| stage.fold.len().expect("fold length"))
+            .max()
+            .expect("two stages");
+        assert_eq!(required, Some(required_from_stages));
+        let workspace = core.stages[0]
+            .output
+            .local_len()
+            .max(core.stages[1].output.local_len());
+        assert_eq!(core.transpose_send_len, workspace);
+        assert_eq!(core.transpose_receive_len, workspace);
+
+        let pass = AgreementProtocolEvent::GateMin {
+            local: 1,
+            minimum: 1,
+        };
+        let step = AgreementProtocolEvent::Transition;
+        assert_eq!(
+            events,
+            vec![
+                AgreementProtocolEvent::Words(vec![6, 138, 2, 1, 18]),
+                pass.clone(),
+                pass.clone(),
+                AgreementProtocolEvent::Words(descriptor),
+                pass.clone(),
+                AgreementProtocolEvent::Words(vec![6, 139, 2, 1, 18]),
+                pass.clone(),
+                pass.clone(),
+                pass.clone(),
+                pass.clone(),
+                pass.clone(),
+                step(TransitionProtocolStep::Forward),
+                step(TransitionProtocolStep::Plan),
+                pass.clone(),
+                step(TransitionProtocolStep::WorkspaceRequirements),
+                pass.clone(),
+                step(TransitionProtocolStep::Backward),
+                step(TransitionProtocolStep::Plan),
+                pass.clone(),
+                step(TransitionProtocolStep::WorkspaceRequirements),
+                pass,
+            ]
+        );
+    });
+}
+
+#[test]
+#[ignore = "MPI can be initialized only once per unit-test process; run with --ignored --exact"]
+fn build_core_rank_route_and_prepare_failures_short_circuit() {
+    on_world(|world, topology| {
+        let rank = world.rank();
+        let ranks = topology.process_grid()[0];
+        let shape = [4, 3];
+        let input = if rank == 0 {
+            Pencil::new_permuted(
+                Arc::clone(topology),
+                shape,
+                [1],
+                AxisPermutation::new([1, 0]).expect("permutation"),
+            )
+            .expect("noncanonical input")
+        } else {
+            Pencil::new_default(Arc::clone(topology), shape).expect("input")
+        };
+        let mut engine = CpuEngine::serial();
+        start_recording_protocol();
+        let route_result = build_core::<f64, 2, 1, ()>(
+            input,
+            ExtraShape::scalar(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+            |_| {
+                Ok(Request::Fft {
+                    mask: [true; 2],
+                    norm: FftNorm::Backward,
+                    boundary: None,
+                })
+            },
+            |_, _, _, _, _, _| panic!("prepare must follow an agreed route"),
+        );
+        if rank == 0 {
+            assert!(matches!(
+                route_result,
+                Err(MpiFftError::Fft(FftError::InvalidInputLayout))
+            ));
+        } else {
+            assert!(matches!(
+                route_result,
+                Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
+            ));
+        }
+        let route_events = take_protocol_events();
+        let route_gate = AgreementProtocolEvent::GateMin {
+            local: i32::from(rank != 0),
+            minimum: 0,
+        };
+        assert_eq!(
+            route_events,
+            vec![
+                AgreementProtocolEvent::Words(vec![6, 138, 2, 1, 18]),
+                AgreementProtocolEvent::GateMin {
+                    local: 1,
+                    minimum: 1,
+                },
+                AgreementProtocolEvent::GateMin {
+                    local: 1,
+                    minimum: 1,
+                },
+                AgreementProtocolEvent::Words(core_descriptor_words(ranks)),
+                route_gate,
+            ]
+        );
+
+        let input = Pencil::<2, 1>::new_default(Arc::clone(topology), shape).expect("input");
+        let prepare_result = build_core::<f64, 2, 1, ()>(
+            input,
+            ExtraShape::scalar(),
+            DistributedLayout::default(),
+            Ok(&mut engine),
+            |_| {
+                Ok(Request::Fft {
+                    mask: [true; 2],
+                    norm: FftNorm::Backward,
+                    boundary: None,
+                })
+            },
+            |_, _, _, _, _, _| {
+                if rank == 0 {
+                    Err(MpiFftError::Unsupported("test local prepare"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        if rank == 0 {
+            assert!(matches!(
+                prepare_result,
+                Err(MpiFftError::Unsupported("test local prepare"))
+            ));
+        } else {
+            assert!(matches!(
+                prepare_result,
+                Err(MpiFftError::Fft(FftError::CollectivePreconditionFailed))
+            ));
+        }
+        assert_eq!(
+            take_protocol_events(),
+            vec![
+                AgreementProtocolEvent::Words(vec![6, 138, 2, 1, 18]),
+                AgreementProtocolEvent::GateMin {
+                    local: 1,
+                    minimum: 1,
+                },
+                AgreementProtocolEvent::GateMin {
+                    local: 1,
+                    minimum: 1,
+                },
+                AgreementProtocolEvent::Words(core_descriptor_words(ranks)),
+                AgreementProtocolEvent::GateMin {
+                    local: 1,
+                    minimum: 1,
+                },
+                AgreementProtocolEvent::Words(vec![6, 139, 2, 1, 18]),
+                AgreementProtocolEvent::GateMin {
+                    local: i32::from(rank != 0),
+                    minimum: 0,
+                },
+            ]
+        );
+        stop_recording_protocol();
+    });
 }
 
 /// `build_route_ordered` (`route_kernel::{route_geometry, route_plan}`) and `Fold::new`

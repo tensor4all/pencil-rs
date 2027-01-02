@@ -140,6 +140,11 @@ import PencilSpec.Impl.Fft.FftRoute.Run
 import PencilSpec.Impl.Fft.FftRoute.MoveLocal
 import PencilSpec.Impl.Fft.FftRoute.Steps
 import PencilSpec.Impl.Fft.FftRoute.Execution
+import PencilSpec.Impl.Fft.PlanBuildAgreement
+import PencilSpec.Impl.Fft.PlanBuildTransitions
+import PencilSpec.Impl.Fft.PlanBuildGates
+import PencilSpec.Impl.Fft.PlanBuildLocal
+import PencilSpec.Impl.Fft.PlanBuildCore
 import PencilSpec.Impl.SchemaKernel
 import PencilSpec.Impl.Io.SchemaKernelRefinement
 import PencilSpec.Impl.TransposeKernel
