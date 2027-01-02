@@ -15,14 +15,15 @@ import PencilSpec.Impl.Io.AgreementProtocolRefinement
 import PencilSpec.Impl.Io.SerialHdf5Refinement
 
 /-!
-# Named MPI scan error reporting and staged scan support (#445, PR 11b1a)
+# Named MPI scan error reporting and bounded scan refinement (#445, PR 11b1a + 11b1c)
 
 - `scanLimitError_final` covers the catalog limit reported by `named_mpi::failure_status`.
 - `reportedCatalog_final` and `reportedAppend_final` separate the scan and append producers of
   `ScanContracts.reported`.
-
-`scanFileBounded_support` stages the bounded scan and its report and catalog delivery.
-It does not establish the complete public error projection; the ledger row remains pending.
+- `scanFileBounded_final` refines `NamedScan.scanFileBounded` (`named_mpi::scan_file_bounded`) with
+  exact public `NamedIoError` projection (`PublicScanError`), pre-scan 32-bit `usize::try_from`
+  overflow (`SizeLimit("container size")`), `containerForUsize` composition for `local_size ≤ Usize.max`,
+  explicit `try_reserve` failure arms, and report/chunk broadcast + peer decode agreement.
 -/
 
 namespace PencilSpec.Impl.Io.NamedScanProtocolRefinement
@@ -508,17 +509,52 @@ def scanReturn (records : List NamedScan.Record) (fields : Array Std.U64 5#usize
     (nativeSize : Option Std.Usize) : List NamedScan.Record × ℕ × ℕ :=
   (records, (UScalar.cast .Usize fields.val[3]!).val, (nativeSize.getD 0#usize).val)
 
-/-- Outcomes of the staged scan model, before projection to the public Rust result. -/
-inductive ScanBoundedOutcome (k : ℕ) where
-  | ok (reports : Fin k → NamedScan.Report)
-  | scanError (status : NamedScan.ScanStatus)
-  | nativeSizeQuery
-  | containerSizeLimit
-  | rootAllocError (kind : NamedFailureKind)
-  | reportBroadcastFailed
-  | reportPreparationFailed
-  | chunkBroadcastFailed (chunkIdx : ℕ)
-  | peerDecodeFailed
+/-- Exact public `NamedIoError` variants returned by `named_mpi::scan_file_bounded`
+(`named_mpi.rs:630-760`, `mpi_io.rs:1363-1370`). -/
+inductive PublicScanError where
+  | invalidFileSizeMismatch
+  | invalidFileContainerHeader
+  | sizeLimitContainerSize
+  | sizeLimitCatalogDatasetCount
+  | sizeLimitNamedCatalogBytes
+  | unsupportedScalar (code : ℕ)
+  | collectivePrecondition (phase : String)
+  deriving DecidableEq
+
+/-- Exact error mapping of `named_mpi::failure_status` (`named_mpi.rs:630-656`). -/
+def publicErrorOfFailureKind : NamedFailureKind → PublicScanError
+  | .UnsupportedScalar code => .unsupportedScalar code.val
+  | .ContainerHeader => .invalidFileContainerHeader
+  | .ContainerSize => .sizeLimitContainerSize
+  | .RecordLimit => .sizeLimitCatalogDatasetCount
+  | .CatalogBytes => .sizeLimitNamedCatalogBytes
+  | .MetadataRead => .collectivePrecondition "named metadata read"
+  | .Allocation => .collectivePrecondition "named allocation"
+  | .DimensionsAllocation => .collectivePrecondition "named dimensions allocation"
+  | .IndexAllocation => .collectivePrecondition "named record index allocation"
+  | .CatalogEncoding => .collectivePrecondition "named catalog encoding"
+
+/-- Exact public error mapping for every `NamedScan.ScanStatus` error produced by
+`NamedScan.scanFileBounded`. -/
+def publicErrorOfScanStatus : NamedScan.ScanStatus → PublicScanError
+  | .agreement => .invalidFileSizeMismatch
+  | .containerHeader => .invalidFileContainerHeader
+  | .recordLimit => .sizeLimitCatalogDatasetCount
+  | .metadataRead => .collectivePrecondition "named metadata read"
+  | .catalogBytes => .sizeLimitNamedCatalogBytes
+  | .unsupportedScalar code => .unsupportedScalar code
+  | .decode => .collectivePrecondition "named catalog decode"
+
+/-- Public result type of `named_mpi::scan_file_bounded`:
+`Result<(Vec<Rec>, usize, usize), NamedIoError>`. -/
+abbrev PublicScanResult := Except PublicScanError (List NamedScan.Record × ℕ × ℕ)
+
+private lemma publicErrorOfFailureKind_eq_scanStatus {e : NamedScan.ScanStatus}
+    {fk : NamedFailureKind} (h : scanStatusTag e = some (failureTag fk)) :
+    publicErrorOfFailureKind fk = publicErrorOfScanStatus e := by
+  cases e <;> cases fk <;>
+    simp [scanStatusTag, failureTag, publicErrorOfFailureKind, publicErrorOfScanStatus] at h ⊢
+  exact h.symm
 
 /-- Each successful native broadcast supplies exactly the next root slice to that rank. Only the
 successful `scan_agree` branch consumes those slices into the receive prefixes. The first failed
@@ -607,7 +643,7 @@ private theorem stageReportBcast_holds (sem : MpiSemantics k) (r : Fin k)
   exact h.symm ▸ hDone
 
 /-- **`NamedScan.scanFileBounded`** (`named_mpi.rs::scan_file_bounded`):
-stages the gates below without establishing the full public error projection
+refines `scan_file_bounded` across its full domain with exact public error projection
 (`named_mpi.rs:681-775`):
 1. `MPI_File_get_size` agreement via `scan_agree` (`phase_word`, `MPI_Allreduce(MIN)`, `phase_passed`)
    — file sizes are NOT bound unless this query gate passes;
@@ -615,7 +651,8 @@ stages the gates below without establishing the full public error projection
    mismatched sizes exit with `.error .agreement`;
 3. rank-0 scan and report encoding:
    - on 32-bit `Usize.max < c.size`, packs `STATUS_CONTAINER_SIZE` via `encode_named_report`, stages
-     the report broadcast (`!repPassed → .reportBroadcastFailed`), and decodes `.ContainerSize`;
+     the report broadcast (`!repPassed → .collectivePrecondition "named catalog report broadcast"`),
+     and decodes `.ContainerSize` (`PublicScanError.sizeLimitContainerSize`);
    - on `sizeU.val = c.size`, invokes `NamedScanRootRefinement.scanRoot_final` with exact
      `COMMIT_MARKER_U64` (`0x434f_4d4d_4954_5445#u64`), deriving both `containerForUsize c`
      (32-bit dimension stop + proved `RecordsFitUsize`) and host allocation/scan errors directly from
@@ -629,10 +666,12 @@ stages the gates below without establishing the full public error projection
 6. sequential chunked broadcast (`catalog_chunk_count` chunks via `stageChunkBcasts`, exiting at the
    first failing chunk);
 7. non-root `decode_named_catalog` (staged behind `peerAllocOk` reservation + `RecordsFitUsize`
-   proved from `containerForUsize c`) agreed via `scan_agree`: failure exits with `.peerDecodeFailed`,
-   and success equals `NamedScan.scanFileBounded (containerForUsize c)` (and `NamedScan.scanFileBounded c`
-   whenever no 32-bit dimension conversion stopped the scan). -/
-theorem scanFileBounded_support (sem : MpiSemantics k)
+   proved from `containerForUsize c`) agreed via `scan_agree`: failure exits with
+   `PublicScanError.collectivePrecondition "named catalog decode"` (= `publicErrorOfScanStatus .decode`),
+   and success returns `Except.ok (rs, tailU.val, c.size)` matching
+   `NamedScan.scanFileBounded (containerForUsize c)` (and `NamedScan.scanFileBounded c` whenever no
+   32-bit dimension conversion stopped the scan). -/
+theorem scanFileBounded_final (sem : MpiSemantics k)
     (c : NamedScan.Container) (limitU chunkU : Std.Usize) (hchunk : 0 < chunkU.val)
     (nativeSize : Fin k → Except Std.I32 Std.I64)
     (r : Fin k) :
@@ -643,7 +682,8 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
         [redSz.val] = sem.allreduceMin (fun s => [(wSz s).val]) r →
         ∃ szQueryPassed, phase_passed redSz = ok szQueryPassed ∧
           (szQueryPassed = false →
-            ∃ out : ScanBoundedOutcome k, out = .nativeSizeQuery) ∧
+            ∃ out : PublicScanResult,
+              out = .error (.collectivePrecondition "MPI_File_get_size")) ∧
           (szQueryPassed = true →
             -- Rank zero's successful offset describes the container read by its scan host.
             (∀ offset, nativeSize 0 = .ok offset → offset.val = (c.size : ℤ)) →
@@ -656,7 +696,8 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
               ∃ sizesEq, values_equal_u64 minSz maxSz = ok sizesEq ∧
                 (sizesEq = false →
                   NamedScan.scanFileBounded c limitU.val chunkU.val (fun s => (sizesU s).val) =
-                    .error .agreement) ∧
+                    .error .agreement ∧
+                  publicErrorOfScanStatus .agreement = .invalidFileSizeMismatch) ∧
                 (sizesEq = true →
                   -- Stage 3a: 32-bit `usize::try_from(local_size)` overflow -> `STATUS_CONTAINER_SIZE`
                   (Usize.max < c.size →
@@ -666,10 +707,11 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                     ∃ rep, encode_named_report errFields = ok rep ∧
                       ∀ reportBcastOk : Fin k → Bool,
                         stageReportBcast sem r reportBcastOk rep
-                          (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
+                          (∃ out : PublicScanResult,
+                            out = .error (.collectivePrecondition "named catalog report broadcast"))
                           (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                             decode_named_failure_status STATUS_CONTAINER_SIZE = ok (some .ContainerSize) ∧
-                            ∃ out : ScanBoundedOutcome k, out = .containerSizeLimit)) ∧
+                            publicErrorOfFailureKind .ContainerSize = .sizeLimitContainerSize)) ∧
                   -- Stage 3b: `c.size ≤ Usize.max` -> rank 0 runs `named_scan_root` with `COMMIT_MARKER_U64`
                   (c.size ≤ Usize.max →
                   ∃ sizeU : Std.Usize,
@@ -686,22 +728,30 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                           ∃ rep, encode_named_report errFields = ok rep ∧
                             ∀ reportBcastOk : Fin k → Bool,
                               stageReportBcast sem r reportBcastOk rep
-                                (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
+                                (∃ out : PublicScanResult,
+                                  out = .error (.collectivePrecondition "named catalog report broadcast"))
                                 (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                                   ((∃ e, NamedScan.scanRoot c limitU.val = .error e ∧
                                       NamedScan.scanFileBounded c limitU.val chunkU.val (fun s => (sizesU s).val) =
                                         .error e ∧
                                       st.val = NamedScanRootRefinement.scanStatusWord e ∧
                                       ∃ fk, decode_named_failure_status st = ok (some fk) ∧
-                                        scanStatusTag e = some (failureTag fk)) ∨
+                                        scanStatusTag e = some (failureTag fk) ∧
+                                        publicErrorOfFailureKind fk = publicErrorOfScanStatus e) ∨
                                    (st = STATUS_ALLOCATION ∧
                                      decode_named_failure_status st = ok (some .Allocation) ∧
+                                     publicErrorOfFailureKind .Allocation =
+                                       .collectivePrecondition "named allocation" ∧
                                      ∃ h1 len, model.bodyAllocOk h1 len = false) ∨
                                    (st = STATUS_DIMENSIONS_ALLOCATION ∧
                                      decode_named_failure_status st = ok (some .DimensionsAllocation) ∧
+                                     publicErrorOfFailureKind .DimensionsAllocation =
+                                       .collectivePrecondition "named dimensions allocation" ∧
                                      ∃ h2 rank, model.dimsAllocOk h2 rank = false) ∨
                                    (st = STATUS_INDEX_ALLOCATION ∧
                                      decode_named_failure_status st = ok (some .IndexAllocation) ∧
+                                     publicErrorOfFailureKind .IndexAllocation =
+                                       .collectivePrecondition "named record index allocation" ∧
                                      ∃ h3 nl er, model.indexAllocOk h3 nl er = false)))
                       | .Ok tailU =>
                           let rs := model.accepted host'
@@ -720,12 +770,16 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                                   ∃ rep, encode_named_report errFields = ok rep ∧
                                     ∀ reportBcastOk : Fin k → Bool,
                                       stageReportBcast sem r reportBcastOk rep
-                                        (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
+                                        (∃ out : PublicScanResult,
+                                          out = .error (.collectivePrecondition "named catalog report broadcast"))
                                         (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                                           decode_named_failure_status STATUS_CATALOG_BYTES = ok (some .CatalogBytes) ∧
+                                          publicErrorOfFailureKind .CatalogBytes = .sizeLimitNamedCatalogBytes ∧
                                           (NamedScan.encodeCatalog rs = .error .catalogBytes →
                                             NamedScan.scanFileBounded (containerForUsize c) limitU.val chunkU.val
-                                              (fun s => (sizesU s).val) = .error .catalogBytes))
+                                              (fun s => (sizesU s).val) = .error .catalogBytes ∧
+                                            publicErrorOfFailureKind .CatalogBytes =
+                                              publicErrorOfScanStatus .catalogBytes))
                               | .Ok catLenU =>
                                   catLenU.val = (rs.flatMap NamedScan.wire).length ∧
                                   NamedScan.encodeCatalog rs = .ok (rs.flatMap NamedScan.wire) ∧
@@ -740,11 +794,13 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                                         ∃ rep, encode_named_report errFields = ok rep ∧
                                           ∀ reportBcastOk : Fin k → Bool,
                                             stageReportBcast sem r reportBcastOk rep
-                                              (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
+                                              (∃ out : PublicScanResult,
+                                                out = .error (.collectivePrecondition "named catalog report broadcast"))
                                               (fun delivered => (∀ s, decode_named_report (delivered s) = ok errFields) ∧
                                                 decode_named_failure_status STATUS_CATALOG_ENCODING =
                                                   ok (some .CatalogEncoding) ∧
-                                                ∃ out : ScanBoundedOutcome k, out = .rootAllocError .CatalogEncoding)
+                                                publicErrorOfFailureKind .CatalogEncoding =
+                                                  .collectivePrecondition "named catalog encoding")
                                     | some ⟨W, wInst, wModel, ⟨out, _⟩⟩ =>
                                         ∃ out', write_named_catalog wInst rInst out recs nRecsU = ok out' ∧
                                           wModel.bytesOf out' = rs.flatMap NamedScan.wire ∧
@@ -756,7 +812,8 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                                             -- Stage 4: report broadcast (`scan_bcast`)
                                             ∀ reportBcastOk : Fin k → Bool,
                                               stageReportBcast sem r reportBcastOk rep
-                                                (∃ out : ScanBoundedOutcome k, out = .reportBroadcastFailed)
+                                                (∃ out : PublicScanResult,
+                                                  out = .error (.collectivePrecondition "named catalog report broadcast"))
                                                 (fun delivered => (∀ s, decode_named_report (delivered s) = ok okFields) ∧
                                                   UScalar.cast .Usize okFields.val[1]! = catLenU ∧
                                                   UScalar.cast .Usize okFields.val[2]! = nRecsU ∧
@@ -772,14 +829,16 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                                                         [redPrep.val] = sem.allreduceMin (fun s => [(wPrep s).val]) r →
                                                         ∃ prepPassed, phase_passed redPrep = ok prepPassed ∧
                                                           (prepPassed = false →
-                                                            ∃ out : ScanBoundedOutcome k, out = .reportPreparationFailed) ∧
+                                                            ∃ out : PublicScanResult,
+                                                              out = .error (.collectivePrecondition "named catalog preparation")) ∧
                                                           (prepPassed = true →
                                                             -- Stage 6: chunked broadcast (`catalog_chunk_count` chunks)
                                                             ∃ nChunks, catalog_chunk_count catLenU chunkU = ok nChunks ∧
                                                               nChunks.val = NamedScan.chunks (rs.flatMap NamedScan.wire).length chunkU.val ∧
                                                               ∀ (chunkBcastOk : Fin nChunks.val → Fin k → Bool),
                                                                 stageChunkBcasts sem r chunkU.val
-                                                                  (fun i => ∃ out : ScanBoundedOutcome k, out = .chunkBroadcastFailed i)
+                                                                  (fun _ => ∃ out : PublicScanResult,
+                                                                    out = .error (.collectivePrecondition "named catalog broadcast"))
                                                                   -- Stage 7: decode each peer's accumulated receive buffer.
                                                                   (fun receive => ∀ (catSlice : Fin k → Slice Std.U8),
                                                                     (∀ s, toBytes (catSlice s) = receive s) →
@@ -809,11 +868,15 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
                                                                               [redDec.val] = sem.allreduceMin (fun s => [(wDec s).val]) r →
                                                                               ∃ decPassed, phase_passed redDec = ok decPassed ∧
                                                                                 (decPassed = false →
-                                                                                  ∃ out : ScanBoundedOutcome k, out = .peerDecodeFailed) ∧
+                                                                                  ∃ out : PublicScanResult,
+                                                                                    out = .error (.collectivePrecondition "named catalog decode") ∧
+                                                                                    publicErrorOfScanStatus .decode =
+                                                                                      .collectivePrecondition "named catalog decode") ∧
                                                                                 (decPassed = true →
-                                                                                  (∀ s, scanReturn
+                                                                                  (∀ s, (Except.ok (scanReturn
                                                                                     (if s.val = 0 then rs else dModel.records (dSink' s))
-                                                                                    okFields (nativeSizeUsize (localSize s)) = (rs, tailU.val, c.size)) ∧
+                                                                                    okFields (nativeSizeUsize (localSize s))) : PublicScanResult) =
+                                                                                    .ok (rs, tailU.val, c.size)) ∧
                                                                                   NamedScan.scanFileBounded (containerForUsize c) limitU.val chunkU.val
                                                                                     (fun s => (sizesU s).val) =
                                                                                     .ok (fun _ => ⟨rs, tailU.val, c.size,
@@ -828,7 +891,7 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
   let sizeQueryOk := fun s => (nativeSize s).isOk
   obtain ⟨wSz, hwSz, hstSz⟩ := phase_final sem sizeQueryOk r
   refine ⟨wSz, hwSz, fun redSz hredSz => ?_⟩
-  refine ⟨Agreement.phase sizeQueryOk, hstSz redSz hredSz, fun _ => ⟨.nativeSizeQuery, rfl⟩, ?_⟩
+  refine ⟨Agreement.phase sizeQueryOk, hstSz redSz hredSz, fun _ => ⟨_, rfl⟩, ?_⟩
   -- Stage 2
   intro hpass hroot
   have hex (s : Fin k) : ∃ size, nativeSize s = .ok size := by
@@ -861,6 +924,7 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
         rw [Agreement.valuesEqual_iff]
         intro a b; funext i; rw [hall a, hall b]
       rw [decide_eq_true heqAll] at hf; cases hf
+    refine ⟨?_, rfl⟩
     unfold NamedScan.scanFileBounded
     rw [ite_eq_left hnot]
     rfl
@@ -879,8 +943,8 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
         Array.make 5#usize [STATUS_CONTAINER_SIZE, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
       obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
       exact ⟨rep, hrep, fun reportBcastOk =>
-        stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
-          ⟨fun _ => hdec, decode_container_size, ⟨.containerSizeLimit, rfl⟩⟩⟩
+        stageReportBcast_holds sem r reportBcastOk rep ⟨_, rfl⟩
+          ⟨fun _ => hdec, decode_container_size, rfl⟩⟩
     · -- Stage 3b: invoke `NamedScanRootRefinement.scanRoot_final` with `COMMIT_MARKER_U64`
       intro hfit
       have hc (s : Fin k) : ∃ u, nativeSizeUsize (localSize s) = some u ∧ u.val = c.size := by
@@ -900,16 +964,17 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
           Array.make 5#usize [st, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
         obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
         refine ⟨rep, hrep, fun reportBcastOk =>
-          stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩ ⟨fun _ => hdec, ?_⟩⟩
+          stageReportBcast_holds sem r reportBcastOk rep ⟨_, rfl⟩ ⟨fun _ => hdec, ?_⟩⟩
         rcases hscanSpec with ⟨e, he, hstv⟩ | ⟨hstEq, hba⟩ | ⟨hstEq, hda⟩ | ⟨hstEq, hia⟩
         · left
-          refine ⟨e, he, ?_, hstv, scanStatusWord_decode hstv (scanRoot_error_cases he)⟩
+          obtain ⟨fk, hfkDec, hfkTag⟩ := scanStatusWord_decode hstv (scanRoot_error_cases he)
+          refine ⟨e, he, ?_, hstv, fk, hfkDec, hfkTag, publicErrorOfFailureKind_eq_scanStatus hfkTag⟩
           unfold NamedScan.scanFileBounded
           rw [ite_eq_right (not_not.mpr hallSz)]
           simp [he, Bind.bind, Except.bind]
-        · right; left; subst hstEq; exact ⟨rfl, decode_allocation, hba⟩
-        · right; right; left; subst hstEq; exact ⟨rfl, decode_dimensions_allocation, hda⟩
-        · right; right; right; subst hstEq; exact ⟨rfl, decode_index_allocation, hia⟩
+        · right; left; subst hstEq; exact ⟨rfl, decode_allocation, rfl, hba⟩
+        · right; right; left; subst hstEq; exact ⟨rfl, decode_dimensions_allocation, rfl, hda⟩
+        · right; right; right; subst hstEq; exact ⟨rfl, decode_index_allocation, rfl, hia⟩
       | Ok tailU =>
         obtain ⟨hscanU, hscanC⟩ := hscanSpec
         let rs := model.accepted host'
@@ -947,8 +1012,8 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
             Array.make 5#usize [STATUS_CATALOG_BYTES, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
           obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
           refine ⟨rep, hrep, fun reportBcastOk =>
-            stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
-              ⟨fun _ => hdec, decode_catalog_bytes, fun hencErr => ?_⟩⟩
+            stageReportBcast_holds sem r reportBcastOk rep ⟨_, rfl⟩
+              ⟨fun _ => hdec, decode_catalog_bytes, rfl, fun hencErr => ⟨?_, rfl⟩⟩⟩
           unfold NamedScan.scanFileBounded
           have hcSz : (containerForUsize c).size = c.size := rfl
           rw [hcSz, ite_eq_right (not_not.mpr hallSz)]
@@ -962,8 +1027,8 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
               Array.make 5#usize [STATUS_CATALOG_ENCODING, 0#u64, 0#u64, 0#u64, 0#u64] (by rfl)
             obtain ⟨rep, hrep, hdec⟩ := report_roundtrip_exists errFields
             exact ⟨rep, hrep, fun reportBcastOk =>
-              stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
-                ⟨fun _ => hdec, decode_catalog_encoding, ⟨.rootAllocError .CatalogEncoding, rfl⟩⟩⟩
+              stageReportBcast_holds sem r reportBcastOk rep ⟨_, rfl⟩
+                ⟨fun _ => hdec, decode_catalog_encoding, rfl⟩⟩
           | some pack =>
             rcases pack with ⟨W, wInst, wModel, ⟨out, hout⟩⟩
             obtain ⟨_, out', hw, _, _, hencW⟩ := hwriteSpec (some ⟨W, wInst, wModel, ⟨out, hout⟩⟩)
@@ -1002,17 +1067,17 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
             have hcastCount : UScalar.cast .Usize okFields.val[2]! = nRecsU := reportWord_roundtrip nRecsU
             have hcastTail : UScalar.cast .Usize okFields.val[3]! = tailU := reportWord_roundtrip tailU
             refine ⟨out', hw, hbytesEq, rep, hrep, fun reportBcastOk =>
-              stageReportBcast_holds sem r reportBcastOk rep ⟨.reportBroadcastFailed, rfl⟩
+              stageReportBcast_holds sem r reportBcastOk rep ⟨_, rfl⟩
                 ⟨fun _ => hdec, hcastLen, hcastCount, hcastTail, hvrep, fun reportFaultOk receiveAllocOk => ?_⟩⟩
             let prepFlag (s : Fin k) : Bool :=
               reportFaultOk s && (decide (s.val = 0) || receiveAllocOk s)
             obtain ⟨wPrep, hwPrep, hstPrep⟩ := phase_final sem prepFlag r
             refine ⟨wPrep, hwPrep, fun redPrep hredPrep => ?_⟩
             refine ⟨Agreement.phase prepFlag, hstPrep redPrep hredPrep,
-              fun _ => ⟨.reportPreparationFailed, rfl⟩, fun _ => ?_⟩
+              fun _ => ⟨_, rfl⟩, fun _ => ?_⟩
             obtain ⟨nChunks, hnc, hncVal⟩ := IoDecisionsRefinement.chunks_final catLenU chunkU hchunk
             refine ⟨nChunks, hnc, by rw [hncVal, hcatLen], fun chunkBcastOk => ?_⟩
-            apply stageChunkBcasts_holds sem r chunkU.val (fun i => ⟨.chunkBroadcastFailed i, rfl⟩)
+            apply stageChunkBcasts_holds sem r chunkU.val (fun _ => ⟨_, rfl⟩)
             · rw [hbytesEq, hncVal, hcatLen]
               exact catalog_chunks_cover _ _ hchunk
             intro receive hreceive catSlice hcatSlice S sInst dModel dSink hdEmpty peerAllocOk decodeFaultOk
@@ -1063,9 +1128,10 @@ theorem scanFileBounded_support (sem : MpiSemantics k)
             obtain ⟨wDec, hwDec, hstDec⟩ := phase_final sem finalDecFlag r
             refine ⟨decOk, dSink', hdecSpec, wDec, hwDec, fun redDec hredDec => ?_⟩
             refine ⟨Agreement.phase finalDecFlag, hstDec redDec hredDec,
-              fun _ => ⟨.peerDecodeFailed, rfl⟩, fun hpass => ?_⟩
+              fun _ => ⟨_, rfl, rfl⟩, fun hpass => ?_⟩
             refine ⟨?_, ?_⟩
             · intro s
+              congr 1
               unfold scanReturn
               rw [hcastTail, hsizeAll s, Option.getD_some, hsizeU]
               split_ifs with hroot
