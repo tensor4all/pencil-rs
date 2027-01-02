@@ -197,11 +197,12 @@ theorem entryAt_final (sem : MpiSemantics n)
     (p : (s : Fin n) → StoredPlan (N := N) (M := M) s) (c : Fin n → Invocation)
     (raw : (s : Fin n) → EngineInput (c s).engine)
     (dim grid : Std.Usize) (hn : dim.val = N) (hm : grid.val = M)
-    (collection : ∀ s, (c s).collection = true) (r : Fin n) :
+    (r : Fin n) (_collection : (c r).collection = true) :
     ∃ header : Fin n → Header.Output,
       (∀ s, Header.build (attach (p s) (c s)) (c s) dim grid (p s).length = .ok (header s) ∧
-        collection_header_words (header s).operation (c s).sources (c s).destinations (c s).family =
-          .ok (header s).first) ∧
+        (if (c s).collection then
+          collection_header_words (header s).operation (c s).sources (c s).destinations (c s).family
+        else plan_header_words (header s).operation dim grid (some (p s).length)) = .ok (header s).first) ∧
       (∀ s, ∃ result,
         classify_backend (c s).engine.broken (raw s).installed (raw s).threads (raw s).hasProvider =
           .ok result ∧ checkEngine result (p s).backend = .ok (engineError (c s).engine (raw s) (p s).provider)) ∧
@@ -221,14 +222,17 @@ theorem entryAt_final (sem : MpiSemantics n)
     unfold Header.build at hs
     obtain ⟨op, word, hop, hw, _⟩ := opWord_final (attach (p s) (c s))
     obtain ⟨wirePlan, hp, _, _⟩ := plan_header_words_planWords_final word dim grid (some (p s).length)
-    obtain ⟨first, hf, _, _⟩ := collection_header_words_headerWords_final word
-      (c s).sources (c s).destinations (c s).family
-    have hcoll : (attach (p s) (c s)).collection = true := collection s
-    rw [hop, bind_ok, hw, bind_ok, hp, bind_ok, hcoll] at hs
-    simp only [↓reduceIte, hf, bind_ok] at hs
-    have hout : (⟨op, word, wirePlan, first⟩ : Header.Output) = header s := Result.ok_injective hs
-    rw [← hout]
-    exact hf
+    rw [hop, bind_ok, hw, bind_ok, hp, bind_ok] at hs
+    rw [show (attach (p s) (c s)).collection = (c s).collection from rfl] at hs
+    by_cases hcoll : (c s).collection = true
+    · obtain ⟨first, hf, _, _⟩ := collection_header_words_headerWords_final word
+        (c s).sources (c s).destinations (c s).family
+      rw [ite_eq_left hcoll, hf, bind_ok] at hs
+      rw [← Result.ok_injective hs, ite_eq_left hcoll]
+      exact hf
+    · rw [ite_eq_right hcoll, bind_ok] at hs
+      rw [← Result.ok_injective hs, ite_eq_right hcoll]
+      exact hp
   · intro s
     obtain ⟨b, _, hb, hcheck, _, hmodel⟩ := check_execution_engine_executionEngineError_final
       (c s).engine (raw s).installed (raw s).threads (raw s).hasProvider (p s).backend (p s).provider

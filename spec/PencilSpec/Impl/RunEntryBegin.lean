@@ -62,19 +62,20 @@ lemma localResult_exists (p : (s : Fin n) → StoredPlan (N := N) (M := M) s) (c
 same tail MAX as the outward result. No workspace or destination is written. -/
 noncomputable def withEntryViaFused (sem : MpiSemantics n)
     (p : (s : Fin n) → StoredPlan (N := N) (M := M) s) (c : Fin n → Invocation)
-    (h : HeaderInputs p c) (validate preflight : Fin n → Option FftError) (j : Job n α) : Job n α :=
+    (h : HeaderInputs p c) (validate preflight : Fin n → Option FftError) (j : Job n α)
+    (r : Fin n) (single : (c r).collection = false) : Job n α :=
   { j with
     run := (attach (p 0) (c 0)).run j.run.plan
-    descriptorAgreed := decide (descriptorViaFused sem p c h validate preflight 0 = none)
+    descriptorAgreed := decide (descriptorViaFused sem p c h validate preflight r single = none)
     backends := fun s => (p s).provider
     engines := fun s => (c s).engine }
 
 lemma withEntryViaFused_eq (sem : MpiSemantics n)
     (p : (s : Fin n) → StoredPlan (N := N) (M := M) s) (c : Fin n → Invocation)
     (h : HeaderInputs p c) (validate preflight : Fin n → Option FftError) (j : Job n α)
-    (single : (c 0).collection = false) :
-    withEntryViaFused sem p c h validate preflight j = j.withEntry (fun s => attach (p s) (c s)) := by
-  simp only [withEntryViaFused, descriptorViaFused_eq sem p c h validate preflight 0 single, Job.withEntry]
+    (r : Fin n) (single : (c r).collection = false) :
+    withEntryViaFused sem p c h validate preflight j r single = j.withEntry (fun s => attach (p s) (c s)) := by
+  simp only [withEntryViaFused, descriptorViaFused_eq sem p c h validate preflight r single, Job.withEntry]
   rfl
 
 lemma built_bounded (p : (s : Fin n) → StoredPlan (N := N) (M := M) s) (c : Fin n → Invocation) (s : Fin n)
@@ -93,17 +94,18 @@ preflight. Unknown providers remain in this execution, even though the
 Algorithm job has no such provider constructor. -/
 theorem withEntry_final (sem : MpiSemantics n)
     (p : (s : Fin n) → StoredPlan (N := N) (M := M) s) (c : Fin n → Invocation)
-    (dim grid : Std.Usize) (hn : dim.val = N) (hm : grid.val = M) (single : (c 0).collection = false)
+    (dim grid : Std.Usize) (hn : dim.val = N) (hm : grid.val = M)
     (raw : (s : Fin n) → EngineInput (c s).engine) (j : Job n α) (x : Fin n → Member α)
-    (owners scratch : Fin n → Nat) (fields : Fin n → Local) (r : Fin n) :
+    (owners scratch : Fin n → Nat) (fields : Fin n → Local) (r : Fin n) (single : (c r).collection = false) :
     ∃ h : HeaderInputs p c, ∃ preflight : Fin n → Option FftError,
     let calls := fun s => attach (p s) (c s)
     let validate := fun s => (calls s).validateErr
-    let result := runResultViaFused sem p c h validate preflight r
-    (∀ s, plan_header_words (h.output s).operation dim grid (some (p s).length) = .ok (h.output s).plan ∧
+    let result := runResultViaFused sem p c h validate preflight r single
+    (∀ s, Header.build (calls s) (c s) dim grid (p s).length = .ok (h.output s) ∧
+      plan_header_words (h.output s).operation dim grid (some (p s).length) = .ok (h.output s).plan ∧
       localAndEngine ((calls s).run j.run.plan) (x s) (owners s) (scratch s)
         (fields s) (c s).engine (raw s) (p s).backend = .ok (preflight s)) ∧
-    withEntryViaFused sem p c h validate preflight j = j.withEntry calls ∧
+    withEntryViaFused sem p c h validate preflight j r single = j.withEntry calls ∧
     (result = if specDescriptor calls = .mismatch then some .otherPreflight
       else match validate r with
       | some e => some e
@@ -121,14 +123,14 @@ theorem withEntry_final (sem : MpiSemantics n)
           (fun s => (fields s).workspace (owners s) (scratch s)) =
         (x, fun s => ((fields s).workspace (owners s) (scratch s)).abs)) := by
   classical
-  choose header _ hk hwords _ using fun s => Header.stored_build (p s) (c s) dim grid hn hm
+  choose header hbuild hk hwords hfirst using fun s => Header.stored_build (p s) (c s) dim grid hn hm
   choose preflight hpre using fun s => localResult_exists p c raw j x owners scratch fields s
-  let h : HeaderInputs p c := ⟨header, hwords⟩
+  let h : HeaderInputs p c := ⟨header, hwords, hfirst⟩
   let calls := fun s => attach (p s) (c s)
   let validate := fun s => (calls s).validateErr
-  have single' : (calls 0).collection = false := single
-  have resultEq := runResultViaFused_eq sem p c h validate preflight r (validateInputs p c)
-  refine ⟨h, preflight, fun s => ⟨hk s, hpre s⟩, withEntryViaFused_eq sem p c h _ _ _ single,
+  have sr : (calls r).collection = false := single
+  have resultEq := runResultViaFused_eq sem p c h validate preflight r single (validateInputs p c)
+  refine ⟨h, preflight, fun s => ⟨hbuild s, hk s, hpre s⟩, withEntryViaFused_eq sem p c h _ _ _ r single,
     resultEq, ?_, ?_, fun _ _ => rfl⟩
   · intro descriptor ok s kind mode known
     change specDescriptor calls = .agreed at descriptor
@@ -139,6 +141,7 @@ theorem withEntry_final (sem : MpiSemantics n)
     have same : DescriptorAgrees calls := by
       by_contra bad
       simp [specDescriptor, plan, bad] at descriptor
+    have single' := planAgrees_single sr plan 0
     have entry : standaloneEntryAt calls = none := by
       simp [standaloneEntryAt, single', plan, same]
     have wf : ∀ s, (calls s).WellFormed := fun s => by
@@ -164,7 +167,7 @@ theorem withEntry_final (sem : MpiSemantics n)
     have bad : ∃ s, engineError (c s).engine (raw s) (p s).provider ≠ none := by
       obtain ⟨s, hs⟩ := unknown
       exact ⟨s, by simp [engineError, hs]⟩
-    change runResultViaFused sem p c h validate preflight r = _
+    change runResultViaFused sem p c h validate preflight r single = _
     change validate r = none at ok
     rw [resultEq]
     simp [descriptor, ok, he, bad]

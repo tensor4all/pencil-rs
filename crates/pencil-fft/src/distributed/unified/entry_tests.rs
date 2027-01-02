@@ -152,6 +152,12 @@ fn built_plan_run_entry_preserves_destination_on_rejection() {
         matches!(collection, Err(CollectionError::Member { index: 0, ref error }) if expected(error)),
         "unknown provider at collection entry",
     );
+    let empty = plan.forward_many_into(&[], &mut [], &mut ws, &opts, &mut unknown);
+    check_all(
+        comm,
+        matches!(empty, Err(CollectionError::Member { index: 0, ref error }) if expected(error)),
+        "engine rejection takes precedence over the empty collection",
+    );
     check_all(
         comm,
         dst.as_slice().iter().all(|v| *v == sentinel),
