@@ -1980,5 +1980,8 @@ pub mod same_type;
 mod entry_tests;
 
 #[cfg(test)]
+mod protocol_11a2_tests;
+
+#[cfg(test)]
 #[path = "unified/tests.rs"]
 pub(super) mod tests;
