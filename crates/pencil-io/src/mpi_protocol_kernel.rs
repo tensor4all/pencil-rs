@@ -2963,3 +2963,15 @@ pub fn named_record_metadata_matches(
         && rec_global == expected_global
         && rec_extra == expected_extra
 }
+
+// ---------------------------------------------------------------------------
+// Collective boolean state decoding (#445, PR 11b1).
+// ---------------------------------------------------------------------------
+
+/// Decodes `(all_ok, mixed)` from the `MPI_Allreduce(MIN)` and `MPI_Allreduce(MAX)` words of
+/// `phase_word(local_ok)`: `(true, false)` for all-ok, `(false, false)` for all-failed, and
+/// `(false, true)` for mixed outcomes.
+#[inline(always)]
+pub fn collective_state_flags(minimum: i32, maximum: i32) -> (bool, bool) {
+    (minimum == 1, maximum == 1 && minimum == 0)
+}
